@@ -143,7 +143,7 @@ ZC plugins list
 → 回执回到队长邮箱；队长核对证据（读文件）后汇总给你
 ```
 
-配套操作：`/xc-status` 看板（成员状态 / 任务板 / 依赖图 / 停滞标红）、`/xc-team stop <名字> [原因]` 停止成员（默认先留档）、`xc_team({action:"cancel", taskId})` 取消任务；派发时用 `dependsOn` 表达依赖、`priority` 表达优先级（只影响取单顺序，不抢占），上游完成后下游自动收到解除阻塞通知并开工。长任务暂停用 `xc_report(status:"blocked")`（原因必填），解除用 `xc_team({action:"unblock"})`。换会话接手用 `/xc-handoff`（30 秒接手包，≤3 次工具调用进入状态），压缩或交接前先 `/xc-checkpoint` 落检查点。成员回合跑偏、必须立刻纠偏时用 `xc_relay({to:"<成员>", steer:true, msg:"…"})`（硬插队：终止其当前回合并带着纠偏重开新回合，未落盘进度可能丢；催办、软中断、硬插队三档怎么选见内置 `crosschat` 技能 §3）。给在途成员（名下有在途任务，或会话回合在跑）再派单会被忙闲闸挡下——不重复 spawn、只落邮箱，回执带 `deferred{reason:"busy", openTaskIds}`，成员回合一结束由看门狗补醒（冷却 120s，`XC_DISPATCH_RESUME_COOLDOWN_MS` 可调；同一成员 10 分钟窗内最多 5 次真唤醒补醒，超出只落邮箱不唤醒，`XC_RESUME_WAKE_MAX` 可调）；重要发现半截就报走 `xc_report({urgent:true})` 插队回单（同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）。
+配套操作：`/xc-status` 看板（成员状态 / 任务板 / 依赖图 / 停滞标红）、`/xc-team stop <名字> [原因]` 停止成员（默认先留档）、`xc_team({action:"cancel", taskId})` 取消任务；派发时用 `dependsOn` 表达依赖、`priority` 表达优先级（只影响取单顺序，不抢占），上游完成后下游自动收到解除阻塞通知并开工。长任务暂停用 `xc_report(status:"blocked")`（原因必填），解除用 `xc_team({action:"unblock"})`。换会话接手用 `/xc-handoff`（30 秒接手包，≤3 次工具调用进入状态），压缩或交接前先 `/xc-checkpoint` 落检查点。成员回合跑偏、必须立刻纠偏时用 `xc_relay({to:"<成员>", steer:true, msg:"…"})`（硬插队：终止其当前回合并带着纠偏重开新回合，未落盘进度可能丢；催办、软中断、硬插队三档怎么选见内置 `crosschat` 技能 §3）。给在途成员（名下有在途任务，或会话回合在跑）再派单会被忙闲闸挡下——不重复 spawn、只落邮箱，回执带 `deferred{reason:"busy", openTaskIds}`，成员回合一结束由看门狗补醒（冷却 120s，`XC_DISPATCH_RESUME_COOLDOWN_MS` 可调；同一成员 10 分钟窗内最多 5 次真唤醒补醒，超出只落邮箱不唤醒，`XC_RESUME_WAKE_MAX` 可调）；回合异常结束（进程被杀/崩溃）留下的 running 残留由引擎自愈——唤醒子退出即翻回空闲、看门狗对花名册外与无 pid 花名册成员的残留做 stale 清扫（见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 第 32 条）；重要发现半截就报走 `xc_report({urgent:true})` 插队回单（同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）。
 
 ### 长期任务：任务日志与交接（longtask）
 
@@ -210,7 +210,7 @@ ZC plugins list
 
 ## 已知限制与威胁模型
 
-31 条已知限制（平台缺口、威胁模型边界与「不修行为」的如实声明；v0.9.6 起含 25/26 两条行为边界，v0.10.0 起含 27–31 五条边界）与 v0.6 口径威胁模型见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)（v0.9.4 B3 自 README 搬家：README 正文 ≤220 行预算，内容零丢失、逐条可比对）。
+32 条已知限制（平台缺口、威胁模型边界与「不修行为」的如实声明；v0.9.6 起含 25/26 两条行为边界，v0.10.0 起含 27–31 五条边界，v0.10.2 起含第 32 条活性残留自愈边界）与 v0.6 口径威胁模型见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)（v0.9.4 B3 自 README 搬家：README 正文 ≤220 行预算，内容零丢失、逐条可比对）。
 
 ## 版本记录
 

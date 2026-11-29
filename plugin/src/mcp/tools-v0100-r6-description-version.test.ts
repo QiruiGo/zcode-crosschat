@@ -29,11 +29,22 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  TeamShape/TeamActionArgs 增补 compact/force 字段只是次因（评审 F19：原注释把主因
  *  归为字段增补，与实际代码结构不符）；评审修复轮补唤醒/锁内复验等实现使行号进一步
  *  下移到 2565，对抗检验 3a/3b 的未来值守卫块再下移到 2594。行号随实际代码更新，
- *  内容断言不变。 */
+ *  内容断言不变。
+ *  v0.10.2（活性残留修复）：tools-tasks.ts 顶部 +1 行 import（sessionTurnInProgress）、
+ *  tools-team.ts imports +1 行 + Phase 3 供给代写翻平块 +6 行——三处行号随实际代码
+ *  更新（131→132 / 1464→1465 / 2594→2611），内容断言不变。
+ *  v0.10.2（评审 F11 修复）：tools-team.ts Phase 3 嵌套取锁机制注释由 3 行改 6 行
+ *  （+3 行）——xc_team 描述 duty 行号随之 2611→2614，内容断言不变。
+ *  v0.10.2（评审组5-c 修复）：Phase 3 翻平块加存活豁免（注释 +13 行）——duty 行号
+ *  随之 2614→2629，内容断言不变。
+ *  v0.10.2（联调 S3 修复）：Phase 3 加旧绑定 sid 翻平块（注释 +12 行）——duty 行号
+ *  随之 2629→2657，内容断言不变。
+ *  v0.10.2（联调 S3 二轮修复）：旧 sid 捕获移到 Phase 1（MemberAddPlan.prevSid，
+ *  注释 +11 行）——duty 行号随之 2657→2673，内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 131, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1464, what: "xc_report 工具描述" },
-  { file: "plugin/src/mcp/tools-team.ts", line: 2594, what: "xc_team 描述 duty" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 132, what: "xc_report urgent 参数 describe" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1465, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-team.ts", line: 2673, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 931, what: "xc_identify duty 参数 describe" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1431, what: "xc_overview 描述 duty/headlessTurn（两处）" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1435, what: "xc_overview status 视图描述" },
@@ -139,9 +150,9 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
   it("这 6 处合共 7 个版本标签（1431 行有两处：duty 与 headlessTurn）", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
-      ["plugin/src/mcp/tools-tasks.ts", 131, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1464, 1],
-      ["plugin/src/mcp/tools-team.ts", 2594, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 132, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1465, 1],
+      ["plugin/src/mcp/tools-team.ts", 2673, 1],
       ["plugin/src/mcp/tools-identify.ts", 931, 1],
       ["plugin/src/mcp/tools-overview.ts", 1431, 2],
       ["plugin/src/mcp/tools-overview.ts", 1435, 1],

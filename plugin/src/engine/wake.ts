@@ -185,6 +185,7 @@ import {
   consumeWakeNonce,
   createWakeNonce,
   isWakeNonceFresh,
+  markSessionIdle,
   readSession,
   readWakeNonce,
   type StoredWakeNonce,
@@ -195,13 +196,13 @@ import {
   memberState,
   memberIdentity,
   isTeamMessage,
-  plausibleLivenessTs,
   type SessionRecord,
   type TeamMember,
   type TeamMessage,
   type TeamState,
   type WakeNonce,
 } from "../core/types";
+import { sessionTurnInProgress } from "../core/liveness";
 import { spawnResume, type WakeSpawnConfig } from "./resume-cli";
 import { COMPACT_IN_PROGRESS_STALE_MS } from "./compact.js";
 import { explicitSpawnConfigError, resolveZcodeSpawnConfig, type ResolvedSpawnConfig } from "./zcode-locate";
@@ -2810,9 +2811,9 @@ export function classifySteerTarget(input: {
     };
   }
   const record = input.record;
-  const running = record !== undefined
-    && record.liveness === "running"
-    && plausibleLivenessTs(record.livenessTs, input.now);
+  // v0.10.2：判忙谓词收敛单一真源（core/liveness.ts sessionTurnInProgress；判据逐字节
+  // 同旧表达式——running 自述 + livenessTs 可信，无年龄窗）。
+  const running = sessionTurnInProgress(record, input.now);
   const pid = running && typeof record!.pid === "number" && Number.isSafeInteger(record!.pid) && record!.pid > 0
     ? record!.pid
     : undefined;
@@ -2913,6 +2914,40 @@ async function resolveReceiptTaskId(
 }
 
 /**
+ * v0.10.2（评审 F3）：唤醒子退出观测的 idle 翻转**有界重试**参数。翻转抛错
+ * （registry 锁忙等满 waitMs / IO）时短退避重试——唤醒目标必在花名册上（豁免
+ * stale 清扫）、无 pid 记录判亡链不可达，一次即弃可能留下永久 running 残留。
+ * 3 次 × 250ms 退避 + 每次最长 2s 锁等待 ≈ 最坏 6.75s（远小于监视窗与轮询周期
+ * 的量级，`ticking` 闸保证节拍不叠加）。
+ */
+const WAKE_IDLE_FLIP_ATTEMPTS = 3;
+const WAKE_IDLE_FLIP_RETRY_DELAY_MS = 250;
+
+/**
+ * v0.10.2（活性残留修复①）：目标成员的压缩标记是否**新鲜**（xc_team compact 正在
+ * 对它代压）。判据与 wake 路径的成员标记闸（本文件 attemptWake 门控段）与 compact
+ * 工具面（tools-team.ts 闸 5）同款：`compactInProgressAt` 在 `> -60s`（时钟毛刺容差）
+ * 且 `≤ COMPACT_IN_PROGRESS_STALE_MS`（缺省 600s）窗内。读 team.json 失败 → true
+ * （无法排除正在压缩——子进程退出翻 idle 的守卫方向是「不确定就不翻」，残留交给
+ * 看门狗/stale 清扫兜底；compaction 本身不受影响）。
+ */
+async function memberCompactingFresh(
+  stateRoot: string,
+  teamId: string,
+  toKey: string,
+  now: number,
+): Promise<boolean> {
+  try {
+    const team = await readTeam(stateRoot, teamId);
+    const at = team?.members.find((m) => m.key === toKey)?.compactInProgressAt;
+    if (at === undefined) return false;
+    return now - at > -60_000 && now - at <= COMPACT_IN_PROGRESS_STALE_MS;
+  } catch {
+    return true; // 读盘失败：无法排除压缩进行中，按「在压缩」保守处理（不翻）
+  }
+}
+
+/**
  * v0.9.5（A5/V094-08）：生命周期监视的**控制句柄**——调用方（attemptWake）需要
  * 「重试轮接管后压制原轮监视器」的能力：sessionNotFound 自动重试成功 spawn 后，
  * 原轮投递已被判失败并被重试轮接管（同一批 receiptIds），原轮若继续跑 ③ 会把
@@ -2929,9 +2964,15 @@ export interface WakeLifecycleWatchHandle {
 
 /**
  * 启动 wake-child 生命周期监视（unref 定时器；引擎进程活着才有效，见边界声明）。
- * 四类信号各自只发一次（进程内flag）：exit 尾行（+ v0.9.3 A2 致死原因回读）/
- * 假成功告警（wake-slow 与 delivery-unconfirmed 合并为一条）/ 第三级指标 wake-consumed /
- * limbo 降级+告知。消费确认到齐（本批消息全部 consumedAt/readAt/discardedAt）即收工。
+ * 四类信号各自只发一次（进程内flag）：exit 尾行（+ v0.9.3 A2 致死原因回读 + v0.10.2
+ * 活性残留修复①的退出即翻 idle）/ 假成功告警（wake-slow 与 delivery-unconfirmed 合并为
+ * 一条）/ 第三级指标 wake-consumed / limbo 降级+告知。
+ * **寿命（v0.10.2 联调 S2 修正）**：消费确认到齐（本批消息全部 consumedAt/readAt/
+ * discardedAt）只宣告**批次落定**（settled：关②③④告警/计数/limbo 面），不再停表——
+ * 派单唤醒的 consumedAt 由成员 UserPromptSubmit 钩子在 spawn 后约 5s 写入，旧实现
+ * 「落定即 stop」让①的退出观测只在「子进程消费前死亡」窗内可达，回合进行中杀进程
+ * 永远等不到翻转。① 继续轮询到「观测到唤醒子退出」或监视窗（windowMs）结束；两者
+ * 都兑现（settled ∧ exitRecorded）即提前收工。
  * v0.9.5（A5）：返回控制句柄（旧调用面忽略返回值仍成立——void 兼容）。
  */
 export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLifecycleWatchHandle {
@@ -2948,6 +2989,13 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
   let stopped = false;
   // v0.9.5（A5）：重试轮接管标记（true = 只保留 ① exit 尾行）。
   let superseded = false;
+  // v0.10.2（联调 S2 修复）：**批次落定标记**——消费确认到齐（③）或全部丢弃时置位，
+  // 只关 ②③④（告警/计数/limbo 面），**不再停表**。旧实现此处直接 `stop()`：派单唤醒的
+  // consumedAt 由成员 UserPromptSubmit 钩子在 spawn 后约 5s 写入（真实联调 S1 实测
+  // waitedFromSpawnMs≈5s），监视器寿命只有 5 秒——① 的退出观测只在「子进程消费前死亡」
+  // 窗内可达，回合进行中（分钟级）taskkill 后永远等不到翻转（契约 S2 的 ≤10s 落空，
+  // 残留 15m14s 后才由看门狗判亡清除）。现在①继续轮询到「观测到退出」或监视窗结束。
+  let settled = false;
 
   const stop = (): void => {
     stopped = true;
@@ -3001,6 +3049,104 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
           startConfirmed,
           ...(evidence !== undefined ? { evidence } : {}),
         });
+        // v0.10.2（活性残留修复①）：**子进程退出即翻 idle**——回合异常结束（进程被杀/
+        // 崩溃/关机/Stop 钩子超时或失败）时宿主 Stop 钩子不会执行，注册表自述 running
+        // 的残留此前只能等看门狗判亡（带 pid 的花名册成员，31 秒～15 分钟）或永不恢复
+        // （无 pid 记录，53 排查 §3）。唤醒子退出是插件自有且无依赖的回合终点证据：
+        // 退出码 null（孤儿化）/被杀/非 0 一律视为回合已结束，把残留 running 翻回 idle
+        // （复用 markSessionIdle：迁移事件带 reason:"wake-child-exit" + 证言 idle，让
+        // 看门狗补醒/待续跑两条 idle 闸立即恢复工作）。
+        //
+        // 守卫（缺一不翻，方向保守）：
+        // - `sessionTurnInProgress`：只翻「自述 running 且时刻可信」的记录——idle/dead/
+        //   无自述不碰（不与钩子/判亡写入抢写）；
+        // - `record.livenessTs <= now`（now = 本次退出观测时刻）：自述时刻晚于观测时刻
+        //   = 退出后才有引擎事件写过记录（下一次唤醒的新回合——观测与重新 spawn 的竞态
+        //   窗 ≤ 一个轮询间隔）→ 不翻，留给新回合自己的监视器与 Stop 钩子。选**观测
+        //   时刻**而非 spawn/盖章时刻作上界的原因：本回合自己的 running 写入点
+        //   （SessionStart/UserPromptSubmit 钩子、xc_identify wakeToken 锚定、工具心跳）
+        //   全部发生在 spawn 之后，以 spawn 时刻为上界永远翻不掉本回合的残留（修复目标
+        //   本身落空）；以观测时刻为上界，本回合及更早的自述（≤ 观测时刻）都在翻转域，
+        //   只有观测之后写入的自述被豁免。残余竞态（新回合恰在子进程死亡与观测之间
+        //   spawn 并写入 running 被误翻）：窗口 ≤ pollMs（缺省 5s）。误翻后的恢复口径
+        //   （评审 F5，如实声明）：下一回合的 SessionStart/UserPromptSubmit 钩子
+        //   （refreshSessionLastSeen，无节流）到界即翻回 running；**工具心跳不保证**——
+        //   markSessionIdle 当场写入新鲜 idle 证言，30s 证言节流窗内的心跳被直接
+        //   return、不翻回，故纯工具心跳形态的忙闸敞开窗最长约 30s。方向是「短暂少挡
+        //   一道忙闸」，不是丢单。
+        // - 压缩标记新鲜（成员行 compactInProgressAt 在 COMPACT_IN_PROGRESS_STALE_MS
+        //   窗内）→ 不翻：压缩期间有自己的 compact-resume 补醒流程（评审 F7），此刻翻
+        //   idle 会和它抢写同一个成员的恢复路径；读 team.json 失败同样不翻（无法排除
+        //   正在压缩，保守留给看门狗/stale 清扫兜底）。
+        // - `superseded`（重试轮已接管本轮投递）→ 不翻：生命周期归重试轮的监视器管，
+        //   本轮只保留 exit 尾行证据（A5 契约），不再对可能属于重试回合的记录动手。
+        //
+        // - **pid 归属守卫（联调 S2 修复配套）**：记录的 `pid` 必须**缺失**或**正是本次
+        //   观测到的已亡唤醒子 pid** 才翻。监视器活到监视窗末（见 settled 注释）后，旧
+        //   唤醒子的退出观测可能与「同 sid 的新一轮唤醒」竞态——新回合的 SessionStart
+        //   钩子会把记录改写成新 pid 的 running（自述时刻 ≤ 观测时刻，ts 守卫挡不住），
+        //   此时翻掉的是新回合的忙闸。pid 不一致 = 该 running 自述归属于别的进程，不碰
+        //   （交给它自己的 Stop 钩子/判亡链）。记录无 pid 时无法归属判别，按既有口径翻
+        //   （无 pid 自述本就无进程可指，且新回合钩子是 pid+liveness 同一原子写，不存在
+        //   「新回合已写 running 但还没写 pid」的中间态）。
+        //
+        // 边界（如实声明）：拿不到子进程 pid（helper 早夭未汇报 / direct 形态无汇报
+        // 通道）→ 观测不到退出，本路径不翻——残留留给看门狗（带 pid 成员）与 stale
+        // 清扫（无 pid 记录，含 F4 起无 pid 的花名册成员）；监视窗（WAKE_INFLIGHT_MS）
+        // 内未退出 → 同样不翻。
+        //
+        // v0.10.2（评审 F2）：锁内复验——判据在锁外预判一次，markSessionIdle 锁内
+        // 对**锁内实况**再判一次（guard 同源）：锁排队窗内记录被改写为新鲜 running
+        // （新回合钩子/判亡写入）时不翻，交还新写入方。
+        // v0.10.2（评审 F3）：有界重试 + 失败审计——翻转抛错（registry 锁忙等满
+        // waitMs / IO）不再一次即弃：唤醒目标必在花名册上（豁免 stale 清扫）、无 pid
+        // 记录判亡链又不可达，丢一次可能就是永久 running 残留。短退避重试后仍失败
+        // 才落 `wake-idle-flip-failed` 审计（引擎侧可见「翻转试过且丢了」）。
+        if (!superseded) {
+          let flipFailure: unknown;
+          for (let attempt = 1; attempt <= WAKE_IDLE_FLIP_ATTEMPTS; attempt += 1) {
+            try {
+              const record = await readSession(cfg.stateRoot, cfg.sid);
+              // 判据不成立（记录不再自述 running / 自述晚于观测时刻 / pid 归属于别的
+              // 进程 / 压缩中）= 不翻，不是失败：无需重试、不落审计。
+              if (!sessionTurnInProgress(record, now) || record!.livenessTs! > now) break;
+              if (record!.pid !== undefined && record!.pid !== pid) break;
+              if (await memberCompactingFresh(cfg.stateRoot, cfg.teamId, cfg.to, now)) break;
+              await markSessionIdle(cfg.stateRoot, cfg.sid, {
+                now,
+                reason: "wake-child-exit",
+                guard: (candidate, at) => sessionTurnInProgress(candidate, at)
+                  && candidate.livenessTs! <= at
+                  && (candidate.pid === undefined || candidate.pid === pid),
+              });
+              flipFailure = undefined; // 本轮落地（或锁内复验否决）：清掉早期尝试的失败，不误报审计
+              break;
+            } catch (error) {
+              flipFailure = error;
+              if (attempt < WAKE_IDLE_FLIP_ATTEMPTS) {
+                await new Promise((r) => setTimeout(r, WAKE_IDLE_FLIP_RETRY_DELAY_MS));
+              }
+            }
+          }
+          if (flipFailure !== undefined) {
+            await logEngineEvent(cfg.stateRoot, {
+              event: "wake-idle-flip-failed",
+              teamId: cfg.teamId,
+              to: cfg.to,
+              sessionId: cfg.sid,
+              attempts: WAKE_IDLE_FLIP_ATTEMPTS,
+              error: flipFailure instanceof Error ? flipFailure.message : String(flipFailure),
+            }).catch(() => undefined);
+          }
+        }
+      }
+
+      // v0.10.2（联调 S2 修复）：批次已落定（settled）且退出已观测（exitRecorded）⇒
+      // ①②③④ 全部兑现，监视器无剩余职责，收工（不必空转到监视窗末）。未 settled 时
+      // ①兑现后继续留表——④ 的 limbo 告警（投递了却始终没有消费确认）仍要发。
+      if (settled && exitRecorded) {
+        stop();
+        return;
       }
 
       // ② v0.9.3（A3）假成功检测 + 既有 wake-slow：**同源同判据，合并为一次告警**。
@@ -3021,7 +3167,9 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
       //   （stampedAt 即盖章时刻）——同一条消息不可能同时命中；
       // - vs A2：已披露 provider 限流致死（根因已知）⇒ 不再发通用假成功告警（
       //   rateLimitDisclosedNonces 查询，两个检测面共用同一集合）。
-      if (!projectionAlarmSent && !superseded && now - cfg.stampedAt >= unconfirmedMs) {
+      // v0.10.2（联调 S2 修复）：批次落定后不再判假成功——消费确认本身就是「回合已
+      // 开跑」的正向证据（②③④ 面收工，① 退出观测继续，见 settled 注释）。
+      if (!settled && !projectionAlarmSent && !superseded && now - cfg.stampedAt >= unconfirmedMs) {
         if (!(await sessionStartedSince(cfg.stateRoot, cfg.sid, cfg.stampedAt))) {
           const rateLimited = rateLimitDisclosedNonces.has(wakeNonceDigest(cfg.nonce));
           if (!rateLimited) {
@@ -3074,7 +3222,11 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
       //    轮询读直读邮箱 JSONL（不走 readMailbox 读取面：不重复审计坏行/帧拒绝）。
       // v0.9.5（A5）：superseded = 本轮已被重试轮接管——consumed 归属重试轮监视器
       //（cfg.nonce 是重试 nonce），原轮不再对同一批消息记第二笔 wake-consumed。
-      if (!consumedSignaled && !superseded && cfg.receiptIds !== undefined && cfg.receiptIds.length > 0) {
+      // v0.10.2（联调 S2 修复）：**「收工」的语义收窄**——落定只置 settled（关②③④），
+      // 不再 stop() 停表：派单唤醒的 consumedAt 由成员 UserPromptSubmit 钩子在 spawn 后
+      // 约 5s 写入，旧实现让监视器只有 5s 寿命，① 的退出观测（回合进行中分钟级杀进程
+      // 的唯一翻转面）生产不可达。① 继续到观测到退出或监视窗结束。
+      if (!settled && !consumedSignaled && !superseded && cfg.receiptIds !== undefined && cfg.receiptIds.length > 0) {
         try {
           const rows = await readJsonl<TeamMessage>(
             inboxFile(cfg.stateRoot, cfg.teamId, sanitizeKey(cfg.to)),
@@ -3129,7 +3281,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               sid: cfg.sid,
               scene: cfg.scene,
             });
-            stop(); // 批次全部落定（消费/丢弃）：本轮投递的生命周期职责已尽
+            settled = true; // 批次全部落定（含丢弃件）：②③④ 收工；① 退出观测继续（S2 修复）
             return;
           }
           if (allSettled && consumedIds.length === cfg.receiptIds.length) {
@@ -3167,7 +3319,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               waitedMs: waitedFromSpawnMs,
               ...(cfg.retryStampedAt !== undefined ? { retried: true, retryStampedAt: cfg.retryStampedAt } : {}),
             });
-            stop(); // 消费确认到齐：本轮投递的生命周期职责已尽
+            settled = true; // 消费确认到齐：②③④ 收工；① 退出观测继续到窗末/退出（S2 修复）
           }
         } catch {
           /* 邮箱读失败：下轮再看（不视为已消费） */
@@ -3178,7 +3330,9 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
       // v0.9.2（A4）判据校准三处：(a) 活性交叉校验 + 宽限（锁竞争回写未落盘不立即判）；
       // (b) prompt 内嵌全文且回合已开跑 → 记 injectedConsumed；(c) 告警按
       // (messageId, 轮次) 节流、同轮多条合并。
-      if (!limboHandled && !superseded && now - cfg.stampedAt >= cfg.limboTimeoutMs) {
+      // v0.10.2（联调 S2 修复）：limbo 判据同样只服务「始终没有消费确认」的批次——落定
+      // （settled）后不存在 limbo 可判，收工。
+      if (!settled && !limboHandled && !superseded && now - cfg.stampedAt >= cfg.limboTimeoutMs) {
         // 目标 sid 自盖章后是否有会话活动（hook 注入/lastSeen 投影）——(a)(b) 两个判据
         // 的共用输入，一次读取两用。
         const targetActive = await sessionStartedSince(cfg.stateRoot, cfg.sid, cfg.stampedAt);

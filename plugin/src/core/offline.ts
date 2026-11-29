@@ -22,6 +22,11 @@
  */
 import { PEER_STALE_MS, type PeerScanResult } from './peerregistry.js';
 import { lastProgressTs } from './stall.js';
+// v0.10.2：判忙谓词走 core/liveness.ts 的单一真源（与展示面/忙闸同判据）。与本模块
+// 存在模块级循环引用（liveness.ts 反向 import 本模块的 memberLiveness/deriveSessionPidEvidence）
+// ——两侧被引绑定期都是提升的函数声明、只在运行期调用，ESM 循环安全（V094-13 的
+// 单一派生点纪律延伸到判忙表达式本身）。
+import { sessionTurnInProgress } from './liveness.js';
 import {
   TERMINAL_TASK_STATUSES,
   memberState,
@@ -86,7 +91,7 @@ export function deriveSessionPidEvidence(
   return {
     pid,
     alive: alive(pid),
-    turnInProgress: record?.liveness === 'running' && plausibleLivenessTs(record.livenessTs, now),
+    turnInProgress: sessionTurnInProgress(record, now),
     // v0.10.0（组 A / R6）：判亡翻转的自述（dead + 可信时刻）——pid 判据的第二来源，
     // 使「member-dead 后注册表翻 dead」不熄灭同一 pid 的死亡证据（自愈回池的前置）。
     // 只在真dead时在场（conditional spread）：非 dead 记录的对象形状逐字节不变

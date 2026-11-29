@@ -611,6 +611,48 @@ crosschat 的 MCP server 是宿主外独立 stdio 进程，不持有其他 MCP �
 （未注册省略）。时间线（`xc_overview({view:"timeline"})`）归一化 family=`liveness`，摘要 =
 `<event> <name|sessionId>`。
 
+**`session-idle` 的可选键 `reason`（v0.10.2，活性残留自愈）**：Stop 钩子的常态翻 idle
+不携带该键（事件形状不变）；引擎自愈面用它披露翻转来源，取值两种——
+`wake-child-exit`（唤醒生命周期监视观察到唤醒子退出而 Stop 钩子未及执行，见下）与
+`stale-sweep`（看门狗注册表 stale 清扫，见下）。
+
+**自愈写入面（v0.10.2，残留修复）**：把自述 `running` 翻回 `idle` 的写入方从
+「Stop 钩子」单点扩为四条——① Stop 钩子（常态不变）；② **唤醒子退出观测**
+（`engine/wake.ts` `startWakeLifecycleWatch` ①：观察到唤醒子消失且记录自述
+`running` 且 `livenessTs` ≤ 退出观测时刻、成员行压缩标记不新鲜、本轮未被重试轮
+接管 → `markSessionIdle{reason:"wake-child-exit"}` + 证言 idle。选退出观测时刻作
+自述上界的原因：本回合自己的 running 写入点全在 spawn 之后，以 spawn 时刻为上界
+永远翻不掉本回合残留；观测之后才写入的自述属下一次唤醒的新回合，不翻。观测不到
+退出〔helper 早夭未汇报 / direct 形态〕不翻，归看门狗与 stale 清扫兜底）。**监视器
+寿命（联调 S2 修正）**：批次落定（回执全部 consumed/readAt/discardedAt）不再停表，
+只关②假成功告警/③计数/④limbo 三面，① 退出观测继续到「观测到退出」或监视窗
+（WAKE_INFLIGHT_MS 缺省 15min）末——真实派单流里 consumedAt 由成员 UserPromptSubmit
+钩子在 spawn 后约 5s 写入，旧「落定即停」使①生产不可达。**pid 归属守卫**：记录 pid
+缺失或正是已亡唤醒子才翻，同 sid 新一轮唤醒的 running 不误翻（锁外+锁内双点同源）。
+翻转判据**两次同源**：锁外预判 + `markSessionIdle` 锁内复验（可选 `guard`，锁排队窗内
+记录被改写为新鲜 running 则不翻；Stop 钩子路径不传，历史行为不变）；翻转失败
+（registry 锁忙等满 waitMs / IO）**有界重试**（3 次、250ms 退避）后落
+`wake-idle-flip-failed{teamId, to, sessionId, attempts, error}` 审计——唤醒目标必在
+花名册上（豁免 stale 清扫）、无 pid 记录判亡链不可达，一次即弃可能留永久残留；
+③ member-add 供给代写翻平（同 sid 重供给经 `applyLivenessTransition(…, "idle")` 翻平
+旧化身残留，不落迁移事件，`member-added` 事件即审计锚；**存活豁免**：旧记录 pid 真判存活且
+自述活回合时不翻平——供给超时后孤儿宿主进程仍可能跑真回合，与 stale 清扫同口径「pid 存活
+不猜」，pid 仍剥掉、无 pid 残留归 stale 清扫/钩子自愈。**联调 S3 修正**：真实宿主里
+probeSession 恒假（`session/messages` 只认本 app-server 实例已激活会话）→ sid 复用死代码、
+重供给恒换新 sid，翻平的生产落点为**旧绑定 sid 的记录**（旧 sid 在 Phase 1 供给开始前捕获进供给计划，
+判据/豁免同款——Phase 2 欢迎回合的自注册已把 names.json 改绑成新 sid，Phase 3 读当前绑定只能拿到新 sid）
+——旧残留不孤立成孤儿 running）；④ **注册表 stale 清扫**
+（`engine/watchdog.ts` `sweepMembersOnce` 新增一类，花名册外 ∧ pid 缺失或不存活 ∧
+running 自述超 60min〔2 × `LIVENESS_EVIDENCE_FRESH_MS` 推导，不新增配置〕→
+`markSessionIdle{reason:"stale-sweep"}`；**花名册成员仅「记录带有效 pid」时豁免**
+——无 pid 时判亡链不可达（`deriveSessionPidEvidence` 无 pid → undefined → no-record），
+唤醒目标（必在花名册上）的 helper 早夭形态与花名册外同走本条；花名册读取本身
+fail-closed：teams 枚举非 ENOENT 失败 / 单个 team.json 读失败 = 花名不可知 → 留痕
+`watchdog-sweep-failed` 后本轮放弃清扫，绝不清空 roster 扩大清扫域）。判忙面
+（compact 闸 5/锁内复验、dispatch、quick-report、告警收件人、steer 分类）v0.10.2
+起共用 `core/liveness.ts` 单一谓词 `sessionTurnInProgress`（语义与 `runningTrusted`
+同源，**无年龄窗**——残留治理走翻 idle 与清扫，不走判定面降级）。
+
 **引擎证言的心跳语义（G-5）**：证言由 registry 触到的各类引擎事件刷新——钩子回合边界
 （SessionStart / UserPromptSubmit 标 running、Stop 标 idle）+ MCP 工具调用
 （`withPeerDrain` 包装层标 heartbeat，30s 节流；dispatch/relay/report/claim 等一切被包装
@@ -970,7 +1012,7 @@ v0.8.0 冻结链缺后三键，dispatch/message/tool-approval/tool-executed 等�
 文本视图对日志派生字段做控制字符清洗（C0/C1 折空格，v0.8.1 C3-B4）；JSON payload 保持原值（`JSON.stringify` 正常转义）。
 
 **v0.9.0 新事件族冻结（集成道收口，替换并行期占位段）**：组 A（活性与清扫）的会话活性事件族
-`session-running` / `session-idle` → family `liveness`（§12.4 冻结，迁移键 `prev`/`state`）——已并入上方
+`session-running` / `session-idle` → family `liveness`（§12.4 冻结，迁移键 `prev`/`state`；v0.10.2 起 `session-idle` 增可选键 `reason`，见 §12.4）——已并入上方
 family 表与 `TIMELINE_FAMILY_BY_EVENT`（core/timeline.ts）。组 B（配置/唤醒/送达）新增事件
 `config-malformed` / `wake-retry` / `wake-retry-failed`（`wake-skipped` payload 增 `wakeGateSource` /
 `configWarning` 可选键）**不扩 family 表**——与既有 wake 系事件（`wake-child`/`wake-failed`/`wake-skipped`）

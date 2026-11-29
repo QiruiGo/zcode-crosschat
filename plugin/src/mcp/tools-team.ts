@@ -39,10 +39,10 @@ import { bootstrapTimeoutFromEnv, provisionMember, ProvisionError } from "../eng
 // v0.10.1（G-26）：主控代成员压缩的协议客户端（app-server 瞬态 keeper）。
 import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome } from "../engine/compact.js";
 import { engineHolderIsHeadless } from "../core/config.js";
-import { LockBusyError, SessionTurnBusyError, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
+import { LockBusyError, SessionTurnBusyError, pidAlive, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
 import { appendMailbox, createMessage, readMailbox, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
-import { bindName, readSession, writeSession } from "../core/registry.js";
+import { bindName, readNames, readSession, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
 import { getTask, leadKeyOf, memberOpenTasks, newTeamState, readTeam, repoolUnclaimedTasksLocked, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked } from "../core/teamstate.js";
 import { taskJournalPath, writeArchive } from "../core/archive.js";
@@ -72,9 +72,9 @@ import {
   TERMINAL_TASK_STATUSES,
   memberIdentity,
   memberState,
-  plausibleLivenessTs,
   sanitizeDuty,
 } from "../core/types.js";
+import { applyLivenessTransition, sessionRecordPid, sessionTurnInProgress } from "../core/liveness.js";
 import type { LeadHistoryEntry, MemberState, TeamMember, TeamMessage, TeamState } from "../core/types.js";
 import { revokeAttempt } from "../core/graph.js";
 import { cascadeDependencyDeadlockLocked, staleThresholdMsFromEnv } from "./task-edges.js";
@@ -316,6 +316,15 @@ interface MemberAddPlan {
   mode: "fresh" | "auto";
   /** v0.7.1（故障注-1）：本次 Phase 1 清扫（超期 provisioning → failed）的成员键。 */
   swept: string[];
+  /**
+   * v0.10.2（联调 S3 修正）：Phase 1 捕获的**旧绑定 sid**（供给开始前 names.json 对该
+   * 花名的指认；空串/缺失 = 没有旧化身）。必须在 Phase 1 读：Phase 2 欢迎回合里新成员
+   * 自注册（`mcp/identity.ts` bindName）已把 names.json 改绑成**新 sid**，Phase 3 再读
+   * 绑定只能拿到新 sid——旧 sid 翻平块的进入条件（旧 sid ≠ 新 sid）会恒假而被整个跳过
+   * （真实联调 S3 实证：旧残留孤立成孤儿 running）。sid 复用在真实宿主不可达
+   * （probeSession 恒假），重供给恒换新 sid，翻平的生产落点就是这条旧记录。
+   */
+  prevSid?: string;
 }
 
 async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; reasoningLevel?: string; note?: string; contextChars?: number; duty?: string; compact?: boolean }, me: BoundIdentity): Promise<ToolResult> {
@@ -440,14 +449,22 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
         };
     if (existing === undefined) team.members.push(record);
     else team.members[team.members.indexOf(existing)] = record;
-    // 隐式成为 lead（§3.1）：leadKey 未设置时，本次建员动作把 founder 材料化为 leadKey。
+    // 隐式成为 lead（§3.1）：leadKey 未设置时，本次建员动作把 founder 材料化成 leadKey。
     if (team.leadKey === undefined) team.leadKey = me.agentKey;
     await writeTeam(stateRoot, team);
+    // v0.10.2（联调 S3 修正）：**旧绑定 sid 必须在供给开始前捕获**。读 names.json 绑定
+    // （name → sid 的权威指认，provision.ts 的 sid 复用判据同源；成员行的 sessionId 在
+    // 上方已被清成 ""，且 Phase 2 欢迎回合的自注册会把绑定改绑成新 sid——之后任何时点
+    // 都读不到旧 sid）。锁内纯读，零副作用。
+    const prevBinding = (await readNames(stateRoot))[key];
     return {
       key,
       mode: reprovision.kind === "auto" ? "auto" : "fresh",
       // 本次调用把哪个（些）卡的 provisioning 记录清扫成了 failed（回执披露用）。
       swept: swept.map((s) => s.key),
+      ...(prevBinding !== undefined && prevBinding.sessionId.trim() !== ""
+        ? { prevSid: prevBinding.sessionId }
+        : {}),
     };
   });
 
@@ -475,6 +492,17 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
     // ---- Phase 3（registry→team 锁序）：收尾（§6.1 step 6）----
     const readyAt = Date.now();
     await withRegistryThenTeamLocks(stateRoot, me.teamId, async () => {
+      // v0.10.2（联调 S3 修复）：**旧绑定 sid 的残留翻平**——真实宿主里 sid 复用不可达
+      // （provision.ts:452 的 probeSession 是一次 session/messages，只认本 app-server
+      // 实例已激活的会话；每次供给起全新瞬态 keeper，probe 恒假 → 恒走 session/create
+      // 新 sid），重供给因此**恒换新 sid**：上面「新 sid 的 prebound 翻平」在生产里是
+      // no-op（新记录不存在或已被 bootstrap 的 Stop 钩子写成 idle），旧化身的活性残留
+      // 记录被孤立成孤儿 running（无 pid 的归 60min stale 清扫、活 pid 的等到 pid 消亡）。
+      // 契约①-B 的「残留不跨化身延续」在生产路径上的落点必须是**旧 sid 的那条记录**。
+      // 旧 sid 取自 **Phase 1 的捕获**（plan.prevSid）——Phase 2 欢迎回合里新成员自注册
+      // （mcp/identity.ts bindName）已把 names.json 改绑成新 sid，此处再读绑定只能拿到
+      // 新 sid、翻平块会被整个跳过（真实联调 S3 实证的根因）。
+      const prevSid = plan.prevSid;
       await bindName(stateRoot, plan.key, {
         sessionId: result.sessionId,
         role: "worker",
@@ -487,9 +515,40 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
       // 留着上一轮已亡宿主进程的 pid；不清则「running 自述 + 旧 pid 已亡」会让看门狗
       // 把刚供给好的成员误判 pid-dead（member-dead 误报）。新宿主进程的首个
       // SessionStart 会写入新 pid（供给代写本身没有宿主进程可记）。
+      // v0.10.2（活性残留修复①后半）：**旧化身的活性残留不再跨化身延续**——53 排查
+      // A 路 §4.4：本处旧实现 spread `preboundRest` 把旧记录的 `liveness/livenessTs/
+      // lastEventTs` 原样带回，上一化身崩溃/被杀遗留的 running 残留会延续到新化身，
+      // 继续顶死 compact 闸 5、派单忙闸、告警忙闸（member_busy 恒报）。现在经
+      // applyLivenessTransition 翻平成 `idle`（时刻 = 本次供给时刻 readyAt：供给完成
+      // 是真实的引擎事件，member-added 审计同一时刻落账；idle 语义 =「尚无回合在跑」，
+      // 与 PID 清除的防误判方向一致）。选翻平 idle 而非删字段：下游缺省虽也读 idle
+      // （types.ts coerce），但显式三字段保持「凡触过 registry 的记录都带活性三字段」
+      // 的形状不变式，不依赖缺省路径；且 dead → idle 的判亡残留同样被覆盖。
+      // 翻平有唯一例外（评审组5-c 存活豁免，见下方 prebound 处）：旧记录 pid 活着且
+      // 自述活回合时不翻平——供给超时后的孤儿宿主可能是真回合，翻平即误伤。
+      // 直写不走 markSessionIdle：Phase 3 已在 withRegistryThenTeamLocks 的 registry
+      // 锁内，而 withRegistryLock = withProcessLock(同一 processKey) + 文件锁——同进程
+      // 同键**重入是进程内 Promise 链互等、永久挂起**（内层排队等外层 gate，外层等内层
+      // 返回），根本到不了文件锁的 waitMs，不是「等满 waitMs 后静默失败」（评审 F11 修正
+      // 原注释的机制描述；锁内直写的决策本身不变）。本翻转不落迁移事件（member-added
+      // 事件即本时刻的审计锚，撤销旧化身的 running 不构成一次可对账的回合终点）。
+      // v0.10.2（评审组5-c）：**存活豁免**——旧记录自述一个忙闸看得见的活回合
+      // （`sessionTurnInProgress`：running 且时刻可信）且其 pid 真判为活时**不翻平**
+      // （活性三字段原样保留）。合法流程可达形态：failed→auto 重供给复用 sid 时，供给
+      // 超时/杀不尽的孤儿宿主进程仍可能在旧 sid 上跑真回合（`provision.ts` finally 的
+      // `keeper.kill()` 只杀瞬态 AppServerKeeper，杀不到它拉起的宿主进程）——此刻翻平
+      // 会把真回合的 running 抹成 idle，忙闸误开至下一钩子事件（纯工具心跳形态最长约
+      // 30s；方向保守、不丢单、可自愈，但契约①-B 未声明覆盖该形态，安全论证留有缺口）。
+      // 与 stale 清扫同口径（pid 存活不猜）：pid 缺失或已亡 → 照常翻平（崩溃遗留 running
+      // 与判亡遗留 dead 正是这两种形态，豁免只保护「进程活着且在自述回合中」）。
+      // pid 仍按 A1 剥掉（新宿主首回合会写新 pid；保留旧 pid 会把刚供给好的成员误判
+      // pid-dead）——豁免后留下的「running + 无 pid」残留由 stale 清扫（无 pid 的花名册
+      // 成员亦纳入，60min）或下一钩子事件自愈，不会永久顶死忙闸。
       const prebound = await readSession(stateRoot, result.sessionId);
       const { pid: _stalePid, ...preboundRest } = prebound ?? {};
-      await writeSession(stateRoot, {
+      const orphanPid = sessionRecordPid(prebound);
+      const orphanTurnLive = orphanPid !== undefined && pidAlive(orphanPid);
+      const base = {
         ...preboundRest,
         sessionId: result.sessionId,
         cwd: workspace,
@@ -497,7 +556,27 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
         lastSeen: readyAt,
         boundName: plan.key,
         regToken: prebound?.regToken ?? randomUUID(),
-      });
+      };
+      const written = orphanTurnLive && sessionTurnInProgress(prebound, readyAt)
+        ? base // 活回合在场：活性三字段原样保留（不翻平），其余字段照旧代写
+        : applyLivenessTransition(base, "idle", readyAt).record;
+      await writeSession(stateRoot, written);
+      // v0.10.2（联调 S3）：旧绑定 sid 的残留翻平——只在新旧 sid 不同（生产恒如此）时
+      // 发生。判据与上面的存活豁免同款（pid 真判存活 ∧ 自述活回合 → 不翻：孤儿宿主可能
+      // 在跑真回合）；已 idle 的旧记录不写（no-op 不制造无谓写盘）。只翻活性三字段，
+      // 不动旧记录的 pid/其它字段（它已不在花名册上：带亡 pid 由 stale 清扫的 pid 判据
+      // 收尾、带活 pid 按「pid 存活不扫」等其消亡——与清扫口径一致）。同样不落迁移事件
+      // （member-added 即本时刻审计锚）。
+      if (prevSid !== undefined && prevSid.trim() !== "" && prevSid !== result.sessionId) {
+        const oldRecord = await readSession(stateRoot, prevSid);
+        if (oldRecord !== undefined && oldRecord.liveness !== "idle") {
+          const oldPid = sessionRecordPid(oldRecord);
+          const oldTurnLive = oldPid !== undefined && pidAlive(oldPid);
+          if (!(oldTurnLive && sessionTurnInProgress(oldRecord, readyAt))) {
+            await writeSession(stateRoot, applyLivenessTransition(oldRecord, "idle", readyAt).record);
+          }
+        }
+      }
       const team = await readTeam(stateRoot, me.teamId);
       if (team !== undefined) {
         const idx = team.members.findIndex((m) => m.key === plan.key);
@@ -2212,7 +2291,7 @@ export async function handleTeamCompact(
     } catch {
       record = undefined; // 记录缺失/损坏：按空闲处理（与派单忙闸/steer 同口径，不猜进程状态）
     }
-    const turnInProgress = record?.liveness === "running" && plausibleLivenessTs(record.livenessTs, now);
+    const turnInProgress = sessionTurnInProgress(record, now);
     if (turnInProgress) {
       throw new ToolError({
         error: "member_busy",
@@ -2355,7 +2434,7 @@ export async function handleTeamCompact(
           } catch {
             lockedRecord = undefined; // 记录缺失/损坏：按空闲处理（与闸 5 同口径）
           }
-          if (lockedRecord?.liveness === "running" && plausibleLivenessTs(lockedRecord.livenessTs, Date.now())) {
+          if (sessionTurnInProgress(lockedRecord, Date.now())) {
             throw new ToolError({
               error: "member_busy",
               name: key,

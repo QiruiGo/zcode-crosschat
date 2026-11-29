@@ -90,12 +90,19 @@ import {
   clearSessionDead,
   findInflightWakeNonce,
   markSessionDead,
+  markSessionIdle,
   readSession,
   readSessionWitness,
 } from '../core/registry.js';
-import { memberLivenessView, type SessionLivenessView } from '../core/liveness.js';
+import {
+  sessionRecordPid,
+  staleRunningSweepCandidate,
+  memberLivenessView,
+  sessionTurnInProgress,
+  type SessionLivenessView,
+} from '../core/liveness.js';
 import type { SessionRecord } from '../core/types.js';
-import { engineLogFile, logsDir, wakeLifecycleFile } from '../core/paths.js';
+import { engineLogFile, isValidTeamId, logsDir, sessionsDir, wakeLifecycleFile } from '../core/paths.js';
 // v0.10.0（组 A / R2 后半）：未读判据收敛到 checkpoint 的单一真源（与 overview/panel/
 // status/改名守卫同判据——「未读派单」不另立一套）。
 import { currentUnreadMessages } from '../core/checkpoint.js';
@@ -538,6 +545,12 @@ export interface WatchdogSweepSummary {
   resume?: { gapMs: number; catchupWindowMs: number };
   /** 本轮跳过的原因（认领锁忙 = 另一把扫描正在做；undefined = 正常跑完）。 */
   skipped?: 'state-lock-busy';
+  /**
+   * v0.10.2（活性残留修复③）：本轮由**注册表 stale 清扫**翻回 idle 的会话 id
+   * （花名册外 ∧ pid 缺失或不存活 ∧ running 自述超 60min——reason:"stale-sweep"）。
+   * absent = 本轮零清扫（字段不出现，既有消费面形状不变）。
+   */
+  staleIdleSwept?: string[];
 }
 
 /**
@@ -1050,7 +1063,7 @@ async function recipientTurnBusy(
   if (sessionId !== null && sessionId !== '') {
     try {
       const record = await readSession(stateRoot, sessionId);
-      sessionRunning = record?.liveness === 'running' && plausibleLivenessTs(record.livenessTs, now);
+      sessionRunning = sessionTurnInProgress(record, now);
     } catch {
       // 读盘失败 → 按不忙（fail-open：观测面故障不得让告警退化成只落邮箱）。
       sessionRunning = false;
@@ -1297,6 +1310,138 @@ async function writeWatchdogResumeLedger(stateRoot: string, ledger: WatchdogResu
 }
 
 /**
+ * v0.10.2（活性残留修复③）：**注册表 stale 清扫**——花名册之外（或无 pid 的花名册
+ * 成员，见 (a) 的 F4 修正）、pid 缺失或不存活、running 自述超龄（> 2×证言新鲜窗
+ * = 60min，{@link STALE_RUNNING_SWEEP_MS} 推导，core/liveness.ts）的会话记录翻回
+ * idle（`markSessionIdle` 带 `reason:"stale-sweep"`，迁移事件 + 证言 idle 同步落）。
+ * 处置对象是 53 排查 §3.1 的吸收态残留：无 pid 记录的残留没有任何既有自愈路径
+ * （判亡链不可达、Stop 钩子没跑），例如工作流 actor 子会话崩溃/关机留下的 running
+ * （真实状态根 2026-11-21 窗口 175 条无一自愈）。
+ *
+ * 保守规则（三条缺一不扫，误伤方向 = 宁可残留不误翻）：
+ * - **花名册成员不走这条**（(a)）：sessionId 出现在任何 `teams/<teamId>/team.json`
+ *   的成员行（含 removed/failed——「在花名册上」按行存在判定，不按状态筛选）**且
+ *   记录带有效 pid** 即跳过，它们的恢复归看门狗判亡链（豁免窗 + 二次确认 + 证言
+ *   豁免，慢但全套防护）。**F4 修正**：记录无 pid 的花名册成员**不豁免**——无 pid
+ *   使判亡链不可达（core/offline.ts 无 pid 证据 → no-record → 看门狗 continue），
+ *   而唤醒目标（必在花名册上）的 helper 早夭形态恰恰是「无 pid 记录」：不扫就没有
+ *   任何自愈路径，直到人工重供给。无 pid 自述在证据上与残留不可区分（60min 无任何
+ *   引擎事件），与花名册外同口径处理；
+ * - **pid 存活不扫**（(b)，纯判据内）：进程活着就不猜——pid 复用把残留 pid 撞成活
+ *   进程时宁可放过（G-29/V095 家族的老坑方向一致）；
+ * - **60 分钟内不扫**（(c)，纯判据内）：真回合的工具心跳会持续刷新 livenessTs，超龄
+ *   = 60 分钟无任何引擎证据支撑这个 running 自述。
+ *
+ * **花名册读取 fail-closed（评审 F1）**：花名册读不全 = 清扫域可能扩大到本该豁免的
+ * 成员（绕过判亡链）——方向必须是「本轮不扫」而不是「按无团队扫」：teams 目录枚举
+ * 只有 ENOENT（从未建团/已清场）算无团队；其它错误码（EACCES/EBUSY/ENOTDIR…）与
+ * 单个 team.json 读失败（IO 抛错 / 损坏无备份 readTeam 抛错 / 目录在而 team.json
+ * 缺失）都留痕 `watchdog-sweep-failed` 后整轮放弃（漏扫一轮的代价远小于误伤成员）。
+ *
+ * 并发纪律：枚举与判据在锁外只读（与成员扫描 phase 1 同款），翻转动作走
+ * `markSessionIdle` 自带的 registry 锁（锁内复验判据——评审 F2；锁忙/IO 失败
+ * **逐条捕获**——评审 F6：单条失败不中止整轮，本轮已翻记录不从汇总丢失）。
+ * 本函数自身不抛（清扫失败不阻断成员扫描——调用处再兜一层 try/catch 双保险）。
+ *
+ * 导出只为定向测试直调（生产调用面只有 {@link sweepMembersOnce}）。
+ */
+export async function sweepStaleRunningResiduals(stateRoot: string, now: number): Promise<string[]> {
+  const swept: string[] = [];
+  // (a) 花名册 sessionId 集合：全部 teams/<teamId>/team.json 的成员行（行存在即算，
+  // 不筛状态）。teams 目录缺失（ENOENT）= 无团队 → 集合为空（全部记录按花名册外处理）。
+  const roster = new Set<string>();
+  let teamIds: string[] = [];
+  try {
+    teamIds = (await readdir(join(stateRoot, 'teams')))
+      .filter((entry) => isValidTeamId(entry));
+  } catch (error) {
+    // F1：只有 ENOENT 是「无团队」的如实形态；其它错误码（权限/占用/路径不是目录）
+    // = 无法枚举花名册 → fail-closed：留痕 + 本轮整体不扫（不清空 roster 把成员
+    // 扫掉——那正是本评审要堵的误伤方向）。
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      await logEngineEvent(stateRoot, {
+        event: 'watchdog-sweep-failed',
+        teamId: DEFAULT_TEAM_ID,
+        error: `stale-sweep: teams 目录枚举失败（${
+          error instanceof Error ? error.message : String(error)
+        }）——花名册不可知，本轮放弃清扫`,
+      }).catch(() => undefined);
+      return swept;
+    }
+    teamIds = []; // ENOENT/不可读路径不存在：无团队（与 readTeam 缺失同口径）
+  }
+  for (const teamId of teamIds) {
+    let team: TeamState | undefined;
+    try {
+      team = await readTeam(stateRoot, teamId);
+    } catch (error) {
+      // F1：单个 team.json 读失败（IO / 损坏无备份抛错）——该队花名不可知。跳过该队
+      // 会让它的成员落进清扫域（误伤 + 绕过判亡链），故同样 fail-closed 整轮放弃。
+      await logEngineEvent(stateRoot, {
+        event: 'watchdog-sweep-failed',
+        teamId,
+        error: `stale-sweep: team.json 读失败（${
+          error instanceof Error ? error.message : String(error)
+        }）——该队花名不可知，本轮放弃清扫`,
+      }).catch(() => undefined);
+      return swept;
+    }
+    if (team === undefined) {
+      // 目录在而 team.json 缺失（readTeam 的 ENOENT 分支）：花名同样不可知 → 同口径。
+      await logEngineEvent(stateRoot, {
+        event: 'watchdog-sweep-failed',
+        teamId,
+        error: 'stale-sweep: teams 目录在而 team.json 缺失——该队花名不可知，本轮放弃清扫',
+      }).catch(() => undefined);
+      return swept;
+    }
+    for (const member of team.members) {
+      if (typeof member.sessionId === 'string' && member.sessionId !== '') roster.add(member.sessionId);
+    }
+  }
+  // 枚举 sessions/<sid>.json：损坏记录跳过（不猜、不碰解析不了的东西，与
+  // readSessionByHostPid 的歧义面纪律同向）。
+  let entries: string[];
+  try {
+    entries = await readdir(sessionsDir(stateRoot));
+  } catch {
+    return swept; // 无 sessions 目录：无可扫
+  }
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    const sessionId = entry.slice(0, -'.json'.length);
+    let record: SessionRecord | undefined;
+    try {
+      record = await readSession(stateRoot, sessionId);
+    } catch {
+      continue; // 读失败（非 ENOENT）：跳过，下轮再看
+    }
+    // (a) 花名册成员豁免——仅限**记录带有效 pid** 的成员（F4）：带 pid 归判亡链
+    // （pid-dead 全套防护）；无 pid 判亡链不可达，与花名册外同走本条兜底。
+    if (roster.has(sessionId) && sessionRecordPid(record) !== undefined) continue;
+    // (b) pid 缺失或不存活 + (c) running 自述超龄——纯判据 core/liveness.ts。
+    if (!staleRunningSweepCandidate(record, now)) continue;
+    // 翻转走 markSessionIdle 自带的 registry 锁（迁移事件 reason:"stale-sweep" +
+    // 证言 idle；锁内复验判据——评审 F2：锁排队窗内记录被改写为新鲜 running 则不翻）。
+    // **逐条 try/catch（评审 F6）**：markSessionIdle 锁忙是等满 waitMs 后抛
+    // LockBusyError 穿出（不是返回 null）——单条穿出 for 循环会中止整轮清扫，且
+    // 本轮已成功翻转的记录随汇总赋值被跳过而从 staleIdleSwept 丢失。故逐条捕获：
+    // 本条放弃（判据自销，下轮再判），不影响后续候选与本轮汇总。
+    try {
+      const transition = await markSessionIdle(stateRoot, sessionId, {
+        now,
+        reason: 'stale-sweep',
+        guard: (candidate, at) => staleRunningSweepCandidate(candidate, at),
+      });
+      if (transition !== null) swept.push(sessionId);
+    } catch {
+      continue; // 本条翻转失败（锁忙/IO）：放弃，下轮再判
+    }
+  }
+  return swept;
+}
+
+/**
  * 跑一轮看门狗扫描（永不抛——定时器回调的纪律；任何意外只落 `watchdog-sweep-failed`）。
  *
  * v0.9.5（A7）：`options.resume` 在场 = 定时器面检测到扫描间隔异常（> 2×周期，
@@ -1369,6 +1514,15 @@ export async function sweepMembersOnce(
     }
   }
   try {
+    // v0.10.2（活性残留修复③）：注册表 stale 清扫——放在团队读取之前（无团队时也
+    // 要扫：僵尸残留恰恰多见于「从未入队/已解散」的会话，早退会漏掉整个清扫面）。
+    // 自带 try/catch：清扫失败不阻断成员扫描（下轮再判）。
+    try {
+      const staleSwept = await sweepStaleRunningResiduals(stateRoot, now);
+      if (staleSwept.length > 0) summary.staleIdleSwept = staleSwept;
+    } catch {
+      /* 清扫失败：本轮跳过（判据自销，下轮再看） */
+    }
     const team = await readTeam(stateRoot, teamId);
     if (team === undefined) {
       summary.team = false;

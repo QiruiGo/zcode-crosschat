@@ -41,6 +41,7 @@ import { attemptWake } from "../engine/wake.js";
 import { identityStore } from "./identity.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { DEFAULT_TEAM_ID, memberState, TERMINAL_TASK_STATUSES, TASK_PRIORITIES, plausibleLivenessTs } from "../core/types.js";
+import { sessionTurnInProgress } from "../core/liveness.js";
 import type { EvidenceItem, TeamMessage, TeamState } from "../core/types.js";
 import {
   appendTaskHistory,
@@ -343,7 +344,7 @@ async function recipientTurnInProgress(
   if (sessionId !== null) {
     try {
       const record = await readSession(stateRoot, sessionId);
-      if (record?.liveness === "running" && plausibleLivenessTs(record.livenessTs, now)) return true;
+      if (sessionTurnInProgress(record, now)) return true;
     } catch {
       // 读盘失败 → 证据不足，按不在跑（见本节注释：只在有正向证据时挡唤醒）
     }
@@ -759,7 +760,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             if (toSessionId !== null) {
               try {
                 const record = await readSession(stateRoot, toSessionId);
-                sessionRunning = record?.liveness === "running" && plausibleLivenessTs(record.livenessTs, now);
+                sessionRunning = sessionTurnInProgress(record, now);
               } catch {
                 // 读盘失败 → 按不忙（fail-open：闸的失败方向是「多唤醒一次」而不是
                 // 「丢单/永不唤醒」，观测面故障不得让派单退化成只落邮箱）。

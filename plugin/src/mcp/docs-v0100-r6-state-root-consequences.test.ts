@@ -69,16 +69,18 @@ describe("v0.10.0 集成员·R6：状态根向上归并的两条后果已进用�
   // v0.10.0 第 6 轮文档 lane 追加（主会话授权的一次性例外，只改计数断言）：
   // LIMITATIONS 新增第 31 条（看门狗告警的忙闲闸边界，PROTOCOL §16.8）后，最大条目号
   // 与 README 的「N 条已知限制 / 27–N 条边界」计数随文档同步为 31；其余断言不动。
-  it("README 的条数与 LIMITATIONS 实际条数一致（31），且行数不越 220 红线", () => {
+  // v0.10.2 再同步：LIMITATIONS 新增第 32 条（活性残留自愈边界，PROTOCOL §12.4），
+  // 计数随文档同步为 32（README 的 27–31 句保持原样，v0.10.2 起含第 32 条单列）。
+  it("README 的条数与 LIMITATIONS 实际条数一致（32），且行数不越 220 红线", () => {
     const items = limitationItems(LIMITATIONS);
     const max = Math.max(...items.map((i) => i.n));
-    expect(max, "LIMITATIONS 最大条目号").toBe(31);
+    expect(max, "LIMITATIONS 最大条目号").toBe(32);
     // 条目连续（无跳号）
     const nums = items.map((i) => i.n).sort((a, b) => a - b);
     expect(nums[nums.length - 1]).toBe(nums.length);
-    expect(README).toContain("31 条已知限制");
+    expect(README).toContain("32 条已知限制");
     expect(README).toContain("27–31 五条边界");
-    expect(README).not.toContain("30 条已知限制");
+    expect(README).not.toContain("31 条已知限制");
     expect(README).not.toContain("27–30 四条边界");
     const lines = README.split("\n").length - (README.endsWith("\n") ? 1 : 0);
     expect(lines, "README 行数越界（≤220 红线）").toBeLessThanOrEqual(220);

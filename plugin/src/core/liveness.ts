@@ -114,6 +114,28 @@ export function applyLivenessTransition(
 }
 
 /**
+ * v0.10.2：**判忙谓词的单一真源**——「该会话的回合是否正在进行」（按注册表自述）。
+ *
+ * 语义 = 既有各忙闸逐字共用的表达式：`record?.liveness === 'running' ∧ livenessTs`
+ * 可信（plausibleLivenessTs：有限正数、不晚于 now+5min 未来容差）。**刻意不加年龄
+ * 上界**（53 排查 §8.2：加窗有两个坑——窗口取值与真回合长静默的冲突、压缩回声
+ * 重新武装每次成功压缩都造出新鲜残留，本次不做；残留的治理走回合终点翻 idle 与
+ * stale 清扫，不走判定面降级）。
+ *
+ * 背景（53 排查 RC2/RC4）：v0.10.0/v0.10.1 的全部忙闸（compact 闸 5 + 锁内复验、
+ * dispatch、quick-report、告警收件人、steer 分类）各自复制同款表达式——第 7 份拷贝
+ * 开始漂移的风险与 V094-13「判据分裂即跨面矛盾」同族。收敛后所有消费面共用本函数；
+ * 裸表达式由 core/liveness-v0102-single-predicate.test.ts 锚定不得再出现（本文件的
+ * 这一处定义除外）。
+ */
+export function sessionTurnInProgress(
+  record: { liveness?: StoredLiveness; livenessTs?: number } | undefined,
+  now: number,
+): boolean {
+  return record?.liveness === 'running' && plausibleLivenessTs(record.livenessTs, now);
+}
+
+/**
  * v0.9.3（C1）：活性四判据的判据来源标识（固定序，跨面稳定可对拍）。
  *
  * 判据与读取面（本模块纯函数不做 I/O，落盘读取在调用方）：
@@ -241,7 +263,7 @@ export function memberLivenessView(
     ? {
         pid: judge.sessionPid.pid,
         alive: judge.sessionPid.alive,
-        turnInProgress: record?.liveness === 'running' && plausibleLivenessTs(record.livenessTs, now),
+        turnInProgress: sessionTurnInProgress(record, now),
         // v0.10.0（组 A / R6）：与 deriveSessionPidEvidence 同判据——dead 自述（判亡翻转）
         // 是 pid 判据的第二来源，注入面不丢它（否则展示面与判死面判据分裂，V094-13 同族）；
         // 只在真 dead 时在场（非 dead 记录形状不变）。
@@ -256,7 +278,7 @@ export function memberLivenessView(
   const recordClaimsDead = record?.liveness === 'dead';
   const dead = liveness === 'pid-dead' || (recordClaimsDead && liveness !== 'live' && liveness !== 'heartbeat-stale');
   const endpointLive = liveness === 'live';
-  const runningTrusted = record?.liveness === 'running' && plausibleLivenessTs(record.livenessTs, now);
+  const runningTrusted = sessionTurnInProgress(record, now);
   const state: SessionLivenessState = dead ? 'dead' : runningTrusted ? 'running' : 'idle';
   const freshMs = judge.freshMs ?? LIVENESS_EVIDENCE_FRESH_MS;
   // 时间型判据的可信度前置（与自述字段同纪律：有限正数、非未来值），防伪造未来时刻
@@ -390,4 +412,57 @@ export function sweepOwnerGuard(
   if (witness.kind === 'running') return 'owner-running';
   if (age <= thresholdMs) return 'heartbeat';
   return null;
+}
+
+/**
+ * v0.10.2（活性残留修复③）：注册表 stale 清扫的 running 残留年龄下界——
+ * 2 × {@link LIVENESS_EVIDENCE_FRESH_MS} = 60 分钟（复用豁免上界倍数与证据新鲜窗
+ * 两个既有常量推导，**不新增配置项**）。语义：一个自述 running 的会话，若 60 分钟
+ * 内没有任何引擎事件把它的「状态时刻」刷新过（applyLivenessTransition 同态刷新也
+ * 刷 livenessTs——真回合的工具心跳每 30s 节流刷新，60 分钟静默 = 无任何引擎证据
+ * 支撑这个 running 自述），且它不在任何团队花名册里、pid 缺失或不存活——判定为
+ * 残留（53 排查 §3.1：无 pid 记录的残留是吸收态，没有任何既有路径能翻回）。
+ */
+export const STALE_RUNNING_SWEEP_MS = SWEEP_EXEMPTION_BOUND_FACTOR * LIVENESS_EVIDENCE_FRESH_MS;
+
+/**
+ * v0.10.2（评审 F4）：会话记录里的**有效 pid**（正整数安全整数）单一判据——
+ * `undefined` = 无 pid 证据。收敛 offline.ts 的 pid 判据派生点与本模块 stale 谓词
+ * 各自内联的同款检查；watchdog 的花名册豁免判定（F4 新增面）同样复用本判据，
+ * 避免「判据分裂即跨面矛盾」（V094-13 同族纪律）。
+ */
+export function sessionRecordPid(
+  record: { pid?: number } | undefined,
+): number | undefined {
+  const pid = record?.pid;
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+/**
+ * v0.10.2（活性残留修复③）：**stale 清扫候选**纯判据（I/O 与花名册比对在调用方
+ * watchdog；本模块无 I/O）。四条同时成立才是候选：
+ * 1. 记录自述 `running` 且 `livenessTs` 可信（plausibleLivenessTs 同判忙谓词口径）；
+ * 2. `livenessTs` 距今 > {@link STALE_RUNNING_SWEEP_MS}（60 分钟内不扫——真回合的
+ *    长静默 ≤ 现有豁免上界的量级，误伤方向保守）；
+ * 3. pid 缺失，或 pid 存活探测为亡（pid 存活 → 不是候选：进程活着就不猜，哪怕
+ *    记录形态像残留——pid 复用的老坑宁可放过）；
+ * 4. （在调用方核对）sessionId 不属于任何团队花名册的成员行——花名册成员走看门狗
+ *    判亡链（豁免窗 + 二次确认 + 证言豁免），不走这条快刀。
+ */
+export function staleRunningSweepCandidate(
+  record: SessionRecord | undefined,
+  now: number,
+  options: { minAgeMs?: number; pidAliveProbe?: (pid: number) => boolean } = {},
+): boolean {
+  if (record === undefined) return false;
+  if (record.liveness !== 'running') return false;
+  if (!plausibleLivenessTs(record.livenessTs, now)) return false;
+  const minAgeMs = options.minAgeMs ?? STALE_RUNNING_SWEEP_MS;
+  if (now - record.livenessTs! <= minAgeMs) return false;
+  const pid = sessionRecordPid(record);
+  if (pid !== undefined) {
+    const alive = (options.pidAliveProbe ?? pidAlive)(pid);
+    if (alive) return false; // pid 存活：不动（保守——进程活着就不判残留）
+  }
+  return true;
 }

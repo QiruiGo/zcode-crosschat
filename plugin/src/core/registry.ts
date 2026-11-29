@@ -204,6 +204,7 @@ async function logLivenessTransition(
   sessionId: string,
   record: SessionRecord,
   transition: LivenessTransition | null,
+  reason?: string,
 ): Promise<void> {
   if (transition === null) return;
   // v0.9.9（V098-01）：审计名兜底链 = boundName（member-add 供给代写的无头持有者标）
@@ -220,6 +221,10 @@ async function logLivenessTransition(
     prev: transition.from,
     state: transition.to,
     ...(name !== null ? { name } : {}),
+    // v0.10.2：翻转来源（可选键；只有非 Stop 钩子的清 idle 写入方携带——引擎要能从
+    // 审计分辨一次 session-idle 是宿主 Stop 钩子的回合结束标记，还是子进程退出观测
+    // （wake-child-exit）或 stale 清扫（stale-sweep）的自愈翻转）。
+    ...(reason !== undefined ? { reason } : {}),
   });
 }
 
@@ -228,11 +233,28 @@ async function logLivenessTransition(
  * 同态静默）。自带 registry 锁（waitMs 预算：钩子进程 10s 生存期，锁忙即放弃——
  * 丢失一次 idle 标记无害，下个回合边界会再校准）。记录不存在（会话从未被钩子
  * 锚定）→ no-op 返回 null。hook 永不因它失败（调用方包 auditHookFailure）。
+ *
+ * v0.10.2（活性残留修复①③）：可选 `reason` 进迁移事件（session-idle 的可选键，
+ * PROTOCOL §12.4）——Stop 钩子路径不传（键不出现，形状逐字节不变）；引擎自愈面
+ * （wake 子进程退出观测传 `wake-child-exit`、stale 清扫传 `stale-sweep`）用它披露
+ * 翻转来源。锁忙即放弃的语义不变：自愈面翻转丢失无害（本轮清扫/下轮监视再试，
+ * 看门狗与 stale 清扫是常驻兜底）。
+ *
+ * v0.10.2（评审 F2）：可选 `guard` = **锁内复验守卫**。自愈面的判据在锁外只读求值，
+ * 锁排队窗（waitMs 内）记录可能被改写为新鲜 running（SessionStart 钩子/工具心跳/
+ * 判亡写入，甚至带上活 pid）——锁内重读后必须让守卫对**锁内实况**再判一次，不满足
+ * 即放弃本次翻转（不写记录、不落事件、不写证言，返回 null；判据自销，下轮再判）。
+ * 缺省 = 不复验：Stop 钩子的回合结束标记以锁内实况为准的历史行为逐字节不变。
  */
 export async function markSessionIdle(
   stateRoot: string,
   sessionId: string,
-  options: { now?: number; waitMs?: number } = {},
+  options: {
+    now?: number;
+    waitMs?: number;
+    reason?: string;
+    guard?: (record: SessionRecord, now: number) => boolean;
+  } = {},
 ): Promise<LivenessTransition | null> {
   const now = options.now ?? Date.now();
   let transition: LivenessTransition | null = null;
@@ -241,9 +263,13 @@ export async function markSessionIdle(
     async () => {
       const existing = await readSession(stateRoot, sessionId);
       if (existing === undefined) return;
+      // v0.10.2（评审 F2）：锁内复验——锁排队窗内记录被改写为新鲜 running（甚至带
+      // 活 pid）时不再无条件翻 idle。守卫由调用方传入（= 它锁外判据的同源再判），
+      // 翻平/Stop 钩子等「以锁内实况为准」的写入方不传（行为不变）。
+      if (options.guard !== undefined && !options.guard(existing, now)) return;
       const applied = applyLivenessTransition(existing, 'idle', now);
       await writeSession(stateRoot, applied.record);
-      await logLivenessTransition(stateRoot, sessionId, applied.record, applied.transition);
+      await logLivenessTransition(stateRoot, sessionId, applied.record, applied.transition, options.reason);
       // v0.9.1 r3（V090-01）：回合结束同步写证言（豁免输入）。
       await writeSessionWitness(stateRoot, sessionId, 'idle', now);
       transition = applied.transition;
