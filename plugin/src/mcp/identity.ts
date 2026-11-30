@@ -546,6 +546,33 @@ export async function xcRegister(
       if (stored.agentKey !== agentKey || stored.sid !== sessionId) {
         throw invalidParamsError("wakeToken does not match this name/sessionId");
       }
+      // v0.10.3：欢迎票据携带 member-add attempt id。旧 attempt 的欢迎回合可能在新
+      // attempt 已 ready 后才迟到注册；必须在 registry→team 锁内、消费票据与任何
+      // names.json/成员行写入之前否决，避免旧 sid 覆盖新绑定。
+      if (stored.provisionAttemptId !== undefined) {
+        const member = teamNow?.members.find((row) => row.key === agentKey);
+        const currentAttemptId = member?.provisionAttemptId ?? null;
+        if (member?.state !== "provisioning" || member.provisionAttemptId !== stored.provisionAttemptId) {
+          await logEngineEvent(stateRoot, {
+            event: "member-add-superseded",
+            teamId,
+            name: agentKey,
+            sessionId,
+            attemptId: stored.provisionAttemptId,
+            currentAttemptId,
+            via: "welcome-register",
+          });
+          throw new ToolError({
+            error: "member_provision_superseded",
+            name: agentKey,
+            sessionId,
+            teamId,
+            attemptId: stored.provisionAttemptId,
+            currentAttemptId,
+            message: `member "${agentKey}" provisioning attempt ${stored.provisionAttemptId} is no longer current; late welcome registration was refused`,
+          });
+        }
+      }
       // ---- v0.9.1 打回第 1 轮（V091-01/V091-02）：活会话跨 sid 冒名闸 ----
       // 背景（adv-1 裁决实测）：wake 路径明示不设 sid 活性闸（本分支下方注释），
       // 于是一次性唤醒 nonce 可被同工作区的**另一个已注册活会话**收割/抢先消费：

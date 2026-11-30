@@ -327,7 +327,7 @@ describe('xc_relay peer 轴', () => {
     await seedTeam();
     bindIdentity();
     // 真实存活的外部进程（非本进程）：pid 活、端点无监听 → ENOENT → stale_socket → fallback。
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: false });
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: false, windowsHide: true });
     const pid = child.pid!; // spawn 同步失败才为 undefined；此处进程已存活
     try {
       const targetSession = 'sess_peer_target';
@@ -365,7 +365,7 @@ describe('xc_relay peer 轴', () => {
   it('pipe 失败路径无 urgent 时：fallback 行不带 urgent 字段', async () => {
     await seedTeam();
     bindIdentity();
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: false });
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: false, windowsHide: true });
     const pid = child.pid!; // spawn 同步失败才为 undefined；此处进程已存活
     try {
       const targetSession = 'sess_peer_target2';

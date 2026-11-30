@@ -284,7 +284,7 @@ async function seedLockFile(name: string, pid: number): Promise<void> {
 
 /** 一个保活的外部活进程（pidAlive 判真），测试结束回收。 */
 function spawnAliveHolder(): ReturnType<typeof spawn> {
-  return spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000_000)"], { stdio: "ignore" });
+  return spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000_000)"], { stdio: "ignore", windowsHide: true });
 }
 
 beforeEach(async () => {

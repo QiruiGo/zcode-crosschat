@@ -119,7 +119,7 @@ async function seedClaimedTask(): Promise<{ taskId: string; attemptId: string }>
 
 function createJunction(link: string, target: string): boolean {
   try {
-    execSync(`cmd /c mklink /J "${link}" "${target}"`, { stdio: "ignore" });
+    execSync(`cmd /c mklink /J "${link}" "${target}"`, { stdio: "ignore", windowsHide: true });
     return existsSync(link);
   } catch {
     return false;
@@ -128,7 +128,7 @@ function createJunction(link: string, target: string): boolean {
 
 function createSymlink(link: string, target: string): boolean {
   try {
-    execSync(`cmd /c mklink "${link}" "${target}"`, { stdio: "ignore" });
+    execSync(`cmd /c mklink "${link}" "${target}"`, { stdio: "ignore", windowsHide: true });
     return existsSync(link);
   } catch {
     return false;

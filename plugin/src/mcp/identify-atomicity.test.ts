@@ -338,7 +338,7 @@ describe("并发与-1：同 sid 的 session_id_in_use 文案（红队 g3-con1 �
     // 且文案说清「同一个 sid 被重复认领」，不是「你用错 id 了」。
     await anchorSession("sess-v071-con1");
     const { spawn } = await import("node:child_process");
-    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
     await new Promise<void>((resolve) => sleeper.once("spawn", () => resolve()));
     try {
       await writePeerRecord(peerRoot, peerRecord(sleeper.pid!, "rebinder", "sess-v071-con1"));

@@ -27,7 +27,7 @@
  * 以下五例钉住新 sid 路径：旧 sid running 残留被翻平、旧 sid 活回合（pid 真判存活）
  * 被豁免、旧 sid 已 idle 不写、无旧绑定不翻、旧 sid = 新 sid（复用形态）不重复处理。
  *
- * 本文件共 **10 例**。
+ * 本文件共 **17 例**（原 10 例全部保留，v0.10.3 新增 7 例）。
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -35,7 +35,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMemberToolCore } from "./tools-team.js";
 import { identityStore } from "./identity.js";
-import { bindName, readSession, writeSession } from "../core/registry.js";
+import { bindName, readSession, writeSession, writeSessionWitness } from "../core/registry.js";
+import { provisionMember } from "../engine/provision.js";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { readTeam, writeTeam } from "../core/teamstate.js";
 import type { TeamMember, TeamState } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
@@ -367,5 +369,94 @@ describe("v0.10.2 修复①：member-add 供给代写翻平活性残留", () => 
     const old = await readSession(stateRoot, "sess_old8");
     expect(old?.liveness).toBe("idle");
     expect(old?.livenessTs).toBe(idleTs); // 未被改写（同态 no-op）
+  });
+});
+
+async function seedOldForV0103(overrides: { lastEventTs?: number; livenessTs?: number } = {}): Promise<number> {
+  await bindLead();
+  await writeTeam(stateRoot, teamWith([member("ldr1", "ready"), member("v3", "failed", { sessionId: "old-v3" })]));
+  await bindName(stateRoot, "v3", { sessionId: "old-v3", role: "worker", registeredAt: 1, issuedBy: "engine" });
+  const ts = overrides.livenessTs ?? Date.now() - 3_600_000;
+  await writeSession(stateRoot, { sessionId: "old-v3", cwd: workDir, startedAt: 1, lastSeen: ts,
+    liveness: "running", livenessTs: ts, lastEventTs: overrides.lastEventTs ?? ts });
+  return ts;
+}
+function flattenEvents(): Array<Record<string, unknown>> {
+  const file = join(stateRoot, "logs", "engine.jsonl");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
+    .filter((e) => e["event"] === "member-provision-flatten-skipped");
+}
+
+describe("v0.10.3 C：翻平新鲜度与 livenessTs 变化豁免", () => {
+  it("无 pid + witness 新鲜 → 不翻平，审计 fresh-evidence/witness", async () => {
+    await seedOldForV0103();
+    await writeSessionWitness(stateRoot, "old-v3", "heartbeat", Date.now());
+    await addMember("v3");
+    expect((await readSession(stateRoot, "old-v3"))?.liveness).toBe("running");
+    expect(flattenEvents()).toEqual([expect.objectContaining({ sessionId: "old-v3", scope: "old-sid", reason: "fresh-evidence", evidence: "witness" })]);
+  });
+
+  it("无 pid + lastEventTs 新鲜 → 不翻平，审计 fresh-evidence/lastEventTs", async () => {
+    await seedOldForV0103({ lastEventTs: Date.now() });
+    await addMember("v3");
+    expect((await readSession(stateRoot, "old-v3"))?.liveness).toBe("running");
+    expect(flattenEvents()).toEqual([expect.objectContaining({ reason: "fresh-evidence", evidence: "lastEventTs" })]);
+  });
+
+  it("60_000ms 算新鲜、60_001ms 起不新鲜", async () => {
+    const fixedNow = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      await seedOldForV0103({ lastEventTs: fixedNow - 60_000 });
+      await addMember("v3");
+      expect((await readSession(stateRoot, "old-v3"))?.liveness).toBe("running");
+      const team = (await readTeam(stateRoot, "default"))!;
+      team.members.find((m) => m.key === "v3")!.state = "failed";
+      await writeTeam(stateRoot, team);
+      await bindName(stateRoot, "v3", { sessionId: "old-v3", role: "worker", registeredAt: 1, issuedBy: "engine" });
+      await writeSession(stateRoot, { sessionId: "old-v3", cwd: workDir, startedAt: 1, lastSeen: 1,
+        liveness: "running", livenessTs: fixedNow - 3_600_000, lastEventTs: fixedNow - 60_001 });
+      await addMember("v3");
+      expect((await readSession(stateRoot, "old-v3"))?.liveness, JSON.stringify(flattenEvents())).toBe("idle");
+      clock.mockRestore();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("Phase 1 后旧记录 livenessTs 改变 → 不翻平并审计 liveness-changed", async () => {
+    await seedOldForV0103();
+    const original = vi.mocked(provisionMember).getMockImplementation()!;
+    vi.mocked(provisionMember).mockImplementationOnce(async (deps, spec) => {
+      const old = (await readSession(stateRoot, "old-v3"))!;
+      await writeSession(stateRoot, { ...old, livenessTs: Date.now() });
+      return original(deps, spec);
+    });
+    await addMember("v3");
+    expect((await readSession(stateRoot, "old-v3"))?.liveness).toBe("running");
+    expect(flattenEvents()).toEqual([expect.objectContaining({ reason: "liveness-changed", capturedLivenessTs: expect.any(Number), currentLivenessTs: expect.any(Number) })]);
+  });
+
+  it("witness 与 lastEventTs 都新鲜 → evidence=both，审计恰一条", async () => {
+    await seedOldForV0103({ lastEventTs: Date.now() });
+    await writeSessionWitness(stateRoot, "old-v3", "idle", Date.now());
+    await addMember("v3");
+    expect(flattenEvents()).toEqual([expect.objectContaining({ reason: "fresh-evidence", evidence: "both" })]);
+  });
+
+  it("未来 lastEventTs 不算新鲜 → 照常翻平", async () => {
+    await seedOldForV0103({ lastEventTs: Date.now() + 60_000 });
+    await addMember("v3");
+    expect((await readSession(stateRoot, "old-v3"))?.liveness).toBe("idle");
+  });
+
+  it("witness 读取 IO 失败 → 局部跳过翻平，供给继续并落 ready", async () => {
+    await seedOldForV0103();
+    mkdirSync(join(stateRoot, "registry", "witness", "old-v3.json"), { recursive: true });
+    await addMember("v3");
+    expect((await readSession(stateRoot, "old-v3"))?.liveness).toBe("running");
+    expect((await readTeam(stateRoot, "default"))!.members.find((m) => m.key === "v3")!.state).toBe("ready");
+    expect(flattenEvents()).toEqual([]);
   });
 });

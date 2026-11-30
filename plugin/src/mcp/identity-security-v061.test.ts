@@ -60,7 +60,7 @@ afterEach(async () => {
 
 /** 起一个活着的子进程——它的 pid 用来当「另一个活会话」的 pid（peer 轴活记录）。 */
 async function startSleeper(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
   await new Promise<void>((resolve) => child.once("spawn", () => resolve()));
   child.unref();
   sleepers.push(child);
@@ -69,7 +69,7 @@ async function startSleeper(): Promise<number> {
 
 /** 起一个随即退出的子进程——它的 pid 是「已死会话」的 pid（惰性清扫后不挡接管）。 */
 async function deadPid(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore", windowsHide: true });
   await new Promise<void>((resolve) => child.once("exit", () => resolve()));
   return child.pid!;
 }

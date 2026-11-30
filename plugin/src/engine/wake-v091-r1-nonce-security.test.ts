@@ -92,7 +92,7 @@ function sharedLogsRaw(): string {
 }
 
 async function startSleeper(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
   await new Promise<void>((resolve) => child.once("spawn", () => resolve()));
   child.unref();
   sleepers.push(child);

@@ -165,7 +165,12 @@ export async function readSessionWitness(stateRoot: string, sessionId: string): 
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
-  const parsed = coerceSessionWitness(JSON.parse(raw), sessionId);
+  let parsed: ReturnType<typeof coerceSessionWitness>;
+  try {
+    parsed = coerceSessionWitness(JSON.parse(raw), sessionId);
+  } catch {
+    return undefined; // malformed witness = no fresh evidence (not an IO failure)
+  }
   return parsed.ok ? parsed.witness : undefined;
 }
 
@@ -205,6 +210,7 @@ async function logLivenessTransition(
   record: SessionRecord,
   transition: LivenessTransition | null,
   reason?: string,
+  pidState?: "missing" | "dead",
 ): Promise<void> {
   if (transition === null) return;
   // v0.9.9（V098-01）：审计名兜底链 = boundName（member-add 供给代写的无头持有者标）
@@ -225,6 +231,7 @@ async function logLivenessTransition(
     // 审计分辨一次 session-idle 是宿主 Stop 钩子的回合结束标记，还是子进程退出观测
     // （wake-child-exit）或 stale 清扫（stale-sweep）的自愈翻转）。
     ...(reason !== undefined ? { reason } : {}),
+    ...(reason === 'stale-sweep' && pidState !== undefined ? { pidState } : {}),
   });
 }
 
@@ -253,23 +260,26 @@ export async function markSessionIdle(
     now?: number;
     waitMs?: number;
     reason?: string;
-    guard?: (record: SessionRecord, now: number) => boolean;
+    pidState?: "missing" | "dead" | ((record: SessionRecord) => "missing" | "dead");
+    guard?: (record: SessionRecord, now: number) => boolean | Promise<boolean>;
   } = {},
 ): Promise<LivenessTransition | null> {
-  const now = options.now ?? Date.now();
   let transition: LivenessTransition | null = null;
   await withRegistryLock(
     stateRoot,
     async () => {
+      // v0.10.3：缺省 now 在锁内求值，锁排队期间到达的新证据不会被视为未来值。
+      const now = options.now ?? Date.now();
       const existing = await readSession(stateRoot, sessionId);
       if (existing === undefined) return;
       // v0.10.2（评审 F2）：锁内复验——锁排队窗内记录被改写为新鲜 running（甚至带
       // 活 pid）时不再无条件翻 idle。守卫由调用方传入（= 它锁外判据的同源再判），
       // 翻平/Stop 钩子等「以锁内实况为准」的写入方不传（行为不变）。
-      if (options.guard !== undefined && !options.guard(existing, now)) return;
+      if (options.guard !== undefined && !(await options.guard(existing, now))) return;
       const applied = applyLivenessTransition(existing, 'idle', now);
       await writeSession(stateRoot, applied.record);
-      await logLivenessTransition(stateRoot, sessionId, applied.record, applied.transition, options.reason);
+      const pidState = typeof options.pidState === 'function' ? options.pidState(existing) : options.pidState;
+      await logLivenessTransition(stateRoot, sessionId, applied.record, applied.transition, options.reason, pidState);
       // v0.9.1 r3（V090-01）：回合结束同步写证言（豁免输入）。
       await writeSessionWitness(stateRoot, sessionId, 'idle', now);
       transition = applied.transition;
@@ -533,7 +543,7 @@ export async function unbindName(stateRoot: string, name: string, sessionId: str
  */
 export function newWakeNonce(input: {
   teamId: string; agentKey: string; sid: string; now?: number; voiceOwner?: string;
-  issuedToSid?: string; name?: string;
+  issuedToSid?: string; name?: string; provisionAttemptId?: string;
 }): { token: string; nonce: WakeNonce } {
   const token = randomUUID();
   return {
@@ -546,6 +556,7 @@ export function newWakeNonce(input: {
       ...(input.voiceOwner !== undefined ? { voiceOwner: input.voiceOwner } : {}),
       ...(input.issuedToSid !== undefined ? { issuedToSid: input.issuedToSid } : {}),
       ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.provisionAttemptId !== undefined ? { provisionAttemptId: input.provisionAttemptId } : {}),
     },
   };
 }
@@ -566,7 +577,7 @@ export async function createWakeNonce(
   stateRoot: string,
   input: {
     teamId: string; agentKey: string; sid: string; now?: number; voiceOwner?: string;
-    issuedToSid?: string; name?: string;
+    issuedToSid?: string; name?: string; provisionAttemptId?: string;
   },
 ): Promise<{ token: string; nonce: WakeNonce }> {
   const { token, nonce } = newWakeNonce(input);

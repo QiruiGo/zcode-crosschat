@@ -156,7 +156,7 @@ describe("v0.9.9 E1：steer 终止带进程树（taskkill /T）", () => {
     const childPidFile = join(root, "child-pid.txt");
     const inner = [
       "const fs=require('fs');const{spawn}=require('child_process');",
-      `const c=spawn(process.execPath,['-e','setTimeout(()=>{},120000)'],{stdio:'ignore'});`,
+      `const c=spawn(process.execPath,['-e','setTimeout(()=>{},120000)'],{stdio:'ignore',windowsHide:true});`,
       `fs.writeFileSync(${JSON.stringify(childPidFile)},String(c.pid));`,
       "c.unref();setInterval(()=>{},1000);",
     ].join("");
@@ -215,7 +215,7 @@ describe("v0.9.9 E1：steer 终止带进程树（taskkill /T）", () => {
     const childPidFile = join(root, "child-pid-2.txt");
     const inner = [
       "const fs=require('fs');const{spawn}=require('child_process');",
-      `const c=spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'});`,
+      `const c=spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore',windowsHide:true});`,
       `fs.writeFileSync(${JSON.stringify(childPidFile)},String(c.pid));`,
       "c.unref();setInterval(()=>{},1000);",
     ].join("");

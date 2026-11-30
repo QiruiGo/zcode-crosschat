@@ -35,7 +35,7 @@ import { createWakeNonce, readNames } from "../core/registry.js";
 // v0.7.1（故障注-1 修复）：超时默认值与 env 解析迁入 core/teamstate.ts（provisioning
 // deadline 的清扫方含钩子，钩子只能 import M1）；此处 import 自用并按原路径转出，
 // 既有导入方（tools-team.ts 等）不变。
-import { bootstrapTimeoutFromEnv, repoolUnclaimedTasksForFailedMember } from "../core/teamstate.js";
+import { bootstrapTimeoutFromEnv, readTeam, repoolUnclaimedTasksForFailedMember } from "../core/teamstate.js";
 // v0.7.1 起的原路径转出（既有导入方 tools-team.ts 等）不动。
 export {
   DEFAULT_MEMBER_BOOTSTRAP_TIMEOUT_MS,
@@ -71,6 +71,16 @@ export interface ProvisionSpec {
   reasoningLevel?: string;
   /** 供给模式（缺省 "auto"，见上）。 */
   mode?: ProvisionMode;
+  /** v0.10.3：本次后台供给尝试；welcome 发送前复核，旧尝试不得再自注册。 */
+  attemptId?: string;
+}
+
+/** v0.10.3：attempt 已被超时清扫或同名新供给取代；外层统一审计与回执。 */
+export class ProvisionSupersededError extends Error {
+  constructor(public readonly attemptId: string, public readonly currentAttemptId: string | null, public readonly sessionId?: string) {
+    super(`provisioning attempt ${attemptId} was superseded${currentAttemptId === null ? "" : ` by ${currentAttemptId}`}`);
+    this.name = "ProvisionSupersededError";
+  }
 }
 
 /** provisionMember 结果（DESIGN-V0.2.md §9.2 钉死形状；turn* 两列为 V13 验证点服务）。 */
@@ -97,6 +107,8 @@ export interface ProvisionResult {
 /** 供给失败（step ∈ create/model/token/setModel/welcome/send）；member-tools 映射为 member_provision_failed。 */
 export class ProvisionError extends Error {
   readonly step: string;
+  /** v0.10.3: session created by this attempt, when known, for superseded audit. */
+  sessionId?: string;
   /**
    * v0.9.6（R1②）：供给失败时**本 attempt 签发票据的回收证据**（结构化字段，不受
    * 失败回执 detail 500 字符截断影响；文本通道另有回收句附加在 message 尾部）。
@@ -486,6 +498,7 @@ export async function provisionMember(deps: ToolDeps, spec: ProvisionSpec): Prom
       sid: sessionId,
       issuedToSid: sessionId,
       name: spec.key,
+      ...(spec.attemptId === undefined ? {} : { provisionAttemptId: spec.attemptId }),
     });
     token = created.token;
 
@@ -579,6 +592,16 @@ export async function provisionMember(deps: ToolDeps, spec: ProvisionSpec): Prom
     }
 
     // ---- ③+④ 欢迎 send + P2 等待器 ----
+    // v0.10.3 F5：welcome 会触发新成员自注册并改绑 names.json。发送前先确认本次
+    // attempt 仍是成员行上的当前 provisioning 尝试；已被超时清扫/同名新供给取代时
+    // 不发送 welcome，由外层统一落 member-add-superseded 审计（不投创建者回执）。
+    if (spec.attemptId !== undefined) {
+      const team = await readTeam(deps.stateRoot, teamId);
+      const member = team?.members.find((row) => row.key === spec.key);
+      if (member?.state !== "provisioning" || member.provisionAttemptId !== spec.attemptId) {
+        throw new ProvisionSupersededError(spec.attemptId, member?.provisionAttemptId ?? null, sessionId);
+      }
+    }
     try {
       const baseline = (await readAssistantTurns(keeper, sessionId)).filter(isCompleteTurn).length;
       await keeper.request(
@@ -639,20 +662,35 @@ export async function provisionMember(deps: ToolDeps, spec: ProvisionSpec): Prom
     // v0.9.8（D2/V097-07）：供给失败 → 该成员名下**未认领单**回池 + 通知创建者。
     // 形态：成员 provisioning 期间收到的派发单只有 `to` 没有 `assignee`（认领才落
     // assignee）——供给失败后旧实现任其永久搁浅（他人 claim 得 not_assignee、失败
-    // 成员无法认领、pending 不在 stale 清扫域、创建者零回执）。回池判据（to 命中 ∧
-    // assignee 空）与释放/通知实现在 core/teamstate.ts 的
+    // 成员无法认领、pending 不在 stale 清扫域、创建者零回执）。回池判据（`to` 命中 ∧
+    // `assignee` 空）与释放/通知实现在 core/teamstate.ts 的
     // repoolUnclaimedTasksForFailedMember（团队锁内读-改-写，幂等；IO 失败只记审计
     // 不抛——不掩盖原始供给错误）。先于下方回收证据重抛：两条清理路径都要走到。
-    try {
-      await repoolUnclaimedTasksForFailedMember(deps.stateRoot, teamId, spec.key, {
-        reason: "provision-failed",
-        detail: err instanceof Error ? err.message : String(err),
-      });
-    } catch {
-      /* 回池是失败路径的尽力清理：失败不掩盖原始供给错误（函数自身已吞 IO 错） */
+    // v0.10.3：被新 attempt 取代时不得回池新尝试名下的任务，也不写回池审计；
+    // 仅回收旧 attempt 的票，由外层只落一条 member-add-superseded。
+    let superseded = err instanceof ProvisionSupersededError;
+    if (!superseded && spec.attemptId !== undefined) {
+      try {
+        const team = await readTeam(deps.stateRoot, teamId);
+        const member = team?.members.find((row) => row.key === spec.key);
+        superseded = member?.state !== "provisioning" || member.provisionAttemptId !== spec.attemptId;
+      } catch {
+        /* 读盘失败时不掩盖原始错误，交给下方带 attempt 守卫的回池兜底。 */
+      }
+    }
+    if (!superseded) {
+      try {
+        await repoolUnclaimedTasksForFailedMember(deps.stateRoot, teamId, spec.key, {
+          reason: "provision-failed",
+          detail: err instanceof Error ? err.message : String(err),
+          ...(spec.attemptId === undefined ? {} : { expectedAttemptId: spec.attemptId }),
+        });
+      } catch {
+        /* 回池是失败路径的尽力清理：失败不掩盖原始供给错误（函数自身已吞 IO 错） */
+      }
     }
     if (revocationDigest !== undefined && err instanceof ProvisionError) {
-      throw new ProvisionError(
+      err = new ProvisionError(
         err.step,
         `${err.message}（本次供给签发的唤醒票据已显式回收：reason=provision-failed，nonce=${revocationDigest}`
         + "——不留 15min 在途标记压制派单，v0.9.6 R1②）",
@@ -660,6 +698,8 @@ export async function provisionMember(deps: ToolDeps, spec: ProvisionSpec): Prom
         { reason: WAKE_NONCE_REVOKE_PROVISION_FAILED, nonce: revocationDigest },
       );
     }
+    // v0.10.3：外层判定 superseded 时需要把旧 attempt 的 sid 写进审计。
+    if (sessionId !== "" && err instanceof Error) Object.assign(err, { sessionId });
     throw err;
   } finally {
     keeper.kill();

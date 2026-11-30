@@ -226,7 +226,7 @@ describe("M01：改名两轴前置校验（红队 C2-B1 / C6-BUG-2 复放）", (
     setPeerSessionContext({ sessionId: "sess-v081-m01c", name: "solo", pid: process.pid, root: peerRoot });
 
     // 另一个活进程占着 peer 花名 "dora"（pid 必须活着——本进程自己的记录豁免）。
-    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
     await new Promise<void>((resolve) => sleeper.once("spawn", () => resolve()));
     try {
       await writePeerRecord(peerRoot, peerRecord(sleeper.pid!, "dora", "sess-v081-m01c-dora"));

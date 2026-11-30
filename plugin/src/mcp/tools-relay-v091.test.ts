@@ -796,7 +796,7 @@ describe('v0.9.1 G-10：peer 轴 refs 只随文件退化件（pipe 帧白名单�
   it('管道不可达 → 文件退化：fallback 行带 refs；payload refsCarried:true（引用真抵达）', async () => {
     await seedTeam();
     bindIdentity();
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: false });
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: false, windowsHide: true });
     const pid = child.pid!;
     try {
       const targetSession = 'sess_peer_refs';

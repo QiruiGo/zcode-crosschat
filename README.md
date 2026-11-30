@@ -143,7 +143,7 @@ ZC plugins list
 → 回执回到队长邮箱；队长核对证据（读文件）后汇总给你
 ```
 
-配套操作：`/xc-status` 看板（成员状态 / 任务板 / 依赖图 / 停滞标红）、`/xc-team stop <名字> [原因]` 停止成员（默认先留档）、`xc_team({action:"cancel", taskId})` 取消任务；派发时用 `dependsOn` 表达依赖、`priority` 表达优先级（只影响取单顺序，不抢占），上游完成后下游自动收到解除阻塞通知并开工。长任务暂停用 `xc_report(status:"blocked")`（原因必填），解除用 `xc_team({action:"unblock"})`。换会话接手用 `/xc-handoff`（30 秒接手包，≤3 次工具调用进入状态），压缩或交接前先 `/xc-checkpoint` 落检查点。成员回合跑偏、必须立刻纠偏时用 `xc_relay({to:"<成员>", steer:true, msg:"…"})`（硬插队：终止其当前回合并带着纠偏重开新回合，未落盘进度可能丢；催办、软中断、硬插队三档怎么选见内置 `crosschat` 技能 §3）。给在途成员（名下有在途任务，或会话回合在跑）再派单会被忙闲闸挡下——不重复 spawn、只落邮箱，回执带 `deferred{reason:"busy", openTaskIds}`，成员回合一结束由看门狗补醒（冷却 120s，`XC_DISPATCH_RESUME_COOLDOWN_MS` 可调；同一成员 10 分钟窗内最多 5 次真唤醒补醒，超出只落邮箱不唤醒，`XC_RESUME_WAKE_MAX` 可调）；回合异常结束（进程被杀/崩溃）留下的 running 残留由引擎自愈——唤醒子退出即翻回空闲、看门狗对花名册外与无 pid 花名册成员的残留做 stale 清扫（见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 第 32 条）；重要发现半截就报走 `xc_report({urgent:true})` 插队回单（同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）。
+配套操作：`/xc-status` 看板（成员状态 / 任务板 / 依赖图 / 停滞标红）、`/xc-team stop <名字> [原因]` 停止成员（默认先留档）、`xc_team({action:"cancel", taskId})` 取消任务；派发时用 `dependsOn` 表达依赖、`priority` 表达优先级（只影响取单顺序，不抢占），上游完成后下游自动收到解除阻塞通知并开工。长任务暂停用 `xc_report(status:"blocked")`（原因必填），解除用 `xc_team({action:"unblock"})`。换会话接手用 `/xc-handoff`（30 秒接手包，≤3 次工具调用进入状态），压缩或交接前先 `/xc-checkpoint` 落检查点。成员回合跑偏、必须立刻纠偏时用 `xc_relay({to:"<成员>", steer:true, msg:"…"})`（硬插队：终止其当前回合并带着纠偏重开新回合，未落盘进度可能丢；催办、软中断、硬插队三档怎么选见内置 `crosschat` 技能 §3）。给在途成员（名下有在途任务，或会话回合在跑）再派单会被忙闲闸挡下——不重复 spawn、只落邮箱，回执带 `deferred{reason:"busy", openTaskIds}`，成员回合一结束由看门狗补醒（冷却 120s，`XC_DISPATCH_RESUME_COOLDOWN_MS` 可调；同一成员 10 分钟窗内最多 5 次真唤醒补醒，超出只落邮箱不唤醒，`XC_RESUME_WAKE_MAX` 可调）；回合异常结束（进程被杀/崩溃）留下的 running 残留由引擎自愈——唤醒子退出即翻回空闲、看门狗对花名册外且无新鲜引擎证据的残留做 stale 清扫（见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 第 32 条）；重要发现半截就报走 `xc_report({urgent:true})` 插队回单（同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）。
 
 ### 长期任务：任务日志与交接（longtask）
 
@@ -177,7 +177,7 @@ ZC plugins list
 | `xc_read(scope, {id, field, offset, limit})` | 统一分页读：inbox / mail / task / peer / peer-msg / journal / **handoff**（30 秒接手包，七要素 + 建议下一步；`id`=任务 id 或花名收窄） |
 | `xc_relay(to, msg, {urgent, interrupt, steer, summary, sourceTaskId, sourceAttemptId, withdrawMessageIds, refs})` | 发消息 + 用户介入传导合一；`urgent` 插到所有未读之前并尽力唤醒；`interrupt` 发结构化软中断 INTERRUPT 信封（urgent 置顶不变；收方下一回合安全点消费并回确认，payload 如实回报）；`steer`（v0.9.8 起）是硬插队——仅对引擎成员、仅 lead/用户可发：终止对方当前回合（整棵进程树）并带着纠偏重开新回合，回执顶层 `preempted` 如实说明是否真的抢占，交互式会话降级为软中断；`withdrawMessageIds`（仅队内轴）撤回自己发给该目标且仍未读的消息（整单语义，含已读件整单拒绝并逐条报状态）；`refs`（可选）随消息带工作区内真实文件的 path+sha256（+可选 mime/note），接收面渲染「用 Read 打开该路径」提示——传引用不传内容，不内联、不 base64；非送达回执（dropped/held/…）在 payload `detail` 里附原因与恢复动作 |
 | `xc_overview({view, history, offset, limit})` | 全景观测：任务板（team）/ peer 清单（peers）/ 面板（panel：成员+任务+容量+停滞+入站策略）/ 时间线（timeline：engine.jsonl 尾部事件，`limit` 缺省 20、上限 100）/ 紧凑状态（status：任务七态计数+stalled+容量色+离线成员+checkpoint 年龄+未读，一眼瞭望）；capacity 块附唤醒闸状态（阻塞条件/下次重判/本窗 wake-deferred 计数） |
-| `xc_team(action, …)` | 指挥族：init / transfer / release / member-add / member-stop / idle / cancel / unblock / **checkpoint**（服务端落盘一份交接检查点；`note`=写进检查点第 7 章的一句话）/ **compact**（v0.10.1，仅 lead：压缩一个空闲引擎成员的上下文，返回前后 token 数；无新检查点时默认先唤醒它去落检查点、不压，`force:true` 才强压） |
+| `xc_team(action, …)` | 指挥族：init / transfer / release / member-add / member-stop / idle / cancel / unblock / **checkpoint**（服务端落盘一份交接检查点；`note`=写进检查点第 7 章的一句话）/ **compact**（v0.10.1，仅 lead：压缩一个空闲引擎成员的上下文，返回前后 token 数；无新检查点时默认先唤醒它去落检查点、不压，`force:true` 才强压）。member-add 默认约 20 秒返回（名义软预算 20000ms；宿主侧实测另加 9–26ms 传输开销）；供给未完成时返回 `state:"provisioning"`（后台同进程续跑），终态在 `xc_overview({view:"team"})` 同名成员行与创建者邮箱可见 |
 | `xc_review({action, axis, ids})` | 入站审阅（队内/跨会话两轴隔离区；`action` 增 approve/deny、`axis` 增 approval 用于转办审批，仅现任 lead 可批） |
 | `xc_doctor` | 只读体检：插件版本、运行时、zcode 路径探测线索、容量采样（水位/标红规则；免注册） |
 
@@ -199,7 +199,7 @@ ZC plugins list
 | `zcode_exe` / `zcode_cjs` | 空 | 留空 = 自动探测本机安装；显式配置后严格校验，无效即报错不静默回落 |
 | `max_members` | `8` | 活成员上限（lead、failed、removed 不计）。触顶时报错 `team_at_member_cap`，payload 分报 `activeMembers`（当前活成员数）与 `activeAfterAdd`（本次写入后的数目） |
 | `member_model` / `member_provider` / `member_reasoning` | 空 / 空 / 留空 | 新建成员会话的模型与推理档位（`member_reasoning` 进程级 env 不生效——由插件设置经 manifest 注入，见「lead-成员团队自动开工」节生效口径） |
-| `member_bootstrap_timeout_ms` | `300000` | 建员等待欢迎回合上限（毫秒）。超时判据随 provisioning 记录落盘（deadline=本值+60s 宽限）：lead 的 MCP server 中途死亡也不会让成员永久卡 provisioning——后续 `xc_team member-add` 调用或任一存活会话的回合钩子把过期记录清扫为 failed（审计 `member-provision-timeout`、名额释放、同名重试干净接管） |
+| `member_bootstrap_timeout_ms` | `300000` | 建员等待欢迎回合上限（毫秒）。超时判据随 provisioning 记录落盘（deadline=本值+60s 宽限）：lead 的 MCP server 中途死亡也不会让成员永久卡 provisioning——后续 `xc_team member-add` 调用或任一存活会话的回合钩子把过期记录清扫为 failed（审计 `member-provision-timeout`、名额释放、同名重试干净接管）。高级 env `XC_MEMBER_ADD_SOFT_BUDGET_MS` 缺省 20000，仅控制工具返回；默认约 20 秒返回，宿主侧实测另加 9–26ms 传输开销。设得接近或超过宿主工具时限会使超时问题重现 |
 | `inbound_mode` | `accept` | 队内自由消息入站裁决：accept / hold / refuse（协议帧不受影响） |
 | `stale_task_minutes` | `30` | 在途任务超时无更新且无在途唤醒 → 清扫回待领并回执（blocked 不在清扫域）。**`0`/负数/非数字 = 回落缺省 30min**（不是立即清扫、也不是关闭清扫；想调小窗口就设正值，如 `1`） |
 | `cross_session_inbound` | 空 | 跨会话入站用户层：accept / hold / refuse；与项目层/会话层取最严 |
@@ -210,7 +210,7 @@ ZC plugins list
 
 ## 已知限制与威胁模型
 
-32 条已知限制（平台缺口、威胁模型边界与「不修行为」的如实声明；v0.9.6 起含 25/26 两条行为边界，v0.10.0 起含 27–31 五条边界，v0.10.2 起含第 32 条活性残留自愈边界）与 v0.6 口径威胁模型见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)（v0.9.4 B3 自 README 搬家：README 正文 ≤220 行预算，内容零丢失、逐条可比对）。
+32 条已知限制（平台缺口、威胁模型边界与「不修行为」的如实声明；v0.9.6 起含 25/26 两条行为边界，v0.10.0 起含 27–31 五条边界；v0.10.3 起第 32 条同时声明后台同进程续跑、花名册快照与软预算边界）与 v0.6 口径威胁模型见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)（v0.9.4 B3 自 README 搬家：README 正文 ≤220 行预算，内容零丢失、逐条可比对）。
 
 ## 版本记录
 

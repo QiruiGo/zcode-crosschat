@@ -263,7 +263,7 @@ describe('v0.9.2 V090-12（C 域）：dedup 纳入 interrupt/urgent 差异', () 
     bindIdentity();
     // peer 轴：真实存活的外部进程（pid 活、端点无监听 → 文件退化投递），名字 cara。
     const { spawn } = await import('node:child_process');
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
     const pid = child.pid!;
     const peerRoot = join(workDir, 'peers');
     try {

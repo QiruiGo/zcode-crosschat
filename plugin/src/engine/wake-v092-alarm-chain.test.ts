@@ -109,7 +109,7 @@ function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs = 3000, st
 
 /** 起一个真活进程（「证据在窗内迟到」用例要一个真活 pid 让提前出口不触发）。 */
 async function startSleeper(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
   await new Promise<void>((resolve) => child.once("spawn", () => resolve()));
   child.unref();
   sleepers.push(child);

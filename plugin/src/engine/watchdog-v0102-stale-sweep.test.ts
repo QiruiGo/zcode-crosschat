@@ -7,7 +7,7 @@
  * 无一自愈。
  *
  * 修法（engine/watchdog.ts sweepMembersOnce 新增一类 + core/liveness.ts
- * staleRunningSweepCandidate 纯判据）：花名册之外（或无 pid 的花名册成员，评审 F4）
+ * staleRunningSweepCandidate 纯判据）：花名册之外（v0.10.3 起所有花名册成员均豁免）
  * ∧ pid 缺失或不存活 ∧ running 自述超 60min（2 × LIVENESS_EVIDENCE_FRESH_MS 推导，
  * 不新增配置）→ markSessionIdle（reason:"stale-sweep" + 证言 idle）。清扫放在团队
  * 读取之前——无团队时也要扫（僵尸残留恰恰多见于从未入队/已解散的会话）。
@@ -16,8 +16,8 @@
  * 1. 命中三条 → 翻 idle + 审计带 reason + 证言 idle；
  * 2. **花名册成员不扫**（任何 teams/<id>/team.json 成员行命中即跳过——**按行存在判定、
  *    不筛状态**：ready/provisioning/**removed/failed** 行同样在豁免域内——它们走看门狗
- *    判亡链的全套防护）；**F4 修正**：仅限记录带有效 pid 的成员——无 pid 时判亡链
- *    不可达（唤醒目标必在花名册上，helper 早夭形态无任何自愈路径），与花名册外同扫；
+ *    判亡链的全套防护）；**v0.10.3 改写**：所有花名册成员一律豁免，不要求带 pid——
+ *    无 pid 成员也归既有判亡链/后续钩子，不再与花名册外记录同扫；
  * 3. **pid 存活不扫**（进程活着就不猜；pid 复用撞活进程宁可放过）；
  * 4. **60 分钟内不扫**（真回合的工具心跳持续刷新 livenessTs，超龄 = 无引擎证据支撑）；
  * 5. 非 running 自述（idle/dead/无字段）不碰；
@@ -184,19 +184,13 @@ describe("v0.10.2 修复③：注册表 stale 清扫（保守规则）", () => {
     expect(staleRunningSweepCandidate({ ...base, liveness: "running" }, now)).toBe(true); // 正向对照
   });
 
-  it("F4：花名册成员但记录无 pid（判亡链不可达）→ 与花名册外同走清扫兜底", async () => {
-    // 唤醒目标必在花名册上；helper 早夭（从未汇报 pid）形态的记录无 pid——判亡链
-    // 不可达（offline.ts 无 pid 证据 → no-record）、又豁免 stale 清扫 ⇒ 修复前无任何
-    // 自愈路径。现在：无 pid 的花名册成员与花名册外同口径（60min 超龄才扫）。
+  it("F4（v0.10.3 改写）：花名册成员但记录无 pid → 全花名册豁免，不扫", async () => {
     await seedRunning("sess_nopid_member", 61 * 60_000); // 无 pid
     await seedTeamWith([{ key: "b", sessionId: "sess_nopid_member", role: "worker", joinedAt: 1, lastSeen: 1 }]);
     const summary = await sweepMembersOnce(deps());
-    expect(summary.staleIdleSwept).toEqual(["sess_nopid_member"]);
-    expect((await readSession(root, "sess_nopid_member"))?.liveness).toBe("idle");
-    const rows = sessionIdleEvents().filter((e) => e["sessionId"] === "sess_nopid_member");
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!["reason"]).toBe("stale-sweep");
-    expect((await readSessionWitness(root, "sess_nopid_member"))?.kind).toBe("idle");
+    expect(summary.staleIdleSwept).toBeUndefined();
+    expect((await readSession(root, "sess_nopid_member"))?.liveness).toBe("running");
+    expect(sessionIdleEvents()).toHaveLength(0);
   });
 
   it("F1：teams 路径不可枚举（非 ENOENT，如 ENOTDIR）→ fail-closed 本轮不扫 + 留痕", async () => {

@@ -106,7 +106,7 @@ async function seedLivePeer(sessionId: string): Promise<number> {
 }
 
 async function startSleeper(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore", windowsHide: true });
   await new Promise<void>((resolve) => child.once("spawn", () => resolve()));
   child.unref();
   sleepers.push(child);
@@ -230,7 +230,7 @@ async function runSweepInTwoProcesses(): Promise<Array<Record<string, unknown>>>
   const outfile = join(bundleDir, "harness.mjs");
   await build({ entryPoints: [entry], bundle: true, outfile, platform: "node", format: "esm", logLevel: "error" });
   const runs = [0, 1].map(() => new Promise<Record<string, unknown>>((resolve, reject) => {
-    const child = spawn(process.execPath, [outfile, root, peerRoot], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [outfile, root, peerRoot], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let text = "";
     let errText = "";
     child.stdout?.setEncoding("utf8");
@@ -498,7 +498,7 @@ function spawnLockHolder(lockPath: string, holdMs: number): ReturnType<typeof sp
     fs.closeSync(fd);
     setTimeout(() => { try { fs.unlinkSync(${JSON.stringify(lockPath)}); } catch {} }, ${holdMs});
   `;
-  const child = spawn(process.execPath, ["-e", script], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", script], { stdio: "ignore", windowsHide: true });
   child.unref();
   return child;
 }

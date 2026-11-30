@@ -97,6 +97,15 @@ export function classifyFrame(content: string): FrameClassification {
   if (!isRecord(value)) return { kind: 'chat' };
   if (!('type' in value)) return { kind: 'chat' };
   const raw = value['type'];
+  // v0.10.3: engine lifecycle notice, not a protocol frame. Keep FRAME_TYPES frozen.
+  if (raw === 'member-provision-receipt'
+    && value['from'] === undefined
+    && typeof value['teamId'] === 'string'
+    && typeof value['name'] === 'string'
+    && (value['state'] === 'ready' || value['state'] === 'failed')
+    && typeof value['at'] === 'number') {
+    return { kind: 'chat' };
+  }
   const frameType = typeof raw === 'string' ? raw : JSON.stringify(raw) ?? '<non-string-type>';
   return { kind: 'frame', frameType, accepted: FRAME_TYPE_SET.has(frameType) };
 }

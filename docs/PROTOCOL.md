@@ -183,7 +183,11 @@ duplicateKey = (to 成员键, 任务票文本) ∧ 该派发信封未被读过(r
 
 存量记录（无 `provisionDeadlineAt` 字段）按 `provisionedAt/joinedAt + 同一口径`现算兜底；钩子进程无 userConfig env，用内置默认 300s + 60s 宽限（保守方向）。
 
+**v0.10.3 软预算与后台续跑**：可选高级 env `XC_MEMBER_ADD_SOFT_BUDGET_MS` 缺省 20000ms，从工具入口开始计时（包含 team 锁等待）；非数字或小于 1000 回落缺省，不设上限。默认约 20 秒返回，宿主侧实测另加 9–26ms 传输开销。它只控制工具返回，不取消供给、不缩短上面的 300 秒欢迎回合上限，也不改 15 分钟 wake nonce 在途窗；设得接近或超过宿主工具时限会使超时问题重现。供给已完成则返回既有最终结果，否则返回 `ok:true` 的 `{name,state:"provisioning",startedAt,deadline,resultLocation}`（deadline 是 Phase 1 的 `provisionDeadlineAt`，不是软预算截止时刻）；锁等待耗尽仍按既有 busy 回执返回。Phase 2–4 与失败收尾由同 MCP server 进程内的后台 runner 执行，不绑定本次工具调用生命周期；server 进程被杀后仍由 provisioning 超时清扫兜底。供给中的同名 member-add 返回当前状态并带 `alreadyProvisioning:true`，不启动第二次供给。被取代的供给回合收尾不投递 failed 回执、不回池，只记审计。欢迎票据携带 `provisionAttemptId`；注册路径在 registry→team 锁内复核成员仍为 provisioning 且 attempt 一致，被取代的供给回合晚到的注册会被拒绝。
+
 ## 6. 跨会话投递回执六态
+
+**v0.10.3 member-add 终态回执**：Phase 1 为每次供给生成 `provisionAttemptId` 落在成员行。后台 runner 在 Phase 3 写回前复核该 attempt id；若已被超时清扫或同名新供给取代，只落 `member-add-superseded{sessionId,attemptId,currentAttemptId}`，不写 ready、不翻平、不回池，也不投递 failed 回执。每次尝试的成功、失败两种结局各给创建者邮箱投递恰一条 `from:"engine"` 的普通消息（不 urgent、不带投递租约、不唤醒、不插队；创建者无法确定时不投），正文是可解析 JSON：`{type:"member-provision-receipt",teamId,name,state:"ready"|"failed",at,sessionId?|error?}`。它是邮箱通知，不是新增协议帧。`xc_overview({view:"team"})` 的文本与 `payload.members[]` 同步显示同名成员的 `provisioning → ready|failed`，failed 带 error；`resultLocation` 指向该成员行与创建者邮箱。
 
 `xc_relay` 对 peer 轴的投递回执（`PeerReceipt`）：`delivered | held | denied | refused | dropped | expired`。
 非送达终态（dropped/expired/refused/denied）在摘要行如实改口为「未投递」并附原因与恢复动作——不自称「已投递」。
@@ -351,6 +355,7 @@ total = clamp(16000 × scale, 4000, 64000)，且 total ≥ item  # 批次基准�
 | `XC_MEMBER_PROVIDER` | `member_provider` | 空 | 成员模型 providerId |
 | `XC_MEMBER_REASONING` | `member_reasoning` | 空（=不指定档位） | 成员推理档位（**v0.9.6 R2 起缺省值由 `max` 改为空**）：缺省留空 = **不指定档位**，由模型自身声明的档位表取生效档——v0.9.7 W1 起按 app-server 真实形状（`ref.{providerId,modelId}` + `reasoning.levels[].value`，兼容旧扁平形状）解析，模型声明的 `defaultLevel` 优先、否则取支持表末位（最高声明档）；模型既未自报缺省档、也未声明档位表时回落 `max`。**降级**：显式所配档位不被该模型支持 → 按 **high → medium → 省略** 有界降级（审计 `member-reasoning-fallback{from,to}`，回执如实披露实际生效档位）；显式非法档位名（不是 `minimal/low/medium/high/xhigh/max` 之一）→ **显式报错，不静默降级**。生效口径同其余 env：由 manifest 从用户设置注入，**进程级单独设该 env 会被注入值覆盖**（留空=注入空串=不指定档位）。旧缺省 `max` 在不支持 max 的模型（如只声明 low/high 的 step-5-preview）上首试 setModel 即失败，是 v0.9.6 R1（孤儿唤醒票）/R2（档位不兼容）根因——详见 docs/LIMITATIONS.md 第 25 条 |
 | `XC_MEMBER_BOOTSTRAP_TIMEOUT_MS` | `member_bootstrap_timeout_ms` | `300000` | 建员等待欢迎回合上限（ms）；超时判据随 provisioning 记录落盘（`provisionDeadlineAt`=本值+60s 宽限），lead server 中途死亡也由后续 member-add/钩子清扫为 failed——见 §5.1 |
+| `XC_MEMBER_ADD_SOFT_BUDGET_MS` | 无（仅高级 env） | `20000` | member-add 工具软预算，从入口计时含锁等待；非数字或 <1000 回落缺省，不设上限。默认约 20 秒返回，宿主侧实测另加 9–26ms 传输开销。只控制返回，不取消后台供给；接近/超过宿主工具时限会使超时重现——见 §5.1 |
 | `XC_INBOUND_MODE` | `inbound_mode` | `accept` | 队内自由消息入站裁决：accept/hold/refuse（协议帧不受影响） |
 | `XC_STALE_TASK_MINUTES` | `stale_task_minutes` | `30` | 僵尸任务清扫阈值（分钟；blocked 不在清扫域）。**`0`/负数/非数字一律回落缺省 30**（v0.7.1 边界-10 显式化）：既不是「立即清扫」（那会让所有在途任务瞬间回池），也不是「关闭清扫」（sweeper 照常按 30min 跑）——与 `XC_PEER_MAX_QUEUE_DEPTH` 的「0=内置值」同口径 |
 | `XC_CROSSCHAT_INBOUND` | `cross_session_inbound` | 空 | peer 入站用户层：accept/hold/refuse；与项目层/会话层取最严，三显式层都未设走 mode-parity 自动档，非法值按 hold |
@@ -580,12 +585,12 @@ crosschat 的 MCP server 是宿主外独立 stdio 进程，不持有其他 MCP �
 **活性真源**（`core/liveness.ts` 纯函数 + `core/registry.ts` 落盘属主）：`lastSeen` 是
 「上次见过」，不是「正在运转」——会话状态机三态，其中 `dead` 为派生态不落盘。
 
-**双轨分路（v0.9.1 r3 V090-01，V090-GUIDANCE-R3）**——自述与证言分开，豁免只认证言：
+**双轨分路（v0.9.1 r3 V090-01，V090-GUIDANCE-R3）**——自述与证言分开，活性豁免与新鲜度豁免也分开：
 
 | 轨 | 文件 | 写者 | 用途 |
 |---|---|---|---|
-| 自述（display-only） | `registry/sessions/<sid>.json` 的 `liveness`/`livenessTs`/`lastEventTs` | 引擎进程（hooks + 工具心跳）**同刻写**，但可被一次本地文件写伪造 | **仅展示**（三视图成员行）；**不得作豁免输入** |
-| 引擎证言（exemption input） | `registry/witness/<sid>.json`（paths.ts `witnessFile`） | **只有引擎进程**：hooks 回合边界（`session-running`/`session-idle` 同源）+ `withPeerDrain` 包装层的队内工具调用心跳（30s 节流，dispatch/relay/report/claim 等一切被包装工具） | 清扫豁免（`sweepOwnerGuard`）的**唯一**活性输入 |
+| 自述（display-only + 新鲜度输入） | `registry/sessions/<sid>.json` 的 `liveness`/`livenessTs`/`lastEventTs` | 引擎进程（hooks + 工具心跳）**同刻写**，但可被一次本地文件写伪造 | 三视图成员行展示；`lastEventTs` 可作为 stale 清扫与供给翻平的新鲜度豁免输入；`livenessTs` 仍只用于自述年龄/可信度 |
+| 引擎证言（活性豁免输入 + 新鲜度输入） | `registry/witness/<sid>.json`（paths.ts `witnessFile`） | **只有引擎进程**：hooks 回合边界（`session-running`/`session-idle` 同源）+ `withPeerDrain` 包装层的队内工具调用心跳（30s 节流，dispatch/relay/report/claim 等一切被包装工具） | `sweepOwnerGuard` 活性豁免的**唯一**输入；stale 清扫与供给翻平另将其 `ts` 作为新鲜度证据 |
 
 证言形状 `{sessionId, kind: "running"|"idle"|"heartbeat", ts}`：`running`/`idle` = hook 三态
 迁移（回合起/止），`heartbeat` = 队内工具调用（引擎亲见）。`coerceSessionWitness` 对
@@ -595,8 +600,10 @@ crosschat 的 MCP server 是宿主外独立 stdio 进程，不持有其他 MCP �
 只适用于自述记录）。纯函数 `sweepOwnerGuard` 同款防御（`witness.ts > now` 即不豁免，兜内联
 构造路径）。裁决实证的攻击面（case1r3/case7br3）：成员自有 MCP server 全会话常驻
 （15s 端点心跳），使「端点活性证词」（r2 修法）可被攻击者自己的存活 server 满足——故 r3
-把豁免输入收敛为引擎证言：一次外部写伪造自述记录**造不出证言**，双文件伪造（连证言一起写）
-属活跃攻击（超出「一次本地文件写」的确认缺陷类，且留痕可见）。
+把 `sweepOwnerGuard` 的**活性豁免输入**收敛为引擎证言：一次外部写伪造自述记录**造不出证言**，
+双文件伪造（连证言一起写）属活跃攻击（超出「一次本地文件写」的确认缺陷类，且留痕可见）。
+v0.10.3 起，stale 清扫与供给翻平另允许 `lastEventTs` 作为**新鲜度豁免输入**；这不改变
+`sweepOwnerGuard` 的证言-only 活性豁免口径，也不把 `livenessTs` 当作豁免输入。
 
 **迁移事件**（engine.jsonl 新事件族，family=`liveness`；同态刷新不写事件——每个 prompt
 只刷记录不刷日志）。键名刻意用 `prev`/`state`（不用 `from`/`to`——时间线 actor 取值链
@@ -614,7 +621,7 @@ crosschat 的 MCP server 是宿主外独立 stdio 进程，不持有其他 MCP �
 **`session-idle` 的可选键 `reason`（v0.10.2，活性残留自愈）**：Stop 钩子的常态翻 idle
 不携带该键（事件形状不变）；引擎自愈面用它披露翻转来源，取值两种——
 `wake-child-exit`（唤醒生命周期监视观察到唤醒子退出而 Stop 钩子未及执行，见下）与
-`stale-sweep`（看门狗注册表 stale 清扫，见下）。
+`stale-sweep`（看门狗注册表 stale 清扫，见下）。v0.10.3 起 `reason:"stale-sweep"` 另带可选 `pidState:"missing"|"dead"`，区分无 pid 与已死 pid；其它路径不携带该键。
 
 **自愈写入面（v0.10.2，残留修复）**：把自述 `running` 翻回 `idle` 的写入方从
 「Stop 钩子」单点扩为四条——① Stop 钩子（常态不变）；② **唤醒子退出观测**
@@ -637,18 +644,20 @@ crosschat 的 MCP server 是宿主外独立 stdio 进程，不持有其他 MCP �
 ③ member-add 供给代写翻平（同 sid 重供给经 `applyLivenessTransition(…, "idle")` 翻平
 旧化身残留，不落迁移事件，`member-added` 事件即审计锚；**存活豁免**：旧记录 pid 真判存活且
 自述活回合时不翻平——供给超时后孤儿宿主进程仍可能跑真回合，与 stale 清扫同口径「pid 存活
-不猜」，pid 仍剥掉、无 pid 残留归 stale 清扫/钩子自愈。**联调 S3 修正**：真实宿主里
+不猜」，pid 仍剥掉；无 pid 的花名册残留不再归 stale 清扫（所有花名册成员一律豁免），由后续钩子事件或既有判亡链处理。**联调 S3 修正**：真实宿主里
 probeSession 恒假（`session/messages` 只认本 app-server 实例已激活会话）→ sid 复用死代码、
 重供给恒换新 sid，翻平的生产落点为**旧绑定 sid 的记录**（旧 sid 在 Phase 1 供给开始前捕获进供给计划，
 判据/豁免同款——Phase 2 欢迎回合的自注册已把 names.json 改绑成新 sid，Phase 3 读当前绑定只能拿到新 sid）
-——旧残留不孤立成孤儿 running）；④ **注册表 stale 清扫**
+——旧残留不孤立成孤儿 running）。**v0.10.3 翻平豁免**：旧记录无 pid 但 witness.ts 或 lastEventTs 在最近 60 秒内更新过（60_000ms 算新鲜、60_001ms 起不新鲜、未来值不算；witness 的 running/idle/heartbeat 任意 kind 均可），不翻平并落 `member-provision-flatten-skipped{sessionId,name,scope:"same-sid"|"old-sid",reason:"fresh-evidence",evidence:"witness"|"lastEventTs"|"both"}`；witness 读取 IO 失败时保守跳过。Phase 1 同时捕获旧记录 livenessTs，Phase 3 发现其已变化（含 undefined 语义）时不翻平，落同事件 `reason:"liveness-changed",capturedLivenessTs,currentLivenessTs`；旧 sid 缺失或等于新 sid 时旧 sid 块仍不进入。④ **注册表 stale 清扫**
 （`engine/watchdog.ts` `sweepMembersOnce` 新增一类，花名册外 ∧ pid 缺失或不存活 ∧
-running 自述超 60min〔2 × `LIVENESS_EVIDENCE_FRESH_MS` 推导，不新增配置〕→
-`markSessionIdle{reason:"stale-sweep"}`；**花名册成员仅「记录带有效 pid」时豁免**
-——无 pid 时判亡链不可达（`deriveSessionPidEvidence` 无 pid → undefined → no-record），
-唤醒目标（必在花名册上）的 helper 早夭形态与花名册外同走本条；花名册读取本身
-fail-closed：teams 枚举非 ENOENT 失败 / 单个 team.json 读失败 = 花名不可知 → 留痕
-`watchdog-sweep-failed` 后本轮放弃清扫，绝不清空 roster 扩大清扫域）。判忙面
+running 自述超 60min〔2 × `LIVENESS_EVIDENCE_FRESH_MS` 推导，不新增配置〕∧ witness 心跳
+不新鲜 ∧ lastEventTs 不新鲜 → `markSessionIdle{reason:"stale-sweep",pidState}`；证据窗
+统一 60min，≤60min 为新鲜、>60min 为不新鲜，未来值不可信，witness 缺失/损坏视为无新鲜
+证据、读取 IO 错误则跳过该条。**所有花名册成员一律豁免**（按成员行存在判定、不筛状态、
+不要求带 pid），恢复归既有判亡链；带死 pid 的花名册外记录纳入本清扫。花名册使用清扫
+开始时的快照（锁内不复验花名册），registry 锁内复验会话记录全部判据并重读 witness，
+排队窗内任何记录/pid/witness/lastEventTs 变为新鲜或存活即放弃，不写记录、不落事件、
+不写证言。花名册读取本身 fail-closed：teams 枚举非 ENOENT 失败 / 单个 team.json 读失败 / readTeam 回退到 team.json.bak = 花名不可知或可能陈旧 → 留痕 `watchdog-sweep-failed` 后本轮放弃清扫，绝不清空 roster 扩大清扫域）。判忙面
 （compact 闸 5/锁内复验、dispatch、quick-report、告警收件人、steer 分类）v0.10.2
 起共用 `core/liveness.ts` 单一谓词 `sessionTurnInProgress`（语义与 `runningTrusted`
 同源，**无年龄窗**——残留治理走翻 idle 与清扫，不走判定面降级）。

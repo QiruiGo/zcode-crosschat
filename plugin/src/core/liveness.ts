@@ -449,10 +449,26 @@ export function sessionRecordPid(
  * 4. （在调用方核对）sessionId 不属于任何团队花名册的成员行——花名册成员走看门狗
  *    判亡链（豁免窗 + 二次确认 + 证言豁免），不走这条快刀。
  */
+/** v0.10.3: evidence is fresh through the inclusive boundary; future values are untrusted. */
+export function freshEvidence(
+  timestamps: readonly (number | undefined)[],
+  now: number,
+  windowMs: number,
+): boolean {
+  return timestamps.some((ts) => typeof ts === 'number' && Number.isFinite(ts) && ts > 0 && ts <= now && now - ts <= windowMs);
+}
+
+/** v0.10.3: flatten protection window (witness kind is irrelevant). */
+export const PROVISION_FLATTEN_FRESH_MS = 60_000;
+
 export function staleRunningSweepCandidate(
   record: SessionRecord | undefined,
   now: number,
-  options: { minAgeMs?: number; pidAliveProbe?: (pid: number) => boolean } = {},
+  options: {
+    minAgeMs?: number;
+    pidAliveProbe?: (pid: number) => boolean;
+    witness?: SessionWitness;
+  } = {},
 ): boolean {
   if (record === undefined) return false;
   if (record.liveness !== 'running') return false;
@@ -464,5 +480,6 @@ export function staleRunningSweepCandidate(
     const alive = (options.pidAliveProbe ?? pidAlive)(pid);
     if (alive) return false; // pid 存活：不动（保守——进程活着就不判残留）
   }
+  if (freshEvidence([record.lastEventTs, options.witness?.ts], now, STALE_RUNNING_SWEEP_MS)) return false;
   return true;
 }

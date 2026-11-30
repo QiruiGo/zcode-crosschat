@@ -111,7 +111,7 @@ async function foreignTurnHolder(
     "utf8",
   );
   const lockPath = lockFile(stateRoot, sessionTurnLockName(sessionId));
-  const child = spawn(process.execPath, [script, lockPath, String(holdMs)], { stdio: "ignore" });
+  const child = spawn(process.execPath, [script, lockPath, String(holdMs)], { stdio: "ignore", windowsHide: true });
   children.push(child);
   // 等锁文件落盘 = 替身进程已持锁（否则测的是「还没开始并发」）。
   // 用 deadline 条件轮询而非固定次数/固定 sleep：并行负载下 node 启动可能被拖慢。

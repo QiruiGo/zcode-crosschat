@@ -259,6 +259,8 @@ export interface TeamMember {
    * 超时不再只存在于 lead MCP server 进程的内存里（server 中途死亡即永久卡死）。
    */
   provisionDeadlineAt?: number;
+  /** v0.10.3: identity of the current background provisioning attempt. */
+  provisionAttemptId?: string;
   /** Reason recorded by xc_member_stop (absent otherwise). */
   stopReason?: string;
   /** Last provisioning failure detail (state=failed only). */
@@ -567,6 +569,8 @@ export interface WakeNonce {
    * 钩子按 agentKey 兜底取值，行为兼容。
    */
   name?: string;
+  /** v0.10.3: member-add attempt that issued this welcome ticket (absent on normal wakes). */
+  provisionAttemptId?: string;
 }
 
 /**
@@ -916,6 +920,7 @@ function coerceMember(value: unknown): TeamMember | undefined {
   // v0.7.1（故障注-1 修复）：provisioning deadline 宽容读取（旧记录缺字段/
   // 非有限值按 absent，清扫方按 startedAt + 超时口径现算兜底）。
   const provisionDeadlineAt = optionalFinite(value['provisionDeadlineAt']);
+  const provisionAttemptId = optionalString(value['provisionAttemptId']);
   const stopReason = optionalString(value['stopReason']);
   const error = optionalString(value['error']);
   // v0.5（R-18）：contextChars 声明值宽容读取——非正整数视为 absent（按缺省处理）。
@@ -946,6 +951,7 @@ function coerceMember(value: unknown): TeamMember | undefined {
     ...(identityRaw === undefined ? {} : { identity: identityRaw as MemberIdentity }),
     ...(provisionedAt === undefined ? {} : { provisionedAt }),
     ...(provisionDeadlineAt === undefined ? {} : { provisionDeadlineAt }),
+    ...(provisionAttemptId === undefined ? {} : { provisionAttemptId }),
     ...(stopReason === undefined ? {} : { stopReason }),
     ...(error === undefined ? {} : { error }),
     ...(contextChars === undefined ? {} : { contextChars }),
@@ -1269,6 +1275,8 @@ export function coerceWakeNonce(value: unknown): ParsedNonce | RejectedNonce {
   if (nameRaw !== undefined && (typeof nameRaw !== 'string' || nameRaw.trim() === '')) {
     return { ok: false, defect: 'field "name" is not a non-blank string' };
   }
+  // v0.10.3: optional attempt identity; non-string values are discarded, not coerced.
+  const provisionAttemptId = optionalString(value['provisionAttemptId']);
   return {
     ok: true,
     nonce: {
@@ -1277,6 +1285,7 @@ export function coerceWakeNonce(value: unknown): ParsedNonce | RejectedNonce {
       ...(voiceOwnerRaw === undefined ? {} : { voiceOwner: voiceOwnerRaw }),
       ...(issuedToSidRaw === undefined ? {} : { issuedToSid: issuedToSidRaw }),
       ...(nameRaw === undefined ? {} : { name: nameRaw }),
+      ...(provisionAttemptId === undefined ? {} : { provisionAttemptId }),
     },
   };
 }

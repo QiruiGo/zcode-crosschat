@@ -107,7 +107,7 @@ async function startFakePeerEndpoint(): Promise<string> {
 
 /** 起一个活着但什么也不干的子进程——它的 pid 用来当「另一个活会话」的 pid。 */
 async function startSleeper(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
   await new Promise<void>((resolve) => child.once("spawn", () => resolve()));
   child.unref();
   sleepers.push(child);

@@ -148,7 +148,7 @@ function snapshotTree(root: string): string[] {
 
 function createJunction(link: string, target: string): boolean {
   try {
-    execSync(`cmd /c mklink /J "${link}" "${target}"`, { stdio: "ignore" });
+    execSync(`cmd /c mklink /J "${link}" "${target}"`, { stdio: "ignore", windowsHide: true });
     return existsSync(link);
   } catch {
     return false;

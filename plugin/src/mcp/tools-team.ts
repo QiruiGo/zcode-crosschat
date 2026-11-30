@@ -35,16 +35,16 @@ import { randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { z } from "zod";
 import { attemptWake } from "../engine/wake.js";
-import { bootstrapTimeoutFromEnv, provisionMember, ProvisionError } from "../engine/provision.js";
+import { bootstrapTimeoutFromEnv, provisionMember, ProvisionError, ProvisionSupersededError } from "../engine/provision.js";
 // v0.10.1（G-26）：主控代成员压缩的协议客户端（app-server 瞬态 keeper）。
 import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome } from "../engine/compact.js";
 import { engineHolderIsHeadless } from "../core/config.js";
 import { LockBusyError, SessionTurnBusyError, pidAlive, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
 import { appendMailbox, createMessage, readMailbox, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
-import { bindName, readNames, readSession, writeSession } from "../core/registry.js";
+import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
-import { getTask, leadKeyOf, memberOpenTasks, newTeamState, readTeam, repoolUnclaimedTasksLocked, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked } from "../core/teamstate.js";
+import { getTask, leadKeyOf, memberOpenTasks, newTeamState, readTeam, repoolUnclaimedTasksLocked, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
 import { taskJournalPath, writeArchive } from "../core/archive.js";
 // v0.8.0（A1，DESIGN-V0.8.md §3）：checkpoint 服务端落盘 + 容量水位推导（与 handoff/status 共用同一助手）。
 // v0.9.8（组 O D7/V097-21）：未读裁决统一到 core/checkpoint.ts 单一真源
@@ -74,7 +74,7 @@ import {
   memberState,
   sanitizeDuty,
 } from "../core/types.js";
-import { applyLivenessTransition, sessionRecordPid, sessionTurnInProgress } from "../core/liveness.js";
+import { applyLivenessTransition, freshEvidence, PROVISION_FLATTEN_FRESH_MS, sessionRecordPid, sessionTurnInProgress } from "../core/liveness.js";
 import type { LeadHistoryEntry, MemberState, TeamMember, TeamMessage, TeamState } from "../core/types.js";
 import { revokeAttempt } from "../core/graph.js";
 import { cascadeDependencyDeadlockLocked, staleThresholdMsFromEnv } from "./task-edges.js";
@@ -325,6 +325,121 @@ interface MemberAddPlan {
    * （probeSession 恒假），重供给恒换新 sid，翻平的生产落点就是这条旧记录。
    */
   prevSid?: string;
+  /** v0.10.3: snapshot of old liveness timestamp; undefined is meaningful. */
+  prevLivenessTs?: number;
+  attemptId: string;
+  startedAt: number;
+  deadline: number;
+  creatorKey: string;
+  teamId: string;
+  alreadyProvisioning?: boolean;
+}
+
+function provisioningResult(plan: MemberAddPlan, alreadyProvisioning = false): ToolResult {
+  return okResult(
+    `Member "${plan.key}" is provisioning in the background; terminal state will appear in ` +
+      `xc_overview({view:"team"}) and the creator's mailbox.`,
+    {
+      name: plan.key,
+      state: "provisioning",
+      startedAt: plan.startedAt,
+      deadline: plan.deadline,
+      resultLocation: 'xc_overview({view:"team"}) member row and creator mailbox',
+      ...(alreadyProvisioning ? { alreadyProvisioning: true } : {}),
+    },
+  );
+}
+
+async function freshFlattenEvidence(
+  stateRoot: string,
+  sessionId: string,
+  record: { lastEventTs?: number },
+  now: number,
+): Promise<"witness" | "lastEventTs" | "both" | "unreadable" | undefined> {
+  let witness: Awaited<ReturnType<typeof readSessionWitness>>;
+  try {
+    witness = await readSessionWitness(stateRoot, sessionId);
+  } catch {
+    // F2：witness IO 失败只否决「翻平」这一局部动作，不能把整个供给判成 failed。
+    return "unreadable";
+  }
+  const witnessFresh = freshEvidence([witness?.ts], now, PROVISION_FLATTEN_FRESH_MS);
+  const eventFresh = freshEvidence([record.lastEventTs], now, PROVISION_FLATTEN_FRESH_MS);
+  if (witnessFresh && eventFresh) return "both";
+  if (witnessFresh) return "witness";
+  if (eventFresh) return "lastEventTs";
+  return undefined;
+}
+
+async function provisionReceipt(
+  deps: ToolDeps,
+  plan: MemberAddPlan,
+  state: "ready" | "failed",
+  detail: { sessionId?: string; error?: string },
+): Promise<void> {
+  const at = Date.now();
+  const message = createMessage("engine", plan.creatorKey, JSON.stringify({
+    type: "member-provision-receipt",
+    teamId: plan.teamId,
+    name: plan.key,
+    state,
+    at,
+    ...detail,
+  }));
+  await appendMailbox(deps.stateRoot, plan.teamId, plan.creatorKey, message);
+}
+
+async function reportReceiptFailure(
+  deps: ToolDeps,
+  plan: MemberAddPlan,
+  state: "ready" | "failed",
+  error: unknown,
+): Promise<void> {
+  await logEngineEvent(deps.stateRoot, {
+    event: "member-provision-receipt-failed",
+    teamId: plan.teamId,
+    name: plan.key,
+    state,
+    error: error instanceof Error ? error.message : String(error),
+  });
+}
+
+/** F7：superseded 只在锁外审计一次；被取代不是失败，不投创建者回执。 */
+async function notifySuperseded(
+  deps: ToolDeps,
+  plan: MemberAddPlan,
+  currentAttemptId: string | null,
+  sessionId?: string,
+): Promise<void> {
+  await logEngineEvent(deps.stateRoot, {
+    event: "member-add-superseded", teamId: plan.teamId, name: plan.key,
+    attemptId: plan.attemptId, currentAttemptId, sessionId: sessionId ?? null,
+  });
+}
+
+/** F13：Node setTimeout 上限约 2^31-1ms；超大软预算必须分段，不能 1ms 提前返回。 */
+export async function raceWithSoftBudget<T>(
+  promise: Promise<T>,
+  enteredAt: number,
+  budgetMs: number,
+): Promise<T | undefined> {
+  const deadline = enteredAt + budgetMs;
+  for (;;) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return undefined;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const outcome = await Promise.race([
+        promise,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), Math.min(remaining, 2_147_483_647));
+        }),
+      ]);
+      if (outcome !== undefined) return outcome;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
 }
 
 async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; reasoningLevel?: string; note?: string; contextChars?: number; duty?: string; compact?: boolean }, me: BoundIdentity): Promise<ToolResult> {
@@ -346,11 +461,13 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
   const key = nameCheck.key;
   const maxMembers = maxMembersFromEnv(env);
   const bootstrapTimeoutMs = bootstrapTimeoutFromEnv(env);
-  const now = Date.now();
+  const softBudgetMs = memberAddSoftBudgetFromEnv(env);
+  const enteredAt = Date.now();
 
   // ---- Phase 1（团队锁内）：lead 校验 + 名额 + 写 provisioning 记录（§6.1 step 1-4）----
   // v0.7.1（故障注-1 修复）：provisioning 超时的落盘 deadline 与锁内清扫。
-  const plan = await withTeamLock(stateRoot, me.teamId, async (): Promise<MemberAddPlan> => {
+  const preparePlan = (waitMs?: number): Promise<MemberAddPlan> => withTeamLock(stateRoot, me.teamId, async (): Promise<MemberAddPlan> => {
+    const now = Date.now();
     const team = await readTeam(stateRoot, me.teamId);
     if (team === undefined) {
       throw new ToolError({
@@ -378,12 +495,20 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
       );
     }
     if (reprovision.kind === "in-progress") {
-      throw new ToolError({
-        error: "member_provisioning",
-        name: key,
-        message: `member "${key}" is being provisioned right now; retry after it turns ready/failed`,
-      });
+      await writeTeam(stateRoot, team); // persist any stale sweep performed above
+      return {
+        key,
+        mode: "fresh",
+        swept: swept.map((s) => s.key),
+        attemptId: existing!.provisionAttemptId ?? "",
+        startedAt: existing!.provisionedAt ?? existing!.joinedAt,
+        deadline: existing!.provisionDeadlineAt ?? (existing!.provisionedAt ?? existing!.joinedAt) + provisionStaleAfterMs(bootstrapTimeoutMs),
+        creatorKey: me.agentKey,
+        teamId: me.teamId,
+        alreadyProvisioning: true,
+      };
     }
+    const attemptId = randomUUID();
     const activeAfter = activeMembersAfterUpsert(team, existing);
     if (activeAfter > maxMembers) {
       // v0.7.1（规模压-B2）：报文自洽化。旧文案 `(max, active=activeAfter; lead/failed/removed 不计入)`
@@ -414,6 +539,7 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
           // v0.7.1（故障注-1）：超时判据落盘——不依赖本进程存活（红队 fi1：
           // lead server 中途死亡时内存 deadline 随之蒸发，成员永久卡 provisioning）。
           provisionDeadlineAt: now + provisionStaleAfterMs(bootstrapTimeoutMs),
+          provisionAttemptId: attemptId,
           lastSeen: now,
           error: undefined,
           stopReason: undefined,
@@ -441,6 +567,7 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
           identity: "engine",
           provisionedAt: now,
           provisionDeadlineAt: now + provisionStaleAfterMs(bootstrapTimeoutMs),
+          provisionAttemptId: attemptId,
           joinedAt: now,
           lastSeen: now,
           ...(args.contextChars === undefined ? {} : { contextChars: args.contextChars }),
@@ -457,8 +584,15 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
     // 上方已被清成 ""，且 Phase 2 欢迎回合的自注册会把绑定改绑成新 sid——之后任何时点
     // 都读不到旧 sid）。锁内纯读，零副作用。
     const prevBinding = (await readNames(stateRoot))[key];
+    const prevRecord = prevBinding?.sessionId ? await readSession(stateRoot, prevBinding.sessionId) : undefined;
     return {
       key,
+      attemptId,
+      startedAt: now,
+      deadline: record.provisionDeadlineAt!,
+      creatorKey: me.agentKey,
+      teamId: me.teamId,
+      ...(prevRecord !== undefined ? { prevLivenessTs: prevRecord.livenessTs } : {}),
       mode: reprovision.kind === "auto" ? "auto" : "fresh",
       // 本次调用把哪个（些）卡的 provisioning 记录清扫成了 failed（回执披露用）。
       swept: swept.map((s) => s.key),
@@ -466,32 +600,48 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
         ? { prevSid: prevBinding.sessionId }
         : {}),
     };
-  });
+  }, waitMs === undefined ? {} : { waitMs });
 
-  await logEngineEvent(stateRoot, {
-    event: "member-add-started", teamId: me.teamId, name: plan.key, mode: plan.mode,
-    note: args.note, by: me.agentKey,
-  });
-  // v0.7.1（故障注-1）：锁内清扫的逐条审计（「谁在何时因超时被置 failed」）。
-  for (const sweptKey of plan.swept) {
-    await logEngineEvent(stateRoot, {
-      event: "member-provision-timeout", teamId: me.teamId, name: sweptKey, by: me.agentKey,
-      via: "member-add",
-    });
-  }
-
-  // ---- Phase 2（锁外）：供给四步（§6.1 step 5；失败 → state=failed + error）----
+  const runBackground = async (plan: MemberAddPlan): Promise<ToolResult> => {
+  let terminal: "ready" | "failed" | "superseded" | undefined;
+  let supersededNotified = false;
+  const completeSuperseded = async (currentAttemptId: string | null, sessionId?: string): Promise<void> => {
+    if (supersededNotified) return;
+    supersededNotified = true;
+    terminal = "superseded";
+    await notifySuperseded(deps, plan, currentAttemptId, sessionId);
+  };
   try {
+    await logEngineEvent(stateRoot, {
+      event: "member-add-started", teamId: me.teamId, name: plan.key, mode: plan.mode,
+      note: args.note, by: me.agentKey,
+    });
+    // F11：同名重调的 in-progress 早退也必须在返回前完成本轮 stale 清扫审计。
+    for (const sweptKey of plan.swept) {
+      await logEngineEvent(stateRoot, {
+        event: "member-provision-timeout", teamId: me.teamId, name: sweptKey, by: me.agentKey,
+        via: "member-add",
+      });
+    }
     const result = await provisionMember(deps, {
       key: plan.key,
       mode: plan.mode,
+      attemptId: plan.attemptId,
       ...(args.model === undefined ? {} : { model: args.model }),
       ...(args.reasoningLevel === undefined ? {} : { reasoningLevel: args.reasoningLevel }),
     });
 
     // ---- Phase 3（registry→team 锁序）：收尾（§6.1 step 6）----
-    const readyAt = Date.now();
-    await withRegistryThenTeamLocks(stateRoot, me.teamId, async () => {
+    let supersededBy: string | null | undefined;
+    const completed = await withRegistryThenTeamLocks(stateRoot, me.teamId, async () => {
+      // F9：freshness 必须用锁内当前时间；排队期间到达的新心跳不是未来值。
+      const readyAt = Date.now();
+      const currentTeam = await readTeam(stateRoot, me.teamId);
+      const current = currentTeam?.members.find((m) => m.key === plan.key);
+      if (current?.state !== "provisioning" || current.provisionAttemptId !== plan.attemptId) {
+        supersededBy = current?.provisionAttemptId ?? null;
+        return false;
+      }
       // v0.10.2（联调 S3 修复）：**旧绑定 sid 的残留翻平**——真实宿主里 sid 复用不可达
       // （provision.ts:452 的 probeSession 是一次 session/messages，只认本 app-server
       // 实例已激活的会话；每次供给起全新瞬态 keeper，probe 恒假 → 恒走 session/create
@@ -542,8 +692,8 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
       // 与 stale 清扫同口径（pid 存活不猜）：pid 缺失或已亡 → 照常翻平（崩溃遗留 running
       // 与判亡遗留 dead 正是这两种形态，豁免只保护「进程活着且在自述回合中」）。
       // pid 仍按 A1 剥掉（新宿主首回合会写新 pid；保留旧 pid 会把刚供给好的成员误判
-      // pid-dead）——豁免后留下的「running + 无 pid」残留由 stale 清扫（无 pid 的花名册
-      // 成员亦纳入，60min）或下一钩子事件自愈，不会永久顶死忙闸。
+      // pid-dead）——豁免后留下的「running + 无 pid」花名册残留不再归 stale 清扫
+      // （所有花名册成员一律豁免），由下一钩子事件自愈，不会永久顶死忙闸。
       const prebound = await readSession(stateRoot, result.sessionId);
       const { pid: _stalePid, ...preboundRest } = prebound ?? {};
       const orphanPid = sessionRecordPid(prebound);
@@ -557,9 +707,16 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
         boundName: plan.key,
         regToken: prebound?.regToken ?? randomUUID(),
       };
-      const written = orphanTurnLive && sessionTurnInProgress(prebound, readyAt)
+      const freshEvidenceKind = await freshFlattenEvidence(stateRoot, result.sessionId, prebound ?? {}, readyAt);
+      const written = (orphanTurnLive && sessionTurnInProgress(prebound, readyAt)) || freshEvidenceKind !== undefined
         ? base // 活回合在场：活性三字段原样保留（不翻平），其余字段照旧代写
         : applyLivenessTransition(base, "idle", readyAt).record;
+      if (freshEvidenceKind !== undefined && freshEvidenceKind !== "unreadable") {
+        await logEngineEvent(stateRoot, {
+          event: "member-provision-flatten-skipped", sessionId: result.sessionId, name: plan.key,
+          scope: "same-sid", reason: "fresh-evidence", evidence: freshEvidenceKind,
+        });
+      }
       await writeSession(stateRoot, written);
       // v0.10.2（联调 S3）：旧绑定 sid 的残留翻平——只在新旧 sid 不同（生产恒如此）时
       // 发生。判据与上面的存活豁免同款（pid 真判存活 ∧ 自述活回合 → 不翻：孤儿宿主可能
@@ -570,10 +727,26 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
       if (prevSid !== undefined && prevSid.trim() !== "" && prevSid !== result.sessionId) {
         const oldRecord = await readSession(stateRoot, prevSid);
         if (oldRecord !== undefined && oldRecord.liveness !== "idle") {
-          const oldPid = sessionRecordPid(oldRecord);
-          const oldTurnLive = oldPid !== undefined && pidAlive(oldPid);
-          if (!(oldTurnLive && sessionTurnInProgress(oldRecord, readyAt))) {
-            await writeSession(stateRoot, applyLivenessTransition(oldRecord, "idle", readyAt).record);
+          if (oldRecord.livenessTs !== plan.prevLivenessTs) {
+            await logEngineEvent(stateRoot, {
+              event: "member-provision-flatten-skipped", sessionId: prevSid, name: plan.key,
+              scope: "old-sid", reason: "liveness-changed",
+              capturedLivenessTs: plan.prevLivenessTs ?? null, currentLivenessTs: oldRecord.livenessTs ?? null,
+            });
+          } else {
+            const oldPid = sessionRecordPid(oldRecord);
+            const oldTurnLive = oldPid !== undefined && pidAlive(oldPid);
+            const evidence = await freshFlattenEvidence(stateRoot, prevSid, oldRecord, readyAt);
+            if (evidence === "unreadable") {
+              // F2：无法证明陈旧 → 本条旧 sid 不翻，供给继续。
+            } else if (evidence !== undefined) {
+              await logEngineEvent(stateRoot, {
+                event: "member-provision-flatten-skipped", sessionId: prevSid, name: plan.key,
+                scope: "old-sid", reason: "fresh-evidence", evidence,
+              });
+            } else if (!(oldTurnLive && sessionTurnInProgress(oldRecord, readyAt))) {
+              await writeSession(stateRoot, applyLivenessTransition(oldRecord, "idle", readyAt).record);
+            }
           }
         }
       }
@@ -591,8 +764,14 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
           };
         }
         await writeTeam(stateRoot, team);
+        terminal = "ready";
       }
+      return true;
     });
+    if (completed === false) {
+      await completeSuperseded(supersededBy ?? null, result.sessionId);
+      return errorResult({ error: "member_provision_superseded", name: plan.key });
+    }
     await logEngineEvent(stateRoot, {
       event: "member-added", teamId: me.teamId, name: plan.key, sessionId: result.sessionId,
       providerId: result.providerId, modelId: result.modelId, reasoningLevel: result.reasoningLevel,
@@ -607,10 +786,7 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
     // 报「邮箱有 N 条未读」而 panel/板面同刻报 0（V097-21 实测的同形矛盾：
     // 「同一邮箱两面未读数不一致」）。锁外重读 team.json 只为拿新鲜度判据
     // （读路径无锁纯读；读不到 → 空 backlog = 不唤醒，保守方向：不制造假回执）。
-    const backlogTeam = await readTeam(stateRoot, me.teamId);
-    const backlog = backlogTeam === undefined
-      ? []
-      : currentUnreadMessages(backlogTeam, await readMailbox(stateRoot, me.teamId, plan.key));
+    let backlog: TeamMessage[] = [];
     let delivered: "wake" | "mailbox" | "skipped" = "skipped";
     let wakeNote: string | undefined;
     // v0.9.6（V095-14）：wake 态回执的结构化披露键（startConfirmed/wakeTiers/失败第三态）
@@ -619,6 +795,11 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
     let wakeTiers: { spawnOk: "ok"; childAlive: "ok" | "no"; consumed: "pending" } | undefined;
     let wakeFailureSeen: boolean | undefined;
     let failureEvidence: string | undefined;
+    try {
+      const backlogTeam = await readTeam(stateRoot, me.teamId);
+      backlog = backlogTeam === undefined
+        ? []
+        : currentUnreadMessages(backlogTeam, await readMailbox(stateRoot, me.teamId, plan.key));
     if (backlog.length > 0) {
       const sent = await attemptWake({
         stateRoot,
@@ -651,6 +832,13 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
         ...(sent.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
       });
     }
+    } catch (error) {
+      // F4：Phase 4 是 ready 后的投递增强；其 IO 失败不得把成员终态改判 failed。
+      await logEngineEvent(stateRoot, {
+        event: "post-provision-wake-failed", teamId: me.teamId, name: plan.key,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
 
     // v0.7.1（故障注-1）：本次供给接手了一个超期卡死的 provisioning 记录
     // （如 lead server 曾中途死亡）——回执如实披露，调用方知道旧尝试的结局。
@@ -663,6 +851,12 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
         ? `; backlog ${backlog.length} message(s) → ${renderDeliveryOutcome("wake", wakeStartConfirmed)}`
         : `; backlog ${backlog.length} message(s) → mailbox（仅落邮箱，未唤醒）`
       : "";
+    try {
+      await provisionReceipt(deps, plan, "ready", { sessionId: result.sessionId });
+    } catch (error) {
+      // F4：回执写失败只披露，不得回滚已落盘的 ready 终态。
+      await reportReceiptFailure(deps, plan, "ready", error);
+    }
     return okResult(
       `Member "${plan.key}" ready (session ${result.sessionId}, ` +
         `${result.providerId}/${result.modelId} reasoning ${result.reasoningLevel}` +
@@ -703,9 +897,37 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
     const detail = err instanceof ProvisionError
       ? `${err.step}: ${err.message}`
       : String(err instanceof Error ? err.message : err);
+    const failedSessionId = err instanceof Error && "sessionId" in err && typeof err.sessionId === "string"
+      ? err.sessionId
+      : undefined;
+    if (terminal === "ready") {
+      // F4：ready 已落盘后任何意外都不得再改判 failed。
+      await logEngineEvent(stateRoot, {
+        event: "member-provision-postprocess-failed", teamId: me.teamId, name: plan.key, error: detail,
+      });
+      return errorResult({ error: "member_provision_postprocess_failed", name: plan.key, state: "ready", detail: truncate(detail, 500) });
+    }
+    if (terminal === "superseded") {
+      return errorResult({ error: "member_provision_superseded", name: plan.key });
+    }
+    if (err instanceof ProvisionSupersededError) {
+      await completeSuperseded(err.currentAttemptId, err.sessionId);
+      return errorResult({ error: "member_provision_superseded", name: plan.key });
+    }
+
+    let superseded = false;
+    let currentAttemptId: string | null = null;
+    let persisted = false;
+    let cleanupError: unknown;
     try {
       await withTeamLock(stateRoot, me.teamId, async () => {
         const team = await readTeam(stateRoot, me.teamId);
+        const current = team?.members.find((m) => m.key === plan.key);
+        if (current?.state !== "provisioning" || current.provisionAttemptId !== plan.attemptId) {
+          superseded = true;
+          currentAttemptId = current?.provisionAttemptId ?? null;
+          return;
+        }
         const idx = team?.members.findIndex((m) => m.key === plan.key) ?? -1;
         if (team !== undefined && idx >= 0) {
           team.members[idx] = {
@@ -715,31 +937,114 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
             lastSeen: Date.now(),
           };
           await writeTeam(stateRoot, team);
+          persisted = true;
+          terminal = "failed";
         }
       });
-    } catch {
-      /* 标记失败本身失败：engine.jsonl 仍留痕（下一行），状态可由下次 add 接管 */
+    } catch (error) {
+      cleanupError = error;
+    }
+    if (superseded) {
+      await completeSuperseded(currentAttemptId, failedSessionId);
+      return errorResult({ error: "member_provision_superseded", name: plan.key });
+    }
+    if (!persisted) {
+      // F10：成员终态尚未落盘时不能投 failed 回执，否则邮箱与 overview 会裂态。
+      const cleanupDetail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError ?? "member row missing");
+      await logEngineEvent(stateRoot, {
+        event: "member-add-cleanup-failed", teamId: me.teamId, name: plan.key,
+        attemptId: plan.attemptId, error: detail, cleanupError: cleanupDetail,
+      });
+      return errorResult({
+        error: "member_provision_cleanup_failed", name: plan.key, state: "provisioning",
+        detail: truncate(detail, 500), cleanupError: truncate(cleanupDetail, 500),
+      });
     }
     await logEngineEvent(stateRoot, {
       event: "member-add-failed", teamId: me.teamId, name: plan.key, error: detail, by: me.agentKey,
-      // v0.9.6（R1②）：供给失败留票回收的结构化披露（与 wake-nonce-revoked 审计同源）。
       ...(err instanceof ProvisionError && err.nonceRevocation !== undefined
         ? { nonceRevoked: err.nonceRevocation }
         : {}),
     });
-    throw new ToolError({
+    try {
+      await provisionReceipt(deps, plan, "failed", { error: truncate(detail, 500) });
+    } catch (receiptError) {
+      await reportReceiptFailure(deps, plan, "failed", receiptError);
+      return errorResult({
+        error: "member_provision_receipt_failed", name: plan.key, state: "failed",
+        detail: truncate(detail, 500),
+        receiptError: receiptError instanceof Error ? receiptError.message : String(receiptError),
+      });
+    }
+    return errorResult(new ToolError({
       error: "member_provision_failed",
       name: plan.key,
       detail: truncate(detail, 500),
-      // v0.9.6（R1②）：失败回执含回收证据（结构化键，不受 detail 500 字符截断影响）。
       ...(err instanceof ProvisionError && err.nonceRevocation !== undefined
         ? { nonceRevoked: err.nonceRevocation }
         : {}),
       message:
         `member "${plan.key}" provisioning failed: ${detail} — ` +
         "roster state=failed; retry xc_team {action:\"member-add\"} with the same name (idempotent reprovision, §6.4)",
-    });
+    }).payload);
   }
+  };
+
+  const auditSwept = async (plan: MemberAddPlan): Promise<void> => {
+    for (const sweptKey of plan.swept) {
+      await logEngineEvent(stateRoot, {
+        event: "member-provision-timeout", teamId: me.teamId, name: sweptKey, by: me.agentKey,
+        via: "member-add",
+      });
+    }
+  };
+  const finishPlan = async (plan: MemberAddPlan): Promise<ToolResult> => {
+    if (plan.alreadyProvisioning === true) {
+      // F11：in-progress 早退前，本轮 stale 清扫审计必须先完成。
+      await auditSwept(plan);
+      return provisioningResult(plan, true);
+    }
+    return runBackground(plan);
+  };
+
+  // F3：从入口计时，包含 Phase 1 同进程/跨进程锁等待与 started/timeout 审计。
+  // 预算耗尽时返回既有 busy 形状，但同一个 proceeding promise 会在后台继续：先等本次
+  // Phase 1，若文件锁等待耗尽则按默认锁预算重试，直到拿到计划并接管 Phase 2–4。
+  const remaining = Math.max(1, softBudgetMs - (Date.now() - enteredAt));
+  const initialPlan = preparePlan(remaining);
+  let preparedPlan: MemberAddPlan | undefined;
+  const proceeding = (async (): Promise<ToolResult> => {
+    let plan: MemberAddPlan;
+    try {
+      plan = await initialPlan;
+    } catch (error) {
+      if (!(error instanceof LockBusyError)) throw error;
+      for (;;) {
+        try {
+          plan = await preparePlan();
+          break;
+        } catch (retryError) {
+          if (!(retryError instanceof LockBusyError)) throw retryError;
+        }
+      }
+    }
+    preparedPlan = plan;
+    return finishPlan(plan);
+  })();
+  const deadlineAt = enteredAt + softBudgetMs;
+  void proceeding.catch(async (error) => {
+    if (Date.now() < deadlineAt) return; // 预算内拒绝仍由调用方按原错误路径处理
+    await logEngineEvent(stateRoot, {
+      event: "member-add-failed", teamId: me.teamId, name: key,
+      error: error instanceof Error ? error.message : String(error), by: me.agentKey,
+      phase: "prepare",
+    });
+  });
+  const outcome = await raceWithSoftBudget(proceeding, enteredAt, softBudgetMs);
+  if (outcome !== undefined) return outcome;
+  return preparedPlan === undefined
+    ? errorResult({ error: "busy", lock: "team" })
+    : provisioningResult(preparedPlan, preparedPlan.alreadyProvisioning === true);
 }
 
 interface MemberStopOutcome {

@@ -685,6 +685,8 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
                 sessionId: m.sessionId,
                 role: m.role,
                 lastSeen: m.lastSeen,
+                state: m.state ?? "ready",
+                ...(m.state === "failed" && m.error !== undefined ? { error: m.error } : {}),
                 isLead: m.key === leadKeyOf(team),
                 // v0.10.0（组 D / G-25）：职能声明（absent = 未声明/旧记录）。
                 ...(m.duty !== undefined && m.duty.trim() !== '' ? { duty: m.duty } : {}),
@@ -777,6 +779,11 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
             : "")
           // v0.9（G-9）：活性计数行（成员细节在 payload members[].liveness）。
           + (liveness !== null ? `\n${livenessTextLine(liveness.counts)}` : "")
+          + ((team?.members ?? []).some((m) => (m.state ?? "ready") !== "ready")
+            ? `\nMember states: ${(team?.members ?? []).filter((m) => (m.state ?? "ready") !== "ready")
+                .map((m) => `${m.key}=${m.state ?? "ready"}${m.state === "failed" && m.error !== undefined ? ` (${foldForLine(m.error)})` : ""}`)
+                .join(", ")}`
+            : "")
           // v0.10.0（组 D / G-25）：职能声明行（成员细节在 payload members[].duty）。
           + (dutyEntries.length > 0
             ? `\nduty: ${dutyEntries.map((e) => `${e.key}=${foldForLine(e.duty)}`).join(", ")}`

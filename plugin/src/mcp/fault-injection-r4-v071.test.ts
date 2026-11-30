@@ -202,7 +202,7 @@ describe("故障注-1 provisioning 超时（红队 fi1：lead server 死亡 → 
     expect(r.content[0]?.text).toContain("previous provisioning attempt had timed out");
   });
 
-  it("未过期的 provisioning 不被误清扫（重试仍得 member_provisioning）", async () => {
+  it("未过期的 provisioning 不被误清扫（v0.10.3：重试返回当前 provisioning 回执）", async () => {
     await bindLead();
     const started = Date.now() - 1_000;
     await writeTeam(stateRoot, teamWith([
@@ -210,8 +210,16 @@ describe("故障注-1 provisioning 超时（红队 fi1：lead server 死亡 → 
       member("m6", "provisioning", { provisionedAt: started, provisionDeadlineAt: started + 61_000 }),
     ]));
     const r = await add({ name: "m6" });
-    expect(r.isError).toBe(true);
-    expect((payloadOf(r) as { error: string }).error).toBe("member_provisioning");
+    expect(r.isError).toBeFalsy();
+    expect(payloadOf(r)).toMatchObject({
+      name: "m6",
+      state: "provisioning",
+      alreadyProvisioning: true,
+      startedAt: started,
+      deadline: started + 61_000,
+      resultLocation: expect.stringContaining("xc_overview"),
+    });
+    expect(provisionProbe).not.toHaveBeenCalled();
     expect((await rosterOf("m6"))?.state).toBe("provisioning");
     expect((await engineEvents()).some((e) => e.event === "member-provision-timeout")).toBe(false);
   });

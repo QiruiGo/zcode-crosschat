@@ -203,7 +203,12 @@ export async function readTeam(stateRoot: string, teamId: string): Promise<TeamS
     throw error;
   }
   const primary = parseTeamText(raw, teamId);
-  if (primary.state !== undefined) return primary.state;
+  if (primary.state !== undefined) {
+    // v0.10.3：本次读的是健康主文件（不是 .bak 回退）。清掉本进程可能残留的旧
+    // 恢复告警，避免其它进程修好真源后看门狗仍永久 fail-closed。
+    recoveryNotices.delete(recoveryNoticeKey(stateRoot, teamId));
+    return primary.state;
+  }
 
   // 真源损坏：尝试 last-known-good 镜像自愈。
   const backupPath = teamBackupFile(stateRoot, teamId);
@@ -673,13 +678,39 @@ export async function repoolUnclaimedTasksForFailedMember(
   stateRoot: string,
   teamId: string,
   key: string,
-  input: { reason: string; detail?: string; by?: string },
+  input: { reason: string; detail?: string; by?: string; expectedAttemptId?: string },
 ): Promise<{ taskId: string; title: string; createdBy: string }[]> {
+  let skippedAttempt: { expectedAttemptId: string; currentAttemptId: string | null } | undefined;
   const released = await withTeamLock(stateRoot, teamId, async () => {
     const team = await readTeam(stateRoot, teamId);
-    if (team === undefined) return [];
+    if (team === undefined) {
+      if (input.expectedAttemptId !== undefined) {
+        skippedAttempt = { expectedAttemptId: input.expectedAttemptId, currentAttemptId: null };
+      }
+      return [];
+    }
+    if (input.expectedAttemptId !== undefined) {
+      const member = team.members.find((row) => row.key === key);
+      if (member?.provisionAttemptId !== input.expectedAttemptId) {
+        skippedAttempt = {
+          expectedAttemptId: input.expectedAttemptId,
+          currentAttemptId: member?.provisionAttemptId ?? null,
+        };
+        return [];
+      }
+    }
     return repoolUnclaimedTasksLocked(stateRoot, team, key, input);
   });
+  if (skippedAttempt !== undefined) {
+    await logEngineEvent(stateRoot, {
+      event: 'member-unclaimed-repool-skipped',
+      teamId,
+      name: key,
+      reason: 'attempt-superseded',
+      expectedAttemptId: skippedAttempt.expectedAttemptId,
+      currentAttemptId: skippedAttempt.currentAttemptId,
+    });
+  }
   if (released.length > 0) {
     await logEngineEvent(stateRoot, {
       event: 'member-unclaimed-repooled',
@@ -1112,6 +1143,17 @@ export const PROVISION_STALE_GRACE_MS = 60_000;
  */
 export const DEFAULT_MEMBER_BOOTSTRAP_TIMEOUT_MS = 300_000;
 
+/** v0.10.3: member-add soft return budget; never changes the 300s supply timeout. */
+export const DEFAULT_MEMBER_ADD_SOFT_BUDGET_MS = 20_000;
+
+/** Invalid or sub-second values fall back; large values intentionally remain allowed. */
+export function memberAddSoftBudgetFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env["XC_MEMBER_ADD_SOFT_BUDGET_MS"];
+  if (raw === undefined || raw.trim() === "") return DEFAULT_MEMBER_ADD_SOFT_BUDGET_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 1_000 ? parsed : DEFAULT_MEMBER_ADD_SOFT_BUDGET_MS;
+}
+
 /**
  * XC_MEMBER_BOOTSTRAP_TIMEOUT_MS 解析（V18 同款防御：非有限正数的一律取默认值）。
  */
@@ -1191,6 +1233,8 @@ export function sweepStaleProvisioningLocked(
     member.error = provisionTimeoutError(member.provisionedAt, deadline, staleAfterMs);
     member.lastSeen = now;
     member.provisionDeadlineAt = deadline; // 保留现场：审计/复诊可见本次判定依据
+    // v0.10.3：超时清扫立即使旧后台 runner 失效；后续同名供给会写新的 attempt id。
+    member.provisionAttemptId = undefined;
     // v0.9.8（D2/V097-07）：未认领单回池（见上方声明）。
     const releasedTaskIds = memberUnclaimedTasks(team.tasks, member.key)
       .filter((task) => releaseUnclaimedTask(task, { by: 'engine', now, event: 'released-provision-timeout' }))

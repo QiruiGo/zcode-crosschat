@@ -367,7 +367,7 @@ describe('规模压-B1：peer 入队闸 dropped 回执带原因与恢复动作',
     await seedTeam();
     setPeerSessionContext({ sessionId: 'sess_a', name: 'alice', pid: process.pid, root: peerRoot });
     const { spawn } = await import('node:child_process');
-    child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
     const pid = child.pid!;
     const socketPath = await startDroppingEndpoint();
     await writePeerRecord(peerRoot, {

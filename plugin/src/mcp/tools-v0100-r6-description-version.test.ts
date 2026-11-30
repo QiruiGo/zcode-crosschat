@@ -40,14 +40,16 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.2（联调 S3 修复）：Phase 3 加旧绑定 sid 翻平块（注释 +12 行）——duty 行号
  *  随之 2629→2657，内容断言不变。
  *  v0.10.2（联调 S3 二轮修复）：旧 sid 捕获移到 Phase 1（MemberAddPlan.prevSid，
- *  注释 +11 行）——duty 行号随之 2657→2673，内容断言不变。 */
+ *  注释 +11 行）——duty 行号随之 2657→2673，内容断言不变。
+ *  v0.10.3（S10-F2）：superseded 收尾删除 failed 回执并补 sessionId 审计，净 -3 行——
+ *  duty 行号随之 2981→2978，内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 132, what: "xc_report urgent 参数 describe" },
   { file: "plugin/src/mcp/tools-tasks.ts", line: 1465, what: "xc_report 工具描述" },
-  { file: "plugin/src/mcp/tools-team.ts", line: 2673, what: "xc_team 描述 duty" },
+  { file: "plugin/src/mcp/tools-team.ts", line: 2978, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 931, what: "xc_identify duty 参数 describe" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1431, what: "xc_overview 描述 duty/headlessTurn（两处）" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1435, what: "xc_overview status 视图描述" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1438, what: "xc_overview 描述 duty/headlessTurn（两处）" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1442, what: "xc_overview status 视图描述" },
 ];
 
 function readRepo(rel: string): string {
@@ -152,10 +154,10 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
     const expected: Array<[string, number, number]> = [
       ["plugin/src/mcp/tools-tasks.ts", 132, 1],
       ["plugin/src/mcp/tools-tasks.ts", 1465, 1],
-      ["plugin/src/mcp/tools-team.ts", 2673, 1],
+      ["plugin/src/mcp/tools-team.ts", 2978, 1],
       ["plugin/src/mcp/tools-identify.ts", 931, 1],
-      ["plugin/src/mcp/tools-overview.ts", 1431, 2],
-      ["plugin/src/mcp/tools-overview.ts", 1435, 1],
+      ["plugin/src/mcp/tools-overview.ts", 1438, 2],
+      ["plugin/src/mcp/tools-overview.ts", 1442, 1],
     ];
     for (const [file, line, count] of expected) {
       const text = readRepo(file).split("\n")[line - 1]!;

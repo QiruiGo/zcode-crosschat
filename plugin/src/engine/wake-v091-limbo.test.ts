@@ -106,7 +106,7 @@ function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs = 3000, st
 
 /** 起一个真活进程（peer 注册表活性判据要吃真 pid）。 */
 async function startSleeper(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore", windowsHide: true });
   await new Promise<void>((resolve) => child.once("spawn", () => resolve()));
   child.unref();
   sleepers.push(child);

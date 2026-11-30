@@ -140,7 +140,7 @@ async function until(predicate: () => boolean | Promise<boolean>, timeoutMs = 10
 
 /** 起一个真活进程并落一条 peer 注册记录（pid-dead 是 C8 唯一进程死硬证据，不用假 pid）。 */
 async function seedLivePeer(sessionId: string): Promise<number> {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore", windowsHide: true });
   await new Promise<void>((resolve) => child.once("spawn", () => resolve()));
   child.unref();
   sleepers.push(child);

@@ -47,7 +47,7 @@ function seedWorkspace(): string {
 /** 建一个 junction（Windows 目录联接，无需提权）；失败返回 false。 */
 function createJunction(link: string, target: string): boolean {
   try {
-    execSync(`cmd /c mklink /J "${link}" "${target}"`, { stdio: "ignore" });
+    execSync(`cmd /c mklink /J "${link}" "${target}"`, { stdio: "ignore", windowsHide: true });
     return existsSync(link);
   } catch {
     return false;
@@ -60,6 +60,7 @@ function shortNameOf(path: string): string | undefined {
     const out = execSync(`cmd /c for %I in ("${path}") do @echo %~sI`, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     });
     const short = out.trim();
     return short !== "" && short !== path ? short : undefined;

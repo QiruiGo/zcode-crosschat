@@ -38,7 +38,7 @@ function spawnChildHolder(lockPath: string, holdMs: number): Promise<number> {
     setTimeout(() => { try { fs.unlinkSync(${JSON.stringify(lockPath)}); } catch {} }, ${holdMs});
   `;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['-e', script], { stdio: 'ignore' });
+    const child = spawn(process.execPath, ['-e', script], { stdio: 'ignore', windowsHide: true });
     child.on('error', reject);
     child.on('spawn', () => resolve(child.pid!));
   });
@@ -55,7 +55,7 @@ async function until(predicate: () => boolean, timeoutMs = 5000): Promise<void> 
 
 function deadPid(): Promise<number> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore', windowsHide: true });
     child.on('exit', () => resolve(child.pid!));
     child.on('error', () => resolve(-1));
   });
