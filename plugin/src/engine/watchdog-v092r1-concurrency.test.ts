@@ -188,6 +188,7 @@ function deps(overrides: Partial<WatchdogDeps> = {}): WatchdogDeps {
     stateRoot: root,
     workspace: "D:\\ws",
     // 唤醒闸关闭（env 层）：看门狗仍会**尝试**唤醒，attemptWake 如实降级 mailbox 并留痕。
+    spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps['spawn'],
     env: { XC_MESSAGING_DIR: peerRoot },
     ...overrides,
   };
@@ -223,6 +224,7 @@ async function runSweepInTwoProcesses(): Promise<Array<Record<string, unknown>>>
       stateRoot,
       workspace: "D:\\\\ws",
       env: { XC_MESSAGING_DIR: peerRoot },
+      spawn: (opts) => ({ pid: 4242, logFile: opts.logFile }),
     });
     process.stdout.write(JSON.stringify(summary) + "\\n");
   `;

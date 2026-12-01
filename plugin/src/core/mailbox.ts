@@ -154,7 +154,7 @@ export function createMessage(
   from: string,
   to: string,
   content: string,
-  extra: Partial<Pick<TeamMessage, 'taskId' | 'attemptId' | 'sourceTaskId' | 'sourceAttemptId' | 'sourceTaskStatus' | 'deliveryClaimedAt' | 'origin' | 'originSessionId' | 'urgent' | 'interrupt'>> = {},
+  extra: Partial<Pick<TeamMessage, 'taskId' | 'attemptId' | 'sourceTaskId' | 'sourceAttemptId' | 'sourceTaskStatus' | 'deliveryClaimedAt' | 'origin' | 'originSessionId' | 'urgent' | 'interrupt' | 'replyTo'>> = {},
 ): TeamMessage {
   return { id: randomUUID(), from, to, content, ts: Date.now(), ...extra };
 }
@@ -486,6 +486,25 @@ export async function readMailbox(
   return (await readMailboxDetailed(stateRoot, teamId, agentKey, onMalformed)).messages;
 }
 
+/**
+ * Strict hook read: any unreadable JSONL line fails the whole read instead of
+ * looking like a shorter mailbox. The normal malformed-line audit is preserved.
+ */
+export async function readMailboxStrict(
+  stateRoot: string,
+  teamId: string,
+  agentKey: string,
+): Promise<TeamMessage[]> {
+  const file = mailboxPath(stateRoot, teamId, agentKey);
+  const malformed: MalformedLine[] = [];
+  const result = await readMailboxDetailed(stateRoot, teamId, agentKey, (info) => malformed.push(info));
+  if (malformed.length > 0) {
+    await auditMalformedLines(stateRoot, file, malformed);
+    throw new Error(`邮箱有 ${malformed.length} 行读不出来`);
+  }
+  return result.messages;
+}
+
 /** Read only messages neither read nor discarded (state.js:438-441). */
 export async function readUnreadMailbox(
   stateRoot: string,
@@ -597,6 +616,20 @@ export async function acknowledgeMailbox(
       consumedAt: message.consumedAt ?? now,
     };
   });
+}
+
+/** Stamp Stop interception once; never touches readAt or consumedAt. Caller holds team lock. */
+export async function markMailboxGuarded(
+  stateRoot: string,
+  teamId: string,
+  agentKey: string,
+  ids: readonly string[],
+  now: number = Date.now(),
+): Promise<void> {
+  await mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => ({
+    ...message,
+    guardAt: message.guardAt ?? now,
+  }));
 }
 
 /**

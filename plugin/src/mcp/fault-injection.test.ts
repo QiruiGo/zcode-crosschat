@@ -194,8 +194,8 @@ describe("FI-3/FI-4 邮箱读取（故障注-3/4）", () => {
     const aFirst = payloadOf(await core.xc_check_inbox({}, "conn-a")) as {
       messages: Array<{ id: string; content: string }>;
     };
-    expect(aFirst.messages).toHaveLength(1);
-    expect(aFirst.messages[0]?.content).toContain("task-receipt");
+    expect(aFirst.messages).toHaveLength(2);
+    expect(aFirst.messages.find((message) => message.content.includes("task-receipt"))).toBeDefined();
     const aAgain = payloadOf(await core.xc_check_inbox({}, "conn-a")) as { messages: Array<{ id: string }> };
     expect(aAgain.messages).toHaveLength(0);
     // b 的邮箱（旧分派已读）也不再有任何注入

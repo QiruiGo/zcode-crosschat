@@ -311,3 +311,28 @@ describe("wakeGateFromRaw / wakeDisabledReason（兼容入口与 G-7 开启指�
     expect(warned).toContain("不是合法 JSON");
   });
 });
+
+describe('v0.10.4 wake gate', () => {
+  it('wake-gate-interactive-lead-matrix', async () => {
+    const lead = { identity: 'self' as const, key: 'lead', sessionId: 'sid-lead' };
+    expect(resolveWakeGate(root, {}, lead, 'lead')).toEqual({ enabled: true, source: 'interactive-lead' });
+    expect(resolveWakeGate(root, { XC_WAKE_ENABLED: 'false' }, lead, 'lead')).toEqual({ enabled: false, source: 'env' });
+    seedConfig('{"wake_enabled":false}');
+    expect(resolveWakeGate(root, { XC_WAKE_ENABLED: 'true' }, lead, 'lead')).toEqual({ enabled: false, source: 'file' });
+    seedConfig(null);
+    expect(resolveWakeGate(root, {}, selfMember, 'lead')).toEqual({ enabled: false, source: 'default' });
+    await seedSession('sess_b', 'b');
+    expect(resolveWakeGate(root, {}, engineMember, 'lead')).toEqual({ enabled: true, source: 'engine-member' });
+    expect(resolveWakeGate(root, {}, lead)).toEqual({ enabled: false, source: 'default' });
+  });
+
+  it('F15 interactive-lead default retains malformed config warning', () => {
+    const lead = { identity: 'self' as const, key: 'lead', sessionId: 'sid-lead' };
+    seedConfig('{broken');
+    expect(resolveWakeGate(root, {}, lead, 'lead')).toEqual({
+      enabled: true,
+      source: 'interactive-lead',
+      warning: expect.stringContaining('不是合法 JSON'),
+    });
+  });
+});

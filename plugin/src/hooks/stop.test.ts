@@ -10,11 +10,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const sharedMocks = vi.hoisted(() => ({
+  MailboxReadError: class MailboxReadError extends Error {},
   readStdinPayload: vi.fn<() => undefined>(() => undefined),
   resolveHookContext: vi.fn(() => ({ workspace: "ws", stateRoot: "<stateRoot>", sessionId: undefined as string | undefined, event: "Stop" })),
   logHookEvent: vi.fn(async (_stateRoot: string, _event: Record<string, unknown>) => {}),
   auditHookFailure: vi.fn(async (_stateRoot: string | undefined, _hook: string, _error: unknown) => {}),
+  emitAdditionalContext: vi.fn((_text: string) => {}),
   boundNamesForSession: vi.fn<(root: string, sid: string) => Promise<string[]>>(async () => []),
+  collectBoundUnread: vi.fn(async (_root: string, _sid: string) => ({
+    names: [] as string[], messages: [] as Array<Record<string, unknown>>, history: [] as Array<Record<string, unknown>>,
+    team: undefined, peers: [] as Array<{ name: string; sessionId?: string }>,
+  })),
+  summarizeBoundUnread: vi.fn((_collection: unknown, options?: { twoStepAction?: boolean; messages?: Array<Record<string, unknown>> }) => ({
+    text: "summary", groups: [] as Array<Record<string, unknown>>, count: options?.messages?.length ?? 0, urgentCount: 0, mustProcessCount: 0,
+  })),
   // v0.9（G-9）：stop 钩子接活性 idle 标记（core/registry.markSessionIdle）——
   // 沿用钩子锁预算常量（本测试整体 mock shared.js，须随实现同步补出口）。
   HOOK_LOCK_WAIT_MS: 2_000,
@@ -29,10 +38,21 @@ const snapshotMocks = vi.hoisted(() => ({
 const registryMocks = vi.hoisted(() => ({
   markSessionIdle: vi.fn(async (_stateRoot: string, _sessionId: string, _options?: { now?: number; waitMs?: number }) => null),
 }));
+const mailboxMocks = vi.hoisted(() => ({ markMailboxGuarded: vi.fn(async () => {}) }));
+const lockMocks = vi.hoisted(() => ({
+  SessionTurnBusyError: class SessionTurnBusyError extends Error {},
+  withSessionTurnLock: vi.fn(async (_root: string, _sid: string, fn: () => Promise<void>) => fn()),
+  withTeamLock: vi.fn(async (_root: string, _team: string, fn: () => Promise<void>) => fn()),
+}));
 
 vi.mock("./shared.js", () => sharedMocks);
 vi.mock("../core/snapshot.js", () => snapshotMocks);
 vi.mock("../core/registry.js", () => registryMocks);
+vi.mock("../core/mailbox.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../core/mailbox.js")>();
+  return { ...actual, ...mailboxMocks };
+});
+vi.mock("../core/lock.js", () => lockMocks);
 
 async function importStop(): Promise<typeof import("./stop.js")> {
   return await import("./stop.js");
@@ -47,8 +67,19 @@ beforeEach(() => {
     event: "Stop",
   });
   sharedMocks.boundNamesForSession.mockResolvedValue([]);
+  sharedMocks.collectBoundUnread.mockImplementation(async () => ({
+    names: await sharedMocks.boundNamesForSession("<stateRoot>", "sess-x"),
+    messages: [], history: [], team: undefined, peers: [],
+  }));
   snapshotMocks.refreshSnapshot.mockResolvedValue(undefined);
   registryMocks.markSessionIdle.mockResolvedValue(null);
+  mailboxMocks.markMailboxGuarded.mockResolvedValue(undefined);
+  // clearAllMocks does not drain queued once implementations. In particular,
+  // F11 deliberately leaves a SessionTurnBusyError queued on an unused lock.
+  lockMocks.withTeamLock.mockReset();
+  lockMocks.withSessionTurnLock.mockReset();
+  lockMocks.withTeamLock.mockImplementation(async (_root, _team, fn) => fn());
+  lockMocks.withSessionTurnLock.mockImplementation(async (_root, _sid, fn) => fn());
 });
 
 describe("stop hook: 回合收尾快照刷新（§7.3.1 机制 2）", () => {
@@ -167,5 +198,144 @@ describe("stop hook: 失败降级（hooks 永不阻断会话）", () => {
     registryMocks.markSessionIdle.mockRejectedValue(new Error("lock busy"));
     await expect(runStopHookGuarded()).resolves.toBeUndefined();
     expect(sharedMocks.auditHookFailure).toHaveBeenCalledWith("<stateRoot>", "stop-liveness", expect.any(Error));
+  });
+});
+
+describe('v0.10.4 Stop delivery guard', () => {
+  const urgent = { id: 'u1', from: 'alice', to: 'lead', content: 'urgent body', ts: 1, urgent: true };
+  const ordinary = { id: 'c1', from: 'alice', to: 'lead', content: 'chat body', ts: 2 };
+  async function setup(messages: Array<Record<string, unknown>>, names = ['lead']): Promise<{ stdout: ReturnType<typeof vi.spyOn> }> {
+    sharedMocks.resolveHookContext.mockReturnValue({ workspace: 'ws', stateRoot: '<stateRoot>', sessionId: 'sess-lead', event: 'Stop' });
+    sharedMocks.boundNamesForSession.mockResolvedValue(names);
+    sharedMocks.collectBoundUnread.mockResolvedValue({ names, messages, history: messages, team: undefined, peers: [] });
+    sharedMocks.summarizeBoundUnread.mockImplementation((_c, options) => ({
+      text: options?.twoStepAction === true
+        ? '须处理摘要\n按组处理：对每个须处理的组调 xc_read({scope:"inbox", thread:"<线索键>"}) 取正文，处理完再进下一组；不要一次取全部'
+        : '普通摘要',
+      groups: messages.map((m) => ({ key: String(m.id), kind: 'thread', title: String(m.content), messages: [m], mustProcess: 1 })),
+      count: messages.length, urgentCount: messages.filter((m) => m.urgent === true).length, mustProcessCount: messages.length,
+    }));
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    return { stdout };
+  }
+  function output(stdout: ReturnType<typeof vi.spyOn>): Record<string, unknown> {
+    return JSON.parse(String(stdout.mock.calls.at(-1)?.[0] ?? '{}')) as Record<string, unknown>;
+  }
+
+  it('stop-guard-blocks-must-process-without-idle', async () => {
+    const { stdout } = await setup([urgent]);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(output(stdout)).toMatchObject({ decision: 'block', reason: expect.stringContaining('须处理摘要') });
+    expect(registryMocks.markSessionIdle).not.toHaveBeenCalled();
+    expect(mailboxMocks.markMailboxGuarded).toHaveBeenCalledWith('<stateRoot>', 'default', 'lead', ['u1']);
+  });
+
+  it('stop-guard-once-per-message', async () => {
+    const { stdout } = await setup([{ ...urgent, guardAt: 10 }]);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(sharedMocks.emitAdditionalContext).toHaveBeenCalledWith('普通摘要');
+    expect(registryMocks.markSessionIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it('stop-guard-new-message-after-guard', async () => {
+    const { stdout } = await setup([{ ...urgent, guardAt: 10 }, { ...ordinary, id: 'u2', urgent: true }]);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(output(stdout).decision).toBe('block');
+    expect(mailboxMocks.markMailboxGuarded).toHaveBeenCalledWith('<stateRoot>', 'default', 'lead', ['u2']);
+  });
+
+  it('stop-guard-additional-context-and-idle', async () => {
+    const { stdout } = await setup([ordinary]);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(sharedMocks.emitAdditionalContext).toHaveBeenCalledWith('普通摘要');
+    expect(registryMocks.markSessionIdle).toHaveBeenCalledTimes(1);
+  });
+
+  it('stop-guard-no-output-cases', async () => {
+    const { stdout } = await setup([]);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(stdout).not.toHaveBeenCalled();
+    const unbound = await setup([urgent], []);
+    sharedMocks.collectBoundUnread.mockResolvedValue({ names: [], messages: [urgent], history: [], team: undefined, peers: [] });
+    await runStopHook();
+    expect(stdout).not.toHaveBeenCalled();
+    expect(unbound.stdout).not.toHaveBeenCalled();
+  });
+
+  it('stop-guard-summary-counts-all-unread-not-only-blocking', async () => {
+    await setup([urgent, ordinary]);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(sharedMocks.summarizeBoundUnread).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: [urgent, ordinary] }),
+      { twoStepAction: true },
+    );
+  });
+
+  it('F11 unbound session stays silent even when the turn lock is busy', async () => {
+    sharedMocks.resolveHookContext.mockReturnValue({ workspace: 'ws', stateRoot: '<stateRoot>', sessionId: 'sess-subagent', event: 'Stop' });
+    sharedMocks.boundNamesForSession.mockResolvedValue([]);
+    lockMocks.withSessionTurnLock.mockRejectedValueOnce(new lockMocks.SessionTurnBusyError('busy'));
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(lockMocks.withSessionTurnLock).not.toHaveBeenCalled();
+    expect(stdout).not.toHaveBeenCalled();
+    expect(sharedMocks.logHookEvent.mock.calls.map((call) => call[1]).some((event) => event?.['event'] === 'stop-guard-block')).toBe(false);
+  });
+
+  it('stop-guard-block-audit', async () => {
+    const { stdout } = await setup([urgent]);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    const audit = sharedMocks.logHookEvent.mock.calls.map((call) => call[1]).filter((event) => event?.['event'] === 'stop-guard-block');
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ sessionId: 'sess-lead', messageIds: ['u1'], guardRecorded: true });
+    expect(output(stdout).decision).toBe('block');
+  });
+
+  it('stop-guard-guardat-write-failure', async () => {
+    const { stdout } = await setup([urgent]);
+    lockMocks.withTeamLock.mockRejectedValueOnce(new Error('disk full'));
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(output(stdout).decision).toBe('block');
+    expect(sharedMocks.logHookEvent.mock.calls.map((call) => call[1]).find((event) => event?.['event'] === 'stop-guard-block'))
+      .toMatchObject({ guardRecorded: false });
+  });
+
+  it('stop-guard-mailbox-read-failure-blocks-without-idle', async () => {
+    sharedMocks.resolveHookContext.mockReturnValue({ workspace: 'ws', stateRoot: '<stateRoot>', sessionId: 'sess-lead', event: 'Stop' });
+    sharedMocks.boundNamesForSession.mockResolvedValue(['lead']);
+    sharedMocks.collectBoundUnread.mockRejectedValue(new sharedMocks.MailboxReadError('EACCES'));
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const { runStopHookGuarded } = await importStop();
+    await runStopHookGuarded();
+    expect(output(stdout)).toMatchObject({ decision: 'block', reason: expect.stringContaining('邮箱读取失败') });
+    expect(output(stdout).reason).toContain('xc_read');
+    expect(registryMocks.markSessionIdle).not.toHaveBeenCalled();
+    expect(sharedMocks.logHookEvent.mock.calls.map((call) => call[1]).find((event) => event?.['event'] === 'stop-guard-block'))
+      .toMatchObject({ sessionId: 'sess-lead', messageIds: [], guardRecorded: false });
+  });
+
+  it('stop-guard-reason-two-step-thread-action', async () => {
+    const { stdout } = await setup([urgent, { ...urgent, id: 'u2', taskId: 'task-2' }]);
+    const { renderMailSummary } = await import('../core/mail-summary.js');
+    sharedMocks.summarizeBoundUnread.mockImplementation((collection, options) => renderMailSummary({
+      messages: (options?.messages ?? (collection as { messages: import('../core/types.js').TeamMessage[] }).messages) as unknown as import('../core/types.js').TeamMessage[],
+      history: (collection as { history: import('../core/types.js').TeamMessage[] }).history,
+      ...(options?.twoStepAction === true ? { twoStepAction: true } : {}),
+    }) as unknown as ReturnType<typeof sharedMocks.summarizeBoundUnread>);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    const reason = String(output(stdout).reason);
+    expect(reason).toContain('xc_read({scope:"inbox", thread:"u1"})');
+    expect(reason).toContain('xc_read({scope:"inbox", thread:"task-2"})');
+    expect(reason).toContain('处理完再进下一组；不要一次取全部');
   });
 });

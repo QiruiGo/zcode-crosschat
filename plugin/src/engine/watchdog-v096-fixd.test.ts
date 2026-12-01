@@ -151,7 +151,7 @@ async function reprovisionMember(newSid: string): Promise<void> {
 }
 
 function deps(): WatchdogDeps {
-  return { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot } };
+  return { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot }, spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps["spawn"] };
 }
 
 function readEngineEvents(): Array<Record<string, unknown>> {

@@ -98,14 +98,16 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
   };
 }
 
-/** 读 lifecycle 账全部行（唯一的 wake-lifecycle-*.jsonl）。 */
+/** 读目标 b 的 lifecycle 账全部行（lead 告警唤醒另有账本）。 */
 function readLifecycleLines(): Array<Record<string, unknown>> {
   const names = readdirSync(join(root, "logs")).filter((n) => /^wake-lifecycle-.*\.jsonl$/.test(n));
-  if (names.length !== 1) throw new Error(`expected exactly one lifecycle file, got ${names.length}`);
-  return readFileSync(join(root, "logs", names[0]!), "utf8")
-    .split("\n")
-    .filter((l) => l.trim() !== "")
-    .map((l) => JSON.parse(l) as Record<string, unknown>);
+  return names.flatMap((name) => {
+    const lines = readFileSync(join(root, "logs", name), "utf8")
+      .split("\n")
+      .filter((l) => l.trim() !== "")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    return lines.some((line) => line["event"] === "wake-child-start" && line["to"] === "b") ? lines : [];
+  });
 }
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<boolean> {

@@ -42,10 +42,12 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.2（联调 S3 二轮修复）：旧 sid 捕获移到 Phase 1（MemberAddPlan.prevSid，
  *  注释 +11 行）——duty 行号随之 2657→2673，内容断言不变。
  *  v0.10.3（S10-F2）：superseded 收尾删除 failed 回执并补 sessionId 审计，净 -3 行——
- *  duty 行号随之 2981→2978，内容断言不变。 */
+ *  duty 行号随之 2981→2978，内容断言不变。
+ *  v0.10.4（F5）：blocked 回执移出普通 urgent-report 计数时补充说明，xc_report
+ *  工具描述行号随之 1475→1477，内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 132, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1465, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1477, what: "xc_report 工具描述" },
   { file: "plugin/src/mcp/tools-team.ts", line: 2978, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 931, what: "xc_identify duty 参数 describe" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1438, what: "xc_overview 描述 duty/headlessTurn（两处）" },
@@ -153,7 +155,7 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
       ["plugin/src/mcp/tools-tasks.ts", 132, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1465, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1477, 1],
       ["plugin/src/mcp/tools-team.ts", 2978, 1],
       ["plugin/src/mcp/tools-identify.ts", 931, 1],
       ["plugin/src/mcp/tools-overview.ts", 1438, 2],

@@ -33,12 +33,13 @@ import {
 } from "./watchdog.js";
 import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
 import { writeSession, writeSessionWitness } from "../core/registry.js";
+import { acknowledgeMailbox } from "../core/mailbox.js";
 import { writePeerRecord } from "../core/peerregistry.js";
 import { localPidDomain } from "../core/peerdir.js";
 import { pidAlive } from "../core/lock.js";
 import type { CapacitySample } from "../core/capacity.js";
 import type { SpawnResumeOptions, SpawnResumeResult } from "./resume-cli.js";
-import type { Task, TeamState } from "../core/types.js";
+import type { Task, TeamMessage, TeamState } from "../core/types.js";
 
 const dirs: string[] = [];
 let root: string;
@@ -303,7 +304,7 @@ describe("v0.10.0 集成员·R6：成员死亡告警的忙闲闸（notifyAndWake
     expect(String(wakeC!["note"])).toContain("t-c1"); // note 点名在途任务
   });
 
-  it("lead 不受影响：默认档只写邮箱（note 是 XC_WATCHDOG_WAKE_LEAD 那条，逐字节不变）", async () => {
+  it("lead 回合进行中：只写邮箱（统一忙闸）", async () => {
     // lead a 活着（活 peer 记录 + 活会话 pid）⇒ 收件人只有 lead
     const now = Date.now();
     const team = newTeamState({
@@ -340,14 +341,14 @@ describe("v0.10.0 集成员·R6：成员死亡告警的忙闲闸（notifyAndWake
     expect(wakes).toHaveLength(1);
     expect(wakes[0]!["to"]).toBe("a");
     expect(wakes[0]!["delivered"]).toBe("mailbox");
-    expect(String(wakes[0]!["note"])).toContain("XC_WATCHDOG_WAKE_LEAD");
-    expect(String(wakes[0]!["note"])).toContain("未尝试唤醒");
-    expect(String(wakes[0]!["note"])).not.toContain("回合进行中"); // 走的是 lead 分支，不是忙闲闸
+    expect(String(wakes[0]!["note"])).toContain("回合进行中");
+    expect(String(wakes[0]!["note"])).toContain("不发起唤醒");
     expect(spawnCalls).toHaveLength(0);
     // lead 邮箱里那条 urgent 告警照留
     const box = readMailboxFor("a");
     expect(box).toHaveLength(1);
     expect(box[0]!.urgent).toBe(true);
+    expect(box[0]!.wakeDeferred).toBe('recipient-turn-running');
   });
 
   it("XC_WATCHDOG_WAKE_LEAD=1 时 lead 也走同一道忙闲闸（在途 ⇒ 不唤醒；空闲 ⇒ 唤醒）", async () => {
@@ -393,6 +394,8 @@ describe("v0.10.0 集成员·R6：成员死亡告警的忙闲闸（notifyAndWake
       pid: leadPid, liveness: "idle", livenessTs: now - 5_000, lastEventTs: now - 5_000,
     });
     await writeSessionWitness(root, "sess_a", "idle", now - 5_000);
+    // The busy turn consumed the first alert; only the new incident below should wake now.
+    await acknowledgeMailbox(root, "default", "a", [readMailboxFor("a")[0]!.id]);
     // 再造一次事故源：新成员 c（peer 记录 pid 已亡 ⇒ 扫描进 dead 分区判 pid-dead）。
     const cPid = await startSleeper();
     await killSleeper(cPid);
@@ -416,11 +419,11 @@ describe("v0.10.0 集成员·R6：成员死亡告警的忙闲闸（notifyAndWake
 });
 
 /** 读一名成员的邮箱全文（行 = JSON 消息）。 */
-function readMailboxFor(member: string): Array<{ urgent?: boolean; from: string; content: string }> {
+function readMailboxFor(member: string): TeamMessage[] {
   const file = join(root, "teams", "default", "inbox", `${member}.jsonl`);
   if (!existsSync(file)) return [];
   return readFileSync(file, "utf8")
     .split("\n")
     .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as { urgent?: boolean; from: string; content: string });
+    .map((line) => JSON.parse(line) as TeamMessage);
 }

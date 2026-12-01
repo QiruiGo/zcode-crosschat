@@ -113,6 +113,7 @@ import {
 } from "./protocol.js";
 import { renderMessage, type WakeReceiptState } from "./render.js";
 import { attemptWake, findDuplicateMail, type MailIdentity, type SteerDirective, type SteerOutcome, type WakeDeferral } from "../engine/wake.js";
+import { redactSummarySecrets } from "../core/mail-summary.js";
 import type { ToolDeps } from "./core.js";
 
 /** v1 单队固定 default（与 tools.ts 同规）。 */
@@ -146,6 +147,7 @@ export const RelayShape = {
   summary: z.string().optional().describe("一句话摘要（peer 轴帧携带；队内轴进审计）"),
   sourceTaskId: z.string().optional().describe("与 sourceAttemptId 成对；任务上下文关联（过期自动作废）"),
   sourceAttemptId: z.string().optional(),
+  replyTo: z.string().min(1).optional().describe("可选：回复的既有消息 id；只校验消息存在，不校验链是否有环；找不到整单拒绝"),
   // v0.9.1（G-10）：文件引用——「传引用不传内容」：图片/二进制/大文件一律以工作区内
   // 真实文件的 path+sha256 随消息传递，接收面渲染「用 Read 打开该路径」提示；消息通道
   // 是纯文本 JSON（帧闸 1 MiB + 注入预算 16k 字符），不内联内容、不做 base64。
@@ -411,6 +413,29 @@ export async function resolveMessageRefs(
 function refsDiffer(existing: TeamMessage, candidate: readonly MessageRef[] | undefined): boolean {
   if (candidate === undefined || candidate.length === 0) return false; // 无引用=旧语义，照常去重
   return JSON.stringify(existing.refs ?? []) !== JSON.stringify(candidate);
+}
+
+/** Shared replyTo preflight for the production guard and the relay core. */
+export async function validateReplyTarget(input: {
+  stateRoot: string;
+  teamId: string;
+  senderKey: string;
+  replyTo: string;
+}): Promise<TeamMessage> {
+  const replyTeam = await readTeam(input.stateRoot, input.teamId);
+  const boxes = await Promise.all((replyTeam?.members ?? []).map(async (member) => {
+    try {
+      return await readMailbox(input.stateRoot, input.teamId, member.key);
+    } catch {
+      return [] as TeamMessage[];
+    }
+  }));
+  const replyParent = boxes.flat().find((message) => message.id === input.replyTo
+    && (message.to === input.senderKey || message.from === input.senderKey));
+  if (replyParent === undefined) {
+    throw invalidParamsError('unknown replyTo message; reply target must exist in readable mailbox history');
+  }
+  return replyParent;
 }
 
 // ---------------------------------------------------------------------------
@@ -802,6 +827,18 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         // v0.7（C6，DESIGN-V0.7 §2.2）：C6/C7 帧识别（4 个新帧型骑 xc_relay 队内轴）。
         const toolFrameType = parseToolFrameType(content);
 
+        // v0.10.4: validate before hold/refuse/stamp or any other write. Only the
+        // sender's own mailbox and messages the sender actually sent are visible.
+        let replyParent: TeamMessage | undefined;
+        if (args.replyTo !== undefined) {
+          replyParent = await validateReplyTarget({
+            stateRoot,
+            teamId: me.teamId,
+            senderKey: me.agentKey,
+            replyTo: args.replyTo,
+          });
+        }
+
         // v0.7（C6）：C6/C7 帧发送侧校验（纯函数 + 台账预检）——入站策略/盖章之前，
         // 非法帧根本不应入箱。
         let toolRequestCheck: ToolRequestCheck | undefined;
@@ -866,6 +903,11 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           }
         }
 
+        const replyExtras = replyParent === undefined ? {} : {
+          replyToFrom: replyParent.from,
+          replyToExcerpt: redactSummarySecrets(replyParent.content).replace(/\s+/g, ' ').trim().slice(0, 80),
+        };
+
         // v0.9.8（S4）+ v0.9.9（V098-02）：**steer 权限闸**。v0.9.8 把闸从入站策略
         // 之后提到之前（仍在内核内）；adv-4 缺陷 B 实测：`withGuards` 的入站策略层
         // （hold/refuse）包装在内核**外层**，策略文件一开 hold 就把本闸整个短路——
@@ -926,6 +968,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             ...createMessage(me.agentKey, toKey, content, {
               ...(urgent ? { urgent: true } : {}),
               ...(interruptRequested ? { interrupt: true as const } : {}),
+              ...(args.replyTo !== undefined ? { replyTo: args.replyTo, ...replyExtras } : {}),
             }),
             ...(refs !== undefined ? { refs } : {}),
           };
@@ -1058,6 +1101,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           const dup = findDuplicateMail(existing, team, {
             from: me.agentKey,
             content,
+            replyTo: args.replyTo,
             taskId: rec.taskId,
             attemptId: rec.attemptId,
             sourceTaskId: src.sourceTaskId,
@@ -1116,6 +1160,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
               ...(stamp.hit ? { origin: "user" as const, originSessionId: me.sessionId } : {}),
               ...(urgent ? { urgent: true } : {}),
               ...(interruptRequested ? { interrupt: true as const } : {}),
+              ...(args.replyTo !== undefined ? { replyTo: args.replyTo, ...replyExtras } : {}),
             }),
             ...(refs !== undefined ? { refs } : {}),
           };
@@ -1787,6 +1832,9 @@ export async function xcRelay(
     const interruptRequested = args.interrupt === true;
     const urgent = args.urgent === true || interruptRequested;
     const { target, axis } = splitAxisSuffix(args.to);
+    if (args.replyTo !== undefined && args.withdrawMessageIds !== undefined) {
+      throw invalidParamsError("replyTo and withdrawMessageIds are mutually exclusive");
+    }
 
     // v0.9.9（V098-02）：steer 权限闸（队内轴专用，惰性 + 记忆化——两个队内调用点
     // 共用一次判定；peer 路径不触发，保持 steer_peer_axis_unsupported 的优先口径）。
@@ -1813,6 +1861,7 @@ export async function xcRelay(
       return faceB ? result : await appendPeerEnvelopes(result, deps);
     }
     if (axis === "peer") {
+      if (args.replyTo !== undefined) throw invalidParamsError("replyTo is only supported on the team axis");
       const result = await relayPeerSend(deps, me, args, target, urgent, interruptRequested);
       return await appendPeerEnvelopes(result, deps);
     }
@@ -1851,6 +1900,7 @@ export async function xcRelay(
       return faceB ? result : await appendPeerEnvelopes(result, deps);
     }
     if (peerHit) {
+      if (args.replyTo !== undefined) throw invalidParamsError("replyTo is only supported on the team axis");
       const result = await relayPeerSend(deps, me, args, target, urgent, interruptRequested);
       return await appendPeerEnvelopes(result, deps);
     }

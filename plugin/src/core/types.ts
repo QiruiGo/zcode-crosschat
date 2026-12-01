@@ -424,6 +424,15 @@ export interface TeamMessage {
   /** v0.9（G-2）：软中断信封标记——xc_relay interrupt:true 写入，读取面据此渲染
    *  INTERRUPT 横幅（安全点纪律见 crosschat 技能 §6）。absent=false；内容永不授权。 */
   interrupt?: boolean;
+  /** v0.10.4: optional message being replied to (existence checked on send). */
+  replyTo?: string;
+  /** Display-only reply attribution persisted at send time; never contains tickets. */
+  replyToFrom?: string;
+  replyToExcerpt?: string;
+  /** Structured busy deferral; unlike capacity deferral it has no cooldown side effect. */
+  wakeDeferred?: "recipient-turn-running";
+  /** v0.10.4: first Stop interception time; hooks never write readAt. */
+  guardAt?: number;
   /** v0.9.1（G-10）：随消息传递的文件引用（可选）——只传路径与 sha256，不内联内容；
    *  读取面渲染「用 Read 打开该路径」提示（PROTOCOL §15.1）。absent=无引用。 */
   refs?: MessageRef[];
@@ -676,6 +685,11 @@ export function isTeamMessage(value: unknown): value is TeamMessage {
     && (forged === undefined || typeof forged === 'boolean')
     && (urgent === undefined || typeof urgent === 'boolean')
     && (interrupt === undefined || typeof interrupt === 'boolean')
+    && absentOrString(value['replyTo'])
+    && absentOrString(value['replyToFrom'])
+    && absentOrString(value['replyToExcerpt'])
+    && (value['wakeDeferred'] === undefined || value['wakeDeferred'] === 'recipient-turn-running')
+    && absentOrFinite(value['guardAt'])
     && (refs === undefined || isMessageRefList(refs))
   );
 }
@@ -734,6 +748,12 @@ export function normalizeMessage(value: TeamMessage): TeamMessage {
   if (typeof value.urgent === 'boolean') out.urgent = value.urgent;
   // v0.9（G-2）：interrupt 宽容拷贝（urgent 同款纪律）。
   if (typeof value.interrupt === 'boolean') out.interrupt = value.interrupt;
+  // v0.10.4: reply threading and Stop guard bookkeeping.
+  if (typeof value.replyTo === 'string') out.replyTo = value.replyTo;
+  if (typeof value.replyToFrom === 'string') out.replyToFrom = value.replyToFrom;
+  if (typeof value.replyToExcerpt === 'string') out.replyToExcerpt = value.replyToExcerpt;
+  if (value.wakeDeferred === 'recipient-turn-running') out.wakeDeferred = value.wakeDeferred;
+  if (typeof value.guardAt === 'number' && Number.isFinite(value.guardAt)) out.guardAt = value.guardAt;
   // v0.9.1（G-10）：refs 宽容拷贝（数组原样保留——形状已由 isTeamMessage 把关；
   // 条目内的可选串缺省归 absent，与 originSessionId 同口径）。
   if (Array.isArray(value.refs)) {

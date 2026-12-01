@@ -26,6 +26,7 @@ import { identityStore } from "./identity.js";
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { getTask, leadKeyOf, memberOpenTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
+import { groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage } from "../core/mail-summary.js";
 // v0.9.6（A8/V095-21）：死亡成员名下任务的「待回池 + 回池时刻」面——判死判据与
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
 import { memberLivenessView } from "../core/liveness.js";
@@ -118,6 +119,7 @@ export const ReadShape = {
   // inbound-refused 事件对账），正文里嵌 delivery-refused JSON 不再伪造状态。
   // 口径写死见 core/mailbox.ts 的状态阶梯。
   statusOnly: z.boolean().optional().describe("仅 scope=mail：按 id 返回一行消息状态（queued/delivered/injected/read/consumed/held/refused/discarded，找不到=unknown）——不返回正文；仅发送方本人或 lead 可查（引擎签发的 delivery-refused 回执的收方本人可查自己那条；refused 态须有 inbound-refused 审计凭据，正文不可伪造）"),
+  thread: z.string().min(1).optional().describe("仅 scope=inbox：按 taskId 或消息 id 归并的线索只读该组未读（含 replyTo 链）；窗口外保持未读"),
 } as const;
 
 export type ReadArgs = {
@@ -127,10 +129,11 @@ export type ReadArgs = {
   offset?: number;
   limit?: number;
   statusOnly?: boolean;
+  thread?: string;
 };
 
 export interface MailboxReadCore {
-  xc_check_inbox(args: Record<string, never>, connectionKey: string): Promise<ToolResult>;
+  xc_check_inbox(args: { thread?: string }, connectionKey: string): Promise<ToolResult>;
   xc_mail_read(args: { messageId: string; offset?: number; limit?: number; statusOnly?: boolean }, connectionKey: string): Promise<ToolResult>;
   xc_task_read(args: { taskId: string; field: "result" | "error" | "prompt" | "acceptance"; offset?: number; limit?: number }, connectionKey: string): Promise<ToolResult>;
 }
@@ -207,7 +210,7 @@ function inboxEntry(
 export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
   const { stateRoot } = deps;
   return {
-    async xc_check_inbox(_args, connectionKey) {
+    async xc_check_inbox(args, connectionKey) {
       return runCore(stateRoot, async () => {
         const me = identityStore.require(connectionKey);
         const now = Date.now();
@@ -228,7 +231,12 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
         const consumed = await withTeamLock(stateRoot, me.teamId, async () => {
           const team = (await readTeam(stateRoot, me.teamId)) ?? teamBefore;
           const current = await readCurrentMailboxLocked(stateRoot, team, me.agentKey, undefined, diagnostics);
-          const unread = interruptFirst(current.filter((m) => m.readAt === undefined));
+          const unreadAll = current.filter((m) => m.readAt === undefined);
+          const thread = args.thread;
+          const unread = interruptFirst(thread === undefined
+            ? unreadAll
+            : unreadAll.filter((message) => threadKeyOf(message, current) === normalizeThreadKey(thread, current)));
+          const threadGroup = thread === undefined ? undefined : groupMailByThread(unread, current, team)[0];
           // v0.7（C6，DESIGN-V0.7 §2.7）：审批门（inbox 路）——tool_request 帧按台账
           // state 裁决：拒 → 遮蔽占位 + 标记 discarded（不进注入面；首拒已由门回投
           // 请求方并通知 lead）；放 → 「APPROVAL VERIFIED」头 + 全文。门只对
@@ -284,6 +292,8 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
           return {
             messages: windowed,
             entries,
+            threadGroup,
+            thread,
             totalUnread: unread.length,
             // J1：本批里纠错（interrupt/steer）条的条数——审计面据此区分
             // 「普通积压被截断」与「纠偏已优先占预算」两种形态。
@@ -346,6 +356,20 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
           {
             messages,
             unreadCount,
+            ...(consumed.thread !== undefined ? {
+              thread: {
+                key: consumed.thread,
+                matched: consumed.totalUnread,
+                returned: consumed.messages.length,
+                group: consumed.threadGroup === undefined ? null : {
+                  key: consumed.threadGroup.key,
+                  kind: consumed.threadGroup.kind,
+                  title: consumed.threadGroup.title,
+                  count: consumed.threadGroup.messages.length,
+                  mustProcess: consumed.threadGroup.messages.filter(mustProcessMessage).length,
+                },
+              },
+            } : {}),
             ...(diagnostics.malformed.length > 0 ? { malformedLines: diagnostics.malformed.length } : {}),
             ...(diagnostics.discarded > 0 ? { staleDiscarded: diagnostics.discarded } : {}),
             ...(batchTruncated ? { batchTruncated: true, batchTotalUnread: consumed.totalUnread, batchBudgetChars: budget.total } : {}),
@@ -641,7 +665,7 @@ export async function handleRead(deps: ToolDeps, args: ReadArgs, connectionKey: 
   const core = createMailboxReadCore(deps);
   switch (args.scope) {
     case "inbox":
-      return core.xc_check_inbox({}, connectionKey);
+      return core.xc_check_inbox(args.thread !== undefined ? { thread: args.thread } : {}, connectionKey);
     case "mail":
       if (args.id === undefined || args.id === "") {
         throw new ToolError({ error: "invalid_params", message: "scope=mail requires \"id\" (message id)" });

@@ -32,7 +32,9 @@
 import { readFileSync } from 'node:fs';
 import { isSameAbsolutePath, resolveStateRootWithDiscovery, workspaceFromEnv, type StateRootVia } from '../core/paths.js';
 import { readNames, namesBoundToSession, readSession, refreshSessionLastSeen } from '../core/registry.js';
-import { readUnreadMailbox, urgentFirst, markMailboxConsumed } from '../core/mailbox.js';
+import { readMailboxStrict, readUnreadMailbox, urgentFirst, markMailboxConsumed } from '../core/mailbox.js';
+import { scanPeers } from '../core/peerregistry.js';
+import { renderMailSummary, type MailSummary } from '../core/mail-summary.js';
 import { withRegistryLock, withTeamLock, LockBusyError } from '../core/lock.js';
 import { logEngineEvent, type EngineEvent } from '../core/log.js';
 import { DEFAULT_TEAM_ID, type NameBindings, type SessionRecord, type TeamMessage } from '../core/types.js';
@@ -303,6 +305,68 @@ export async function unreadSummary(stateRoot: string, name: string): Promise<Un
   }
   const urgentCount = messages.filter((message) => message.urgent === true).length;
   return { count: messages.length, senders, messages, urgentCount };
+}
+
+export class MailboxReadError extends Error {
+  constructor(readonly mailboxName: string, cause: unknown) {
+    super(`failed to read mailbox "${mailboxName}"`, { cause });
+    this.name = 'MailboxReadError';
+  }
+}
+
+export interface BoundUnreadCollection {
+  names: string[];
+  messages: TeamMessage[];
+  history: TeamMessage[];
+  team: Awaited<ReturnType<typeof readTeam>>;
+  peers: Array<{ name: string; sessionId?: string }>;
+}
+
+/** Stop and UserPromptSubmit share this all-bindings, id-deduplicated collection. */
+export async function collectBoundUnread(
+  stateRoot: string,
+  sessionId: string,
+): Promise<BoundUnreadCollection> {
+  const names = await boundNamesForSession(stateRoot, sessionId);
+  const team = await readTeam(stateRoot, DEFAULT_TEAM_ID).catch(() => undefined);
+  const boxes = await Promise.all(names.map(async (name) => {
+    try {
+      return { name, history: await readMailboxStrict(stateRoot, DEFAULT_TEAM_ID, name) };
+    } catch (error) {
+      throw new MailboxReadError(name, error);
+    }
+  }));
+  const byId = new Map<string, TeamMessage>();
+  for (const box of boxes) {
+    for (const message of box.history) {
+      if (message.readAt === undefined && message.discardedAt === undefined) byId.set(message.id, message);
+    }
+  }
+  const peers = await scanPeers(peerRootFromEnv()).then((scan) => scan.active
+    .filter((record): record is typeof record & { name: string } => typeof record.name === 'string')
+    .map((record) => ({ name: record.name, ...(record.sessionId !== null ? { sessionId: record.sessionId } : {}) })))
+    .catch(() => []);
+  return {
+    names,
+    messages: urgentFirst([...byId.values()]),
+    history: boxes.flatMap((box) => box.history),
+    team,
+    peers,
+  };
+}
+
+/** One summary call site policy for both hooks; rendering itself lives in core. */
+export function summarizeBoundUnread(
+  collection: BoundUnreadCollection,
+  options: { twoStepAction?: boolean; messages?: readonly TeamMessage[] } = {},
+): MailSummary {
+  return renderMailSummary({
+    messages: options.messages ?? collection.messages,
+    history: collection.history,
+    ...(collection.team !== undefined ? { team: collection.team } : {}),
+    peers: collection.peers,
+    ...(options.twoStepAction === true ? { twoStepAction: true } : {}),
+  });
 }
 
 /**

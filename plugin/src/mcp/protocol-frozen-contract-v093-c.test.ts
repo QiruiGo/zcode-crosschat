@@ -186,7 +186,7 @@ function deps(overrides: Partial<WatchdogDeps> = {}): WatchdogDeps {
     stateRoot: root,
     workspace: "D:\\ws",
     // 唤醒闸关闭（env 层）：看门狗仍尝试唤醒，attemptWake 如实降级 mailbox 并留痕。
-    env: { XC_MESSAGING_DIR: peerRoot },
+    env: { XC_MESSAGING_DIR: peerRoot }, spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps["spawn"],
     ...overrides,
   };
 }

@@ -35,6 +35,13 @@ const sharedMocks = vi.hoisted(() => ({
   markInjectedConsumed: vi.fn(async () => 0),
   refreshSessionRegistration: vi.fn(async () => undefined),
   sweepStaleProvisioning: vi.fn(async () => [] as string[]),
+  collectBoundUnread: vi.fn(async (): Promise<{ names: string[]; messages: unknown[]; history: unknown[]; team: undefined; peers: never[] }> => {
+    const summary = await sharedMocks.unreadSummary() as { count: number; messages: unknown[]; senders: string[] };
+    const messages = summary.messages.length > 0 ? summary.messages : Array.from({ length: summary.count }, (_, i) => ({
+      id: `mock-${i}`, from: summary.senders[i % Math.max(1, summary.senders.length)] ?? 'bob', to: 'alice', content: `mock message ${i}`, ts: i + 1,
+    }));
+    return { names: ['alice'], messages, history: messages, team: undefined, peers: [] };
+  }),
   peerRootFromEnv: vi.fn(() => "/peers"),
   readHookPermissionMode: vi.fn(() => "proming" as const),
   refreshPeerBaseRecord: vi.fn(async () => {}),
@@ -87,7 +94,11 @@ const registryMocks = vi.hoisted(() => ({
 
 vi.mock("./shared.js", async () => {
   const actual = await vi.importActual<typeof import("./shared.js")>("./shared.js");
-  return { ...actual, ...sharedMocks };
+  const summaryActual = await vi.importActual<typeof import("../core/mail-summary.js")>("../core/mail-summary.js");
+  return {
+    ...actual, ...sharedMocks,
+    summarizeBoundUnread: (collection: Parameters<typeof actual.summarizeBoundUnread>[0]) => summaryActual.renderMailSummary(collection),
+  };
 });
 vi.mock("../core/peermsg.js", () => peerMocks);
 vi.mock("../core/peerenvelope.js", () => envelopeMocks);

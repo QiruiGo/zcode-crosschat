@@ -32,6 +32,13 @@ const sharedMocks = vi.hoisted(() => ({
   markInjectedConsumed: vi.fn(async () => 0),
   refreshSessionRegistration: vi.fn(async () => undefined),
   sweepStaleProvisioning: vi.fn(async () => [] as string[]),
+  collectBoundUnread: vi.fn(async (): Promise<{ names: string[]; messages: unknown[]; history: unknown[]; team: undefined; peers: never[] }> => {
+    const summary = await sharedMocks.unreadSummary() as { count: number; messages: unknown[]; senders: string[] };
+    const messages = summary.messages.length > 0 ? summary.messages : Array.from({ length: summary.count }, (_, i) => ({
+      id: `mock-${i}`, from: summary.senders[i % Math.max(1, summary.senders.length)] ?? 'bob', to: 'alice', content: `mock message ${i}`, ts: i + 1,
+    }));
+    return { names: ['alice'], messages, history: messages, team: undefined, peers: [] };
+  }),
   peerRootFromEnv: vi.fn(() => "/peers"),
   readHookPermissionMode: vi.fn(() => "prompting" as const),
   refreshPeerBaseRecord: vi.fn(async () => {}),
@@ -90,7 +97,11 @@ const registryMocks = vi.hoisted(() => ({
 
 vi.mock("./shared.js", async () => {
   const actual = await vi.importActual<typeof import("./shared.js")>("./shared.js");
-  return { ...actual, ...sharedMocks };
+  const summaryActual = await vi.importActual<typeof import("../core/mail-summary.js")>("../core/mail-summary.js");
+  return {
+    ...actual, ...sharedMocks,
+    summarizeBoundUnread: (collection: Parameters<typeof actual.summarizeBoundUnread>[0]) => summaryActual.renderMailSummary(collection),
+  };
 });
 vi.mock("../core/peermsg.js", () => peerMocks);
 vi.mock("../core/peerenvelope.js", () => envelopeMocks);
@@ -222,7 +233,7 @@ describe("v0.9.8 J2：回合首行插队/纠偏横幅", () => {
     const context = await injectedContext();
     const bannerAt = context.indexOf("⛔ 插队/纠偏待处理");
     const incidentAt = context.indexOf("协作事故摘要");
-    const reminderAt = context.indexOf("回合开始前置检查未通过");
+    const reminderAt = context.indexOf("[zcode-crosschat] 未读");
     const envelopeAt = context.indexOf("<crosschat-peer-message");
     expect(bannerAt).toBe(0);
     expect(incidentAt).toBeGreaterThan(bannerAt);
@@ -234,7 +245,7 @@ describe("v0.9.8 J2：回合首行插队/纠偏横幅", () => {
     withUnread([msg("n-1", "bob"), msg("n-2", "bob", { urgent: true })]);
     const context = await injectedContext();
     expect(context).not.toContain("⛔ 插队/纠偏待处理");
-    expect(context).toContain("回合开始前置检查未通过");
+    expect(context).toContain("[zcode-crosschat] 未读");
     expect(hookEvents().some((e) => e["event"] === "hook-prompt-submit-interrupt")).toBe(false);
   });
 

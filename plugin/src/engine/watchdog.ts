@@ -69,6 +69,7 @@ import {
 import { scanPeers, type PeerRecord, type PeerScanResult } from '../core/peerregistry.js';
 import { peerRootFromEnv } from '../core/peerdir.js';
 import { logEngineEvent } from '../core/log.js';
+import { mustProcessMessage, renderMailSummary } from '../core/mail-summary.js';
 // v0.9.3 打回第 2 轮（V093-01 残留①）：重发路径补发 member-dead 事件前的「是否已有」判据，
 // 复用 M1 的 engine.jsonl 尾部窗口读单一实现（不复制一套 tail 读）。
 import { readIncidentsSince } from '../core/incidents.js';
@@ -79,6 +80,7 @@ import {
   deliveryLeaseMsFromEnv,
   expiredDeliveryClaimMessages,
   limboCandidateMessages,
+  mutateMailbox,
   readMailbox,
   sweepExpiredDeliveryClaimsLocked,
   sweepLimboDeliveriesLocked,
@@ -1114,20 +1116,6 @@ async function notifyAndWake(
     if (recipient.sessionId === null || recipient.sessionId === '') continue; // 无 sid：邮箱兜底
     const messageId = messageIds[index];
     if (messageId === undefined) continue;
-    // v0.10.0（组 A / R5）：lead 告警不拉无头分身（只写邮箱）——「是否尝试过唤醒」如实记账。
-    if (recipient.key === opts.leadKey && !opts.wakeLead) {
-      const note = `member-dead 告警对 lead 只写 urgent 邮箱、未尝试唤醒（XC_WATCHDOG_WAKE_LEAD 未设为 "1"；`
-        + '恢复旧行为可设该 env）——主控在自己回合即可看到本告警，不被强行拉起成无头分身';
-      summary.wakes.push({ to: recipient.key, delivered: 'mailbox', note });
-      await logEngineEvent(stateRoot, {
-        event: 'watchdog-wake',
-        teamId,
-        to: recipient.key,
-        delivered: 'mailbox',
-        note,
-      });
-      continue;
-    }
     // v0.10.0（集成员·第 6 轮）：**忙闲闸**（R2 同款判据）——回合进行中的收件人不发起
     // 唤醒：死亡告警发给正跑到一半的队友时，再拉一路无头回合同样是 G-28 的双回合形态。
     // urgent 告警已落邮箱（上面第一段），成员自己回合即可看到；本闸只挡 spawn。
@@ -1140,6 +1128,12 @@ async function notifyAndWake(
       const note = `告警收件人 "${recipient.key}" 回合进行中（${reasons.join('；')}）——不发起唤醒`
         + '（同一会话两路并发 = G-28 双回合格局：两路抢信箱、重复劳动）；urgent 告警已落邮箱，'
         + '成员自己回合即可看到，pull 兜底不丢';
+      await withTeamLock(stateRoot, teamId, async () => {
+        await mutateMailbox(stateRoot, teamId, recipient.key, [messageId], (message) => ({
+          ...message,
+          wakeDeferred: 'recipient-turn-running',
+        }));
+      });
       summary.wakes.push({ to: recipient.key, delivered: 'mailbox', note });
       await logEngineEvent(stateRoot, {
         event: 'watchdog-wake',
@@ -1158,7 +1152,9 @@ async function notifyAndWake(
       workspace,
       reason: scene,
       receiptIds: [messageId],
-      ticket: text,
+      ticket: renderMailSummary({ messages: [{
+        id: messageId, from: 'engine', to: recipient.key, content: text, ts: now, urgent: true,
+      }] }).text,
       urgent: true,
       env,
       ...(deps.capacitySample !== undefined ? { capacitySample: deps.capacitySample } : {}),
@@ -1704,10 +1700,15 @@ export async function sweepMembersOnce(
       const unread = currentUnreadMessages(team, messages);
       const unreadUrgentReceipts = unread.filter((m) => isUrgentReceiptMessage(m));
       const unreadDispatch = unread.filter((m) => isUnreadDispatchMessage(m));
-      if (unreadDispatch.length === 0 && unreadUrgentReceipts.length === 0) continue;
-      // 命中紧急回执 → scene=report-resume + urgent:true；仅派单 → dispatch-resume（不 urgent）
-      const resumeScene = unreadUrgentReceipts.length > 0 ? RESUME_SCENE_REPORT : RESUME_SCENE_DISPATCH;
-      const resumeIds = [...unreadDispatch, ...unreadUrgentReceipts];
+      const unreadDeferredMustProcess = unread.filter((m) =>
+        m.wakeDeferred === 'recipient-turn-running' && mustProcessMessage(m));
+      if (unreadDispatch.length === 0 && unreadUrgentReceipts.length === 0 && unreadDeferredMustProcess.length === 0) continue;
+      // Deferred must-process mail uses the summary-carrying report-resume scene;
+      // dispatch-only batches retain dispatch-resume. Ids are deduplicated across categories.
+      const urgentResume = unreadUrgentReceipts.length > 0 || unreadDeferredMustProcess.length > 0;
+      const resumeScene = urgentResume ? RESUME_SCENE_REPORT : RESUME_SCENE_DISPATCH;
+      const resumeIds = [...new Map([...unreadDispatch, ...unreadUrgentReceipts, ...unreadDeferredMustProcess]
+        .map((message) => [message.id, message])).values()];
       let witnessKind: string | undefined;
       try {
         witnessKind = (await readSessionWitness(stateRoot, sessionId))?.kind;
@@ -1746,7 +1747,7 @@ export async function sweepMembersOnce(
         messageIds: resumeIds.map((m) => m.id!),
         taskIds: resumeIds.flatMap((m) => (m.taskId !== undefined ? [m.taskId] : [])),
         scene: resumeScene,
-        urgent: unreadUrgentReceipts.length > 0,
+        urgent: urgentResume,
       });
     }
     // v0.9.3 打回第 1 轮（V093-02/V093-03）：A1 释放前的**跨源门槛**。「这个租约真对应一次

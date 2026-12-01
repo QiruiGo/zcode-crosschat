@@ -112,7 +112,7 @@ async function killSleeper(pid: number): Promise<void> {
 }
 
 function deps(): WatchdogDeps {
-  return { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot } };
+  return { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot }, spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps["spawn"] };
 }
 
 /** 建 lead a（活 peer 记录可寻址）+ 成员 b（指定 sid，无 peer 记录——引擎成员形态）。 */
@@ -160,11 +160,10 @@ async function addTask(input: { title: string; to?: string; createdBy: string; s
  * coerceSessionRecord 丢超窗的 running 自述时刻 → pid 证据的 turnInProgress 不成立）——
  * 取与 lastEventTs 同龄的 90s（「刚进回合即崩」的真实形态；对无陈旧上限的旧语义同样成立）。
  * `lastEventAgeMs` 同时控制会话记录 lastEventTs 的年龄（recentLifeEvidence 的新鲜源）。 */
-async function seedCrashedMember(sid: string, opts: { lastEventAgeMs?: number } = {}): Promise<void> {
+async function seedCrashedMember(sid: string, opts: { lastEventAgeMs?: number; deadPid?: number } = {}): Promise<void> {
   const now = Date.now();
   const ageMs = opts.lastEventAgeMs ?? 90_000;
-  const deadPid = await startSleeper();
-  await killSleeper(deadPid);
+  const deadPid = opts.deadPid ?? 2_147_483_647;
   await writeSession(root, {
     sessionId: sid,
     cwd: "D:\\ws",
@@ -273,7 +272,7 @@ describe("v0.9.9 V098-07：看门狗判死路径回池未认领单 + 死亡告�
 
   it("自愈：往轮已死成员（不再告警）新收到的未认领单 → 下一轮回池，且不重复死亡告警", async () => {
     await seedTeam();
-    await seedCrashedMember("sess_b", { lastEventAgeMs: 90_000 });
+    await seedCrashedMember("sess_b", { lastEventAgeMs: 90_000, deadPid: 2_147_483_647 });
 
     // 第 0 轮：suspect（v0.10.0 组 A / R3 二次确认的第一周期，无回池无告警）。
     expect((await sweepMembersOnce(deps())).deathSuspects).toEqual(["b"]);

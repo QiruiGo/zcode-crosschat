@@ -47,7 +47,8 @@ import {
   refreshSessionRegistration,
   resolveHookContext,
   sweepStaleProvisioning,
-  unreadSummary,
+  collectBoundUnread,
+  summarizeBoundUnread,
 } from './shared.js';
 // v0.9.2（A3）：回合开始事故摘要——计数真源与文案属主 core/incidents.ts（M1），
 // 「上一回合开始时刻」读自 registry 的会话记录（lastTurnTs，core/registry.ts 写）。
@@ -62,8 +63,6 @@ import { queueItemToInjectBlock, renderPeerEnvelope } from '../core/peerenvelope
 import { uservoiceWrite } from '../core/uservoice.js';
 // v0.5（R-23 面 A）：接收方注入预算与排布（属主 core/budget.ts，M1）。
 import { contextCharsFromEnv, layoutInjectBlocks, receiverInjectBudget } from '../core/budget.js';
-// v0.9.8（J2）：插队/纠偏判据——与 J1 注入排布、J3 工具边界提示同一个谓词
-// （core/mailbox.ts 唯一实现；M4 → M1 纪律不变）。
 import { isInterruptOrSteer } from '../core/mailbox.js';
 // v0.9.1（G-14）：回合开始强提醒的「已完成未接力」判据（纯函数属主 core/teamstate.ts，M1）
 // 与任务板读取——M4 → M1 纪律不变（不碰 engine/MCP）。
@@ -81,78 +80,6 @@ import {
   renderContextNudgeLine,
   writeNudgeMarker,
 } from '../core/checkpoint.js';
-
-/**
- * v0.9.1（G-14）：回合开始强提醒块（软约束硬化的注入面上界）。
- *
- * 背景（G-14，方案 §二 组B）：高压期「inbox 4 条关键回报躺着没人消费」——
- * prompt/memory 规则不在决策强制位。修法 = UserPromptSubmit 时若未读>0 或任务板有
- * completed 未接力项，注入**置顶**的阻塞式提醒。
- *
- * 三条硬口径（写死，验收常量）：
- * 1. **置顶**：调用方 unshift 进 blocks（先于 peer 信封与检查点提醒）；
- * 2. **阻塞式措辞**：明写「本回合已经开始」的事实 + 「先 xc_read 再继续其他工作」
- *    的执行序，并给出未读条数/urgent 数/发送方与未接力任务 id；
- * 3. **平台边界如实声明**：宿主只允许注入、不允许插件否决工具调用（边界清单第一条）
- *    ——文案明说「不能否决或拦截任何工具调用」，**不声称**能拦下本回合首条工具调用。
- *
- * 「重复注入直到消费」不需要节流状态：判据全部从落盘真源现算（未读邮件 + 回执），
- * 消费（xc_read 落下 readAt / 回执被读）后本块自然消失——数据即收口条件。
- */
-function renderTurnStartReminder(input: {
-  agentKey: string;
-  unreadCount: number;
-  urgentCount: number;
-  senders: readonly string[];
-  unrelayed: ReadonlyArray<{ id: string; title: string }>;
-}): string {
-  const urgent = input.urgentCount > 0 ? `（含 ${input.urgentCount} 条 urgent）` : '';
-  const senders = input.senders.length > 0 ? `，来自 ${input.senders.join('、')}` : '';
-  const unrelayed =
-    input.unrelayed.length > 0
-      ? `另有 ${input.unrelayed.length} 个已完成任务尚未被你接力（${input.unrelayed
-          .map((task) => `${task.id}「${task.title}」`)
-          .join('、')}）：读回执后按需派下一步，或用 xc_overview 看板决定。`
-      : '';
-  return (
-    `[zcode-crosschat] ⚠ 回合开始前置检查未通过：你（${input.agentKey}）有 ${input.unreadCount} 条未读协作消息${urgent}${senders}。`
-    + '本回合已经开始（UserPromptSubmit 钩子已注入本块），上述事项不会因为暂不处理而消失。'
-    + '请把 xc_read({scope:"inbox"}) 作为本回合第一个动作执行完，再继续其他工作；任务回执先核对证据再向用户汇报。'
-    + unrelayed
-    + '平台边界（如实声明）：本提醒只能注入上下文，不能否决或拦截任何工具调用——是否先消费取决于你本人；未消费前每个回合开始都会重复注入本块。'
-  );
-}
-
-/**
- * v0.9.8（J2，方案 §二 组J）：**回合首行插队/纠偏横幅**。
- *
- * 口径（写死）：
- * 1. **第一行**：有 interrupt/steer 未读时，注入文本的**第一行**就是
- *    「⛔ 插队/纠偏待处理（N 条）」——先于事故摘要（A3）、未读强提醒（G-14）、
- *    peer 信封与检查点提醒（调用方最后 unshift，天然置顶）；
- * 2. **再列普通未读**：横幅说明纠错已置顶预留预算，并给出其余普通未读条数；
- * 3. **无插队不出现**：纠错条数 0 → 根本不产块（数据即收口条件，与 G-14/A3 同口径）；
- * 4. **平台边界如实声明**：宿主无回合中注入原语，横幅只能注入上下文，不声称能拦工具调用。
- *
- * 判据来源 = {@link unreadSummary} 的 messages（纯读、不丢弃），与 J3 的工具边界提示
- * 同一个谓词（core/mailbox.ts isInterruptOrSteer）——三面不漂移。
- */
-function renderInterruptBanner(input: {
-  agentKey: string;
-  count: number;
-  senders: readonly string[];
-  normalCount: number;
-}): string {
-  const senders = input.senders.length > 0 ? `：来自 ${input.senders.join('、')}` : '';
-  const normal = input.normalCount > 0
-    ? `，再处理其余 ${input.normalCount} 条普通未读`
-    : '（本回合没有其他普通未读）';
-  return `⛔ 插队/纠偏待处理（${input.count} 条）${senders}[zcode-crosschat]。`
-    + '这些消息在注入排布里置顶并单独预留预算、绝不降级成摘要；'
-    + '请把 xc_read({scope:"inbox"}) 作为本回合第一个动作执行完'
-    + normal
-    + '。平台边界（如实声明）：宿主无回合中注入原语，本横幅只能注入上下文，不能否决或拦截任何工具调用。';
-}
 
 async function main(): Promise<void> {
   const stdin = readStdinPayload();
@@ -194,7 +121,6 @@ async function main(): Promise<void> {
   }
 
   const blocks: string[] = [];
-  // v0.9.8（J2）：回合首行插队/纠偏横幅（在下方 names 块里算出来，main 末尾置顶）。
   let interruptBanner: string | undefined;
 
   // --- v0.3：跨会话 peer 信封注入（面 A：保证路径）---
@@ -250,83 +176,51 @@ async function main(): Promise<void> {
     await auditHookFailure(ctx.stateRoot, 'prompt-submit-peer-inbound', error);
   }
 
-  // --- v0.2：队内未读提示｜v0.9.1（G-14）：升级为回合开始**强提醒**（置顶+阻塞式）---
-  // 判据（任务书原文）：inbox 未读>0 **或**任务板有 completed 未接力项 → 注入置顶
-  // 阻塞式提醒块。取数面与 v0.2 完全相同（unreadSummary：纯读、不判新鲜度、不丢弃），
-  // 升级的只有措辞与位置——软提示（「先 xc_read 再继续」）变硬提醒（「本回合已经开始
-  // ＋先消费再干活＋未消费前每回合重复」），并明写平台边界（只能注入、不能否决工具
-  // 调用，不声称能拦截本回合首条工具调用）。
-  // 第二个判据「completed 未接力」= 派发方邮箱里未读的 completed 回执 ∧ 任务板上
-  // 该任务仍 completed（纯函数 core/teamstate.ts unrelayedCompletedTasks）；team.json
-  // 读失败/损坏 → 只报未读数（观测面不为难），不阻断注入。
-  // 任何异常只审计不阻断（钩子永不失败会话）。
+  // --- v0.10.4: all bound mailboxes, one deduplicated summary renderer ---
   let names: string[] = [];
   try {
     names = await boundNamesForSession(ctx.stateRoot, ctx.sessionId);
   } catch (error) {
     await auditHookFailure(ctx.stateRoot, 'prompt-submit-names', error);
-    names = [];
   }
   if (names.length > 0) {
     try {
-      const summary = await unreadSummary(ctx.stateRoot, names[0]!);
-      const agentKey = names[0]!;
+      const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId);
+      const summary = summarizeBoundUnread(collection);
       let unrelayed: Array<{ id: string; title: string }> = [];
-      try {
-        const team = await readTeam(ctx.stateRoot, DEFAULT_TEAM_ID);
-        if (team !== undefined) unrelayed = unrelayedCompletedTasks(team, summary.messages);
-      } catch (error) {
-        await auditHookFailure(ctx.stateRoot, 'prompt-submit-turn-start-handoff', error);
-      }
+      if (collection.team !== undefined) unrelayed = unrelayedCompletedTasks(collection.team, summary.groups.flatMap((group) => group.messages));
       if (summary.count > 0 || unrelayed.length > 0) {
-        // v0.9.1（G-12v3 机制 B）：注入即消费确认回写——本会话实际开跑并被知会
-        // （consumedAt），唤醒盖章后的 limbo 降级以此放行（引擎侧 10min 超时判据）。
-        // best-effort（团队锁 2s 预算）：锁忙跳过，下回合再写；无未读则零写盘。
-        try {
-          await markInjectedConsumed(ctx.stateRoot, agentKey);
-        } catch (error) {
-          await auditHookFailure(ctx.stateRoot, 'prompt-submit-consumed-writeback', error);
-        }
-        // 置顶：先于 peer 信封块与检查点提醒（blocks 此时只可能有 peer 块）。
-        blocks.unshift(
-          renderTurnStartReminder({
-            agentKey,
-            unreadCount: summary.count,
-            urgentCount: summary.urgentCount,
-            senders: summary.senders,
-            unrelayed,
-          }),
-        );
-        // v0.9.8（J2）：纠错（interrupt/steer）条数与发送方——横幅在 main 末尾
-        // **最后** unshift，故它才是文本第一行（先于事故摘要与未读强提醒）。
-        // 判据与 J3 工具边界提示同源（core/mailbox.ts isInterruptOrSteer）。
-        const interruptMessages = summary.messages.filter((m) => isInterruptOrSteer(m));
-        if (interruptMessages.length > 0) {
-          interruptBanner = renderInterruptBanner({
-            agentKey,
-            count: interruptMessages.length,
-            senders: [...new Set(interruptMessages.map((m) => m.from))],
-            normalCount: summary.count - interruptMessages.length,
-          });
-          await logHookEvent(ctx.stateRoot, {
-            event: 'hook-prompt-submit-interrupt',
-            sessionId: ctx.sessionId,
-            name: agentKey,
-            interrupt: interruptMessages.length,
-            senders: [...new Set(interruptMessages.map((m) => m.from))],
-            unread: summary.count,
-          });
+        for (const name of collection.names) await markInjectedConsumed(ctx.stateRoot, name);
+        const handoff = unrelayed.length > 0
+          ? `\n另有 ${unrelayed.length} 个已完成任务尚未被你接力：${unrelayed.map((task) => `${task.id}「${task.title}」`).join('、')}。`
+          : '';
+        blocks.unshift(summary.text + handoff);
+        if (summary.text.startsWith('⛔')) {
+          const [banner, ...rest] = summary.text.split('\n');
+          interruptBanner = banner;
+          blocks[0] = rest.join('\n') + handoff;
         }
         await logHookEvent(ctx.stateRoot, {
           event: 'hook-prompt-submit-unread',
           sessionId: ctx.sessionId,
-          name: agentKey,
+          names: collection.names,
           unread: summary.count,
-          senders: summary.senders,
-          // v0.9.1（G-14）：强提醒的第二个判据——已完成未接力任务 id（空数组 = 只踩了
-          // 未读判据）。审计面据此区分「有人没读消息」与「有人没接已完成活」。
+          urgent: summary.urgentCount,
+          mustProcess: summary.mustProcessCount,
+          interrupt: summary.groups.flatMap((group) => group.messages).filter(isInterruptOrSteer).length,
+          interruptSenders: [...new Set(summary.groups.flatMap((group) => group.messages).filter(isInterruptOrSteer).map((message) => message.from))],
           unrelayedCompleted: unrelayed.map((task) => task.id),
         });
+        if (summary.text.startsWith('⛔')) {
+          await logHookEvent(ctx.stateRoot, {
+            event: 'hook-prompt-submit-interrupt',
+            sessionId: ctx.sessionId,
+            names: collection.names,
+            interrupt: summary.groups.flatMap((group) => group.messages).filter(isInterruptOrSteer).length,
+            senders: [...new Set(summary.groups.flatMap((group) => group.messages).filter(isInterruptOrSteer).map((message) => message.from))],
+            unread: summary.count,
+          });
+        }
       }
     } catch (error) {
       await auditHookFailure(ctx.stateRoot, 'prompt-submit-inbox', error);
@@ -476,8 +370,6 @@ async function main(): Promise<void> {
     }
   }
 
-  // v0.9.8（J2）：插队/纠偏横幅**最后** unshift ⇒ 它就是注入文本的第一行
-  // （先于事故摘要/未读强提醒/peer 信封/检查点提醒）。无纠错 → 零注入。
   if (interruptBanner !== undefined) blocks.unshift(interruptBanner);
 
   // 一次 emit、一次输出（stdout 严格单键单行，hooks/shared.ts 契约）。

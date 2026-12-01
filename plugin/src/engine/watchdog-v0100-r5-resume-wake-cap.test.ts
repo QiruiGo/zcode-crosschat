@@ -171,7 +171,7 @@ function greenSample(): CapacitySample {
 
 /** fake spawn：模拟真实 helper——拉起唤醒子后经 onHelperSpawned 汇报 pid（启动确认立刻结算）。 */
 function fakeSpawn(opts: SpawnResumeOptions): SpawnResumeResult {
-  spawnCalls.push(opts);
+  if (opts.prompt.includes('会话 "b"')) spawnCalls.push(opts);
   opts.onHelperSpawned?.(4242);
   return { pid: 4242, logFile: opts.logFile };
 }
@@ -323,7 +323,7 @@ describe("v0.10.0 集成员·R5：补醒风暴形态——前 5 窗真唤醒，�
       expect(box[0]!.readAt).toBeUndefined();
       // 没有新的唤醒痕迹（第 6 窗零 attemptWake）：registry/wake/ 恰 5 张 nonce（前 5 窗各
       // 一张，无第 6 张）、logs/ 下生命周期账恰 5 份（scene=dispatch-resume 各一份）。
-      expect(readdirSync(join(root, "registry", "wake")).filter((f) => f.endsWith(".json"))).toHaveLength(5);
+      expect(readdirSync(join(root, "registry", "wake")).filter((f) => f.endsWith(".json") && JSON.parse(readFileSync(join(root, "registry", "wake", f), "utf8"))["agentKey"] === "b")).toHaveLength(5);
       expect(readdirSync(join(root, "logs")).filter((f) => /^wake-lifecycle-b-\d+\.jsonl$/.test(f))).toHaveLength(5);
     } finally {
       vi.useRealTimers();

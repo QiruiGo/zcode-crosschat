@@ -20,6 +20,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
+import { writeSession } from '../core/registry.js';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
 import { workspaceConfigFile } from '../core/config.js';
 import {
@@ -298,6 +299,7 @@ describe('v0.9.3 B3①：wake-deferred 窗内累积 ≥N → urgent lead（每�
 
   it('恢复后重置：GREEN 放行清窗，下一段 RED 从头计', async () => {
     await seedTeam();
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: 1, lastSeen: 1, liveness: 'running', livenessTs: Date.now() });
     const env = {
       XC_WAKE_ENABLED: 'true',
       XC_MEM_WAKE_COOLDOWN_MS: '0',

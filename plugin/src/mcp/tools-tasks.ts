@@ -257,8 +257,8 @@ export function urgentReportMaxFromEnv(env: NodeJS.ProcessEnv = process.env): nu
 
 /**
  * 统计窗内该成员**已生效**的 urgent 回单数（engine.jsonl 有界尾读；只数
- * `report-urgent` 且 from 命中、时刻落在窗内的行——降级 Attempt 不落本事件，
- * 不占额度，见 xc_report 内注释）。
+ * `report-urgent` 且 from 命中、时刻落在窗内的行；降级 Attempt 不落本事件，
+ * 显式 blocked 的 `urgentSource:"blocked"` 专项审计行也不占普通 urgent 额度）。
  *
  * 纯观测面计数：读失败/坏行一律跳过（返回已数到的部分），绝不因此抛错。
  */
@@ -292,7 +292,7 @@ export async function countRecentUrgentReports(
       }
       if (typeof value !== "object" || value === null) continue;
       const event = value as Record<string, unknown>;
-      if (event.event !== "report-urgent") continue;
+      if (event.event !== "report-urgent" || event.urgentSource === "blocked") continue;
       if (event.from !== from) continue;
       const ts = event.ts;
       if (typeof ts !== "number" || !plausibleLivenessTs(ts, now)) continue;
@@ -405,7 +405,7 @@ function receiptText(
     attemptId,
     status,
     result: task.result,
-    error: task.error,
+    error: status === "blocked" ? task.blockedReason ?? task.error : task.error, // blocked 的阻塞原因真源是 blockedReason
     evidence: task.evidence,
     ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
   });
@@ -1100,9 +1100,10 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // Attempt 不落该事件、不占额度——否则一次超限会把成员连续锁死 10 分钟）。
           // 读失败 → 0（fail-open，见 countRecentUrgentReports）。
           const urgentRequested = args.urgent === true;
+          const blockedReceipt = args.status === "blocked";
           let urgentHonored = urgentRequested;
           let urgentDowngradedReason: string | undefined;
-          if (urgentRequested) {
+          if (urgentRequested && !blockedReceipt) {
             const max = urgentReportMaxFromEnv(deps.env);
             const recent = await countRecentUrgentReports(stateRoot, me.agentKey, Date.now());
             if (recent >= max) {
@@ -1176,11 +1177,14 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // v0.10.0（R8 补充）：lead 通知同样遵守回合进行中闸——进行中的 lead 不被
             // 唤醒（通知本来就不唤醒），消息上打同一个待补醒标记。
             let leadDeferred = false;
+            let leadMessageId: string | null = null;
+            let leadSessionId: string | null = null;
             // 收件人（创建者）在花名册上的 sessionId——回合进行中判据与唤醒目标同源。
             const toSessionId = team.members.find((m) => m.key === task.createdBy)?.sessionId ?? null;
-            if (TERMINAL_TASK_STATUSES.includes(args.status) || urgentHonored) {
+            const forcedUrgent = urgentHonored || blockedReceipt;
+            if (TERMINAL_TASK_STATUSES.includes(args.status) || forcedUrgent) {
               const to = task.createdBy;
-              if (urgentHonored) {
+              if (forcedUrgent) {
                 recipientTurnRunning = await recipientTurnInProgress(stateRoot, to, toSessionId, Date.now());
               }
               const extras: MessageExtras = {
@@ -1188,7 +1192,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 sourceTaskId: task.id,
                 sourceTaskStatus: args.status,
                 deliveryClaimedAt: Date.now(),
-                ...(urgentHonored ? { urgent: true } : {}),
+                ...(forcedUrgent ? { urgent: true } : {}),
               };
               const msg = createMessage(
                 me.agentKey,
@@ -1207,29 +1211,26 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               );
               await appendMailbox(stateRoot, me.teamId, to, msg);
               receipt = { to, messageId: msg.id };
-              if (urgentHonored) {
+              if (forcedUrgent) {
                 const leadKey = leadKeyOf(team);
                 if (leadKey !== "" && leadKey !== to) {
                   // 通知内容 = 指针 + 半截要点摘录（in_progress 的 result / blocked 的
                   // error，各截 300 字符）——「快速获取重要信息」是 R8 的用户原话，
                   // 只给一句「有人插队了」对主控没有信息量。
                   const excerpt = pickExcerpt(args.result, args.error);
-                  const leadSessionId = team.members.find((m) => m.key === leadKey)?.sessionId ?? null;
-                  leadDeferred = await recipientTurnInProgress(stateRoot, leadKey, leadSessionId, Date.now());
-                  await appendMailbox(
-                    stateRoot,
-                    me.teamId,
+                  const resolvedLeadSessionId = team.members.find((m) => m.key === leadKey)?.sessionId ?? null;
+                  leadSessionId = resolvedLeadSessionId;
+                  leadDeferred = await recipientTurnInProgress(stateRoot, leadKey, resolvedLeadSessionId, Date.now());
+                  const leadMessage = createMessage(
+                    me.agentKey,
                     leadKey,
-                    createMessage(
-                      me.agentKey,
-                      leadKey,
-                      `插队回单（半截报送）：${me.agentKey} 在任务 ${task.id}（${args.status}）中途发出 urgent 回单`
-                        + `${excerpt}；创建者 ${to} 已收到回执消息。本条只作通知，未唤醒 lead。`
-                        // ③：lead 通知同样打待补醒标记（同一标记词汇，便于单一口径识别）。
-                        + (leadDeferred ? ` wakeDeferred:"${RECIPIENT_TURN_RUNNING}"` : ""),
-                      { urgent: true },
-                    ),
+                    `须处理回单：${me.agentKey} 在任务 ${task.id}（${args.status}）发出 urgent 回单`
+                      + `${excerpt}；创建者 ${to} 已收到回执消息。`
+                      + (leadDeferred ? ` wakeDeferred:"${RECIPIENT_TURN_RUNNING}"` : ""),
+                    { urgent: true, taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: args.status },
                   );
+                  await appendMailbox(stateRoot, me.teamId, leadKey, leadMessage);
+                  leadMessageId = leadMessage.id;
                   leadNotified = true;
                 }
               }
@@ -1242,7 +1243,10 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               recipientTurnRunning,
               leadNotified,
               leadDeferred,
-              leadKey: leadDeferred ? leadKeyOf(team) : null,
+              leadKey: leadNotified ? leadKeyOf(team) : null,
+              leadMessageId,
+              leadSessionId,
+              forcedUrgent,
               toSessionId: receipt
                 ? (team.members.find((m) => m.key === receipt.to)?.sessionId ?? null)
                 : null,
@@ -1265,10 +1269,15 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               `收到 CrossChat 回执：task ${out.taskId} = ${out.status}`,
               // v0.10.0（R8）：插队回单 → urgent 唤醒尝试（唤醒 prompt 首位 URGENT
               // 横幅；闸不豁免——容量闸/交互会话默认不唤醒照旧挡，挡下时回执明说）。
-              urgentHonored,
+              out.forcedUrgent,
             );
             wakeBack = sent.delivered;
             wakeReceipt = sent;
+          }
+          if (out.leadNotified && out.leadKey !== null && out.leadMessageId !== null
+            && out.leadSessionId !== null && !out.leadDeferred) {
+            const sent = await wake(out.leadKey, out.leadSessionId, "lead-notice", [out.leadMessageId], "主控须处理回单通知", true);
+            if (sent.delivered === "wake") wakeBack = "wake";
           }
           await logEngineEvent(stateRoot, {
             event: "report",
@@ -1284,6 +1293,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // v0.10.0（R8）：urgent 请求事实进常规 report 事件（honored 与否 + 降级原因）
             // ——降级 Attempt 不落 report-urgent（不占防风暴额度），在此留痕。
             ...(urgentRequested ? { urgent: urgentHonored } : {}),
+            ...(blockedReceipt ? { urgent: true, urgentSource: "blocked" } : {}),
             ...(urgentDowngradedReason !== undefined
               ? { urgentDowngraded: true, urgentDowngradedReason }
               : {}),
@@ -1294,6 +1304,8 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // v0.10.0（R8）：插队回单生效 → 专项审计 report-urgent{taskId, from, to, woke}
           // （woke = 本次是否真的发起了唤醒；被闸挡下时 false，原因见 report 事件的
           // wakeBack/note 与人可读行的「已落邮箱、未唤醒」）。
+          // 显式 blocked 回执保留专项审计与延迟标记；计数函数按
+          // urgentSource:"blocked" 将其排除在普通 urgent 回报额度之外。
           if (urgentHonored) {
             await logEngineEvent(stateRoot, {
               event: "report-urgent",
@@ -1303,7 +1315,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               to: out.receipt?.to ?? null,
               woke: wakeBack === "wake",
               status: out.status,
-              // v0.10.0（R8 补充）：收方回合进行中 → reason 写明，woke=false。
+              ...(blockedReceipt ? { urgentSource: "blocked" } : {}),
               ...(out.recipientTurnRunning ? { reason: RECIPIENT_TURN_RUNNING } : {}),
               ...(out.leadNotified === true ? { leadNotified: true } : {}),
               ...(out.leadDeferred === true ? { leadDeferred: true } : {}),
@@ -1462,7 +1474,7 @@ export function registerTaskTools(
   );
   reg(
     "xc_report",
-    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a non-waking notice), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress (urgent reports never pull a running lead into a headless clone): the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt.",
+    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a notice and an idle wake attempt), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress (urgent reports never pull a running lead into a headless clone): the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt.",
     ReportShape,
     async (args, extra) => taskCore.xc_report(args as unknown as ReportArgs, connectionKeyOf(extra)),
   );

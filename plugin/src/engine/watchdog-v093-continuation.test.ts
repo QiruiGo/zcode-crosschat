@@ -136,6 +136,7 @@ function deps(overrides: Partial<WatchdogDeps> = {}): WatchdogDeps {
     stateRoot: root,
     workspace: "D:\\ws",
     // 唤醒闸关闭：通知仍照发（邮箱兜底），attemptWake 如实降级并留痕——「不依赖 wake」。
+    spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps['spawn'],
     env: {},
     ...overrides,
   };

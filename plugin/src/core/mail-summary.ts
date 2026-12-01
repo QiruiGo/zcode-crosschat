@@ -1,0 +1,335 @@
+import { classifyFrame, isInterruptOrSteer } from './mailbox.js';
+import type { TeamMember, TeamMessage, TeamState } from './types.js';
+
+export const SUMMARY_MAX_LINES = 10;
+export const SUMMARY_MAX_LINE_CHARS = 160;
+export const SUMMARY_MAX_CHARS = 2500;
+export const THREAD_MAX_DEPTH = 32;
+
+export interface SummaryPeer {
+  name: string;
+  sessionId?: string;
+}
+
+export interface MailSummaryInput {
+  messages: readonly TeamMessage[];
+  history?: readonly TeamMessage[];
+  team?: TeamState;
+  peers?: readonly SummaryPeer[];
+  /** Stop reasons contain the two-step, per-thread action. */
+  twoStepAction?: boolean;
+}
+
+export interface MailSummaryGroup {
+  key: string;
+  kind: 'task' | 'thread';
+  title: string;
+  messages: TeamMessage[];
+  mustProcess: number;
+}
+
+export interface MailSummary {
+  text: string;
+  groups: MailSummaryGroup[];
+  count: number;
+  urgentCount: number;
+  mustProcessCount: number;
+}
+
+function frameOf(message: TeamMessage): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(message.content);
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? value as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The one must-process predicate shared by hooks and wake. */
+export function mustProcessMessage(message: TeamMessage): boolean {
+  const frame = frameOf(message);
+  // Approval-gated transfer bodies are not actionable, even when marked urgent.
+  if (frame?.['type'] === 'tool_request') return false;
+  if (message.urgent === true || isInterruptOrSteer(message)) return true;
+  if (frame === undefined) return false;
+  if (frame['type'] === 'task-receipt') {
+    return ['completed', 'failed', 'blocked', 'in_progress', 'cancelled'].includes(String(frame['status']));
+  }
+  return ['task-assignment', 'member-provision-receipt', 'unblock-notice', 'shutdown-request', 'lead-transfer', 'delivery-refused']
+    .includes(String(frame['type'])) || message.from === 'engine' || message.from === 'system';
+}
+
+function receiptRank(message: TeamMessage): number {
+  const frame = frameOf(message);
+  const status = frame?.['type'] === 'task-receipt' ? String(frame['status']) : '';
+  if (status === 'failed' || status === 'blocked' || status === 'cancelled') return 2;
+  if (status === 'in_progress') return 3;
+  if (status === 'completed') return 4;
+  return 5;
+}
+
+/** D1: interrupt > urgent > receipts > notices > chat; stable by arrival time. */
+export function messagePriority(message: TeamMessage): number {
+  if (isInterruptOrSteer(message)) return 0;
+  if (message.urgent === true) return 1;
+  const frame = frameOf(message);
+  if (frame?.['type'] === 'task-receipt') return receiptRank(message);
+  if (mustProcessMessage(message)) return 5;
+  return 6;
+}
+
+function firstLine(text: string): string {
+  return (text.split(/\r?\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** Secrets are never rendered, even if a peer mistakenly put them in body text. */
+export function redactSummarySecrets(text: string): string {
+  return text
+    .replace(/\b(?:regToken|wakeToken|nonce)\b\s*["']?\s*[:=]\s*["']?[^"'\s,;}]+/gi, '[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]');
+}
+
+function clip(text: string, max: number): string {
+  const clean = redactSummarySecrets(text).replace(/[\r\n]+/g, ' ');
+  return clean.length <= max ? clean : `${clean.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/**
+ * D3: task context wins, otherwise follow replyTo to a valid root (max 32).
+ * A self/cyclic/dangling/over-depth chain degrades to this message's own id.
+ */
+export function threadKeyOf(message: TeamMessage, history: readonly TeamMessage[] = []): string {
+  const frameTaskId = frameOf(message)?.['taskId'];
+  const taskId = message.taskId ?? message.sourceTaskId ?? (typeof frameTaskId === 'string' ? frameTaskId : undefined);
+  if (taskId !== undefined && taskId !== '') return taskId;
+  if (message.replyTo === undefined || message.replyTo === '') return message.id;
+  const index = new Map(history.map((entry) => [entry.id, entry]));
+  index.set(message.id, message);
+  const seen = new Set<string>([message.id]);
+  let current = message;
+  for (let depth = 0; ; depth += 1) {
+    const parentId = current.replyTo;
+    if (parentId === undefined || parentId === '') return current.id;
+    if (depth === THREAD_MAX_DEPTH || seen.has(parentId)) return message.id;
+    const parent = index.get(parentId);
+    if (parent === undefined) return message.id;
+    seen.add(parentId);
+    current = parent;
+  }
+}
+
+/** Accept a task id, root id, or any message id in the reply chain. */
+export function normalizeThreadKey(thread: string, history: readonly TeamMessage[]): string {
+  const entry = history.find((message) => message.id === thread);
+  return entry === undefined ? thread : threadKeyOf(entry, history);
+}
+
+export function groupMailByThread(
+  messages: readonly TeamMessage[],
+  history: readonly TeamMessage[] = [],
+  team?: TeamState,
+): MailSummaryGroup[] {
+  const index = new Map(history.map((message) => [message.id, message]));
+  for (const message of messages) index.set(message.id, message);
+  const grouped = new Map<string, TeamMessage[]>();
+  for (const message of messages) {
+    const key = threadKeyOf(message, [...index.values()]);
+    const group = grouped.get(key) ?? [];
+    group.push(message);
+    grouped.set(key, group);
+  }
+  return [...grouped.entries()].map(([key, entries]) => {
+    entries.sort((a, b) => messagePriority(a) - messagePriority(b) || a.ts - b.ts);
+    const task = team?.tasks.find((entry) => entry.id === key);
+    const root = index.get(key) ?? entries[0]!;
+    const taskContext = task !== undefined || entries.some((message) =>
+      message.taskId === key || message.sourceTaskId === key || frameOf(message)?.['taskId'] === key);
+    return {
+      key,
+      kind: taskContext ? 'task' as const : 'thread' as const,
+      title: task !== undefined ? task.title : firstLine(root.content),
+      messages: entries,
+      mustProcess: entries.filter(mustProcessMessage).length,
+    };
+  }).sort((a, b) => {
+    const aRank = Math.min(...a.messages.map(messagePriority));
+    const bRank = Math.min(...b.messages.map(messagePriority));
+    return aRank - bRank || a.messages[0]!.ts - b.messages[0]!.ts;
+  });
+}
+
+function excerptOf(message: TeamMessage): string {
+  const frame = frameOf(message);
+  if (frame?.['type'] === 'tool_request') {
+    return `[tool_request 审批门控帧] requestId=${String(frame['requestId'] ?? '?')}（审批前正文不可见）`;
+  }
+  if (frame?.['type'] === 'task-receipt') {
+    const detail = frame['error'] ?? frame['result'] ?? '';
+    return `taskId=${String(frame['taskId'] ?? message.taskId ?? '?')} status=${String(frame['status'] ?? '?')} ${clip(firstLine(String(detail)), 120)}`;
+  }
+  if (frame?.['type'] === 'task-assignment') {
+    return `taskId=${String(frame['taskId'] ?? message.taskId ?? '?')} ${clip(firstLine(String(frame['prompt'] ?? message.content)), 120)}`;
+  }
+  return clip(firstLine(message.content), 140);
+}
+
+function senderLabel(message: TeamMessage, team?: TeamState): string {
+  if (message.from === 'engine') return '系统（无会话）';
+  const member = team?.members.find((entry) => entry.key === message.from);
+  const role = member?.role !== undefined ? `/${member.role}` : '';
+  const duty = member?.duty !== undefined ? ` ${clip(member.duty, 30)}` : '';
+  return `${message.from}${role}${duty}`;
+}
+
+function renderMessageLine(message: TeamMessage, team?: TeamState, history: readonly TeamMessage[] = []): string {
+  const parent = message.replyTo === undefined ? undefined : history.find((entry) => entry.id === message.replyTo);
+  const parentExcerpt = parent === undefined ? undefined : excerptOf(parent);
+  const reply = parent !== undefined
+    ? `回复 ${parent.from}的${clip(firstLine(parentExcerpt ?? ''), 40)}；`
+    : message.replyToFrom !== undefined
+      ? `回复 ${message.replyToFrom}的${clip(firstLine(message.replyToExcerpt ?? ''), 40)}；`
+      : '';
+  const recipient = message.to !== '' ? `→${message.to} ` : '';
+  const flag = mustProcessMessage(message) ? '[须处理] ' : '';
+  return clip(`${flag}${recipient}${senderLabel(message, team)}: ${reply}${excerptOf(message)}`, SUMMARY_MAX_LINE_CHARS);
+}
+
+function wrapSummaryLine(text: string): string {
+  const lines: string[] = [];
+  for (const paragraph of text.split('\n')) {
+    let current = '';
+    for (const segment of paragraph.split(/(?<=[；、])/)) {
+      if (current !== '' && current.length + segment.length > SUMMARY_MAX_LINE_CHARS) {
+        lines.push(current);
+        current = '';
+      }
+      if (segment.length <= SUMMARY_MAX_LINE_CHARS) {
+        current += segment;
+        continue;
+      }
+      for (let offset = 0; offset < segment.length; offset += SUMMARY_MAX_LINE_CHARS) {
+        lines.push(segment.slice(offset, offset + SUMMARY_MAX_LINE_CHARS));
+      }
+    }
+    if (current !== '') lines.push(current);
+  }
+  return lines.join('\n');
+}
+
+function clipSuffix(action: string, sources: string, budget: number): string {
+  if (budget <= 0) return '';
+  const wrappedAction = wrapSummaryLine(action);
+  if (wrappedAction.length >= budget) return wrappedAction.slice(0, budget);
+  if (sources === '') return wrappedAction;
+  const combined = `${wrappedAction}\n${wrapSummaryLine(sources)}`;
+  return combined.length <= budget ? combined : combined.slice(0, budget);
+}
+
+/** The single renderer for Stop, UserPromptSubmit, report, alerts and notify. */
+export function renderMailSummary(input: MailSummaryInput): MailSummary {
+  const unique = [...new Map(input.messages.map((message) => [message.id, message])).values()];
+  if (unique.length === 0) return { text: '', groups: [], count: 0, urgentCount: 0, mustProcessCount: 0 };
+  const history = input.history ?? unique;
+  const groups = groupMailByThread(unique, history, input.team);
+  const urgentCount = unique.filter((message) => message.urgent === true).length;
+  const mustProcessCount = unique.filter(mustProcessMessage).length;
+  const interruptCount = unique.filter(isInterruptOrSteer).length;
+  const senders = [...new Set(unique.map((message) => message.from))];
+  const interruptSenders = [...new Set(unique.filter(isInterruptOrSteer).map((message) => message.from))];
+  const banner = interruptCount > 0
+    ? clip(`⛔ 插队/纠偏待处理（${interruptCount} 条）[zcode-crosschat]：来自 ${interruptSenders.join('、')}，再处理其余 ${unique.length - interruptCount} 条普通未读；绝不降级成摘要。`, SUMMARY_MAX_LINE_CHARS)
+    : undefined;
+  const header = clip(`[zcode-crosschat] 未读 ${unique.length} 条（urgent ${urgentCount}，须处理 ${mustProcessCount}）`
+    + (senders.length > 0 ? `，来自 ${senders.join('、')}` : ''), SUMMARY_MAX_LINE_CHARS);
+  const contentLines: string[] = [];
+  const totalChat = unique.filter((message) => !mustProcessMessage(message)).length;
+  let renderedChat = 0;
+  let omittedChat = 0;
+  const chatSenders = new Set<string>();
+  const renderedIds = new Set<string>();
+  const omitChat = (message: TeamMessage): void => {
+    omittedChat += 1;
+    chatSenders.add(message.from);
+  };
+  const addLine = (line: string): boolean => {
+    if (contentLines.length >= SUMMARY_MAX_LINES) return false;
+    contentLines.push(clip(line, SUMMARY_MAX_LINE_CHARS));
+    return true;
+  };
+  for (const group of groups) {
+    const remainingChat = unique.some((message) => !mustProcessMessage(message) && !renderedIds.has(message.id));
+    if (!group.messages.some(mustProcessMessage) && remainingChat
+      && contentLines.length >= SUMMARY_MAX_LINES - 2) break;
+    const label = group.kind === 'task'
+      ? `▸ 任务 ${group.key}〈${clip(group.title, 30)}〉（${group.messages.length} 条，${group.mustProcess} 条须处理）`
+      : `▸ 线索 ${clip(group.title, 30)}（${group.messages.length} 条）`;
+    if (!addLine(label)) break;
+    for (const message of group.messages) {
+      if (!mustProcessMessage(message)) {
+        // Leave one slot for the aggregate only when chat remains unrendered.
+        if (contentLines.length >= SUMMARY_MAX_LINES - 1 && renderedChat < totalChat - 1) {
+          omitChat(message);
+          continue;
+        }
+      }
+      if (!addLine(renderMessageLine(message, input.team, history))) {
+        if (!mustProcessMessage(message)) omitChat(message);
+      } else {
+        renderedIds.add(message.id);
+        if (!mustProcessMessage(message)) renderedChat += 1;
+      }
+    }
+  }
+  const unrenderedChat = unique.filter((message) => !mustProcessMessage(message) && !renderedIds.has(message.id));
+  if (unrenderedChat.length > 0) {
+    omittedChat = unrenderedChat.length;
+    chatSenders.clear();
+    for (const message of unrenderedChat) chatSenders.add(message.from);
+  }
+  // The fallback is advisory: never evict an already rendered high-priority row.
+  if (omittedChat > 0 && contentLines.length < SUMMARY_MAX_LINES) {
+    addLine(`其余 ${omittedChat} 条普通消息，来自 ${[...chatSenders].join('、')}`);
+  }
+  const action = input.twoStepAction === true
+    ? '按组处理：对每个须处理的组调 xc_read({scope:"inbox", thread:"<线索键>"}) 取正文，处理完再进下一组；不要一次取全部'
+    : '本回合已经开始；请先按组调用 xc_read({scope:"inbox", thread:"<线索键>"}) 读取正文，再处理下一组。';
+  const keys = groups.map((group) => group.key);
+  const shownKeys = keys.slice(0, 12);
+  const readCalls = groups.slice(0, 12)
+    .map((group) => `xc_read({scope:"inbox", thread:${JSON.stringify(group.key)}})`)
+    .join('\n');
+  const actionText = `行动提示：${action}\n${readCalls}${keys.length > shownKeys.length ? `\n其余 ${keys.length - shownKeys.length} 组见 xc_read` : ''}。`
+    + '平台边界：本提醒只能注入上下文，不能否决或拦截任何工具调用；未消费前重复注入。';
+  const prefixLines = [...(banner === undefined ? [] : [banner]), header, ...contentLines];
+
+  const members = new Map((input.team?.members ?? []).map((member) => [member.key, member]));
+  const peers = new Map((input.peers ?? []).map((peer) => [peer.name, peer]));
+  const sources = [...new Set(unique.map((message) => message.from))].map((sender) => {
+    if (sender === 'system' || sender === 'engine') return '系统（无会话）';
+    const sid = members.get(sender)?.sessionId || peers.get(sender)?.sessionId;
+    return sid !== undefined && sid !== ''
+      ? `${sender}（会话 ${sid}）`
+      : `${sender}（会话不可用）`;
+  });
+  const sourceText = sources.length > 0
+    ? `来源会话（可用宿主的 ReadSession 读来源对话）：${sources.join('；')}`
+    : '';
+  // Preserve every rendered message line; only the advisory suffix yields to the budget.
+  const prefix = prefixLines.join('\n');
+  const suffixBudget = Math.max(0, SUMMARY_MAX_CHARS - prefix.length - 1);
+  const suffix = clipSuffix(actionText, sourceText, suffixBudget);
+  return {
+    text: suffix === '' ? prefix : `${prefix}\n${suffix}`,
+    groups,
+    count: unique.length,
+    urgentCount,
+    mustProcessCount,
+  };
+}
+
+/** Wake scenes without a message id still map to the same category predicate. */
+export function wakeSceneMustProcess(scene: string): boolean {
+  return ['report', 'dispatch', 'watchdog-alert', 'lead-notice', 'unblock', 'cancel', 'shutdown', 'stale-sweep']
+    .includes(scene);
+}

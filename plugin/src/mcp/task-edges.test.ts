@@ -29,13 +29,19 @@ import { localPidDomain } from "../core/peerdir.js";
 // 探测命中（装有 zcode 的机器）取代——单测将依赖宿主安装且会真拉起 ZCode.exe。
 // 这里把解析钉回「未配置且探测未命中」（本文件用例关心的正是该失败路径的
 // wake-failed 审计面，非探测本身——探测行为由 zcode-locate.test.ts 以注入缝承载）。
-vi.mock("../engine/zcode-locate", async (importOriginal) => ({
+vi.mock("../engine/zcode-locate.js", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   resolveZcodeSpawnConfig: () => ({
     zcodeExe: "",
     zcodeCjs: "",
     outcome: { found: false, source: "", pair: null, attempts: [], guidance: "mock: 单测钉死未配置" },
   }),
+}));
+// Pin the spawn boundary as well: these tests assert wake-failed auditing, not
+// host discovery, real process startup, capacity, or start-confirmation timing.
+vi.mock("../engine/resume-cli.js", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  spawnResume: () => { throw new Error("mock spawn failure"); },
 }));
 
 const dirs: string[] = [];

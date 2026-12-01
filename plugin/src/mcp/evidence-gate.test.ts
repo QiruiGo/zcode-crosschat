@@ -45,7 +45,7 @@ afterAll(() => {
 });
 
 function makeCore(): ToolCore {
-  const deps: ToolDeps = { stateRoot, workspace: workDir, env: {} };
+  const deps: ToolDeps = { stateRoot, workspace: workDir, env: { XC_WAKE_ENABLED: "false" } }; // 本文件只测证据门，不测唤醒
   return createToolCore(deps);
 }
 

@@ -98,6 +98,7 @@ function deps(overrides: Partial<WatchdogDeps> = {}): WatchdogDeps {
   return {
     stateRoot: root,
     workspace: "D:\\ws",
+    spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps['spawn'],
     env: { XC_MESSAGING_DIR: peerRoot },
     ...overrides,
   };

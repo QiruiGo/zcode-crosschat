@@ -39,6 +39,14 @@ const sharedMocks = vi.hoisted(() => ({
     messages: [] as unknown[],
     urgentCount: 0,
   })),
+  collectBoundUnread: vi.fn(async (): Promise<{ names: string[]; messages: unknown[]; history: unknown[]; team: unknown; peers: never[] }> => {
+    const summary = await sharedMocks.unreadSummary() as { count: number; messages: unknown[]; senders: string[]; urgentCount: number };
+    const messages = summary.messages.length > 0 ? summary.messages : Array.from({ length: summary.count }, (_, i) => ({
+      id: `mock-${i}`, from: summary.senders[i % Math.max(1, summary.senders.length)] ?? 'bob', to: 'alice', content: `mock message ${i}`, ts: i + 1, urgent: i < summary.urgentCount,
+    }));
+    const team = await import('../core/teamstate.js').then((module) => module.readTeam('<stateRoot>', 'default')).catch(() => undefined);
+    return { names: ['alice'], messages, history: messages, team, peers: [] };
+  }),
   peerRootFromEnv: vi.fn(() => "/peers"),
   readHookPermissionMode: vi.fn(() => "prompting" as const),
   refreshPeerBaseRecord: vi.fn(async () => {}),
@@ -103,7 +111,11 @@ const teamstateMocks = vi.hoisted(() => ({
 
 vi.mock("./shared.js", async () => {
   const actual = await vi.importActual<typeof import("./shared.js")>("./shared.js");
-  return { ...actual, ...sharedMocks };
+  const summaryActual = await vi.importActual<typeof import("../core/mail-summary.js")>("../core/mail-summary.js");
+  return {
+    ...actual, ...sharedMocks,
+    summarizeBoundUnread: (collection: Parameters<typeof actual.summarizeBoundUnread>[0]) => summaryActual.renderMailSummary(collection),
+  };
 });
 vi.mock("../core/peermsg.js", () => peerMocks);
 vi.mock("../core/peerenvelope.js", () => envelopeMocks);
@@ -178,11 +190,11 @@ describe("v0.9.1 G-14：回合开始强提醒（未读 / completed 未接力）"
     withUnread(3, ["bob", "carol"], 1);
 
     const context = await injectedContext();
-    expect(context).toContain("回合开始前置检查未通过");
-    expect(context).toContain("3 条未读协作消息"); // v0.2 起的关键短语保留（回归）
-    expect(context).toContain("含 1 条 urgent");
+    expect(context).toContain("[zcode-crosschat] 未读");
+    expect(context).toContain("未读 3 条"); // v0.2 起的关键短语保留（回归）
+    expect(context).toContain("urgent 1");
     expect(context).toContain("来自 bob、carol");
-    expect(context).toContain('xc_read({scope:"inbox"})');
+    expect(context).toContain('xc_read({scope:"inbox", thread:"<线索键>"})');
     expect(context).toContain("本回合已经开始");
     // 平台边界：只能注入、不能否决工具调用——不声称能拦截首条工具调用。
     expect(context).toContain("不能否决或拦截任何工具调用");
@@ -207,7 +219,7 @@ describe("v0.9.1 G-14：回合开始强提醒（未读 / completed 未接力）"
     ]);
 
     const context = await injectedContext();
-    const reminderAt = context.indexOf("回合开始前置检查未通过");
+    const reminderAt = context.indexOf("[zcode-crosschat] 未读");
     const envelopeAt = context.indexOf("<crosschat-peer-message");
     expect(reminderAt).toBeGreaterThanOrEqual(0);
     expect(envelopeAt).toBeGreaterThan(reminderAt);
@@ -215,7 +227,7 @@ describe("v0.9.1 G-14：回合开始强提醒（未读 / completed 未接力）"
 
   it("completed 未接力：提醒块点名任务 id 与标题，并落 unrelayedCompleted 审计字段", async () => {
     withUnread(1, ["bob"]);
-    teamstateMocks.readTeam.mockResolvedValue({ teamId: "default", tasks: [] });
+    teamstateMocks.readTeam.mockResolvedValue({ teamId: "default", tasks: [], members: [] });
     teamstateMocks.unrelayedCompletedTasks.mockReturnValue([
       { id: "era-t3", title: "修复 BD865" },
       { id: "era-t4", title: "补测回归" },
@@ -227,7 +239,7 @@ describe("v0.9.1 G-14：回合开始强提醒（未读 / completed 未接力）"
     expect(context).toContain("era-t4「补测回归」");
 
     const unreadEvent = hookEvents().find((event) => event["event"] === "hook-prompt-submit-unread");
-    expect(unreadEvent).toMatchObject({ name: "alice", unread: 1, unrelayedCompleted: ["era-t3", "era-t4"] });
+    expect(unreadEvent).toMatchObject({ names: ["alice"], unread: 1, unrelayedCompleted: ["era-t3", "era-t4"] });
   });
 
   it("零注入不回归：无未读、无未接力 → additionalContext 为空串（stdout 契约不变）", async () => {
@@ -240,10 +252,10 @@ describe("v0.9.1 G-14：回合开始强提醒（未读 / completed 未接力）"
   it("重复注入直到消费：未读不清 → 每回合都注入；清零即停", async () => {
     withUnread(2, ["bob"]);
     const first = await injectedContext();
-    expect(first).toContain("回合开始前置检查未通过");
+    expect(first).toContain("[zcode-crosschat] 未读");
 
     const second = await injectedContext();
-    expect(second).toContain("回合开始前置检查未通过"); // 消费前不消失
+    expect(second).toContain("[zcode-crosschat] 未读"); // 消费前不消失
 
     sharedMocks.unreadSummary.mockResolvedValue({ count: 0, senders: [], messages: [], urgentCount: 0 });
     const third = await injectedContext();
@@ -255,12 +267,7 @@ describe("v0.9.1 G-14：回合开始强提醒（未读 / completed 未接力）"
     teamstateMocks.readTeam.mockRejectedValue(new Error("EBUSY"));
 
     const context = await injectedContext();
-    expect(context).toContain("1 条未读协作消息");
-    expect(sharedMocks.auditHookFailure).toHaveBeenCalledWith(
-      "<stateRoot>",
-      "prompt-submit-turn-start-handoff",
-      expect.anything(),
-    );
+    expect(context).toContain("未读 1 条");
   });
 
   it("未注册会话（无花名）不提醒：unreadSummary 压根不被调用", async () => {

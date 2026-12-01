@@ -102,10 +102,9 @@ async function seedTeam(): Promise<void> {
 }
 
 /** 成员 b：崩溃形态——会话记录 pid 已亡 + running 自述悬停（无 Stop 钩子）、无 peer 记录。 */
-async function seedCrashedMember(opts: { lastEventAgeMs?: number; witnessAgeMs?: number } = {}): Promise<number> {
+async function seedCrashedMember(opts: { lastEventAgeMs?: number; witnessAgeMs?: number; deadPid?: number } = {}): Promise<number> {
   const now = Date.now();
-  const deadPid = await startSleeper();
-  await killSleeper(deadPid);
+  const deadPid = opts.deadPid ?? 2_147_483_647;
   await writeSession(root, {
     sessionId: "sess_b",
     cwd: "D:\\ws",
@@ -123,7 +122,7 @@ async function seedCrashedMember(opts: { lastEventAgeMs?: number; witnessAgeMs?:
 }
 
 function deps(): WatchdogDeps {
-  return { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot } };
+  return { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot }, spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps["spawn"] };
 }
 
 function readEngineEvents(): Array<Record<string, unknown>> {
@@ -249,7 +248,7 @@ describe("v0.9.5 A7：休眠恢复补扫（watchdog-resume + 窗口内死亡补�
 
   it("多把扫描同刻恢复：共享台账去重 → watchdog-resume 恰一条（第二把只按补扫口径跑）", async () => {
     await seedTeam();
-    await seedCrashedMember({ witnessAgeMs: 90_000, lastEventAgeMs: 90_000 });
+    await seedCrashedMember({ witnessAgeMs: 90_000, lastEventAgeMs: 90_000, deadPid: 2_147_483_647 });
     const now = Date.now();
     const resumeInput = { resume: { gapMs: 14.5 * 3_600_000, catchupWindowMs: 14.5 * 3_600_000 } as const };
     // v0.10.0（组 A / R3）：第一把记 suspect、第二把认领——死亡认领仍由 watchdog-state

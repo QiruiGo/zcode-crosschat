@@ -27,8 +27,10 @@ import { payloadOf, type ToolResult } from "./protocol.js";
 import { createToolCore, type ToolCore } from "./core.js";
 import { writeSession } from "../core/registry.js";
 import { engineLogFile, logsDir } from "../core/paths.js";
+import { logEngineEvent } from "../core/log.js";
 import { readMailbox } from "../core/mailbox.js";
 import { DEFAULT_TEAM_ID } from "../core/types.js";
+import { renderMailSummary } from "../core/mail-summary.js";
 import { countRecentUrgentReports, urgentReportMaxFromEnv } from "./tools-tasks.js";
 
 const TICKET = {
@@ -188,7 +190,7 @@ describe("v0.10.0 R8：xc_report 插队回单（urgent）", () => {
     expect(payloadOf(res)["urgent"]).toBe(true);
   });
 
-  it("创建者不是 lead → lead 邮箱落一份不唤醒的通知（含要点摘录）", async () => {
+  it("lead-notice-wake-three-sources：创建者不是 lead → lead 空闲通知尝试唤醒（含要点摘录）", async () => {
     // 第三人 c 当派单方（非 lead：lead 是 founder a）。
     await register("conn-c", "c", "sess-c");
     attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: true });
@@ -203,16 +205,16 @@ describe("v0.10.0 R8：xc_report 插队回单（urgent）", () => {
       "conn-b",
     );
 
-    // ① 只对创建者 c 唤醒一次；lead a 不被唤醒。
-    expect(attemptWakeMock).toHaveBeenCalledTimes(1);
-    expect((attemptWakeMock.mock.calls[0]![0] as Record<string, unknown>)["toAgentKey"]).toBe("c");
-    // ② lead a 邮箱落一条 urgent 通知（不唤醒），带要点摘录。
+    // ① 创建者 c 与空闲 lead a 各尝试唤醒一次。
+    expect(attemptWakeMock).toHaveBeenCalledTimes(2);
+    expect(attemptWakeMock.mock.calls.map((call) => (call[0] as Record<string, unknown>)["toAgentKey"])).toEqual(["c", "a"]);
+    // ② lead a 邮箱落一条 urgent 通知，带要点摘录。
     const leadBox = await readMailbox(stateRoot, DEFAULT_TEAM_ID, "a");
     expect(leadBox.length).toBe(1);
     expect(leadBox[0]!.from).toBe("b");
     expect(leadBox[0]!.urgent).toBe(true);
     expect(leadBox[0]!.content).toContain("半截要点：先例在 src/x.ts:42");
-    expect(leadBox[0]!.content).toContain("未唤醒 lead");
+    expect(leadBox[0]!.content).not.toContain("未唤醒 lead");
     // ③ 创建者 c 收到 urgent 回执。
     const creatorBox = await readMailbox(stateRoot, DEFAULT_TEAM_ID, "c");
     expect(creatorBox.length).toBe(1);
@@ -318,6 +320,8 @@ describe("v0.10.0 R8：防风暴闸（同一成员 10 分钟内 urgent 回单上
         line({ ts: now - 1_000, event: "report-urgent", from: "b", to: "a", woke: true }),
         line({ ts: now - 2_000, event: "report-urgent", from: "b", to: "a", woke: true }),
         line({ ts: now - 3_000, event: "report-urgent", from: "b", to: "a", woke: true }),
+        line({ ts: now - 4_000, event: "report-urgent", from: "b", to: "a", woke: true, urgentSource: "blocked" }),
+        line({ ts: now - 5_000, event: "report-urgent", from: "b", to: "a", woke: true, urgentSource: "blocked" }),
         line({ ts: now, event: "report-urgent", from: "other", to: "a", woke: true }),
         line({ ts: now - 20 * 60_000, event: "report-urgent", from: "b", to: "a", woke: true }), // 窗外
         line({ ts: now, event: "report", by: "b" }), // 异事件
@@ -329,5 +333,92 @@ describe("v0.10.0 R8：防风暴闸（同一成员 10 分钟内 urgent 回单上
     expect(await countRecentUrgentReports(stateRoot, "other", now)).toBe(1);
     // 读不到审计日志 → 0（fail-open：闸只防风暴，不因观测面故障降级回单）。
     expect(await countRecentUrgentReports(join(workDir, "no-such-root"), "b", now)).toBe(0);
+  });
+});
+
+describe('v0.10.4 blocked delivery', () => {
+  it('blocked-always-receipts-and-wakes', async () => {
+    const { taskId, attemptId } = await dispatchAndClaim();
+    attemptWakeMock.mockClear();
+    attemptWakeMock.mockResolvedValue({ delivered: 'wake', startConfirmed: true });
+    const result = await core.xc_report({ taskId, attemptId, status: 'blocked', error: 'need input' }, 'conn-b');
+    expect(result.isError).toBeFalsy();
+    const box = await readMailbox(stateRoot, DEFAULT_TEAM_ID, 'a');
+    expect(box).toHaveLength(1);
+    expect(box[0]?.urgent).toBe(true);
+    expect(attemptWakeMock).toHaveBeenCalledTimes(1);
+    expect(attemptWakeMock.mock.calls[0]?.[0]).toMatchObject({ toAgentKey: 'a', urgent: true, reason: 'report' });
+    expect((await engineEvents()).find((event) => event['event'] === 'report')).toMatchObject({ urgentSource: 'blocked' });
+  });
+
+  it('S2 blocked receipt and wake summary carry blockedReason', async () => {
+    const { taskId, attemptId } = await dispatchAndClaim();
+    attemptWakeMock.mockClear();
+    attemptWakeMock.mockResolvedValue({ delivered: 'wake', startConfirmed: true });
+    const result = await core.xc_report({ taskId, attemptId, status: 'blocked', error: '等待主控裁令' }, 'conn-b');
+    expect(result.isError, JSON.stringify(result)).toBeFalsy();
+    const receipt = (await readMailbox(stateRoot, DEFAULT_TEAM_ID, 'a'))[0]!;
+    const frame = JSON.parse(receipt.content) as Record<string, unknown>;
+    expect(frame['status']).toBe('blocked');
+    expect(frame['error']).toBe('等待主控裁令');
+    expect(renderMailSummary({ messages: [receipt] }).text).toContain('等待主控裁令');
+  });
+
+  it('F5 explicit urgent blocked receipt is audited but excluded from the urgent quota', async () => {
+    attemptWakeMock.mockResolvedValue({ delivered: 'wake', startConfirmed: true });
+    await logEngineEvent(stateRoot, { event: 'report-urgent', taskId: 'old', from: 'b', to: 'a', woke: true });
+    const limited = createToolCore({ stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: join(workDir, 'peers-root'), XC_URGENT_REPORT_MAX: '1' } });
+    const dispatched = await limited.xc_dispatch({ to: 'b', ...TICKET }, 'conn-a');
+    const taskId = payloadOf(dispatched)['taskId'] as string;
+    const claimed = await limited.xc_claim({ taskId }, 'conn-b');
+    attemptWakeMock.mockClear();
+    attemptWakeMock.mockResolvedValue({ delivered: 'wake', startConfirmed: true });
+    const result = await limited.xc_report({ taskId, attemptId: payloadOf(claimed)['attemptId'] as string, status: 'blocked', error: 'explicit urgent blocked', urgent: true }, 'conn-b');
+    expect(result.isError, JSON.stringify(result)).toBeFalsy();
+    expect(payloadOf(result)['urgent']).toBe(true);
+    expect(attemptWakeMock).toHaveBeenCalledTimes(1);
+    const urgentEvents = (await engineEvents()).filter((event) => event['event'] === 'report-urgent');
+    expect(urgentEvents).toHaveLength(2);
+    expect(urgentEvents.at(-1)).toMatchObject({ taskId, from: 'b', status: 'blocked', urgentSource: 'blocked' });
+    expect(await countRecentUrgentReports(stateRoot, 'b', Date.now())).toBe(1);
+  });
+
+  it('blocked-bypasses-urgent-report-quota', async () => {
+    attemptWakeMock.mockResolvedValue({ delivered: 'wake', startConfirmed: true });
+    await logEngineEvent(stateRoot, { event: 'report-urgent', taskId: 'old', from: 'b', to: 'a', woke: true });
+    const limited = createToolCore({ stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: join(workDir, 'peers-root'), XC_URGENT_REPORT_MAX: '1' } });
+    const workers = ['b', 'c', 'd', 'e', 'f', 'g'];
+    for (const worker of workers.slice(1)) await register(`conn-${worker}`, worker, `sess-${worker}`);
+    for (const [i, worker] of workers.entries()) {
+      const dispatched = await limited.xc_dispatch({ to: worker, ...TICKET, title: `${TICKET.title} ${i}` }, 'conn-a');
+      const taskId = payloadOf(dispatched)['taskId'] as string;
+      expect(dispatched.isError, JSON.stringify(dispatched)).toBeFalsy();
+      const claimed = await limited.xc_claim({ taskId }, `conn-${worker}`);
+      const report = await limited.xc_report({ taskId, attemptId: payloadOf(claimed)['attemptId'] as string, status: 'blocked', error: `blocked ${i}` }, `conn-${worker}`);
+      expect(report.isError, JSON.stringify(report)).toBeFalsy();
+    }
+    const receipts = (await readMailbox(stateRoot, DEFAULT_TEAM_ID, 'a')).filter((message) => message.content.includes('task-receipt'));
+    expect(receipts).toHaveLength(6);
+    expect(receipts.every((message) => message.urgent === true)).toBe(true);
+    // F5: blocked receipts are audited on report, never counted as ordinary urgent reports.
+    expect((await engineEvents()).filter((event) => event['event'] === 'report-urgent')).toHaveLength(1);
+    expect((await engineEvents()).filter((event) => event['event'] === 'report' && event['urgentSource'] === 'blocked')).toHaveLength(6);
+    expect(await countRecentUrgentReports(stateRoot, 'b', Date.now())).toBe(1);
+  });
+});
+
+describe('v0.10.4 lead notice busy regression', () => {
+  it('lead-notice-busy-regression', async () => {
+    await register('conn-c', 'c', 'sess-c');
+    await writeSession(stateRoot, { sessionId: 'sess-a', cwd: workDir, startedAt: 1, lastSeen: 1, liveness: 'running', livenessTs: Date.now() });
+    attemptWakeMock.mockResolvedValue({ delivered: 'wake', startConfirmed: true });
+    const dispatched = await core.xc_dispatch({ to: 'b', ...TICKET }, 'conn-c');
+    const taskId = payloadOf(dispatched)['taskId'] as string;
+    const claimed = await core.xc_claim({ taskId }, 'conn-b');
+    attemptWakeMock.mockClear();
+    await core.xc_report({ taskId, attemptId: payloadOf(claimed)['attemptId'] as string, status: 'in_progress', result: 'busy lead', urgent: true }, 'conn-b');
+    expect(attemptWakeMock).toHaveBeenCalledTimes(1);
+    expect(attemptWakeMock.mock.calls[0]?.[0]).toMatchObject({ toAgentKey: 'c' });
+    expect((await readMailbox(stateRoot, DEFAULT_TEAM_ID, 'a'))[0]?.content).toContain('wakeDeferred:"recipient-turn-running"');
   });
 });

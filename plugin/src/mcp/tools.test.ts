@@ -16,7 +16,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { payloadOf } from "./protocol.js";
 // v0.6（M1）：原 tools.ts 拆入 core.ts（组装/类型）+ tools-tasks.ts（T2/T3/T4 形状与核心）
@@ -37,6 +37,15 @@ import { readTeam, writeTeam } from "../core/teamstate.js";
 import { engineLogFile } from "../core/paths.js";
 import type { TeamMember } from "../core/types.js";
 
+// The closed-loop fixture asserts report orchestration; pin that wake result so
+// real memory pressure cannot turn the expected wake into a capacity deferral.
+vi.mock("../engine/wake.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../engine/wake.js")>();
+  return { ...actual, attemptWake: vi.fn(async (request: import("../engine/wake.js").WakeRequest) =>
+    request.reason === "report" ? { delivered: "wake" as const, note: "pinned report wake fixture" }
+      : actual.attemptWake(request)) };
+});
+
 const SKIP = process.env.XC_SKIP_TOOLS_TESTS === "1";
 const d = SKIP ? describe.skip : describe;
 
@@ -47,7 +56,7 @@ let core: ToolCore;
 beforeEach(async () => {
   workDir = await mkdtemp(join(tmpdir(), "xc-m3-test-"));
   stateRoot = join(workDir, ".crosschat");
-  core = createToolCore({ stateRoot, workspace: workDir, env: {} }); // 无 XC_WAKE_ENABLED → mailbox
+  core = createToolCore({ stateRoot, workspace: workDir, env: { XC_WAKE_ENABLED: "false" } }); // 本文件不测唤醒：显式关闭主控默认
 });
 
 afterEach(async () => {
@@ -175,7 +184,7 @@ describe("tools: 闭环主流程（register→dispatch→claim→report→inbox�
       "conn-b",
     )) as { status: string; wakeBack: string; evidenceSha256?: Array<{ path: string; sha256: string }> };
     expect(rep.status).toBe("completed");
-    expect(rep.wakeBack).toBe("mailbox");
+    expect(rep.wakeBack).toBe("wake");
     // 回执披露现算摘要（DEMO 文档化的「回执含 sha256 → 与文件核对一致」可照做）。
     const expected = sha256Of("391");
     expect(rep.evidenceSha256?.[0]?.sha256).toBe(expected);
@@ -184,9 +193,9 @@ describe("tools: 闭环主流程（register→dispatch→claim→report→inbox�
     const aInbox = payloadOf(await core.xc_check_inbox({}, "conn-a")) as {
       messages: Array<{ sourceTaskId?: string; content: string }>;
     };
-    expect(aInbox.messages).toHaveLength(1);
-    expect(aInbox.messages[0]?.sourceTaskId).toBe(taskId);
-    const receipt = JSON.parse(aInbox.messages[0]?.content ?? "{}") as { evidence: Array<{ sha256: string | null }> };
+    const receiptMessage = aInbox.messages.find((message) => message.sourceTaskId === taskId);
+    expect(receiptMessage).toBeDefined();
+    const receipt = JSON.parse(receiptMessage?.content ?? "{}") as { evidence: Array<{ sha256: string | null }> };
     // v0.7.1（边界-7）：现算值随回执分发（v0.6 的恒 null 已回退）。
     expect(receipt.evidence[0]?.sha256).toBe(expected);
 

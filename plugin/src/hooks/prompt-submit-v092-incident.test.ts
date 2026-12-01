@@ -35,6 +35,13 @@ const sharedMocks = vi.hoisted(() => ({
   markInjectedConsumed: vi.fn(async () => 0),
   refreshSessionRegistration: vi.fn(async () => undefined),
   sweepStaleProvisioning: vi.fn(async () => [] as string[]),
+  collectBoundUnread: vi.fn(async (): Promise<{ names: string[]; messages: unknown[]; history: unknown[]; team: undefined; peers: never[] }> => {
+    const summary = await sharedMocks.unreadSummary() as { count: number; messages: unknown[]; senders: string[] };
+    const messages = summary.messages.length > 0 ? summary.messages : Array.from({ length: summary.count }, (_, i) => ({
+      id: `mock-${i}`, from: summary.senders[i % Math.max(1, summary.senders.length)] ?? 'bob', to: 'alice', content: `mock message ${i}`, ts: i + 1,
+    }));
+    return { names: ['alice'], messages, history: messages, team: undefined, peers: [] };
+  }),
   peerRootFromEnv: vi.fn(() => "/peers"),
   readHookPermissionMode: vi.fn(() => "proming" as const),
   refreshPeerBaseRecord: vi.fn(async () => {}),
@@ -104,7 +111,11 @@ const registryMocks = vi.hoisted(() => ({
 
 vi.mock("./shared.js", async () => {
   const actual = await vi.importActual<typeof import("./shared.js")>("./shared.js");
-  return { ...actual, ...sharedMocks };
+  const summaryActual = await vi.importActual<typeof import("../core/mail-summary.js")>("../core/mail-summary.js");
+  return {
+    ...actual, ...sharedMocks,
+    summarizeBoundUnread: (collection: Parameters<typeof actual.summarizeBoundUnread>[0]) => summaryActual.renderMailSummary(collection),
+  };
 });
 vi.mock("../core/peermsg.js", () => peerMocks);
 vi.mock("../core/peerenvelope.js", () => envelopeMocks);
@@ -222,7 +233,7 @@ describe("v0.9.2 A3：回合开始事故摘要（看门狗未覆盖时的最后�
 
     const context = await injectedContext();
     const incidentAt = context.indexOf("协作事故摘要");
-    const reminderAt = context.indexOf("回合开始前置检查未通过");
+    const reminderAt = context.indexOf("[zcode-crosschat] 未读");
     const envelopeAt = context.indexOf("<crosschat-peer-message");
     expect(incidentAt).toBeGreaterThanOrEqual(0);
     expect(reminderAt).toBeGreaterThan(incidentAt);
@@ -251,7 +262,7 @@ describe("v0.9.2 A3：回合开始事故摘要（看门狗未覆盖时的最后�
     withUnread(1, ["bob"]);
     const context = await injectedContext();
     // 未读提醒照常注入（事故面失败不影响其余面）
-    expect(context).toContain("回合开始前置检查未通过");
+    expect(context).toContain("[zcode-crosschat] 未读");
     expect(context).not.toContain("协作事故摘要");
     expect(sharedMocks.auditHookFailure).toHaveBeenCalledWith(
       "<stateRoot>",

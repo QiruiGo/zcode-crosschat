@@ -28,6 +28,17 @@ const sharedMocks = vi.hoisted(() => ({
     senders: ["bob"],
     messages: [],
   })),
+  collectBoundUnread: vi.fn(async (): Promise<{ names: string[]; messages: unknown[]; history: unknown[]; team: undefined; peers: never[] }> => {
+    const summary = await sharedMocks.unreadSummary() as { count: number; messages: unknown[]; senders: string[] };
+    const messages = summary.messages.length > 0 ? summary.messages : Array.from({ length: summary.count }, (_, i) => ({
+      id: `mock-${i}`, from: summary.senders[i % Math.max(1, summary.senders.length)] ?? 'bob', to: 'alice', content: `mock message ${i}`, ts: i + 1,
+    }));
+    return { names: ['alice'], messages, history: messages, team: undefined, peers: [] };
+  }),
+  summarizeBoundUnread: vi.fn(() => ({
+    text: "[zcode-crosschat] 未读 1 条（urgent 0，须处理 0）\n行动提示：请按组调用 xc_read({scope:\"inbox\"}) 读取正文。",
+    groups: [], count: 1, urgentCount: 0, mustProcessCount: 0,
+  })),
   peerRootFromEnv: vi.fn(() => "/peers"),
   readHookPermissionMode: vi.fn(() => "prompting" as const),
   refreshPeerBaseRecord: vi.fn(async () => {}),
@@ -100,7 +111,11 @@ const checkpointMocks = vi.hoisted(() => ({
 
 vi.mock("./shared.js", async () => {
   const actual = await vi.importActual<typeof import("./shared.js")>("./shared.js");
-  return { ...actual, ...sharedMocks };
+  const summaryActual = await vi.importActual<typeof import("../core/mail-summary.js")>("../core/mail-summary.js");
+  return {
+    ...actual, ...sharedMocks,
+    summarizeBoundUnread: (collection: Parameters<typeof actual.summarizeBoundUnread>[0]) => summaryActual.renderMailSummary(collection),
+  };
 });
 
 vi.mock("../core/peermsg.js", () => peerMocks);
@@ -150,7 +165,7 @@ describe("UserPromptSubmit 钩子：stdout 契约（§11.3 硬约束 1）", () =
   it("队内未读提示出现在 additionalContext 里", async () => {
     const captured = await runHook();
     const parsed = JSON.parse(captured[0]!) as { additionalContext: string };
-    expect(parsed.additionalContext).toContain("未读协作消息");
+    expect(parsed.additionalContext).toContain("未读");
   });
 
   it("peer 信封块与队内提示合并成**一次** emit（§11.3）", async () => {
@@ -160,7 +175,7 @@ describe("UserPromptSubmit 钩子：stdout 契约（§11.3 硬约束 1）", () =
     expect(captured.length).toBe(1);
     const parsed = JSON.parse(captured[0]!) as { additionalContext: string };
     expect(parsed.additionalContext).toContain("<crosschat-peer-message");
-    expect(parsed.additionalContext).toContain("未读协作消息");
+    expect(parsed.additionalContext).toContain("未读");
   });
 });
 
@@ -386,7 +401,7 @@ describe("UserPromptSubmit 钩子：零注入块的 stdout 形状（C1-B03）", 
     expect(captured).toHaveLength(1);
     const parsed = JSON.parse(captured[0]!) as Record<string, unknown>;
     expect(Object.keys(parsed)).toEqual(["additionalContext"]);
-    expect(String(parsed["additionalContext"])).toContain("未读协作消息");
+    expect(String(parsed["additionalContext"])).toContain("未读");
   });
 
   // --- v0.9.8（组 O C1）：上下文体积提醒（回合提醒面；48-v098 验收 lane「互通与面板」

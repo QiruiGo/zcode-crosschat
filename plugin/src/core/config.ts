@@ -56,7 +56,7 @@ export function workspaceConfigFile(stateRoot: string): string {
 }
 
 /** 唤醒开关判定来源。 */
-export type WakeGateSource = "file" | "env" | "default" | "engine-member";
+export type WakeGateSource = "file" | "env" | "default" | "engine-member" | "interactive-lead";
 
 /**
  * 一次唤醒判定的生效开关（分层结果）。
@@ -323,6 +323,7 @@ export function resolveWakeGate(
   stateRoot: string,
   env: NodeJS.ProcessEnv,
   member?: Pick<TeamMember, "identity" | "key" | "sessionId">,
+  leadKey?: string,
 ): WakeGate {
   const engineRow = member !== undefined && memberIdentity(member as TeamMember) === "engine";
   if (engineRow && engineHolderIsHeadless(stateRoot, member!)) {
@@ -337,6 +338,13 @@ export function resolveWakeGate(
     };
   }
   const gate = wakeGateFromRaw(env["XC_WAKE_ENABLED"]);
+  if (gate.source === "default" && member !== undefined && leadKey !== undefined && member.key === leadKey) {
+    return {
+      enabled: true,
+      source: "interactive-lead",
+      ...(file.warning !== undefined ? { warning: file.warning } : {}),
+    };
+  }
   // 文件层被咨询过且畸形（wake_enabled 缺失/键非法/JSON 破损）→ 披露随闸带上；
   // 文件不存在（present=false）→ 无披露（未配置不是畸形）。
   return {

@@ -151,7 +151,7 @@ function deps(overrides: Partial<WatchdogDeps> = {}): WatchdogDeps {
     stateRoot: root,
     workspace: "D:\\ws",
     // 唤醒闸关闭：看门狗仍会尝试唤醒，attemptWake 如实降级 mailbox 并留痕。
-    env: { XC_MESSAGING_DIR: peerRoot },
+    env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: "false" }, spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps["spawn"],
     ...overrides,
   };
 }
@@ -251,15 +251,15 @@ describe("v0.9.3 A1：看门狗 sweep 释放（跨源门槛：真尝试 ∧ 不�
     expect((releasedAt as number) - (expired[0]!["claimedAt"] as number)).toBe(waitedMs);
 
     const leadBox = await readMailbox(root, "default", "a");
-    expect(leadBox).toHaveLength(1);
-    expect(leadBox[0]!.urgent).toBe(true);
-    expect(leadBox[0]!.content).toContain("delivery-lease-expired");
+    const leaseAlerts = leadBox.filter((message) => message.content.includes("delivery-lease-expired"));
+    expect(leaseAlerts).toHaveLength(1);
+    expect(leaseAlerts[0]!.urgent).toBe(true);
 
     // 幂等：再扫两轮，事件不增、urgent 不增（判据自销）
     await sweepMembersOnce(deps());
     await sweepMembersOnce(deps());
     expect(eventsOf("delivery-lease-expired")).toHaveLength(1);
-    expect((await readMailbox(root, "default", "a")).length).toBe(1);
+    expect((await readMailbox(root, "default", "a")).length).toBe(leadBox.length);
   });
 
   it("【V093-03a】在途豁免：nonce 仍 fresh（15min 窗内）→ 本轮不释放；出窗后才释放", async () => {
@@ -370,10 +370,11 @@ describe("v0.9.3 A1：看门狗 sweep 释放（跨源门槛：真尝试 ∧ 不�
     expect((await sweepMembersOnce(deps())).leaseExpired).toHaveLength(1);
 
     const alerts = await readMailbox(root, "default", "a");
-    expect(alerts).toHaveLength(1);
-    const alertId = alerts[0]!.id;
-    expect(alerts[0]!.deliveryClaimedAt).toBeDefined(); // 落盘即盖租约
-    expect(alerts[0]!.deliveredAt).toBeUndefined(); // 唤醒被闸挡下，从未盖章
+    const leaseAlerts = alerts.filter((message) => message.deliveryClaimedAt !== undefined && message.content.includes("delivery-lease-expired"));
+    expect(leaseAlerts).toHaveLength(1);
+    const alertId = leaseAlerts[0]!.id;
+    expect(leaseAlerts[0]!.deliveryClaimedAt).toBeDefined(); // 落盘即盖租约
+    expect(leaseAlerts[0]!.deliveredAt).toBeUndefined(); // 唤醒被闸挡下，从未盖章
 
     // 一个租约窗后：这条引擎自己的告警**不是**候选（没有对应的 attemptWake 尝试）
     const second = await sweepMembersOnce(deps());
@@ -381,8 +382,8 @@ describe("v0.9.3 A1：看门狗 sweep 释放（跨源门槛：真尝试 ∧ 不�
     expect(eventsOf("delivery-lease-expired")).toHaveLength(1);
     // 不增殖：lead 邮箱不增长、事件不翻倍
     const afterSecond = await readMailbox(root, "default", "a");
-    expect(afterSecond).toHaveLength(1);
-    expect(afterSecond[0]!.id).toBe(alertId);
+    expect(afterSecond).toHaveLength(alerts.length);
+    expect(afterSecond.find((message) => message.id === alertId)).toBeDefined();
   });
 
   it("【V093-02c】toolgate 审批门帧（设计上不唤醒投递）→ 不释放、不告警", async () => {

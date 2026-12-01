@@ -78,6 +78,10 @@ async function seedTeam(memberOverrides: Partial<TeamMember> = {}): Promise<void
 }
 
 /** 播种一条活性残留记录（liveness/livenessTs/lastEventTs 形状与 applyLivenessTransition 产物一致）。 */
+async function seedIdleRecord(): Promise<void> {
+  await writeSession(root, { sessionId: "sess_b", cwd: "D:\\ws", startedAt: 1, lastSeen: 1, liveness: "idle", livenessTs: Date.now() });
+}
+
 async function seedResidualRecord(ts: number): Promise<void> {
   await writeSession(root, {
     sessionId: "sess_b",
@@ -169,7 +173,7 @@ async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs 
 describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
   it("【锚点】残留 running + 子进程退出 → 记录翻 idle，审计 session-idle 带 reason:\"wake-child-exit\"，证言同步 idle", async () => {
     await seedTeam();
-    await seedResidualRecord(Date.now() - 30_000); // 上一回合的残留（自述时刻 ≤ 观测时刻）
+    await seedIdleRecord();
     const messageId = await seedMailbox();
     const ghostPid = 0x7ffffff0;
     await attemptWake(baseReq({
@@ -186,6 +190,7 @@ describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
         return { pid: 4242, logFile: opts.logFile };
       },
     }));
+    await seedResidualRecord(Date.now() - 30_000); // 唤醒已发起后模拟上一回合残留
     expect(await waitUntil(async () => (await readSession(root, "sess_b"))?.liveness === "idle")).toBe(true);
     const record = await readSession(root, "sess_b");
     expect(record?.livenessTs).toBeGreaterThan(Date.now() - 60_000); // 翻转时刻 = 观测时刻附近
@@ -202,7 +207,7 @@ describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
 
   it("ts 守卫防误翻下一回合：自述时刻晚于退出观测时刻（未来容差内的「新回合 running」）→ 不翻", async () => {
     await seedTeam();
-    await seedResidualRecord(Date.now() + 2 * 60_000); // plausible（5min 容差内）但晚于观测时刻
+    await seedIdleRecord();
     const messageId = await seedMailbox();
     await attemptWake(baseReq({
       receiptIds: [messageId],
@@ -218,6 +223,7 @@ describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
         return { pid: 4242, logFile: opts.logFile };
       },
     }));
+    await seedResidualRecord(Date.now() + 2 * 60_000); // plausible 但晚于观测时刻
     await new Promise((r) => setTimeout(r, 700)); // 等满首个观测窗
     expect(readLifecycleLines().some((l) => l["event"] === "wake-child-exit")).toBe(true); // 退出已观测
     expect((await readSession(root, "sess_b"))?.liveness).toBe("running"); // 残留不归本轮翻
@@ -260,7 +266,7 @@ describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
 
   it("压缩标记超窗（陈旧残留）→ 守卫放行，照常翻 idle", async () => {
     await seedTeam({ compactInProgressAt: Date.now() - 700_000 }); // 700s > COMPACT_IN_PROGRESS_STALE_MS(600s)
-    await seedResidualRecord(Date.now() - 30_000);
+    await seedIdleRecord();
     const messageId = await seedMailbox();
     await attemptWake(baseReq({
       receiptIds: [messageId],
@@ -276,6 +282,7 @@ describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
         return { pid: 4242, logFile: opts.logFile };
       },
     }));
+    await seedResidualRecord(Date.now() - 30_000);
     expect(await waitUntil(async () => (await readSession(root, "sess_b"))?.liveness === "idle")).toBe(true);
     expect(await waitUntil(() => sessionIdleEvents().length >= 1)).toBe(true);
     expect(sessionIdleEvents()[0]!["reason"]).toBe("wake-child-exit");

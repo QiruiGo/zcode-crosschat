@@ -197,7 +197,7 @@ describe("v0.9.4 A1：看门狗端到端（kill 宿主 pid → member-dead 恰�
       pid: memberPid, liveness: "running", livenessTs: Date.now(),
     });
 
-    const deps: WatchdogDeps = { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot } };
+    const deps: WatchdogDeps = { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot }, spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps["spawn"] };
 
     // ① 活着：pid 证据在场但进程活着 → 不判死（台账武装为 alive）
     const first = await sweepMembersOnce(deps);
@@ -241,7 +241,7 @@ describe("v0.9.4 A1：看门狗端到端（kill 宿主 pid → member-dead 恰�
       sessionId: "sess_b", cwd: "D:\\ws", startedAt: Date.now(), lastSeen: Date.now(),
       pid: deadPid, liveness: "idle", livenessTs: Date.now(),
     });
-    const deps: WatchdogDeps = { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot } };
+    const deps: WatchdogDeps = { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot }, spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps["spawn"] };
     const summary = await sweepMembersOnce(deps);
     expect(summary.dead).toEqual([]);
     expect(readEngineEvents().filter((e) => e["event"] === "member-dead")).toHaveLength(0);

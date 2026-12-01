@@ -36,7 +36,7 @@ import { parseToolFrameType } from "../core/toolrelay.js";
 // v0.9.9（V098-02）：hold 挡下 steer 的如实回执块（与内核 hold 分支同源，防两处漂移）
 // + steer 权限闸（直调组装链核心时的第二道防线）。tools-relay.ts 对本模块只有
 // type-only 反向依赖（ToolDeps），无运行时环。
-import { authorizeSteerForTeamAxis, steerHeldReceipt, type SteerAuthorizedFlag } from "./tools-relay.js";
+import { authorizeSteerForTeamAxis, steerHeldReceipt, validateReplyTarget, type SteerAuthorizedFlag } from "./tools-relay.js";
 import type { RelayArgs } from "./tools-relay.js";
 import type { ToolCore, ToolDeps } from "./core.js";
 import type { TeamMessage } from "../core/types.js";
@@ -121,6 +121,10 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
   const guardedMessage: ToolCore["xc_message"] = (args, connectionKey) =>
     gated(args, connectionKey, async (a, ck) => {
       const me = identityStore.require(ck);
+      // Production preflight: replyTo must be rejected before hold/refuse can write.
+      if (a.replyTo !== undefined && a.msg !== undefined && a.withdrawMessageIds === undefined) {
+        await validateReplyTarget({ stateRoot, teamId: me.teamId, senderKey: me.agentKey, replyTo: a.replyTo });
+      }
       const toKey = sanitizeKey(a.to);
       // v0.1.0 错误口径保留：自发消息 / source 字段不成对 → 内层 invalid_params。
       if (toKey === me.agentKey) return core.xc_message(a, ck);

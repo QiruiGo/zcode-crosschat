@@ -26,7 +26,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { appendMailbox, createMessage, markMailboxDelivered, readMailbox } from "../core/mailbox";
 import { newTeamState, writeTeam } from "../core/teamstate";
 import { createWakeNonce } from "../core/registry";
@@ -126,6 +126,7 @@ function deps(overrides: Partial<WatchdogDeps> = {}): WatchdogDeps {
     workspace: "D:\\ws",
     // 唤醒闸关闭（env 层）：看门狗仍会**尝试**唤醒，attemptWake 如实降级 mailbox 并留痕
     // ——「尝试唤醒」与「唤醒成功」是两件事，本测试验证的正是前者与失败记事件。
+    spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps['spawn'],
     env: { XC_MESSAGING_DIR: peerRoot },
     ...overrides,
   };
@@ -211,7 +212,7 @@ describe("v0.9.2 A2：成员看门狗", () => {
     const wakes = eventsOf("watchdog-wake");
     expect(wakes).toHaveLength(1);
     expect(wakes[0]!["to"]).toBe("a");
-    expect(wakes[0]!["delivered"]).toBe("mailbox"); // 唤醒闸关闭：如实降级并记事件
+    expect(wakes[0]!["delivered"]).toBe("wake"); // v0.10.4：空闲主控尝试唤醒
     // 注：注册表活性翻转（member-dead → sessions/<sid>.json liveness=dead）要求该 sid
     // 有会话记录；本用例只 seed 了 peer 记录（无会话记录），翻转面由
     // engine/watchdog-v0100a-r3-r6.test.ts 的带记录用例覆盖（R6 双写一致）。
@@ -298,6 +299,34 @@ describe("v0.9.2 A2：成员看门狗", () => {
     expect(eventsOf("watchdog-wake")).toHaveLength(0);
   });
 
+  it("B5 watchdog alert wake carries summary points and action", async () => {
+    await seedTeam();
+    await seedLivePeer("sess_a");
+    const memberPid = await seedLivePeer("sess_b");
+    await sweepMembersOnce(deps());
+    sleepers.splice(sleepers.findIndex((c) => c.pid === memberPid), 1);
+    killSync(memberPid);
+    expect(await until(() => !pidAlive(memberPid), 10_000)).toBe(true);
+    const prompts: string[] = [];
+    const alertDeps = deps({
+      env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: "true" },
+      capacitySample: { sampledAt: Date.now(), totalBytes: 16 * 1024 ** 3, freeBytes: 8 * 1024 ** 3,
+        watermark: 0.5, steadyTreeBytes: 1024 ** 3, headlessTurnCount: 0,
+        headlessTurnMaxRssBytes: null, degraded: null },
+      spawn: ((opts: { prompt: string; logFile: string }) => {
+        prompts.push(opts.prompt);
+        return { pid: 4242, logFile: opts.logFile };
+      }) as WatchdogDeps['spawn'],
+    });
+    await sweepMembersOnce(alertDeps);
+    await sweepMembersOnce(alertDeps);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("[须处理]");
+    expect(prompts[0]).toContain("行动提示");
+    expect(prompts[0]).toContain("xc_read");
+    expect(prompts[0]!.length).toBeLessThanOrEqual(4000);
+  });
+
   it("【锚点3·容量闸约束】唤醒闸开启 + 容量 RED → 不 spawn、delivered:mailbox + watchdog-wake 记 deferred", async () => {
     await seedTeam();
     await seedLivePeer("sess_a");
@@ -372,6 +401,9 @@ describe("v0.9.2 A2：成员看门狗", () => {
   });
 
   it("【附带·limbo 看门狗面】两条超时未消费 → 一次扫描降级两条 + **合并成一条** urgent；重复扫描不惊动；重新盖章=新一轮放行", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-01T12:00:00Z'));
+    try {
     await seedTeam();
     await seedLivePeer("sess_a");
     await seedLivePeer("sess_b");
@@ -402,11 +434,14 @@ describe("v0.9.2 A2：成员看门狗", () => {
     expect(await readMailbox(root, "default", "a")).toHaveLength(1);
 
     // 重新盖章（新一轮投递）→ 同一 messageId 也放行（(messageId, 轮次) 语义）
-    await withLock(() => markMailboxDelivered(root, "default", "b", [ids[0]!], Date.now() - 2_000));
+    await withLock(() => markMailboxDelivered(root, "default", "b", [ids[0]!], Date.now() - 3_000));
     const third = await sweepMembersOnce(limboDeps);
     expect(third.limboDowngraded).toEqual([ids[0]]);
     expect(third.limboAlerted).toEqual([ids[0]]);
     expect(await readMailbox(root, "default", "a")).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("定时器面：startMemberWatchdog 起一个 unref 定时器并至少跑一轮", async () => {

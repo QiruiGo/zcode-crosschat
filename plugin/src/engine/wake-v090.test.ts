@@ -275,6 +275,7 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
     const captured: CapturedSpawn[] = [];
     const res = await attemptWake(baseReq({
       env: { XC_WAKE_ENABLED: "false" },
+      reason: "report",
       receiptIds: [messageId],
       watchWindowMs: 1500,
       watchPollMs: 20,
@@ -298,6 +299,10 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
     expect(captured[0]!.sessionId).toBe("sess_b");
     expect(captured[1]!.sessionId).toBe("sess_b2");
     expect(captured[1]!.prompt).toContain("sessionId=sess_b2");
+    expect(captured[0]!.prompt).toContain("行动提示");
+    expect(captured[1]!.prompt).toContain("行动提示");
+    expect(captured[1]!.prompt).toContain("xc_read");
+    expect(captured[1]!.prompt.length).toBeLessThanOrEqual(4000);
 
     const retry = readEngineEvents().find((e) => e["event"] === "wake-retry")!;
     expect(retry["attempt"]).toBe(1);
@@ -342,6 +347,49 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
     // 重试失败后：重试租约已释放、重试 nonce 已消费（15min 在途标记不挡人工重试）
     const box = await readMailbox(root, "default", "b");
     expect(box[0]!.deliveryClaimedAt).toBeUndefined();
+  });
+
+  it("F6 sessionNotFound retry uses the shared busy gate and marks wakeDeferred", async () => {
+    await seedTeamWithMember("engine", "sess_b");
+    await seedSessionRecord("sess_b", "b");
+    const messageId = await seedMailbox();
+    const captured: CapturedSpawn[] = [];
+    await attemptWake(baseReq({
+      env: { XC_WAKE_ENABLED: "false" },
+      receiptIds: [messageId],
+      watchWindowMs: 1500,
+      watchPollMs: 20,
+      spawn: spawnThenLog(captured, 100, "Error: Session not found: sess_b"),
+    }));
+    await seedTeamWithMember("engine", "sess_b2");
+    await writeSession(root, { sessionId: "sess_b2", cwd: "D:\\ws", startedAt: 1, lastSeen: 1,
+      boundName: "b", liveness: "running", livenessTs: Date.now() });
+    expect(await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-retry-skipped"
+      && e["reason"] === "recipient-turn-running: 目标会话回合进行中，只落邮箱，交由 Stop 或看门狗补醒"))).toBe(true);
+    expect(captured).toHaveLength(1);
+    expect((await readMailbox(root, "default", "b"))[0]?.wakeDeferred).toBe("recipient-turn-running");
+  });
+
+  it("F6 explicit steer retry still runs while the rebound target is busy", async () => {
+    await seedTeamWithMember("engine", "sess_b");
+    await writeSession(root, { sessionId: "sess_b", cwd: "D:\\ws", startedAt: 1, lastSeen: 1,
+      boundName: "b", liveness: "running", livenessTs: Date.now(), pid: 4242 });
+    const messageId = await seedMailbox();
+    const captured: CapturedSpawn[] = [];
+    let alive = true;
+    await attemptWake(baseReq({
+      env: { XC_WAKE_ENABLED: "false" },
+      receiptIds: [messageId],
+      watchWindowMs: 1500,
+      watchPollMs: 20,
+      pidAliveProbe: () => alive,
+      steer: { by: "a", kill: () => { alive = false; return { ok: true }; }, sleep: async () => {} },
+      spawn: spawnThenLog(captured, 100, "Error: Session not found: sess_b"),
+    }));
+    expect(await waitUntil(() => captured.length === 2)).toBe(true);
+    expect(captured.map((entry) => entry.sessionId)).toEqual(["sess_b", "sess_b"]);
+    expect(readEngineEvents().some((event) => event["event"] === "wake-retry-skipped"
+      && event["reason"]?.toString().startsWith("recipient-turn-running"))).toBe(false);
   });
 
   it("非 sessionNotFound 失败（ENOENT 形态）→ 保持 FI-7 既有语义：wake-failed 一次，不触发重试", async () => {

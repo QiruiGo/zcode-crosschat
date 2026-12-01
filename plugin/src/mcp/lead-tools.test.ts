@@ -12,7 +12,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { payloadOf } from "./protocol.js";
 import {
   createLeadToolCore,
@@ -26,6 +26,12 @@ import { engineLogFile } from "../core/paths.js";
 import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
 import { MAX_LEAD_HISTORY, memberState } from "../core/types.js";
 import type { LeadHistoryEntry, Task, TeamMember, TeamState } from "../core/types.js";
+
+// This file asserts lead-transfer orchestration, not host capacity or real spawn.
+vi.mock("../engine/wake.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../engine/wake.js")>();
+  return { ...actual, attemptWake: vi.fn(async () => ({ delivered: "wake" as const, note: "pinned wake fixture" })) };
+});
 
 let workDir: string;
 let stateRoot: string;
@@ -141,7 +147,7 @@ describe("xc_lead_transfer（v0.5 R-2）", () => {
     expect(payload.to).toBe("b");
     expect(payload.from).toBe("a");
     expect(payload.leadSince).toBeGreaterThanOrEqual(now);
-    expect(payload.delivered).toBe("mailbox"); // 无 XC_WAKE_ENABLED
+    expect(payload.delivered).toBe("wake"); // v0.10.4：空闲主控默认尝试唤醒
 
     const team = (await readTeam(stateRoot, "default"))!;
     expect(team.leadKey).toBe("b");
@@ -152,7 +158,7 @@ describe("xc_lead_transfer（v0.5 R-2）", () => {
 
     // 新 lead 邮箱：lead-transfer 通知帧（固定模板字段）
     const bMail = await readMailbox(stateRoot, "default", "b");
-    const notice = bMail.map((m) => JSON.parse(m.content) as Record<string, unknown>).find((c) => c["type"] === "lead-transfer");
+    const notice = bMail.filter((m) => m.content.trimStart().startsWith('{')).map((m) => JSON.parse(m.content) as Record<string, unknown>).find((c) => c["type"] === "lead-transfer");
     expect(notice).toMatchObject({ type: "lead-transfer", teamId: "default", from: "a", to: "b", reason: "验收" });
 
     // 旧 lead 自邮箱：completed 回执

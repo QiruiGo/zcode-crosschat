@@ -1,68 +1,129 @@
 /**
- * M4 hooks-and-face: Stop hook — v0.1.0 V3 probe + v0.2 turn-end snapshot refresh
- * (DESIGN-V0.2.md §7.3.1 机制 2, W4 scope).
- *
- * v0.1.0 behavior kept verbatim: NO stdout at all (an empty output is valid per
- * the strict hook schema — the exact contract the V3 probe keeps) and always
- * exit 0. One engine.jsonl probe line (`hook-stop-probe`) stays so V3
- * verification and the evidence trail can prove the hook fired.
- *
- * v0.2 addition (turn-granularity snapshot refresh, "等效定时刷新"): when the
- * session ending its turn is in the roster — including the lead, which is a
- * roster member too; the check is "readNames hits this sid" via
- * boundNamesForSession (shared.ts) — refresh snapshot.json through W3's
- * refreshSnapshot. Best-effort: any failure goes through auditHookFailure and
- * the hook still exits 0 (hooks are pull-path enhancements, never gates —
- * hooks/shared.ts discipline). Every session's turn end fires Stop, so the
- * snapshot gets refreshed at least once per turn without any timer (D0: no
- * daemon process).
- *
- * Build entry: dist/hooks/stop.mjs (scripts/build.mjs).
+ * Stop: v0.10.4 delivery guard plus the original probe/snapshot refresh.
+ * Only unguarded must-process mail blocks; blocking never marks the session idle.
+ * The session turn lock closes the read/decide/idle handoff with attemptWake.
  */
 import { refreshSnapshot } from '../core/snapshot.js';
 import { markSessionIdle } from '../core/registry.js';
+import { markMailboxGuarded } from '../core/mailbox.js';
+import { mustProcessMessage } from '../core/mail-summary.js';
+import { DEFAULT_TEAM_ID } from '../core/types.js';
+import { SessionTurnBusyError, withSessionTurnLock, withTeamLock } from '../core/lock.js';
 import {
   auditHookFailure,
   boundNamesForSession,
+  collectBoundUnread,
+  emitAdditionalContext,
   HOOK_LOCK_WAIT_MS,
   logHookEvent,
+  MailboxReadError,
   readStdinPayload,
   resolveHookContext,
+  summarizeBoundUnread,
 } from './shared.js';
 
-/**
- * One Stop-hook run: probe line + conditional snapshot refresh.
- * Exported for tests; the process entry below wraps it with the failure path.
- * Throws are intentional — the guarded wrapper turns them into audits.
- */
+async function blockForReadFailure(stateRoot: string, sessionId: string, error: unknown): Promise<void> {
+  await auditHookFailure(stateRoot, 'stop-mailbox-read', error);
+  await logHookEvent(stateRoot, {
+    event: 'stop-guard-block', sessionId, messageIds: [], guardRecorded: false,
+  });
+  const detail = error instanceof MailboxReadError && error.cause instanceof Error
+    ? `（${error.cause.message}）` : '';
+  process.stdout.write(`${JSON.stringify({
+    decision: 'block', reason: `邮箱读取失败，无法确认须处理消息${detail}；请用 xc_read 核对。`,
+  })}\n`);
+}
+
 export async function runStopHook(): Promise<void> {
   const stdin = readStdinPayload();
   const ctx = resolveHookContext('Stop', stdin);
   await logHookEvent(ctx.stateRoot, {
     event: 'hook-stop-probe',
     sessionId: ctx.sessionId ?? null,
-    note: 'v1 probe: no continuation output until V3 key names are verified (DESIGN.md §9 V3)',
+    note: 'v0.10.4 delivery guard',
   });
-  if (ctx.sessionId === undefined) return; // unregistered/unanchored session: nothing to refresh for
-  // v0.9（G-9，PROTOCOL §12.4）：回合结束 → 活性标 idle（registry 记录 + 迁移事件；
-  // best-effort——锁忙即放弃，钩子纪律 pull-path 不设闸）。
-  try {
-    await markSessionIdle(ctx.stateRoot, ctx.sessionId, { waitMs: HOOK_LOCK_WAIT_MS });
-  } catch (error) {
-    await auditHookFailure(ctx.stateRoot, 'stop-liveness', error);
+  if (ctx.sessionId === undefined) return;
+
+  // Binding is resolved only from this hook payload's session id. No parent lookup.
+  // Resolve it before taking the turn lock: an unbound subagent must stay silent,
+  // not turn lock contention into a mailbox-read block.
+  const sessionId = ctx.sessionId;
+  const boundNames = await boundNamesForSession(ctx.stateRoot, sessionId);
+  if (boundNames.length === 0) {
+    try {
+      await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS });
+    } catch (error) {
+      await auditHookFailure(ctx.stateRoot, 'stop-liveness', error);
+    }
+    return;
   }
-  const names = await boundNamesForSession(ctx.stateRoot, ctx.sessionId);
-  if (names.length === 0) return; // not in the roster (neither member nor lead): skip silently
-  // W3 refreshSnapshot(stateRoot, teamId?) — teamId omitted = default team.
-  // A throw here propagates to the guarded wrapper -> audit + exit 0.
-  await refreshSnapshot(ctx.stateRoot);
+  try {
+    await withSessionTurnLock(ctx.stateRoot, sessionId, async () => {
+      const collection = await collectBoundUnread(ctx.stateRoot, sessionId);
+      if (collection.names.length === 0) {
+        try {
+          await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS });
+        } catch (error) {
+          await auditHookFailure(ctx.stateRoot, 'stop-liveness', error);
+        }
+        return;
+      }
+      const blocking = collection.messages.filter((message) => mustProcessMessage(message) && message.guardAt === undefined);
+      if (blocking.length === 0) {
+        if (collection.messages.length > 0) {
+          emitAdditionalContext(summarizeBoundUnread(collection).text);
+        }
+        try {
+          await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS });
+        } catch (error) {
+          await auditHookFailure(ctx.stateRoot, 'stop-liveness', error);
+        }
+        await refreshSnapshot(ctx.stateRoot);
+        return;
+      }
+
+      // Counts and source context cover all unread mail; only guardAt selection
+      // is restricted to the currently blocking subset.
+      const summary = summarizeBoundUnread(collection, { twoStepAction: true });
+      let guardRecorded = true;
+      try {
+        await withTeamLock(ctx.stateRoot, DEFAULT_TEAM_ID, async () => {
+          const byMailbox = new Map<string, string[]>();
+          for (const message of blocking) {
+            const ids = byMailbox.get(message.to) ?? [];
+            ids.push(message.id);
+            byMailbox.set(message.to, ids);
+          }
+          for (const [name, ids] of byMailbox) {
+            await markMailboxGuarded(ctx.stateRoot, DEFAULT_TEAM_ID, name, ids);
+          }
+        }, { waitMs: HOOK_LOCK_WAIT_MS });
+      } catch (error) {
+        guardRecorded = false;
+        await auditHookFailure(ctx.stateRoot, 'stop-guardat-write', error);
+      }
+      await logHookEvent(ctx.stateRoot, {
+        event: 'stop-guard-block',
+        sessionId,
+        messageIds: blocking.map((message) => message.id),
+        threadKeys: summary.groups.map((group) => group.key),
+        guardRecorded,
+      });
+      process.stdout.write(`${JSON.stringify({ decision: 'block', reason: summary.text })}\n`);
+    });
+  } catch (error) {
+    if (error instanceof MailboxReadError) {
+      await blockForReadFailure(ctx.stateRoot, sessionId, error);
+      return;
+    }
+    if (error instanceof SessionTurnBusyError) {
+      await blockForReadFailure(ctx.stateRoot, sessionId, error);
+      return;
+    }
+    throw error;
+  }
 }
 
-/**
- * Guarded process entry: same failure contract as v0.1.0 — audit (engine.jsonl
- * when the state root is known, stderr preview otherwise) and swallow; the
- * process then exits 0 naturally. No stdout is ever written.
- */
 export async function runStopHookGuarded(): Promise<void> {
   try {
     await runStopHook();

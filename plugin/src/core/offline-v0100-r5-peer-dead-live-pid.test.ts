@@ -163,7 +163,7 @@ function eventsOf(name: string): Array<Record<string, unknown>> {
 }
 
 function deps(): WatchdogDeps {
-  return { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot } };
+  return { stateRoot: root, workspace: "D:\\ws", env: { XC_MESSAGING_DIR: peerRoot }, spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps["spawn"] };
 }
 
 describe("v0.10.0 集成员·R5：peer 死分区旧记录 + 注册表活 pid → 看门狗不判 member-dead", () => {

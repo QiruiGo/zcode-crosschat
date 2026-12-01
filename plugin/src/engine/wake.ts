@@ -140,10 +140,12 @@ import {
   releaseMailboxDelivery,
   appendMailbox,
   createMessage,
+  mutateMailbox,
   sweepLimboDeliveriesLocked,
 } from "../core/mailbox";
 import { readFileSync, rm, appendFileSync, mkdirSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 // v0.9.8（S2）：steer 终止手段（Windows taskkill / 非 Windows 信号）——同步 spawn。
 import { spawnSync } from "node:child_process";
 // v0.9.1（G-12-b）：容量闸冷却记录用 promise 版 mkdir/rm（与 core/atomic.ts 同族口径）。
@@ -155,7 +157,7 @@ import { mkdir, readFile, rm as rmAsync, open, readdir } from "node:fs/promises"
 import { readJsonl } from "../core/jsonl";
 import { inboxFile } from "../core/paths";
 import { logEngineEvent } from "../core/log";
-import { pidAlive, withTeamLock } from "../core/lock";
+import { LockBusyError, pidAlive, readLockHolder, sessionTurnLockName, withFileLock, withTeamLock } from "../core/lock";
 import { wakeLifecycleFile, wakeLogFile, engineLogFile, wakeDir, wakeFile, logsDir } from "../core/paths";
 import { dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "../core/atomic.js";
@@ -203,6 +205,7 @@ import {
   type WakeNonce,
 } from "../core/types";
 import { sessionTurnInProgress } from "../core/liveness";
+import { mustProcessMessage, renderMailSummary, wakeSceneMustProcess } from "../core/mail-summary";
 import { spawnResume, type WakeSpawnConfig } from "./resume-cli";
 import { COMPACT_IN_PROGRESS_STALE_MS } from "./compact.js";
 import { explicitSpawnConfigError, resolveZcodeSpawnConfig, type ResolvedSpawnConfig } from "./zcode-locate";
@@ -458,6 +461,7 @@ async function discloseProviderRateLimit(
     scene: string;
     evidence: string;
     where: string;
+    spawn?: typeof spawnResume;
   },
 ): Promise<void> {
   const digest = wakeNonceDigest(input.nonceToken);
@@ -482,6 +486,8 @@ async function discloseProviderRateLimit(
     `[zcode-crosschat 引擎信号] wake-degraded：唤醒 "${input.to}" 疑似被 provider 限流杀死`
       + `（场景 ${input.scene}，${input.where}）：${input.evidence}。`
       + `消息仍在邮箱（pull 兜底不丢），限流消退后可重发；持续限流请调低唤醒频率或检查 provider 额度。`,
+      process.env,
+      input.spawn,
   );
 }
 
@@ -837,6 +843,8 @@ export function isWakeEnabled(raw: string | undefined | null): boolean {
 export interface MailIdentity {
   from: string;
   content: string;
+  /** v0.10.4: replies to different parents are distinct deliveries. */
+  replyTo?: string;
   /** 收件人当前开放任务/attempt 快照（无则为 undefined）。 */
   taskId?: string;
   attemptId?: string;
@@ -881,6 +889,7 @@ export function findDuplicateMail(
     (m) =>
       m.from === candidate.from &&
       m.content === candidate.content &&
+      eqOpt(m.replyTo, candidate.replyTo) &&
       eqOpt(m.taskId, candidate.taskId) &&
       eqOpt(m.attemptId, candidate.attemptId) &&
       eqOpt(m.sourceTaskId, candidate.sourceTaskId) &&
@@ -965,6 +974,8 @@ export interface WakePromptInput {
   receiptIds: readonly string[];
   /** 正文文本：任务票（dispatch）/回执摘要（report）/消息内容（message），由调用方给定。 */
   bodyText: string;
+  /** v0.10.4: shared summary points for report/alert/notify wakes. */
+  summaryText?: string;
   /** 是否附加成员守则（dispatch 场景 true；report/message 唤醒省略以免噪声）。 */
   includeMemberRules?: boolean;
   /**
@@ -1179,9 +1190,12 @@ export function buildWakePrompt(input: WakePromptInput, maxChars: number = WAKE_
   // v0.6（C1）：urgent 唤醒 → 正文携带段首位插横幅（横幅 + 原正文合计受正文预算
   // 约束；横幅固定短行，超长时先压正文再压横幅尾部——truncateBody 作用于合计文本，
   // 保横幅与正文头部的可读顺序）。
-  const body = input.urgent === true
-    ? `${URGENT_WAKE_BANNER}\n${input.bodyText}`
+  const carriedBody = input.summaryText !== undefined && input.summaryText !== ''
+    ? `${input.summaryText}\n${input.bodyText}`
     : input.bodyText;
+  const body = input.urgent === true
+    ? `${URGENT_WAKE_BANNER}\n${carriedBody}`
+    : carriedBody;
 
   // 分隔符开销：parts 以 "\n\n" 连接（v0.9.8 R1：队友行计入分隔符与预算）。
   const sepCount = ((rules === undefined ? 3 : 4) + (rosterLine === undefined ? 0 : 1)) * 2;
@@ -1493,6 +1507,7 @@ export async function capacityWakeDeferral(
   now: number,
   scope: WakeCooldownScope,
   sampleOverride?: CapacitySample,
+  spawn?: typeof spawnResume,
 ): Promise<WakeDeferral | undefined> {
   // v0.9.3（B1）：容量三旋钮分层现读（file=config.json capacity 段 > env > 内置默认）。
   // 每次调用现读无缓存——改文件即热生效（G-6 同款契约）；畸形逐层披露进 warnings。
@@ -1616,7 +1631,7 @@ export async function capacityWakeDeferral(
   }
   // v0.9.3（B3）：本次是**新鲜** deferral（cooldownActive=false；窗内沿用不计数）——
   // 进累积窗，达阈值且本窗未告警过 → urgent lead（每窗一次，节流态在状态文件里）。
-  await recordWakeDeferral(stateRoot, env, now, key, deferral);
+  await recordWakeDeferral(stateRoot, env, now, key, deferral, spawn);
   return deferral;
 }
 
@@ -1764,6 +1779,7 @@ export async function recordWakeDeferral(
   now: number,
   key: string,
   deferral: WakeDeferral,
+  spawn?: typeof spawnResume,
 ): Promise<void> {
   const threshold = deferredAlertNFromEnv(env);
   const windowMs = deferredAlertWindowMsFromEnv(env);
@@ -1798,6 +1814,8 @@ export async function recordWakeDeferral(
     + `${deferral.detail.slice(0, 3).join("；")}。消息不丢（均留邮箱，pull 兜底），但无人值守成员的自动开工被持续挡下——`
     + "请降低内存压力（结束多余无头回合/会话），或调整 XC_MEM_WARN_WATERMARK / XC_TURN_ESTIMATE_BYTES / "
     + "XC_MEM_WAKE_COOLDOWN_MS，确认要关闸用 XC_MEM_WAKE_GATE=off（或 config.json capacity.wake_gate=false，均不静默）。",
+    env,
+    spawn,
   );
 }
 
@@ -1825,6 +1843,7 @@ export async function trackWakeOff(
   to: string,
   scene: string,
   gateSource: string,
+  spawn?: typeof spawnResume,
 ): Promise<void> {
   const thresholdMs = wakeOffAlertMsFromEnv(env);
   if (thresholdMs <= 0) return; // 告警关（0=显式关闭）
@@ -1858,6 +1877,8 @@ export async function trackWakeOff(
         + `当前有 ${pending} 条待投递消息堆在邮箱——无人值守成员不会自动开工。`
         + "如这是有意的（有人在看/暂不需要自动开工）可忽略；否则在工作区 .crosschat/config.json 写 "
         + '{"wake_enabled": true} 一行开启（引擎供给成员本就免开关，不受影响）。',
+        env,
+        spawn,
       );
       return;
     }
@@ -2297,16 +2318,53 @@ function appendWakeLifecycle(file: string, line: Record<string, unknown>): void 
  * lead 解析不到（无队伍/roster 空）→ 静默跳过（engine.jsonl 仍是真源）。
  * 告知是尽力面：失败不阻断信号本身（调用方已留痕）。
  */
-async function notifyLeadUrgent(stateRoot: string, teamId: string, text: string): Promise<void> {
-  try {
-    const team = await readTeam(stateRoot, teamId);
-    if (team === undefined) return;
-    const leadKey = leadKeyOf(team);
-    if (leadKey === "") return;
-    await appendMailbox(stateRoot, teamId, leadKey, createMessage("engine", leadKey, text, { urgent: true }));
-  } catch {
-    /* 告知尽力而为 */
-  }
+/**
+ * Causal recursion guard for lead alerts. AsyncLocalStorage keeps the guard alive
+ * for timers/failure listeners created by attemptWake, while independent concurrent
+ * alerts have separate contexts and therefore never suppress one another.
+ */
+const leadAlertContext = new AsyncLocalStorage<ReadonlySet<string>>();
+
+/** v0.10.4: append the alert and try an idle lead wake; recursive failure alerts stop here. */
+async function notifyLeadUrgent(
+  stateRoot: string,
+  teamId: string,
+  text: string,
+  env: NodeJS.ProcessEnv = process.env,
+  spawn?: typeof spawnResume,
+): Promise<void> {
+  const guardKey = `${stateRoot}\u0000${teamId}`;
+  const ancestors = leadAlertContext.getStore();
+  if (ancestors?.has(guardKey) === true) return;
+  const context = new Set([...(ancestors ?? []), guardKey]);
+  await leadAlertContext.run(context, async () => {
+    try {
+      const team = await readTeam(stateRoot, teamId);
+      if (team === undefined) return;
+      const leadKey = leadKeyOf(team);
+      if (leadKey === "") return;
+      const lead = team.members.find((member) => member.key === leadKey);
+      const message = createMessage("engine", leadKey, text, { urgent: true, deliveryClaimedAt: Date.now() });
+      await appendMailbox(stateRoot, teamId, leadKey, message);
+      if (lead?.sessionId === undefined || lead.sessionId === '') return;
+      await attemptWake({
+        stateRoot,
+        teamId,
+        toAgentKey: leadKey,
+        toSessionId: lead.sessionId,
+        workspace: process.env['ZCODE_PROJECT_DIR'] ?? process.cwd(),
+        reason: "watchdog-alert",
+        receiptIds: [message.id],
+        ticket: text,
+        urgent: true,
+        env,
+        deferIfOwnTurnLockHeld: true,
+        ...(spawn !== undefined ? { spawn } : {}),
+      });
+    } catch {
+      /* 告知尽力而为 */
+    }
+  });
 }
 
 /**
@@ -2336,6 +2394,8 @@ export interface WakeLifecycleWatchConfig {
   scene: string;
   /** 唤醒子 stdout/stderr 日志（exit 尾行的失败证据快照来源）。 */
   wakeLog: string;
+  /** Test-injected spawn, forwarded to lead alert wakes. */
+  spawn?: typeof spawnResume;
   /** 生命周期日志文件（start 头行已由 attemptWake 在 spawn 前写下）。 */
   lifecycleFile: string;
   /** 投递盖章时刻（spawn 成功；limbo/wake-slow 两个计时都从它起算）。
@@ -3034,6 +3094,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               scene: cfg.scene,
               evidence: rateLimit,
               where: "wake-child-exit",
+              ...(cfg.spawn !== undefined ? { spawn: cfg.spawn } : {}),
             });
           }
         }
@@ -3211,6 +3272,8 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               + `消息已盖投递章仍在邮箱（pull 兜底不丢）。`
               + `若成员会话已死，请重发或由 lead 用 xc_team({action:"member-add"}) 幂等重供给。`
               + `（0 字节日志不作失败判据；只有 ≥5min 无 session-start 才判慢。）`,
+              process.env,
+              cfg.spawn,
             );
           }
         }
@@ -3444,6 +3507,8 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               + `已自动降级回 unread（重新可注入/可 pull）。目标 "${cfg.to}"（sid ${cfg.sid}）的唤醒回合`
               + `疑似在消费前死亡（内存红线 OOM / 宿主重启杀无头子进程）。消息 id：`
               + `${fresh.map((m) => m.id).join(", ")}。可重发，或让成员 xc_read({scope:"inbox"}) 兜底。`,
+              process.env,
+              cfg.spawn,
             );
           }
           // 收工：本轮次已处理（有降级=已告知 lead；无降级=都已消费/无 limbo）。
@@ -3527,6 +3592,8 @@ export interface WakeRequest {
   lifecycleWindowMs?: number;
   /** v0.9.1（G-12v3）：pid 存活判定注入（测试用；缺省 core/lock 的 pidAlive）。 */
   pidAliveProbe?: (pid: number) => boolean;
+  /** Test-only turn-lock wait override; production uses WAKE_TURN_LOCK_WAIT_MS. */
+  turnLockWaitMs?: number;
   /**
    * v0.9.1（G-12-b）测试注入：容量样本（缺省=真采样 `sampleCapacity`）——与
    * `req.cfg`/`req.spawn` 同一注入纪律：注入即信任，生产路径永不传。
@@ -3556,6 +3623,8 @@ export interface WakeRequest {
    * 缺省（不传）= 既有唤醒路径逐字节不变（steer 默认关闭，方案 §四 不变式 3）。
    */
   steer?: SteerDirective;
+  /** Internal: nested lead alerts must not wait for the caller's own turn lock. */
+  deferIfOwnTurnLockHeld?: boolean;
 }
 
 export interface WakeResult {
@@ -3682,6 +3751,95 @@ export function mailboxOnlyNote(reason: string): string {
  * 补记 engine.jsonl 并尽力释放租约，不影响已返回的决策。
  * duplicate 态不在本函数产生——M3 在锁内自判（§2.8 dispatch 行为）。
  */
+/** The interactive-lead default filters this delivery, never the whole inbox. */
+async function interactiveLeadChatOnly(input: {
+  stateRoot: string;
+  teamId: string;
+  to: string;
+  receiptIds: readonly string[];
+  scene: string;
+  gateSource: string;
+}): Promise<boolean> {
+  if (input.gateSource !== 'interactive-lead') return false;
+  const related = (await readMailbox(input.stateRoot, input.teamId, input.to))
+    .filter((message) => input.receiptIds.includes(message.id));
+  return !wakeSceneMustProcess(input.scene) && !related.some(mustProcessMessage);
+}
+
+/** Stop hook timeout is 10000ms in plugin/hooks/hooks.json; wait beyond it. */
+export const WAKE_TURN_LOCK_WAIT_MS = 12_000;
+
+type RecipientTurnSnapshot =
+  | { state: 'busy' | 'idle'; record: SessionRecord | undefined }
+  | { state: 'lock-busy'; record?: undefined };
+
+/** The one turn-lock snapshot shared by primary wakes, retries and steer. */
+async function recipientTurnSnapshot(input: {
+  stateRoot: string;
+  sid: string;
+  now: number;
+  deferIfOwnTurnLockHeld?: boolean;
+  waitMs?: number;
+}): Promise<RecipientTurnSnapshot> {
+  const lockName = sessionTurnLockName(input.sid);
+  if (input.deferIfOwnTurnLockHeld === true
+    && (await readLockHolder(input.stateRoot, lockName))?.pid === process.pid) {
+    return { state: 'lock-busy' };
+  }
+  try {
+    // Same file lock as Stop. The default wait exceeds the host's 10s Stop hook
+    // timeout; nested same-process notifications never wait for their own turn.
+    return await withFileLock(input.stateRoot, lockName, async () => {
+      const record = await readSession(input.stateRoot, input.sid).catch(() => undefined);
+      return { state: sessionTurnInProgress(record, input.now) ? 'busy' as const : 'idle' as const, record };
+    }, { waitMs: input.waitMs ?? WAKE_TURN_LOCK_WAIT_MS });
+  } catch (error) {
+    if (error instanceof LockBusyError) return { state: 'lock-busy' };
+    throw error;
+  }
+}
+
+/** The one busy predicate shared by primary wakes and sessionNotFound retries. */
+async function recipientTurnBusy(input: {
+  stateRoot: string;
+  sid: string;
+  now: number;
+  deferIfOwnTurnLockHeld?: boolean;
+  waitMs?: number;
+}): Promise<boolean> {
+  return (await recipientTurnSnapshot(input)).state !== 'idle';
+}
+
+/** Persist the same structured deferral for primary wakes and retries. */
+async function recordRecipientTurnDeferred(input: {
+  stateRoot: string;
+  teamId: string;
+  to: string;
+  receiptIds: readonly string[];
+  event: 'wake-skipped' | 'wake-retry-skipped';
+  scene?: string;
+}): Promise<string> {
+  const reason = "recipient-turn-running: 目标会话回合进行中，只落邮箱，交由 Stop 或看门狗补醒";
+  await logEngineEvent(input.stateRoot, {
+    event: input.event,
+    reason,
+    ...(input.scene !== undefined ? { scene: input.scene } : {}),
+    teamId: input.teamId,
+    to: input.to,
+    wakeDeferred: "recipient-turn-running",
+  });
+  await withLockBestEffort(input.stateRoot, input.teamId, async () => {
+    const ids = [...input.receiptIds];
+    if (ids.length > 0) {
+      await mutateMailbox(input.stateRoot, input.teamId, input.to, ids, (message) => ({
+        ...message,
+        wakeDeferred: "recipient-turn-running",
+      }));
+    }
+  });
+  return reason;
+}
+
 export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   const now = req.now ?? Date.now();
   const toKey = sanitizeKey(req.toAgentKey);
@@ -3693,6 +3851,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   //    注：旧版「不碰磁盘先判」的优化随分层取消——file 层与成员身份都在盘上，
   //    这是 G-6「配置跟工作区走」决策的固有代价（小文件、投递频率级读取）。
   const target = await readWakeTargetMember(stateRoot, req.teamId, toKey);
+  const wakeTeam = await readTeam(stateRoot, req.teamId).catch(() => undefined);
+  const wakeLeadKey = wakeTeam !== undefined ? leadKeyOf(wakeTeam) : undefined;
   // v0.9.8（S1）：steer 目标分类（**早分类**——attemptWake 的每条返回路径都要能带
   // 如实的 steer 回执，S5）。会话记录一次读盘（liveness/pid 真源在
   // registry/sessions/<sid>.json，v0.9.4 A1 由 SessionStart 钩子写入宿主进程 pid）；
@@ -3783,7 +3943,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       },
     } as T;
   };
-  const gate = resolveWakeGate(stateRoot, req.env, target);
+  const gate = resolveWakeGate(stateRoot, req.env, target, wakeLeadKey);
   if (gate.warning !== undefined) {
     // 畸形 config.json：回落次层（WARNING 披露对齐 env 卫生口径；不阻断本次判定）。
     await logEngineEvent(stateRoot, {
@@ -3860,7 +4020,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 「wake 关闭不能无声」）；owner-present/inflight 等挡下与开关无关，不记持续态。
     // 达 XC_WAKE_OFF_ALERT_MS（缺省 30min）且有 pending 消息 → urgent lead 一次。
     if (gate.enabled === false) {
-      await trackWakeOff(stateRoot, req.env, now, req.teamId, toKey, req.reason, gate.source);
+      await trackWakeOff(stateRoot, req.env, now, req.teamId, toKey, req.reason, gate.source, req.spawn);
     }
     await logEngineEvent(stateRoot, {
       event: "wake-skipped", reason: pre.reason, scene: req.reason, teamId: req.teamId, to: toKey,
@@ -3872,6 +4032,66 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     });
     // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(pre.reason) }, { skipReason: pre.reason });
+  }
+  // v0.10.4 B6: ordinary wakes always take the turn lock. Steer may preempt only
+  // when the locked snapshot confirms a live turn; an idle steer degrades to a
+  // normal wake and immediately rechecks the busy gate before proceeding.
+  let busyDeferred: boolean;
+  if (req.steer === undefined) {
+    busyDeferred = await recipientTurnBusy({
+      stateRoot,
+      sid: req.toSessionId,
+      now,
+      deferIfOwnTurnLockHeld: req.deferIfOwnTurnLockHeld,
+      waitMs: req.turnLockWaitMs,
+    });
+  } else {
+    const turnInput = {
+      stateRoot,
+      sid: req.toSessionId,
+      now,
+      deferIfOwnTurnLockHeld: req.deferIfOwnTurnLockHeld,
+      waitMs: req.turnLockWaitMs,
+    };
+    const first = await recipientTurnSnapshot(turnInput);
+    if (first.state === 'busy') {
+      steerClass = classifySteerTarget({ member: target, record: first.record, now, alive: req.pidAliveProbe });
+      // A confirmed busy turn may be preempted only when classification allows it.
+      // Unsupported/interactive steer retains its existing soft-interrupt wake path;
+      // the later preempt block still requires result === "preempted".
+      busyDeferred = false;
+    } else if (first.state === 'idle') {
+      steerClass = classifySteerTarget({ member: target, record: first.record, now, alive: req.pidAliveProbe });
+      const recheck = await recipientTurnSnapshot(turnInput);
+      busyDeferred = recheck.state !== 'idle';
+    } else {
+      busyDeferred = true;
+    }
+  }
+  if (busyDeferred) {
+    const reason = await recordRecipientTurnDeferred({
+      stateRoot,
+      teamId: req.teamId,
+      to: toKey,
+      receiptIds: req.receiptIds,
+      event: 'wake-skipped',
+      scene: req.reason,
+    });
+    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
+  }
+
+  // v0.10.4 B2: the interactive-lead default filters this delivery, not the whole inbox.
+  if (await interactiveLeadChatOnly({
+    stateRoot,
+    teamId: req.teamId,
+    to: toKey,
+    receiptIds: req.receiptIds,
+    scene: req.reason,
+    gateSource: gate.source,
+  })) {
+    const reason = "interactive-lead-chat-only: 主控默认只唤醒须处理消息；普通聊天留待下一回合边界摘要";
+    await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey });
+    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
   }
   // v0.9.3（B3②）：生效值恢复 true——清掉关闭持续态（下一次持续关闭重新起算）。
   // 位置在预判通过处：此刻 gate.enabled 恒 true（engine-member 免开关同算恢复）。
@@ -3941,6 +4161,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // v0.9.2（C3）：冷却键域 = teamId + 收方 + 紧急度——一个成员的 RED 不再静默挡全队。
     { teamId: req.teamId, to: toKey, urgent: req.urgent === true },
     req.capacitySample,
+    req.spawn,
   );
   if (capacityDeferral !== undefined) {
     const reason = `capacity-red: 内存容量预警（${capacityDeferral.detail.join("；")}）——不 spawn 无头回合，消息留邮箱（pull 兜底），${Math.round(capacityDeferral.retryAfterMs / 1000)}s 后重新判定`;
@@ -4079,6 +4300,16 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // 正文 + taskId/journal 指针；C2 短指令）；R1 → 队友名单行进 identity 段后。
   const adoptByPpid = adoptByPpidEnabledFromEnv(req.env);
   const receiptTaskId = await resolveReceiptTaskId(stateRoot, req.teamId, toKey, ids);
+  let wakeSummary: string | undefined;
+  if (['report', 'watchdog-alert', 'lead-notice'].includes(req.reason)) {
+    const history = await readMailbox(stateRoot, req.teamId, toKey).catch(() => []);
+    const related = history.filter((message) => ids.includes(message.id));
+    wakeSummary = renderMailSummary({
+      messages: related,
+      history,
+      ...(wakeTeam !== undefined ? { team: wakeTeam } : {}),
+    }).text;
+  }
   const steerEnvelope = req.steer !== undefined
     ? buildSteerEnvelope({
         body: req.ticket,
@@ -4098,6 +4329,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     wakeToken: token,
     receiptIds: ids,
     bodyText: steerEnvelope ?? req.ticket,
+    ...(wakeSummary !== undefined ? { summaryText: wakeSummary } : {}),
     includeMemberRules: includeRulesForScene(req.reason),
     scene: req.reason,
     adoptByPpidEnabled: adoptByPpid,
@@ -4165,6 +4397,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       `[zcode-crosschat 引擎信号] ${event}：唤醒 "${toKey}" 失败（${where}）：${String(err).slice(0, 300)}`
       + `（场景 ${req.reason}）。消息仍在邮箱（pull 兜底不丢，租约到期可重试）`
       + `——可重发，或让成员 xc_read({scope:"inbox"}) 直接消费。`,
+      req.env,
+      req.spawn,
     );
   };
   // v0.9.1（G-12v3）：spawn 即写 start 头行（nonce 摘要/sid/ts）——在任何 spawn 尝试
@@ -4304,6 +4538,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     sid: req.toSessionId,
     scene: req.reason,
     wakeLog: logFile,
+    ...(req.spawn !== undefined ? { spawn: req.spawn } : {}),
     lifecycleFile,
     stampedAt: now,
     // v0.9.4（A4）：spawn 时刻（与 stampedAt 之差 = spawn 前开销）——wake-consumed
@@ -4437,7 +4672,39 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       && (memberState(rebound) === "provisioning" || memberState(rebound) === "failed" || memberState(rebound) === "removed")
       ? memberState(rebound)
       : undefined;
-    const retryGate = resolveWakeGate(stateRoot, req.env, rebound);
+    const retryTeam = await readTeam(stateRoot, req.teamId).catch(() => undefined);
+    const retryLeadKey = retryTeam !== undefined ? leadKeyOf(retryTeam) : undefined;
+    const retryGate = resolveWakeGate(stateRoot, req.env, rebound, retryLeadKey);
+    if (steerClass?.result !== 'preempted' && await recipientTurnBusy({
+      stateRoot,
+      sid,
+      now: retryNow,
+      deferIfOwnTurnLockHeld: req.deferIfOwnTurnLockHeld,
+      waitMs: req.turnLockWaitMs,
+    })) {
+      await recordRecipientTurnDeferred({
+        stateRoot,
+        teamId: req.teamId,
+        to: toKey,
+        receiptIds: req.receiptIds,
+        event: 'wake-retry-skipped',
+        scene: req.reason,
+      });
+      return;
+    }
+    if (await interactiveLeadChatOnly({
+      stateRoot,
+      teamId: req.teamId,
+      to: toKey,
+      receiptIds: req.receiptIds,
+      scene: req.reason,
+      gateSource: retryGate.source,
+    })) {
+      await logEngineEvent(stateRoot, {
+        event: "wake-retry-skipped", reason: "interactive-lead-chat-only", teamId: req.teamId, to: toKey,
+      });
+      return;
+    }
     // v0.9.6（R1①）：重试前复检的在途闸同用活体证据版——孤儿票不触发 wake-retry-skipped。
     const retryInflight = await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now: retryNow });
     // v0.9.1（G-12-b）：容量闸对重试同等有效——重试也是一次 spawn，内存红线期重试
@@ -4449,6 +4716,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       retryNow,
       // v0.9.2（C3）：重试与原始尝试同一键域（同 teamId/收方/紧急度）——冷却语义一致。
       { teamId: req.teamId, to: toKey, urgent: req.urgent === true },
+      req.capacitySample,
+      req.spawn,
     );
     if (retryGateState !== undefined || !retryGate.enabled || retryInflight !== undefined || retryCapacity !== undefined) {
       const reason = retryGateState !== undefined
@@ -4506,6 +4775,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       wakeToken: retryToken,
       receiptIds: retryIds,
       bodyText: retrySteerEnvelope ?? req.ticket,
+      ...(wakeSummary !== undefined ? { summaryText: wakeSummary } : {}),
       includeMemberRules: includeRulesForScene(req.reason),
       scene: req.reason,
       adoptByPpidEnabled: adoptByPpid,
@@ -4620,6 +4890,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       sid,
       scene: req.reason,
       wakeLog: retryLogFile,
+      ...(req.spawn !== undefined ? { spawn: req.spawn } : {}),
       lifecycleFile: wakeLifecycleFile(stateRoot, toKey, retryNow),
       stampedAt: spawnedAt,
       // v0.9.6（V095-15）：双窗口都锚首轮 spawn（见上）。v0.9.4（A2）：确认结算读取位。
@@ -4683,6 +4954,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
             scene: req.reason,
             evidence: rateLimit,
             where: retried ? "wake-retry-child" : "wake-child",
+            ...(req.spawn !== undefined ? { spawn: req.spawn } : {}),
           }).catch(() => undefined);
         }
       }
