@@ -84,7 +84,7 @@ function snapshotFiles(dir = stateRoot): Record<string, string> {
 describe('v0.10.4 relay/read threading', () => {
   it('relay-replyto-validation-and-render', async () => {
     await seed();
-    const root = createMessage('a', 'b', 'root first line');
+    const root = createMessage('a', 'b', 'root first line\nSECOND-LINE-MUST-NOT-LEAK');
     await appendMailbox(stateRoot, 'default', 'b', root);
     const core = createTeamRelayCore(deps());
     const result = payload(await core.xc_message({ to: 'b', msg: 'reply body', replyTo: root.id }, 'conn-a'));
@@ -92,6 +92,7 @@ describe('v0.10.4 relay/read threading', () => {
     const stored = (await readMailbox(stateRoot, 'default', 'b')).find((message) => message.id === result['messageId']);
     expect(stored?.replyTo).toBe(root.id);
     expect(stored).toMatchObject({ replyToFrom: 'a', replyToExcerpt: 'root first line' });
+    expect(stored?.replyToExcerpt).not.toContain('SECOND-LINE-MUST-NOT-LEAK');
     expect(renderMailSummary({ messages: [stored!] }).text).toContain('回复 a的root first line');
     const audit = () => existsSync(engineLogFile(stateRoot)) ? readFileSync(engineLogFile(stateRoot), 'utf8') : '';
     const auditBefore = audit();
