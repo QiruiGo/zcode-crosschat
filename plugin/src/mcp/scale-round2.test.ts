@@ -52,7 +52,11 @@ afterEach(async () => {
 });
 
 function coreWith(env: NodeJS.ProcessEnv = {}): ToolCore {
-  return createToolCore({ stateRoot, workspace: workDir, env });
+  return createToolCore({
+    stateRoot,
+    workspace: workDir,
+    env: { XC_MESSAGING_DIR: join(workDir, "peer-root"), ...env },
+  });
 }
 
 /** 注册辅助：模拟 SessionStart 钩子落盘 sessions/<sid>.json 后走 hook 路径。 */

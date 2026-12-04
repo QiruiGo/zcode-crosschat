@@ -261,7 +261,11 @@ describe("入站策略解析（policy.json > env > default，fail-open）", () =
   });
 
   it("无 policy.json 时 env XC_INBOUND_MODE 生效（hold）", async () => {
-    deps = { stateRoot, workspace: workDir, env: { XC_INBOUND_MODE: "hold" } };
+    deps = {
+      stateRoot,
+      workspace: workDir,
+      env: { XC_INBOUND_MODE: "hold", XC_MESSAGING_DIR: join(workDir, "peer-root") },
+    };
     guarded = withGuards(createToolCore(deps), deps);
     const connA = nextConn();
     const connB = nextConn();

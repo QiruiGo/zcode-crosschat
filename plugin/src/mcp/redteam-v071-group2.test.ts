@@ -105,7 +105,11 @@ describe('规模压-B3：重复派发去重键（不含发送方）', () => {
   beforeEach(async () => {
     workDir = mkdtempSync(join(tmpdir(), 'xc-v071-b3-'));
     stateRoot = join(workDir, '.crosschat');
-    core = createToolCore({ stateRoot, workspace: workDir, env: {} });
+    core = createToolCore({
+      stateRoot,
+      workspace: workDir,
+      env: { XC_MESSAGING_DIR: join(workDir, 'peer-root') },
+    });
   });
   afterEach(() => {
     rmSync(workDir, { recursive: true, force: true });

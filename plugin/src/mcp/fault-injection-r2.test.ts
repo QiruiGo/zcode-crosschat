@@ -48,7 +48,11 @@ let core: ToolCore;
 beforeEach(async () => {
   workDir = await mkdtemp(join(tmpdir(), "xc-fi-r2-"));
   stateRoot = join(workDir, ".crosschat");
-  core = createToolCore({ stateRoot, workspace: workDir, env: {} }); // wake 关 → mailbox
+  core = createToolCore({
+    stateRoot,
+    workspace: workDir,
+    env: { XC_MESSAGING_DIR: join(workDir, "peer-root") },
+  }); // wake 关 → mailbox
 });
 
 afterEach(async () => {

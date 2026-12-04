@@ -67,7 +67,11 @@ function makeCore(env: NodeJS.ProcessEnv = {}): ToolCore {
   // XC_MEM_WAKE_GATE=off 显式声明闸状态：开唤醒的用例不注入容量样本，闸开时唤醒成败
   // 取决于宿主可用内存（跌破预警线即在 spawn 前被拦，wake-failed 断言随之落空）。
   // 容量闸行为不在本文件被测面（wake-v092-capacity 成对覆盖红/绿样本）。
-  const deps: ToolDeps = { stateRoot, workspace: workDir, env: { XC_MEM_WAKE_GATE: "off", ...env } };
+  const deps: ToolDeps = {
+    stateRoot,
+    workspace: workDir,
+    env: { XC_MEM_WAKE_GATE: "off", XC_MESSAGING_DIR: join(workDir, "peer-root"), ...env },
+  };
   return withTaskEdges(createToolCore(deps), deps);
 }
 

@@ -1,13 +1,16 @@
 /**
- * Peer 根隔离守卫：用 TypeScript AST 扫描 plugin/src 下全部测试文件。
+ * Peer 根隔离守卫：第一道防线是 vitest 配置的全局 XC_MESSAGING_DIR；本文件用 TypeScript
+ * AST 扫描 plugin/src 下全部测试文件，作为逐文件钉根的第二道防线。
  * 会触达 peer 注册表的文件必须显式设置 XC_MESSAGING_DIR，或整体 mock peer 根模块；
  * 只测根解析/显式注入临时根的用例走带理由的豁免清单，避免把参数化隔离误报为漏写。
  */
 import { describe, expect, it } from "vitest";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import vitestConfig from "../../vitest.config.js";
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const PEER_CALLS = new Set([
@@ -131,6 +134,16 @@ function collectTestFiles(dir: string): string[] {
 }
 
 describe("测试 peer 根隔离", () => {
+  it("vitest 配置声明并注入全局 peer 根 TEMP 兜底", () => {
+    const configured = vitestConfig.test?.env?.XC_MESSAGING_DIR;
+    expect(configured, "vitest.config.ts 的 test.env 必须设置 XC_MESSAGING_DIR").toEqual(expect.any(String));
+    for (const value of [configured, process.env.XC_MESSAGING_DIR]) {
+      expect(value, "配置声明与 worker 的 process.env 都必须有全局兜底").toEqual(expect.any(String));
+      const fromTmp = relative(tmpdir(), value!);
+      expect(fromTmp, "peer 根必须位于系统 TEMP 之下").toMatch(/^xc-vitest-peers-\d+$/);
+    }
+  });
+
   it.each([
     ["createToolCore({ stateRoot, env: {} })", "createToolCore"],
     ["core.xc_register({})", "xc_register"],

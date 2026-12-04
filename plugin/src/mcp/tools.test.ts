@@ -56,7 +56,11 @@ let core: ToolCore;
 beforeEach(async () => {
   workDir = await mkdtemp(join(tmpdir(), "xc-m3-test-"));
   stateRoot = join(workDir, ".crosschat");
-  core = createToolCore({ stateRoot, workspace: workDir, env: { XC_WAKE_ENABLED: "false" } }); // 本文件不测唤醒：显式关闭主控默认
+  core = createToolCore({
+    stateRoot,
+    workspace: workDir,
+    env: { XC_WAKE_ENABLED: "false", XC_MESSAGING_DIR: join(workDir, "peer-root") },
+  }); // 本文件不测唤醒：显式关闭主控默认
 });
 
 afterEach(async () => {

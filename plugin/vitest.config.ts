@@ -1,4 +1,6 @@
 import { defineConfig } from "vitest/config";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 export default defineConfig({
   test: {
@@ -22,6 +24,15 @@ export default defineConfig({
     // 真入口、真实子进程）由本项统一关掉；engine/mcp 用例显式传 env 的，闸状态在各自
     // 请求 env 里声明（默认不带 XC_MEM_WAKE_GATE 即闸开）。容量闸专项用例自会显式
     // 打开并注入样本。规则见 docs/TESTING.md。
-    env: { XC_MEM_WAKE_GATE: "off" },
+    // Peer 根全局兜底：每条 vitest 运行使用主进程 PID 对应的 TEMP 子目录，避免经未枚举入口
+    // （handleRead、handleTeam、createLeadToolCore、runStopHook 等）回落到用户真实目录。
+    // 真实目录是活注册表，被测试污染会影响用户正在用的会话；逐个钉根追不完所有入口。
+    // 配置在 vitest 主进程求值，同一次运行的 worker 继承同一路径；不同运行由各自
+    // 主进程 PID 区分，不跨运行共享。进程退出后不主动删除，交给系统清理 TEMP，避免
+    // 退出钩子在 Windows 上遇到文件占用而拖慢或阻断测试收尾。
+    env: {
+      XC_MEM_WAKE_GATE: "off",
+      XC_MESSAGING_DIR: join(tmpdir(), `xc-vitest-peers-${process.pid}`),
+    },
   },
 });
