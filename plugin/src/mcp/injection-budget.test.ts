@@ -39,7 +39,12 @@ afterEach(async () => {
 });
 
 function coreWith(env: NodeJS.ProcessEnv = {}): ToolCore {
-  return createToolCore({ stateRoot, workspace: workDir, env });
+  // peer 根钉到临时目录；调用方未显式覆盖时保留默认隔离根。
+  return createToolCore({
+    stateRoot,
+    workspace: workDir,
+    env: { ...env, XC_MESSAGING_DIR: env.XC_MESSAGING_DIR ?? join(workDir, "peer-root") },
+  });
 }
 
 /** 注册辅助：模拟 SessionStart 钩子落盘 sessions/<sid>.json 后走 hook 路径。 */

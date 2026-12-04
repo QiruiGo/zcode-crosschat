@@ -11,7 +11,10 @@
  * 本次响应真实呈现数；剩余件留在 queue，payload.remaining + 摘要行给「再拉一次」
  * 指针。其他 peer 工具（xc_peers 等）不自主排空，面 B 投递语义保持不变。
  */
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { PeerServices } from "./peer-services.js";
 import { registerReadTools } from "./tools-read.js";
 import { registerOverviewTools } from "./tools-overview.js";
@@ -43,7 +46,16 @@ class FakeServer {
   }
 }
 
-const deps: ToolDeps = { stateRoot: "<stateRoot>", workspace: "<workspace>", env: {} };
+// peer 根钉到临时目录，避免工具核心的读取路径回落到宿主真实注册表。
+const peerRoot = mkdtempSync(join(tmpdir(), "xc-peer-inbox-count-"));
+afterAll(() => {
+  rmSync(peerRoot, { recursive: true, force: true });
+});
+const deps: ToolDeps = {
+  stateRoot: "<stateRoot>",
+  workspace: "<workspace>",
+  env: { XC_MESSAGING_DIR: peerRoot },
+};
 
 function queueItem(msgId: string, text: string): PeerQueueItem {
   return { msgId, from: "pa", hopChain: ["pa"], text, ts: 1, via: "pipe" as const };

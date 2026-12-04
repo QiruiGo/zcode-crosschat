@@ -29,7 +29,8 @@ let guarded: ToolCore;
 beforeEach(() => {
   workDir = mkdtempSync(join(tmpdir(), "xc-guards-"));
   stateRoot = join(workDir, ".crosschat");
-  deps = { stateRoot, workspace: workDir, env: {} };
+  // peer 根钉到临时目录，避免注册与读取路径读写宿主真实注册表。
+  deps = { stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: join(workDir, "peer-root") } };
   guarded = withGuards(createToolCore(deps), deps);
 });
 afterEach(() => {

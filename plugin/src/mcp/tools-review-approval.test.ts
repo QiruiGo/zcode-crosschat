@@ -53,7 +53,8 @@ afterEach(() => {
 /** 直驱 handleReview 的入口包装：与注册器 handler 同口径（ToolError → 错误信封）。 */
 async function review(args: Parameters<typeof handleReview>[1], conn: string): Promise<Awaited<ReturnType<typeof handleReview>>> {
   try {
-    return await handleReview({ stateRoot, workspace: stateRoot, env: {} }, args, conn);
+    // peer 根钉到临时目录，评审工具不读写宿主真实注册表。
+    return await handleReview({ stateRoot, workspace: stateRoot, env: { XC_MESSAGING_DIR: join(stateRoot, "peer-root") } }, args, conn);
   } catch (err) {
     return mapReviewError(err);
   }

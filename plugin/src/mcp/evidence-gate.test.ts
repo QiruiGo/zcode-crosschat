@@ -45,7 +45,12 @@ afterAll(() => {
 });
 
 function makeCore(): ToolCore {
-  const deps: ToolDeps = { stateRoot, workspace: workDir, env: { XC_WAKE_ENABLED: "false" } }; // 本文件只测证据门，不测唤醒
+  // peer 根钉到临时目录，避免 xc_register 与 peer 读路径读写宿主真实注册表。
+  const deps: ToolDeps = {
+    stateRoot,
+    workspace: workDir,
+    env: { XC_MESSAGING_DIR: join(workDir, "peer-root"), XC_WAKE_ENABLED: "false" }, // 本文件只测证据门，不测唤醒
+  };
   return createToolCore(deps);
 }
 

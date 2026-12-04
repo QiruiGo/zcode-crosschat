@@ -56,7 +56,8 @@ afterAll(() => {
 });
 
 function deps(): ToolDeps {
-  return { stateRoot, workspace: workDir, env: {} };
+  // peer 根钉到临时目录，避免成员工具的未来读取路径依赖宿主注册表。
+  return { stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: join(workDir, "peer-root") } };
 }
 
 /** lead（ldr1）+ 成员（sessionId 置空 ⇒ member-stop 的收尾唤醒走 skipped，不拉真会话）。 */

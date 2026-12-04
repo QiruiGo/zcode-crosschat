@@ -36,7 +36,8 @@ const T0 = Date.now();
 beforeEach(() => {
   workDir = mkdtempSync(join(tmpdir(), "xc-v093c-ckpt-gate-"));
   stateRoot = join(workDir, ".crosschat");
-  deps = { stateRoot, workspace: workDir, env: { ...GREEN_ENV } };
+  // peer 根钉到临时目录，检查点工具不读写宿主真实注册表。
+  deps = { stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: join(workDir, "peer-root"), ...GREEN_ENV } };
 });
 
 afterEach(() => {

@@ -37,7 +37,8 @@ let core: ToolCore;
 beforeEach(async () => {
   workDir = await mkdtemp(join(tmpdir(), "xc-fi-test-"));
   stateRoot = join(workDir, ".crosschat");
-  core = createToolCore({ stateRoot, workspace: workDir, env: {} }); // wake 关 → mailbox
+  // peer 根钉到临时目录，避免注册与读取路径读写宿主真实注册表。
+  core = createToolCore({ stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: join(workDir, "peer-root") } }); // wake 关 → mailbox
 });
 
 afterEach(async () => {

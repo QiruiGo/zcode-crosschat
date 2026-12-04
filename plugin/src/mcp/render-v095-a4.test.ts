@@ -33,7 +33,12 @@ afterEach(async () => {
 });
 
 function coreWith(env: NodeJS.ProcessEnv = {}): ToolCore {
-  const deps: ToolDeps = { stateRoot, workspace: workDir, env };
+  // peer 根钉到临时目录；调用方未显式覆盖时保留默认隔离根。
+  const deps: ToolDeps = {
+    stateRoot,
+    workspace: workDir,
+    env: { ...env, XC_MESSAGING_DIR: env.XC_MESSAGING_DIR ?? join(workDir, "peer-root") },
+  };
   return createToolCore(deps);
 }
 
