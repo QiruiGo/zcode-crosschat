@@ -52,9 +52,20 @@ describe('v0.10.6 C3：文档同步与 CHANGELOG 条目', () => {
     expect(entry!).toContain('未发布');
     expect(entry!).toContain('中断后恢复空闲');
     expect(entry!).toContain('发出未读');
-    // 发出未读是本版第二部分：发布前条目只许以「计划中、尚未实现」的预告口径出现，
-    // 不得描述仓库里尚不存在的行为（第二部分实现后换成正式描述并撤掉本断言）。
-    expect(entry!).toContain('发出未读汇总**：计划中（本版第二部分，尚未实现）');
+    // 发出未读是本版第二部分的正式描述（E5）：只读拉取（零消息/零唤醒/零写入）+
+    // queued/delivered 口径 + 最老升序与字典序决胜 + 8 人截断与「等共 K」+ 读取失败降级
+    // + 无队/未注册省略。第二部分已实现，此处钉正式口径关键词（比旧预告断言更严）。
+    expect(entry!).toContain('发出未读汇总**：');
+    expect(entry!).toContain('零消息、零唤醒、零写入');
+    expect(entry!).toContain('queued/delivered');
+    expect(entry!).toContain('从早到晚排序');
+    expect(entry!).toContain('字典序升序');
+    expect(entry!).toContain('最多列 8 个');
+    expect(entry!).toContain('等共 K 个收件人');
+    expect(entry!).toContain('恒为全量数');
+    expect(entry!).toContain('不落审计');
+    expect(entry!).toContain('降级');
+    expect(entry!).toContain('未注册时该行与该块省略');
     expect(entry!).toContain('peer 队列排空与追加共用同一把文件锁');
     // 新边界①：SessionStart 改写 lastTurnTs 的竞态（A2 裁决 3）。
     for (const rel of ['docs/PROTOCOL.md', 'docs/LIMITATIONS.md']) {
@@ -84,5 +95,33 @@ describe('v0.10.6 D1：依赖/配置/面不变式', () => {
     expect(readRepo('plugin/src/core/interrupt.ts')).toContain('INTERRUPT_POLL_INTERVAL_MS = 3_000');
     // 配置面（插件 manifest）不含 interrupt 配置项。
     expect(readRepo('plugin/.zcode-plugin/plugin.json')).not.toContain('interrupt');
+  });
+});
+
+describe('v0.10.6 E5：发出未读文档同步', () => {
+  it('outbox-status-docs-sync-and-readme-budget：PROTOCOL 新增小节写清五要素；README status 描述含发出未读且 ≤220 行', () => {
+    // PROTOCOL：新增「发出未读」小节，口径/排序/截断/只读保证/降级五要素齐全。
+    const protocol = readRepo('docs/PROTOCOL.md');
+    const start = protocol.indexOf('### 14.6 发出未读');
+    expect(start, 'PROTOCOL 缺「### 14.6 发出未读」小节').toBeGreaterThanOrEqual(0);
+    const next = protocol.indexOf('\n## ', start); // 下一节边界取二级标题（\n## 不匹配 \n###）
+    const protocolSection = protocol.slice(start, next === -1 ? undefined : next);
+    expect(protocolSection).toContain('零消息、零唤醒、零写入');
+    expect(protocolSection).toContain('queued');
+    expect(protocolSection).toContain('delivered');
+    expect(protocolSection).toContain('messageStatusOf');
+    expect(protocolSection).toContain('从早到晚');
+    expect(protocolSection).toContain('字典序');
+    expect(protocolSection).toContain('最多列 8 个');
+    expect(protocolSection).toContain('等共');
+    expect(protocolSection).toContain('读取失败');
+    // README：xc_overview 的 status 描述含「发出未读」（替换而非追加），行数 ≤220。
+    const readme = readRepo('README.md');
+    const statusRow = readme.split(/\r?\n/).find((line) => line.includes('xc_overview({view,'));
+    expect(statusRow, 'README 缺 xc_overview 工具行').toBeDefined();
+    expect(statusRow!).toContain('发出未读');
+    const lines = readme.split(/\r?\n/);
+    const lineCount = lines.length - (readme.endsWith('\n') ? 1 : 0);
+    expect(lineCount, `README ${lineCount} 行 > 220`).toBeLessThanOrEqual(220);
   });
 });

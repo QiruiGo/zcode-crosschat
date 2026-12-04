@@ -1100,6 +1100,18 @@ unread: alice=3, bob=0, carol=1
 预算：`receiverInjectBudget` + 固定降级序（`unread` 行 → `checkpoint` 行 → `offline`/`stalled` 明细行 → `capacity` 明细行），每级留名披露 `truncated`。
 v0.9.0（G-9）增量：payload 顶层增 `liveness:{running,idle,dead,byMember}` 块（成员活性，§12.4 口径）——**文本行序冻结不加行**（活性只在 payload；`byMember` 值形状与 team/panel 的 `members[].liveness` 完全一致，三视图同源 `memberLivenessView` 单一实现）。
 
+### 14.6 发出未读（status 视图的「发出未读」行与 `outbox` 负载；v0.10.6）
+
+API：`xc_overview({ view: "status" })` 的「发出未读」行——`unread` 行之后的下一行（已注册调用者才有；无队或调用者未注册时该行与 payload 的 `outbox` 块都不出现，视图其余部分沿用既有行为）。
+
+**只读保证（v0.10.6 的存在理由）**：纯按需拉取的只读观测——零消息、零唤醒、零写入：不写任何文件、不产生任何消息、不唤醒任何会话、不改变任何消息的状态，不靠回执/通知/状态同步消息实现「对方读没读」。邮箱读取用**不落审计的只读形态**（`core/mailbox.ts` 的 `readMailboxQuiet`）：坏行/拒帧处理不写 `malformed-lines`/`frame-rejected` 审计、不落拒帧盘（status 视图既有的自有邮箱读取行为不变，不在本节口径内）。
+
+口径：统计**本队每个成员主箱**（`inbox/<key>.jsonl`；隔离区 `<key>.held.jsonl` 不枚举不读取——发送时已回执 held）里 `from === 调用者` 的消息；状态真源只用 `messageStatusOf(message, false)`——只计 `queued` 与 `delivered`（已进对方邮箱但无 `readAt`、无 `consumedAt`、未作废）；`injected`（已进对方回合）、`read`（对方读过）、`discarded` 不计；他人与系统消息不进入计数与收件人列表；拒收（`refused`）需要引擎凭据判定，纯读面不读 engine.jsonl，被拒的消息不落收方主箱、天然不计数。
+
+排序与截断：收件人按各自最老一条的时间**从早到晚**排序，最老时间相同按收件人名称字典序升序；文本行与 payload `recipients` 同序、同截断——**最多列 8 个**，超出时第 8 个之后接「 等共 K 个收件人」（K = 全量收件人数）；`outbox.unseen` 恒为全量数（不随截断缩水）。文本格式：`发出未读：<unseen> 条——<收件人1> <n1>（最老 <时长>）、<收件人2> <n2>（最老 <时长>）…`；时长复用 peers 面的 `relativeAge`（「N 分钟前」）；排序按原始 `oldestTs`，不按渲染文本。0 条时写 `发出未读：无`。payload 形状：`outbox: { unseen: number, recipients: [{ to: string, count: number, oldestTs: number }] }`。预算降级序列里「发出未读」行与 `unread` 行同级（第一级换占位行并在 `truncated.droppedSections` 留名；payload `outbox` 不随文本降级缩水）。
+
+降级与耗时：某个成员邮箱读取失败（权限/IO 意外）只让该成员贡献为零，不让整个视图失败（不区分「空」与「读失败」）；坏行/超长行按既有邮箱读取口径跳过。大邮箱**不做尾部扫描优化**：最老的合规消息可能在文件任意位置，正确性要求全量扫描——成本与既有 unread 计数同阶（每成员一次邮箱读），如实声明。
+
 ## 15. v0.9.1 增量：文件引用（G-10）/ spawn 前容量闸（G-12-b）/ 消费确认（G-12v3）
 
 > 本节是 v0.9.1 三组修复中【组 C 传输与容量】的协议下沉处（refs + 容量闸 + G-17 结论），

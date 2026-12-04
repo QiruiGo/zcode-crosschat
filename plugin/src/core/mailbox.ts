@@ -487,6 +487,38 @@ export async function readMailbox(
 }
 
 /**
+ * v0.10.6（E3，发出未读）：**不落审计的只读邮箱形态**。与 {@link readMailboxDetailed}
+ * 同一条解析管线（坏行跳过并收集 + 帧白名单过滤 + steer 宽容拷贝），但**零写入**：
+ * 不调 `auditMalformedLines`（坏行只进返回值，不写 `malformed-lines` 审计）、不写
+ * `frame-rejected` 审计（拒帧只进返回值，不落盘）。用途是纯读观测面（`xc_overview
+ * view=status` 的发出未读统计）——默认 `readMailbox` 形态会在读侧落这两类审计，
+ * 契约 E3 明确禁止复用；返回 `MailboxRead` 让调用方在需要时自行披露坏行/拒帧计数。
+ */
+export async function readMailboxQuiet(
+  stateRoot: string,
+  teamId: string,
+  agentKey: string,
+): Promise<MailboxRead> {
+  const file = mailboxPath(stateRoot, teamId, agentKey);
+  const malformed: MalformedLine[] = [];
+  const rawLines = await readJsonl<TeamMessage>(file, isTeamMessage, (info) => malformed.push(info));
+  const messages = rawLines.map((value) => withSteerTolerance(normalizeMessage(value), value));
+  const kept: TeamMessage[] = [];
+  const rejected: TeamMessage[] = [];
+  for (const message of messages) {
+    const cls = classifyFrame(message.content);
+    // 与 readMailboxDetailed 同口径：白名单外的具名帧从每个读取面剔除（§7.4-I3），
+    // 但这里只收集不审计——拒帧处置仍归既有路径，纯读面不代写。
+    if (cls.kind === 'frame' && !cls.accepted) {
+      rejected.push(message);
+      continue;
+    }
+    kept.push(message);
+  }
+  return { messages: kept, rejected, malformed };
+}
+
+/**
  * Strict hook read: any unreadable JSONL line fails the whole read instead of
  * looking like a shorter mailbox. The normal malformed-line audit is preserved.
  */

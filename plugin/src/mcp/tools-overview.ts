@@ -63,6 +63,14 @@ import { getPeerServices, peerNameBySessionId } from "./peer-services.js";
 // v0.8.1（C3-B8）：调用方 peer 会话上下文（contextChars 逐会话声名的旁路解析）。
 import { getPeerSessionContext } from "./peer-drain.js";
 import { leadKeyOf } from "./tools-team.js";
+// v0.10.6（契约 E 组）：发出未读汇总（status 视图的「发出未读」行与 outbox 负载，
+// 纯只读——零消息、零唤醒、零写入）。
+import {
+  collectOutboxUnseen,
+  outboxPayloadOf,
+  renderOutboxLine,
+  type OutboxUnseenSummary,
+} from "./tools-overview-outbox.js";
 // v0.7（C8，M4）：离线成员挂载（DESIGN-V0.7.md §4.3）。
 import { peerRootFromEnv } from "../core/peerdir.js";
 import { scanPeers, type PeerScanResult } from "../core/peerregistry.js";
@@ -1123,6 +1131,10 @@ interface StatusRenderInput {
   capacityAdvice: string | null;
   checkpointEntries: Array<{ key: string; ageMin: number | null }>;
   unreadEntries: Array<{ key: string; count: number }>;
+  /** v0.10.6（E1）：发出未读汇总；null = 调用者未注册（该行不出现）。 */
+  outbox: OutboxUnseenSummary | null;
+  /** 时钟读数（发出未读的「最老 <时长>」渲染用，与 statusView 开头的 now 同源）。 */
+  now: number;
   budgetChars: number;
 }
 
@@ -1166,17 +1178,28 @@ function renderStatusLines(input: StatusRenderInput, level: StatusDegradeLevel):
     const entries = input.unreadEntries.map((e) => `${e.key}=${e.count}`);
     lines.push(`unread: ${entries.length > 0 ? entries.join(", ") : "(none)"}`);
   }
+  // v0.10.6（E1）：发出未读行——未注册调用者不占行；预算降级与 unread 行同级
+  // （第一级换占位行并进 droppedSections，纯读统计不改变既有降级行为与行序）。
+  if (input.outbox !== null) {
+    if (level >= 1) {
+      lines.push(`发出未读：（按 ${input.budgetChars} 字符预算略去）`);
+      droppedSet.add("outbox");
+    } else {
+      lines.push(renderOutboxLine(input.outbox, input.now));
+    }
+  }
   if (input.capacityAdvice !== null && level < 4) lines.push(input.capacityAdvice);
-  // droppedSections 按**固定降级序**排列（不是行序）：unread 行 → checkpoint 行 →
-  // offline/stalled 明细 → capacity 明细（DESIGN §6）。
-  const STATUS_DROP_ORDER = ["unread", "checkpoint", "offline", "stalled", "capacity-details"];
+  // droppedSections 按**固定降级序**排列（不是行序）：unread 行 → 发出未读行 →
+  // checkpoint 行 → offline/stalled 明细 → capacity 明细（DESIGN §6；v0.10.6 起
+  // 发出未读与 unread 同级降级）。
+  const STATUS_DROP_ORDER = ["unread", "outbox", "checkpoint", "offline", "stalled", "capacity-details"];
   const dropped = STATUS_DROP_ORDER.filter((name) => droppedSet.has(name));
   return { lines, dropped };
 }
 
 /**
  * view:"status"（A4，替代状态栏）：单块紧凑文本，**行序冻结**——
- *   team / tasks / capacity / checkpoint / unread
+ *   team / tasks / capacity / checkpoint / unread / 发出未读（v0.10.6，已注册时）
  * 字段口径与真实状态一致（AC4）：七态计数全量；stalled = stalledTasks 计数；
  * offline = offlineMembersMount 成员数；capacity 复用 capacityMount（挂载 null → UNKNOWN，
  * 不谎报 GREEN；RED 附 C9 原句 COMPRESS_ADVICE_LINE）；checkpoint 年龄 = now − front-matter
@@ -1273,6 +1296,19 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       .map((m) => m.key)
       .filter((key) => contextByMember[key]?.overThreshold === true);
 
+    // v0.10.6（E1–E4）：发出未读——本队每个成员主箱里 from === 调用者 且状态为
+    // queued/delivered 的只读汇总（collectOutboxUnseen 内部用不落审计的
+    // readMailboxQuiet：坏行/拒帧不写 engine 审计，纯读面零写入；单个成员读取
+    // 失败只降级该成员）。未注册（me === undefined）时该行与 payload 块都不出现。
+    const outbox = me !== undefined
+      ? await collectOutboxUnseen(
+        deps.stateRoot,
+        teamId,
+        me.agentKey,
+        team.members.map((m) => m.key),
+      )
+      : null;
+
     // 检查点年龄：me（已注册时）+ 全部花名册成员（无检查点记 (none)）
     const checkpointKeys: string[] = [];
     if (me !== undefined && !team.members.some((m) => m.key === me.agentKey)) checkpointKeys.push(me.agentKey);
@@ -1296,6 +1332,8 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       capacityAdvice,
       checkpointEntries,
       unreadEntries,
+      outbox,
+      now,
       budgetChars: budget.total,
     };
     // 预算降级序列：逐步重算、命中即停（L5 硬截必然命中）。
@@ -1405,6 +1443,9 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
         : { ...capacityPayload, level: capacityLevel },
       checkpoints: checkpointMap,
       unread: unreadMap,
+      // v0.10.6（E1）：发出未读块——与文本行同源同截断（outboxPayloadOf 从同一份
+      // OutboxUnseenSummary 渲染），unseen 恒为全量数；未注册调用者不出现该块。
+      ...(outbox !== null ? { outbox: outboxPayloadOf(outbox) } : {}),
       ...(final.level >= 1
         ? {
             truncated: {
@@ -1439,7 +1480,7 @@ export function registerOverviewTools(
     "history:true appends leadHistory; view=peers: addressable cross-session peers (self/member/session rows, rowsTruncated pointer); " +
     "view=panel: self + peers + members (+ liveness / duty / headlessTurn per member row, 含 livenessSources) + task counts + inbound policy; " +
     "view=timeline: engine.jsonl timeline ordered by ts descending (limit defaults 20, max 100 with limitClamped disclosure; offset is a positional cursor skipping back N from the newest event — drifts under live appends; budget window with truncated pointer; skippedEvents counts unnormalizable lines; olderEventsOmitted disclosed on every page when the tail window truncates the file); " +
-    "view=status: compact status block (task counts by status / stalled / capacity level + watermark (+ memberTrees per-headless-process-tree bytes when the wake-lifecycle ledger is readable, R7) / offline members / member liveness in payload liveness block / headless-turn summary line + headlessTurns list (v0.10.0) / checkpoint ages / unread counts / context-size estimate (per-member mailbox bytes+messages, overThreshold facts + one advisory line when over threshold — suggests checkpoint then compress/new session, never auto-compresses, XC_CONTEXT_NUDGE=0 disables) — the no-statusline substitute). Does not require registration; writes snapshot.json (always the full board) only for view=team.";
+    "view=status: compact status block (task counts by status / stalled / capacity level + watermark (+ memberTrees per-headless-process-tree bytes when the wake-lifecycle ledger is readable, R7) / offline members / member liveness in payload liveness block / headless-turn summary line + headlessTurns list (v0.10.0) / checkpoint ages / unread counts / outbox unseen (v0.10.6: caller's own queued/delivered messages sitting unread in member mailboxes, per-recipient oldest-first with age, max 8 listed, read-only zero-write) / context-size estimate (per-member mailbox bytes+messages, overThreshold facts + one advisory line when over threshold — suggests checkpoint then compress/new session, never auto-compresses, XC_CONTEXT_NUDGE=0 disables) — the no-statusline substitute). Does not require registration; writes snapshot.json (always the full board) only for view=team.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>
     handleOverview(deps, args as unknown as OverviewArgs, connectionKeyOf(extra));
   server.tool("xc_overview", description, OverviewShape, handler);
