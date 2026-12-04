@@ -51,7 +51,7 @@ export async function runStopHook(): Promise<void> {
   const boundNames = await boundNamesForSession(ctx.stateRoot, sessionId);
   if (boundNames.length === 0) {
     try {
-      await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS });
+      await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS, idleReason: "stop" });
     } catch (error) {
       await auditHookFailure(ctx.stateRoot, 'stop-liveness', error);
     }
@@ -62,7 +62,7 @@ export async function runStopHook(): Promise<void> {
       const collection = await collectBoundUnread(ctx.stateRoot, sessionId);
       if (collection.names.length === 0) {
         try {
-          await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS });
+          await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS, idleReason: "stop" });
         } catch (error) {
           await auditHookFailure(ctx.stateRoot, 'stop-liveness', error);
         }
@@ -74,7 +74,7 @@ export async function runStopHook(): Promise<void> {
           emitAdditionalContext(summarizeBoundUnread(collection).text);
         }
         try {
-          await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS });
+          await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS, idleReason: "stop" });
         } catch (error) {
           await auditHookFailure(ctx.stateRoot, 'stop-liveness', error);
         }

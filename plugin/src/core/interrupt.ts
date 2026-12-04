@@ -1,0 +1,266 @@
+/**
+ * v0.10.6（中断后恢复空闲）：宿主库取消标记检测——纯判定 + 可注入只读取库。
+ *
+ * 背景（契约 A 组）：用户手动中断回合时宿主不走 Stop 钩子，注册表里该会话停留
+ * `running`。宿主 SQLite（`<基目录>/cli/db/db.sqlite`）在回合取消时留下确定性标记：
+ * `turn_usage` 最新一行 `status='cancelled' ∧ cancelled_by_user=1`，且
+ * `session.last_outcome='interrupted'`。本模块只负责**只读**检测：
+ * - 路径解析（{@link resolveHostDbPath}）：基目录取非空 `ZCODE_HOME`，否则
+ *   `<homedir>/.zcode`；库路径 = `<基目录>/cli/db/db.sqlite`。参数注入，不改环境。
+ * - 三条件判定（{@link interruptMarkerOf}）：仅 `cancelled ∧ cancelled_by_user=1 ∧
+ *   last_outcome=interrupted` 同时成立才算「该回合已被用户中断」。
+ * - 时效门槛（{@link markerFollowsTurnStart}，A2）：标记 `completed_at` 必须严格晚于
+ *   会话记录的 `lastTurnTs`（本回合开始时刻）；缺失/非法一律忽略。
+ * - 幂等三条件（{@link interruptIdleTransitionAllowed}，B5）：锁内复验用——记录仍
+ *   `running` ∧ `lastTurnTs` 早于 `completed_at` ∧ `handledInterruptTurnId` 未命中。
+ * - 错误分类（{@link classifyHostDbFailure}）：A4 永久降级（缺库/非 SQLite/缺表缺列/
+ *   权限）与 A3 临时错误（locked/busy/schema 中途变化；未知错误默认临时）分流。
+ *
+ * 读库封装成可注入接口（{@link HostDbConnector}）：生产实现经动态 `import('node:sqlite')`
+ * 的 `DatabaseSync` 只读打开（裁决 5：不改 engines，加载失败按 A4 降级；裁决 10：测试用
+ * 同表结构的内存库/临时库驱动同一段真实 SQL）。本模块不 spawn、不写宿主库、不写审计。
+ *
+ * @module core/interrupt
+ */
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import type { SessionRecord } from './types.js';
+
+/** 轮询间隔（契约 A3：3 秒一拍；不新增配置项，常量写死）。 */
+export const INTERRUPT_POLL_INTERVAL_MS = 3_000;
+
+/** B1/B5：中断恢复的 `session-idle` 审计来源字段值（会话记录 `idleReason` 同款取值）。 */
+export const INTERRUPT_MARKER_SOURCE = 'interrupt-marker';
+
+/**
+ * 只读连接的 busy 等待上限（A3「短超时」）。不支撑该选项的 Node 版本会静默忽略
+ * （node:sqlite 对未知构造参数不报错），届时 SQLITE_BUSY 按临时错误忽略该次轮询。
+ */
+const HOST_DB_BUSY_TIMEOUT_MS = 1_000;
+
+/** SQLite 结果码（node:sqlite 错误对象带 `errcode`；按值分类，缺省回退消息匹配）。 */
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
+const SQLITE_SCHEMA = 17;
+const SQLITE_NOTADB = 26;
+
+/** A4 降级原因（归一口径；每种只写一行 stderr，检测关闭）。 */
+export type HostDbDegradeReason =
+  | 'node-sqlite-unavailable'
+  | 'db-missing'
+  | 'not-a-database'
+  | 'schema-missing'
+  | 'permission';
+
+/** 一次只读查询的宿主侧错误分类：A3 临时（忽略该次轮询）或 A4 永久（关闭检测）。 */
+export type HostDbFailure =
+  | { kind: 'transient' }
+  | { kind: 'degrade'; reason: HostDbDegradeReason };
+
+/**
+ * A1：宿主库路径解析（纯函数；测试经参数注入 env 与 homedir，不改环境变量）。
+ * 基目录取非空 `env.ZCODE_HOME`（空白视为空），否则 `<homedir>/.zcode`；
+ * 库路径 = `<基目录>/cli/db/db.sqlite`。路径不存在由打开方按 A4 降级处理。
+ */
+export function resolveHostDbPath(env: NodeJS.ProcessEnv, homedir: string): string {
+  const zcodeHome = env['ZCODE_HOME'];
+  const base = typeof zcodeHome === 'string' && zcodeHome.trim() !== ''
+    ? resolve(zcodeHome.trim())
+    : join(homedir, '.zcode');
+  return join(base, 'cli', 'db', 'db.sqlite');
+}
+
+/** `turn_usage` 最新一行的原始投影（SQLite 动态类型，判定函数逐字段防御）。 */
+export interface HostTurnUsageRow {
+  turnId: unknown;
+  status: unknown;
+  startedAt: unknown;
+  completedAt: unknown;
+  cancelledByUser: unknown;
+  errorType: unknown;
+  errorCode: unknown;
+}
+
+/** 命中的用户中断标记（`turn_id` + 取消落盘时刻，毫秒）。 */
+export interface InterruptMarker {
+  turnId: string;
+  completedAt: number;
+}
+
+/**
+ * A1 三条件判定（纯函数）：`turn_usage` 最新一行 `status='cancelled'` ∧
+ * `cancelled_by_user=1` ∧ `session.last_outcome='interrupted'` 同时成立才返回标记；
+ * 任一不满足（含正常结束、错误回合、他因取消、行缺失、形状非法）返回 undefined。
+ */
+export function interruptMarkerOf(row: HostTurnUsageRow | undefined, lastOutcome: unknown): InterruptMarker | undefined {
+  if (row === undefined) return undefined;
+  if (row.status !== 'cancelled') return undefined;
+  if (row.cancelledByUser !== 1) return undefined;
+  if (lastOutcome !== 'interrupted') return undefined;
+  const completedAt = row.completedAt;
+  if (typeof completedAt !== 'number' || !Number.isFinite(completedAt) || completedAt <= 0) return undefined;
+  if (typeof row.turnId !== 'string' || row.turnId === '') return undefined;
+  return { turnId: row.turnId, completedAt };
+}
+
+/**
+ * A2 时效门槛（纯函数）：标记 `completed_at` 必须**严格晚于** `lastTurnTs`（本回合
+ * 开始时刻，UserPromptSubmit/SessionStart 写入）——等于或早于一律忽略；`lastTurnTs`
+ * 缺失/非法时无法判断新旧，同样忽略（不猜，60 分钟清扫兜底）。
+ */
+export function markerFollowsTurnStart(marker: InterruptMarker, lastTurnTs: number | undefined): boolean {
+  return typeof lastTurnTs === 'number'
+    && Number.isFinite(lastTurnTs)
+    && lastTurnTs > 0
+    && lastTurnTs < marker.completedAt;
+}
+
+/**
+ * B5 幂等三条件（纯函数；registry 锁内复验用）：① 记录仍 `running`；② `lastTurnTs`
+ * 存在且严格早于标记 `completed_at`；③ `handledInterruptTurnId` 不等于该 `turn_id`。
+ * 三者同时成立才允许迁移——多个 MCP server 进程同拍读到同一取消行时，靠锁内同判据
+ * 保证状态只迁移一次。
+ */
+export function interruptIdleTransitionAllowed(
+  record: Pick<SessionRecord, 'liveness' | 'lastTurnTs' | 'handledInterruptTurnId'> | undefined,
+  marker: InterruptMarker,
+): boolean {
+  if (record === undefined || record.liveness !== 'running') return false;
+  if (!markerFollowsTurnStart(marker, record.lastTurnTs)) return false;
+  return record.handledInterruptTurnId !== marker.turnId;
+}
+
+/**
+ * A3/A4 错误分类（纯函数）：
+ * - **降级**（A4，检测关闭）：`no such table` / `no such column`（表或列缺失）、
+ *   `file is not a database`（非 SQLite）、`ENOENT`（库不存在）、`EACCES`/`EPERM`
+ *   （权限不足）；
+ * - **临时**（A3，忽略该次轮询、不审计、不报错）：SQLITE_BUSY/LOCKED/SCHEMA
+ *   （locked、busy、表或列在查询中途变化）；
+ * - 其余未知错误按 A1 口径当临时错误忽略（默认不降级其它功能）。
+ */
+export function classifyHostDbFailure(error: unknown): HostDbFailure {
+  const message = error instanceof Error ? error.message : String(error);
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  const errcode = (error as { errcode?: unknown } | null)?.errcode;
+  if (code === 'ENOENT') return { kind: 'degrade', reason: 'db-missing' };
+  if (code === 'EACCES' || code === 'EPERM') return { kind: 'degrade', reason: 'permission' };
+  if (errcode === SQLITE_NOTADB || message.includes('file is not a database')) {
+    return { kind: 'degrade', reason: 'not-a-database' };
+  }
+  if (message.includes('no such table') || message.includes('no such column')) {
+    return { kind: 'degrade', reason: 'schema-missing' };
+  }
+  return { kind: 'transient' };
+}
+
+// ---------------------------------------------------------------------------
+// 可注入只读取库（裁决 10）
+// ---------------------------------------------------------------------------
+
+/** 一次只读连接的最小面：单行查询 + 关闭（生产 = node:sqlite DatabaseSync 包装）。 */
+export interface HostDbConnection {
+  get(sql: string, ...params: unknown[]): unknown;
+  close(): void;
+}
+
+/** 连接工厂：每次轮询新开只读连接、用完即关（不缓存长连接）。 */
+export interface HostDbConnector {
+  open(): HostDbConnection;
+}
+
+/**
+ * 裁决 5：动态加载 `node:sqlite`（try 包住；Node < 22.5 或加载失败返回 undefined，
+ * 调用方按 A4 降级）。结果进程内缓存——一次失败不反复探测。
+ */
+let cachedSqlite: typeof import('node:sqlite') | undefined;
+let sqliteCacheResolved = false;
+
+export async function loadNodeSqlite(): Promise<typeof import('node:sqlite') | undefined> {
+  if (sqliteCacheResolved) return cachedSqlite;
+  try {
+    const mod = await import('node:sqlite');
+    cachedSqlite = typeof mod.DatabaseSync === 'function' ? mod : undefined;
+  } catch {
+    cachedSqlite = undefined;
+  }
+  sqliteCacheResolved = true;
+  return cachedSqlite;
+}
+
+/**
+ * 生产连接器：`DatabaseSync` 只读打开（`readOnly: true` + busy 短超时）。库文件
+ * 不存在按 ENOENT 抛出（A4 降级）；其余打开失败由调用方经
+ * {@link classifyHostDbFailure} 分类。测试可用同接口注入内存库连接（`:memory:`
+ * 免存在性检查——每个连接是独立空库，须由注入方持有建好表结构的那个连接）。
+ */
+export function createNodeSqliteConnector(
+  sqlite: Pick<typeof import('node:sqlite'), 'DatabaseSync'>,
+  dbPath: string,
+): HostDbConnector {
+  return {
+    open(): HostDbConnection {
+      if (dbPath !== ':memory:' && !existsSync(dbPath)) {
+        const error = new Error(`host db not found: ${dbPath}`);
+        (error as NodeJS.ErrnoException).code = 'ENOENT';
+        throw error;
+      }
+      const db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: HOST_DB_BUSY_TIMEOUT_MS });
+      return {
+        get: (sql: string, ...params: unknown[]): unknown =>
+          db.prepare(sql).get(...(params as import('node:sqlite').SQLInputValue[])),
+        close: (): void => { db.close(); },
+      };
+    },
+  };
+}
+
+/** 最新一行 SQL（裁决 2：顺序固定 `ORDER BY started_at DESC, rowid DESC LIMIT 1`）。 */
+const LATEST_TURN_SQL =
+  'SELECT turn_id AS turnId, status, started_at AS startedAt, completed_at AS completedAt,'
+  + ' cancelled_by_user AS cancelledByUser, error_type AS errorType, error_code AS errorCode'
+  + ' FROM turn_usage WHERE session_id = ?'
+  + ' ORDER BY started_at DESC, rowid DESC LIMIT 1';
+
+/** `session.last_outcome` 查询（行缺失 = undefined，判定按非 interrupted 处理）。 */
+const LAST_OUTCOME_SQL = 'SELECT last_outcome AS lastOutcome FROM session WHERE session_id = ?';
+
+/** 一次轮询查询的结果：命中标记 / 无标记 / 临时错误（A3 忽略）/ 永久降级（A4 关闭）。 */
+export type HostTurnLookup =
+  | ({ kind: 'marker' } & InterruptMarker)
+  | { kind: 'none' }
+  | { kind: 'transient' }
+  | { kind: 'degrade'; reason: HostDbDegradeReason };
+
+function lookupOfFailure(error: unknown): HostTurnLookup {
+  const failure = classifyHostDbFailure(error);
+  return failure.kind === 'degrade' ? { kind: 'degrade', reason: failure.reason } : { kind: 'transient' };
+}
+
+/**
+ * 一次完整只读查询（A1）：新开只读连接 → 查 `turn_usage` 最新一行与
+ * `session.last_outcome` → 三条件判定 → 关闭连接。查询/打开错误按 A3/A4 分类；
+ * 关闭失败静默（连接由进程生命周期兜底，不影响只读语义）。
+ */
+export function lookupInterruptMarker(connector: HostDbConnector, sessionId: string): HostTurnLookup {
+  let connection: HostDbConnection;
+  try {
+    connection = connector.open();
+  } catch (error) {
+    return lookupOfFailure(error);
+  }
+  try {
+    const row = connection.get(LATEST_TURN_SQL, sessionId) as HostTurnUsageRow | undefined;
+    const lastOutcome = (connection.get(LAST_OUTCOME_SQL, sessionId) as { lastOutcome?: unknown } | undefined)?.lastOutcome;
+    const marker = interruptMarkerOf(row, lastOutcome);
+    return marker === undefined ? { kind: 'none' } : { kind: 'marker', ...marker };
+  } catch (error) {
+    return lookupOfFailure(error);
+  } finally {
+    try {
+      connection.close();
+    } catch {
+      /* 关闭失败不影响本次查询结果 */
+    }
+  }
+}

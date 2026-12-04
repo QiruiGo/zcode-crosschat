@@ -132,7 +132,9 @@ describe("stop hook: 回合收尾快照刷新（§7.3.1 机制 2）", () => {
     });
     await runStopHook();
     expect(registryMocks.markSessionIdle).toHaveBeenCalledTimes(1);
-    expect(registryMocks.markSessionIdle).toHaveBeenCalledWith("<stateRoot>", "sess-a", { waitMs: 2_000 });
+    // v0.10.6（B1）：Stop 正常结束显式写 idleReason:"stop"（与中断恢复的
+    // "interrupt-marker" 区分）；既有 2s 钩子锁预算不变。
+    expect(registryMocks.markSessionIdle).toHaveBeenCalledWith("<stateRoot>", "sess-a", { waitMs: 2_000, idleReason: "stop" });
   });
 
   it("无 sessionId（未锚定会话）→ 不做活性标记", async () => {

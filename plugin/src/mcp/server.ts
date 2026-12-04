@@ -42,10 +42,13 @@ import { registerReviewTools } from "./tools-review.js";
 import { registerDoctorTool } from "./doctor-tool.js";
 import { startStaleSweeper } from "./task-edges.js";
 import { startMemberWatchdog } from "../engine/watchdog.js";
+import { startInterruptRecovery } from "../engine/interrupt-recovery.js";
 import { stopPeerEndpoint } from "../transport/pipe.js";
 import { GuardedStdioTransport } from "../transport/mcpstdio.js";
 
 const SERVER_NAME = "zcode-crosschat";
+// v0.10.6 开发期内保持 0.10.5：版本冻结只在发布窗口统一改（docs/RELEASING.md §2，
+// a5/docs-v0104 两处版本门禁钉 0.10.5）；未发布状态由 CHANGELOG 顶部条目承载。
 const SERVER_VERSION = "0.10.5";
 
 // v0.8.1（29 红队 M01 修复）：xc_doctor 的 action 形状在**入口模块**构建——本模块是
@@ -61,6 +64,9 @@ const DOCTOR_ACTION_SHAPE = {
 } as const;
 
 let shuttingDown = false;
+// v0.10.6（中断后恢复空闲）：宿主取消标记轮询器句柄——shutdown 时停止（启动是
+// async 的，句柄就绪前退出也无妨：定时器 unref，进程退出即随之消亡）。
+let stopInterruptRecoveryPoller: (() => void) | undefined;
 
 // ---------------------------------------------------------------------------
 // v0.9.8（J3，方案 §二 组J）：工具调用边界的插队提示
@@ -157,10 +163,15 @@ export function decorateToolCallsWithPendingInterruptNotice(server: McpServer, d
   };
 }
 
-/** 优雅关闭：先摘注册表记录与管道端点，再退出。写失败/关闭失败都不得阻塞退出。 */
+/** 优雅关闭：先停常驻轮询/摘注册表记录与管道端点，再退出。写失败/关闭失败都不得阻塞退出。 */
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  try {
+    stopInterruptRecoveryPoller?.();
+  } catch {
+    /* best effort：退出纪律优先于清理结果 */
+  }
   try {
     await stopPeerEndpoint();
   } catch {
@@ -239,6 +250,14 @@ export async function main(): Promise<void> {
   // undefined）；unref 不拖进程退出。看门狗随本进程死亡时，告警链由 UserPromptSubmit
   // 的回合开始事故摘要（core/incidents.ts，A3）兜底。
   startMemberWatchdog(deps);
+
+  // v0.10.6（中断后恢复空闲）：宿主取消标记轮询——用户手动中断（宿主不走 Stop 钩子）
+  // 残留的 running 由只读轮询宿主库取消标记恢复为 idle（3 秒一拍、unref；仅 running
+  // 会话查询；迁移后走一次既有补醒路径）。启动即降级（缺库/Node<22.5 等）时只写一行
+  // stderr、检测关闭，其余功能不变（60 分钟 stale 清扫兜底）。stdout 仍只归 MCP 协议。
+  void startInterruptRecovery(deps).then((handle) => {
+    stopInterruptRecoveryPoller = handle?.stop;
+  }).catch(() => undefined);
 
   // v0.3 EOF 纪律（FEASIBILITY-V0.3 §3.3）：SDK 不监听 stdin 'end'，必须自建。
   process.stdin.once("end", () => {

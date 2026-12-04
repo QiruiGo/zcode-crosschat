@@ -623,6 +623,16 @@ v0.10.3 起，stale 清扫与供给翻平另允许 `lastEventTs` 作为**新鲜�
 `wake-child-exit`（唤醒生命周期监视观察到唤醒子退出而 Stop 钩子未及执行，见下）与
 `stale-sweep`（看门狗注册表 stale 清扫，见下）。v0.10.3 起 `reason:"stale-sweep"` 另带可选 `pidState:"missing"|"dead"`，区分无 pid 与已死 pid；其它路径不携带该键。
 
+**`session-idle` 的可选键 `source` 与 `turnId`（v0.10.6，中断后恢复空闲）**：中断恢复的迁移
+事件另带 `source:"interrupt-marker"` 与 `turnId:<turn_id>`（该路径不写 `reason`；Stop 钩子与
+其它自愈面不携带这两个键，既有形状不变）。会话记录同步新增两个**可选增量字段**：
+`idleReason`（`"stop"` = Stop 钩子正常回合结束；`"interrupt-marker"` = 宿主取消标记恢复）与
+`handledInterruptTurnId`（幂等台账：已处理过的中断回合 `turn_id`，registry 锁内三条件复验用）。
+旧读者忽略这两个字段；其它 idle 写入方（`wake-child-exit`/`stale-sweep`）经 `markSessionIdle`
+翻 idle 时会清除上一轮的 `idleReason`（自愈面不冒名 Stop 或中断恢复），`handledInterruptTurnId`
+保留（去重台账不受影响）。中断恢复审计**尽力而为、至多一条**：迁移成功后写一条，审计写入
+失败不回滚迁移、不重试，两步之间进程崩溃允许缺这条审计。
+
 **自愈写入面（v0.10.2，残留修复）**：把自述 `running` 翻回 `idle` 的写入方从
 「Stop 钩子」单点扩为四条——① Stop 钩子（常态不变）；② **唤醒子退出观测**
 （`engine/wake.ts` `startWakeLifecycleWatch` ①：观察到唤醒子消失且记录自述
@@ -657,7 +667,45 @@ running 自述超 60min〔2 × `LIVENESS_EVIDENCE_FRESH_MS` 推导，不新增�
 不要求带 pid），恢复归既有判亡链；带死 pid 的花名册外记录纳入本清扫。花名册使用清扫
 开始时的快照（锁内不复验花名册），registry 锁内复验会话记录全部判据并重读 witness，
 排队窗内任何记录/pid/witness/lastEventTs 变为新鲜或存活即放弃，不写记录、不落事件、
-不写证言。花名册读取本身 fail-closed：teams 枚举非 ENOENT 失败 / 单个 team.json 读失败 / readTeam 回退到 team.json.bak = 花名不可知或可能陈旧 → 留痕 `watchdog-sweep-failed` 后本轮放弃清扫，绝不清空 roster 扩大清扫域）。判忙面
+不写证言。花名册读取本身 fail-closed：teams 枚举非 ENOENT 失败 / 单个 team.json 读失败 / readTeam 回退到 team.json.bak = 花名不可知或可能陈旧 → 留痕 `watchdog-sweep-failed` 后本轮放弃清扫，绝不清空 roster 扩大清扫域）。
+
+**⑤ 宿主取消标记检测（v0.10.6，中断后恢复空闲）**：用户手动中断回合时宿主不走 Stop
+钩子，注册表残留 `running`——本写入方只读轮询宿主 SQLite（基目录取非空 `ZCODE_HOME`，
+否则 `<homedir>/.zcode`；库路径 = `<基目录>/cli/db/db.sqlite`；`core/interrupt.ts
+resolveHostDbPath`）的确定性取消标记，命中且过时效门槛即恢复 idle。判据（A 组）：
+- **三条件命中（A1）**：本会话 `turn_usage` 最新一行（`ORDER BY started_at DESC,
+  rowid DESC LIMIT 1`，同 `started_at` 以写入先后决胜）`status='cancelled'` 且
+  `cancelled_by_user=1`，且 `session.last_outcome='interrupted'`——三者同时成立才算
+  「该回合已被用户中断」；正常结束、错误回合、他因取消、其他会话的取消行均不命中。
+- **时效门槛（A2）**：标记 `completed_at` 必须严格晚于会话记录的 `lastTurnTs`（本轮
+  开始时刻）；等于或早于一律忽略，`lastTurnTs` 缺失/非法同样忽略。
+- **轮询（A3）**：仅注册表自述 `running` 的会话才查询（`listRunningSessionRecords`）；
+  3 秒一拍（`INTERRUPT_POLL_INTERVAL_MS`，不新增配置项）、`unref` 不拖进程退出、挂在
+  MCP server 生命周期上（shutdown 停止）、上一拍未结束不叠加；每次只读新开连接、
+  短超时、用完即关；临时性错误（locked/busy/表或列在查询中途变化）捕获后忽略该次
+  轮询，不向宿主报错、不写审计。
+- **降级（A4）**：库不存在、不是 SQLite、表或列缺失、权限不足、Node 版本不支持
+  `node:sqlite`（需要 22.5 及以上；`engines` 仍为 `>=22` 不改，动态 `import` 用 try
+  包住）——检测功能静默关闭，MCP server 启动阶段向 stderr 写一行原因（不进审计、
+  不写 stdout），其余行为不变，60 分钟 stale 清扫保留为兜底。
+- **原子迁移（B1/B5）**：`core/registry.ts markSessionIdleFromInterruptMarker` 在既有
+  registry 锁内复读记录并复验三条件——① 仍 `running`；② `lastTurnTs` 存在且严格早于
+  标记 `completed_at`；③ `handledInterruptTurnId` 不等于该 `turn_id`——三者同时成立
+  才写（同一会话多个 MCP server 同拍读到同一取消行时靠此只迁移一次）；经既有原子写
+  更新 `liveness`/`idleReason`/`handledInterruptTurnId` 并同步 idle 证言；审计见上
+  （`source`/`turnId`，尽力而为至多一条）。
+- **迁移后（B2/B4）**：调用一次既有补醒路径（§16.3 的 dispatch-resume/report-resume
+  判定与执行，不新增消息类别）；检测与状态迁移本身不 spawn、不唤醒、不触发任何回合
+  ——补醒可能唤醒别的空闲成员或在满足 interactive lead 既有条件时唤醒本会话，那是
+  既有规则的结果。用户中断后马上又输入时，UserPromptSubmit 盖写的新 `lastTurnTs`
+  让旧标记被 A2 忽略，正在跑的新回合不会被误翻（B3）。
+- **边界（C1/C2，如实声明）**：检测延迟取决于轮询相位——3 秒间隔内的任意时刻，加上
+  宿主持久化延迟（应用层实测约 30 毫秒，磁盘落盘时间未测）；宿主关闭、崩溃、断电
+  不落该标记，不在覆盖范围（仍靠 stale 清扫与判亡链）；SessionStart 在标记之后改写
+  `lastTurnTs` 时该标记被忽略、会话仍停留 running，由 60 分钟 stale 清扫兜底；需要
+  Node 22.5 及以上，低于则检测关闭。
+
+判忙面
 （compact 闸 5/锁内复验、dispatch、quick-report、告警收件人、steer 分类）v0.10.2
 起共用 `core/liveness.ts` 单一谓词 `sessionTurnInProgress`（语义与 `runningTrusted`
 同源，**无年龄窗**——残留治理走翻 idle 与清扫，不走判定面降级）。

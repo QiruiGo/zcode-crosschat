@@ -503,6 +503,19 @@ export interface SessionRecord {
    */
   pid?: number;
   /**
+   * v0.10.6（中断后恢复空闲）：**本轮进入 idle 的原因**——`stop`（Stop 钩子正常
+   * 回合结束）或 `interrupt-marker`（宿主库取消标记检测恢复空闲）。增量可选字段：
+   * 旧读者忽略；其它 idle 写入方（wake-child-exit、stale-sweep）不带该值（经
+   * `markSessionIdle` 的写入会清掉上一次的值，保持「为什么是 idle」不撒谎）。
+   */
+  idleReason?: 'stop' | 'interrupt-marker';
+  /**
+   * v0.10.6（B5 幂等去重）：已处理过的宿主中断回合 `turn_id`——同一 `turn_id` 的
+   * 取消标记只迁移一次（registry 锁内三条件复验用，见 core/interrupt.ts
+   * `interruptIdleTransitionAllowed`）。增量可选字段，旧读者忽略。
+   */
+  handledInterruptTurnId?: string;
+  /**
    * v0.9.9（V098-01）：**唤醒票据消费标记**（SessionStart 钩子票据路径专用记账；
    * 与 {@link SessionRecord.boundName} 刻意分路）。
    *
@@ -1192,6 +1205,11 @@ export function coerceSessionRecord(value: unknown, expectedSessionId: string, n
   // 无时间校验。
   const pidRaw = value['pid'];
   const pid = typeof pidRaw === 'number' && Number.isSafeInteger(pidRaw) && pidRaw > 0 ? pidRaw : undefined;
+  // v0.10.6（中断后恢复空闲）：idleReason/handledInterruptTurnId 宽容增量——
+  // 枚举外取值/非字符串整字段丢弃，不拒整条记录（§11.1 纪律；旧记录无该字段照常缺省）。
+  const idleReasonRaw = value['idleReason'];
+  const idleReason = idleReasonRaw === 'stop' || idleReasonRaw === 'interrupt-marker' ? idleReasonRaw : undefined;
+  const handledInterruptTurnId = isNonBlankString(value['handledInterruptTurnId']) ? value['handledInterruptTurnId'] as string : undefined;
   // v0.9.9（V098-01）：wakeTicketBound 宽容增量——对象 ∧ name 非空串 ∧ ts 有限数
   // 才整字段收；形状不符（含 name 空串/ts 非数/非对象）整字段丢弃，不拒整条记录
   // （§11.1 纪律；旧记录无该字段照常缺省）。
@@ -1215,6 +1233,8 @@ export function coerceSessionRecord(value: unknown, expectedSessionId: string, n
       ...(lastEventTs === undefined ? {} : { lastEventTs }),
       ...(lastTurnTs === undefined ? {} : { lastTurnTs }),
       ...(pid === undefined ? {} : { pid }),
+      ...(idleReason === undefined ? {} : { idleReason }),
+      ...(handledInterruptTurnId === undefined ? {} : { handledInterruptTurnId }),
       ...(wakeTicketBound === undefined ? {} : { wakeTicketBound }),
     },
   };

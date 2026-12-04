@@ -1,0 +1,629 @@
+/**
+ * v0.10.6（中断后恢复空闲）L2/L4：轮询器（engine/interrupt-recovery.ts）。
+ *
+ * 覆盖契约 A3（running 才轮询/3 秒节拍/不叠加/临时错误静默）、A4（启动与运行中
+ * 降级矩阵、stale 清扫兜底保留）、A2/B3（新回合与 SessionStart 竞态不误翻）、
+ * B1/B4/B5（迁移 + 恰一次既有补醒 + 跨轮询/双进程幂等）、B2（检测零 spawn）、
+ * C2（宿主异常退出不落标记 → 不恢复）。
+ *
+ * 宿主库一律 TEMP 真实 SQLite 夹具或注入连接；假时钟驱动 3 秒节拍；不触真实
+ * 用户目录；无 spawn 用例（fake spawn 计数）。
+ */
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { spawn } from 'node:child_process';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { startInterruptRecovery } from './interrupt-recovery.js';
+import { sweepStaleRunningResiduals } from './watchdog.js';
+import { createNodeSqliteConnector, type HostDbConnection, type HostDbConnector } from '../core/interrupt.js';
+import { readSession, refreshSessionLastSeen, writeSession, writeSessionWitness } from '../core/registry.js';
+import { engineLogFile } from '../core/paths.js';
+import type { WatchdogDeps } from './watchdog.js';
+import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
+
+const NOW = 1_700_000_000_000;
+const INTERVAL = 3_000;
+
+// 真·事件循环让路（模块顶层先取真 setTimeout——useFakeTimers 劫持全局后再取就晚了）：
+// tick 里的 registry 读写与文件锁是真实 IO，advanceTimersByTimeAsync 只刷微任务。
+const realSetTimeout = globalThis.setTimeout;
+const realYield = (): Promise<void> => new Promise((resolve) => realSetTimeout(resolve, 0));
+async function settle(turns = 10): Promise<void> {
+  for (let i = 0; i < turns; i += 1) await realYield();
+}
+
+/** 推进假时钟一拍并让真实 IO（registry 读写/文件锁/审计落盘）跑完。 */
+async function advance(ms: number): Promise<void> {
+  await vi.advanceTimersByTimeAsync(ms);
+  await settle();
+}
+
+/**
+ * 轮询到事实成立或到期限（docs/TESTING.md §4：不写过紧的时间窗口）。
+ * 迁移后的缺省补醒是一次完整 sweepMembersOnce（团队/邮箱/证言/nonce/生命周期账
+ * 多轮真实 IO），固定次数的 settle 让路不够——按事实轮询，上限 400 次真让路。
+ */
+async function waitFor(predicate: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  for (let i = 0; i < 400; i += 1) {
+    if (await predicate()) return;
+    await realYield();
+  }
+  expect(await predicate(), what).toBe(true);
+}
+
+const dirs: string[] = [];
+const sleepers: ReturnType<typeof spawn>[] = [];
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  for (const child of sleepers.splice(0)) child.kill();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeRoot(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+function depsOf(root: string, spawnFn?: WatchdogDeps['spawn']): WatchdogDeps {
+  return {
+    stateRoot: root,
+    workspace: root,
+    env: {},
+    ...(spawnFn !== undefined ? { spawn: spawnFn } : {}),
+  };
+}
+
+async function seedRecord(
+  root: string,
+  sessionId: string,
+  fields: { liveness?: 'running' | 'idle' | 'dead'; lastTurnTs?: number } = {},
+): Promise<void> {
+  await writeSession(root, {
+    sessionId,
+    cwd: root,
+    startedAt: NOW - 60_000,
+    lastSeen: NOW,
+    liveness: fields.liveness ?? 'running',
+    livenessTs: NOW,
+    lastEventTs: NOW,
+    ...(fields.lastTurnTs !== undefined ? { lastTurnTs: fields.lastTurnTs } : {}),
+  });
+}
+
+/** TEMP 真实 SQLite 夹具库（与宿主同表结构）。 */
+function makeHostDb(): { dbPath: string; addMarker: (sid: string, turnId: string, completedAt: number) => void; addCompletedTurn: (sid: string, turnId: string, completedAt: number) => void } {
+  const dir = makeRoot('xc-intr-hostdb-');
+  const dbPath = join(dir, 'db.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(
+    'CREATE TABLE session (session_id text primary key, last_outcome text, time_updated integer);'
+    + 'CREATE TABLE turn_usage (session_id text, turn_id text, status text, started_at integer,'
+    + ' completed_at integer, cancelled_by_user integer, error_type text, error_code text,'
+    + ' primary key(session_id, turn_id));',
+  );
+  db.close();
+  return {
+    dbPath,
+    addMarker(sid: string, turnId: string, completedAt: number): void {
+      const w = new DatabaseSync(dbPath);
+      w.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
+        .run(sid, turnId, 'cancelled', completedAt - 5_000, completedAt, 1, 'turn_cancelled', 'TURN_CANCELLED');
+      w.prepare('INSERT OR REPLACE INTO session VALUES (?,?,?)').run(sid, 'interrupted', completedAt);
+      w.close();
+    },
+    addCompletedTurn(sid: string, turnId: string, completedAt: number): void {
+      const w = new DatabaseSync(dbPath);
+      w.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
+        .run(sid, turnId, 'completed', completedAt - 5_000, completedAt, 0, null, null);
+      w.prepare('INSERT OR REPLACE INTO session VALUES (?,?,?)').run(sid, 'completed', completedAt);
+      w.close();
+    },
+  };
+}
+
+/** 计数连接器：记录每次查询的会话 id（open 数 = 查询数）。 */
+function countingConnector(inner: HostDbConnector): HostDbConnector & { queriedSessions(): string[]; openCount(): number } {
+  const queried: string[] = [];
+  let opened = 0;
+  return {
+    open(): HostDbConnection {
+      opened += 1;
+      const conn = inner.open();
+      return {
+        get: (sql: string, ...params: unknown[]): unknown => {
+          if (sql.includes('FROM turn_usage')) queried.push(String(params[0]));
+          return conn.get(sql, ...params);
+        },
+        close: (): void => conn.close(),
+      };
+    },
+    queriedSessions: () => [...queried],
+    openCount: () => opened,
+  };
+}
+
+function readEngineEvents(root: string): Array<Record<string, unknown>> {
+  const file = engineLogFile(root);
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+// ───────────────── A3：轮询节奏与范围 ─────────────────
+
+describe('v0.10.6 A3：轮询（仅 running 查询、3 秒节拍、不叠加）', () => {
+  it('interrupt-poll-running-only-3s：idle/dead/无记录零查询；running 每 3 秒一拍', async () => {
+    const root = makeRoot('xc-intr-a3-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    await seedRecord(root, 'idle-1', { liveness: 'idle', lastTurnTs: NOW - 10_000 });
+    await seedRecord(root, 'dead-1', { liveness: 'dead', lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    const connector = countingConnector(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
+    const stderr = vi.fn();
+    const resume = vi.fn(async () => {});
+    const handle = await startInterruptRecovery(depsOf(root), { connector, stderr, resume, intervalMs: INTERVAL });
+    expect(handle).toBeDefined();
+    // 启动探测：一次真实查询（哨兵会话 id，不命中任何记录）。
+    expect(connector.openCount()).toBe(1);
+    expect(connector.queriedSessions()).toEqual(['__zcode_crosschat_interrupt_probe__']);
+    // 2999ms：不到一拍。
+    await advance(INTERVAL - 1);
+    expect(connector.openCount()).toBe(1);
+    // 3000ms：第一拍——只有 running 的 run-1 被查询（无标记 → 无迁移无补醒）。
+    await advance(1);
+    expect(connector.openCount()).toBe(2);
+    expect(connector.queriedSessions().slice(-1)).toEqual(['run-1']);
+    await advance(INTERVAL);
+    expect(connector.openCount()).toBe(3);
+    expect(connector.queriedSessions().filter((sid) => sid === 'run-1')).toHaveLength(2);
+    expect(connector.queriedSessions().some((sid) => sid === 'idle-1' || sid === 'dead-1')).toBe(false);
+    expect(resume).not.toHaveBeenCalled();
+    expect(stderr).not.toHaveBeenCalled();
+    handle?.stop();
+    await advance(INTERVAL * 3);
+    expect(connector.openCount()).toBe(3); // stop 后零查询
+    // 无任何 running 记录的状态根：一拍零查询。
+    const emptyRoot = makeRoot('xc-intr-a3-empty-');
+    const connector2 = countingConnector(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
+    const handle2 = await startInterruptRecovery(depsOf(emptyRoot), { connector: connector2, stderr, resume, intervalMs: INTERVAL });
+    await advance(INTERVAL);
+    expect(connector2.queriedSessions().filter((sid) => sid !== '__zcode_crosschat_interrupt_probe__')).toHaveLength(0);
+    handle2?.stop();
+  });
+
+  it('interrupt-poll-no-overlap：上一拍未结束不叠加', async () => {
+    const root = makeRoot('xc-intr-a3-nl-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    const connector = countingConnector(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
+    let releaseResume: (() => void) | undefined;
+    const resume = vi.fn(async () => {
+      await new Promise<void>((done) => { releaseResume = done; });
+    });
+    const handle = await startInterruptRecovery(depsOf(root), { connector, resume, intervalMs: INTERVAL });
+    await advance(INTERVAL); // 第一拍：迁移 + resume 挂起
+    expect(resume).toHaveBeenCalledTimes(1);
+    await advance(INTERVAL * 3); // 挂起期间的三拍全部跳过
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(connector.queriedSessions().filter((sid) => sid === 'run-1')).toHaveLength(1);
+    releaseResume?.();
+    await advance(1);
+    await advance(INTERVAL); // 释放后下一拍照常（幂等：无二次迁移/补醒）
+    expect(resume).toHaveBeenCalledTimes(1);
+    handle?.stop();
+  });
+
+  it('interrupt-poll-transient-errors-silent：locked/busy 忽略该次轮询——不报错、不审计、继续', async () => {
+    const root = makeRoot('xc-intr-a3-tr-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const failing: HostDbConnector = {
+      open: (): HostDbConnection => {
+        throw Object.assign(new Error('database is locked'), { errcode: 5 });
+      },
+    };
+    const stderr = vi.fn();
+    const resume = vi.fn(async () => {});
+    const handle = await startInterruptRecovery(depsOf(root), { connector: failing, stderr, resume, intervalMs: INTERVAL });
+    expect(handle).toBeDefined(); // 临时错误不降级
+    await advance(INTERVAL * 3);
+    expect(stderr).not.toHaveBeenCalled();
+    expect(readEngineEvents(root)).toHaveLength(0);
+    expect((await readSession(root, 'run-1'))?.liveness).toBe('running');
+    expect(resume).not.toHaveBeenCalled();
+    handle?.stop();
+  });
+});
+
+// ───────────────── A4：降级矩阵与兜底 ─────────────────
+
+describe('v0.10.6 A4：降级（静默关闭 + 恰一行 stderr + stale 清扫兜底）', () => {
+  it('interrupt-detect-degrade-matrix：启动时各降级形态恰一条原因行、返回 undefined、零审计', async () => {
+    const root = makeRoot('xc-intr-a4-');
+    const host = makeHostDb();
+    const cases: Array<{ name: string; connector?: HostDbConnector; loadSqlite?: () => Promise<unknown> }> = [
+      { name: 'db-missing', connector: createNodeSqliteConnector({ DatabaseSync }, join(host.dbPath, '..', 'missing.sqlite')) },
+      { name: 'not-a-database', connector: makeBadFileConnector(root) },
+      { name: 'schema-missing', connector: makeNoTableConnector() },
+      { name: 'permission', connector: makeFailingOpenConnector('EACCES') },
+      { name: 'node-sqlite-unavailable（动态 import 失败）', loadSqlite: async () => { throw new Error('Cannot find module'); } },
+      { name: 'node-sqlite-unavailable（DatabaseSync 不可用）', loadSqlite: async () => ({}) },
+    ];
+    for (const { name, connector, loadSqlite: loader } of cases) {
+      const stderr = vi.fn();
+      const handle = await startInterruptRecovery(
+        depsOf(root),
+        {
+          ...(connector !== undefined ? { connector } : {}),
+          ...(loader !== undefined ? { loadSqlite: loader as () => Promise<typeof import('node:sqlite') | undefined> } : {}),
+          stderr,
+          intervalMs: INTERVAL,
+        },
+      );
+      expect(handle, name).toBeUndefined();
+      expect(stderr, name).toHaveBeenCalledTimes(1);
+      expect(stderr.mock.calls[0]?.[0], name).toMatch(/^\[zcode-crosschat\] interrupt-idle detection disabled \(.+\); stale sweep remains the fallback\n$/);
+      await advance(INTERVAL * 2);
+      expect(stderr, `${name}：只记一次`).toHaveBeenCalledTimes(1);
+    }
+    expect(readEngineEvents(root)).toHaveLength(0); // 零 engine 审计
+  });
+
+  it('interrupt-detect-midrun-schema-change-closes：运行中途缺表 → 关闭检测且只补一行', async () => {
+    const root = makeRoot('xc-intr-a4-mid-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    let schemaBroken = false;
+    const inner = createNodeSqliteConnector({ DatabaseSync }, host.dbPath);
+    const connector: HostDbConnector = {
+      open: (): HostDbConnection => {
+        const conn = inner.open();
+        if (!schemaBroken) return conn;
+        return {
+          get: (): unknown => { throw new Error('no such table: turn_usage'); },
+          close: (): void => conn.close(),
+        };
+      },
+    };
+    const stderr = vi.fn();
+    const handle = await startInterruptRecovery(depsOf(root), { connector, stderr, intervalMs: INTERVAL });
+    expect(handle).toBeDefined();
+    expect(stderr).not.toHaveBeenCalled();
+    schemaBroken = true;
+    await advance(INTERVAL);
+    expect(stderr).toHaveBeenCalledTimes(1);
+    expect(stderr.mock.calls[0]?.[0]).toContain('schema-missing');
+    await advance(INTERVAL * 2);
+    expect(stderr).toHaveBeenCalledTimes(1); // 关闭后零重复
+    handle?.stop();
+  });
+
+  it('interrupt-detect-stale-sweep-fallback：检测降级后 60 分钟 stale 清扫照常兜底', async () => {
+    const root = makeRoot('xc-intr-a4-sweep-');
+    // 检测降级形态：库不存在。
+    const stderr = vi.fn();
+    const handle = await startInterruptRecovery(depsOf(root), {
+      connector: createNodeSqliteConnector({ DatabaseSync }, join(root, 'missing.sqlite')),
+      stderr,
+      intervalMs: INTERVAL,
+    });
+    expect(handle).toBeUndefined();
+    // 陈旧 running 残留（>60min、无 pid、无新鲜证据）——既有清扫面翻 idle。
+    await writeSession(root, {
+      sessionId: 'stale-1', cwd: root, startedAt: NOW - 7_200_000, lastSeen: NOW - 7_200_000,
+      liveness: 'running', livenessTs: NOW - 3_700_000, lastEventTs: NOW - 3_700_000, lastTurnTs: NOW - 3_700_000,
+    });
+    const swept = await sweepStaleRunningResiduals(root, NOW);
+    expect(swept).toEqual(['stale-1']);
+    expect((await readSession(root, 'stale-1'))?.liveness).toBe('idle');
+  });
+});
+
+function makeBadFileConnector(root: string): HostDbConnector {
+  const badPath = join(root, 'bad.sqlite');
+  writeFileSync(badPath, 'not a sqlite database');
+  return createNodeSqliteConnector({ DatabaseSync }, badPath);
+}
+
+function makeNoTableConnector(): HostDbConnector {
+  const dir = makeRoot('xc-intr-a4-notable-');
+  const dbPath = join(dir, 'notable.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE session (session_id text primary key, last_outcome text)');
+  db.close();
+  return createNodeSqliteConnector({ DatabaseSync }, dbPath);
+}
+
+function makeFailingOpenConnector(code: string): HostDbConnector {
+  return {
+    open: (): HostDbConnection => {
+      throw Object.assign(new Error('permission denied'), { code });
+    },
+  };
+}
+
+// ───────────────── B1/B4/B5：迁移、补醒与幂等 ─────────────────
+
+describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
+  it('interrupt-idle-existing-redelivery-once：命中 → idle + 恰一次补醒 + 审计一条', async () => {
+    const root = makeRoot('xc-intr-b1-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    const connector = createNodeSqliteConnector({ DatabaseSync }, host.dbPath);
+    const resume = vi.fn(async () => {});
+    const handle = await startInterruptRecovery(depsOf(root), { connector, resume, intervalMs: INTERVAL });
+    await advance(INTERVAL);
+    await waitFor(() => resume.mock.calls.length >= 1, '迁移后的既有补醒路径被恰调用一次');
+    const record = await readSession(root, 'run-1');
+    expect(record?.liveness).toBe('idle');
+    expect(record?.idleReason).toBe('interrupt-marker');
+    expect(record?.handledInterruptTurnId).toBe('turn-1');
+    expect(resume).toHaveBeenCalledTimes(1);
+    const idles = readEngineEvents(root).filter((event) => event['event'] === 'session-idle');
+    expect(idles).toHaveLength(1);
+    expect(idles[0]).toMatchObject({ source: 'interrupt-marker', turnId: 'turn-1' });
+    // 后续拍：同 turn 幂等——不再迁移、不再补醒。
+    await advance(INTERVAL * 3);
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(readEngineEvents(root).filter((event) => event['event'] === 'session-idle')).toHaveLength(1);
+    handle?.stop();
+  });
+
+  it('interrupt-marker-idempotent-cross-process：两个轮询器（多 MCP server）同拍只迁移一次', async () => {
+    const root = makeRoot('xc-intr-b5-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    const connector = createNodeSqliteConnector({ DatabaseSync }, host.dbPath);
+    const resumeA = vi.fn(async () => {});
+    const resumeB = vi.fn(async () => {});
+    const handleA = await startInterruptRecovery(depsOf(root), { connector, resume: resumeA, intervalMs: INTERVAL });
+    const handleB = await startInterruptRecovery(depsOf(root), { connector, resume: resumeB, intervalMs: INTERVAL });
+    await advance(INTERVAL * 3);
+    expect(readEngineEvents(root).filter((event) => event['event'] === 'session-idle')).toHaveLength(1);
+    expect(resumeA.mock.calls.length + resumeB.mock.calls.length).toBe(1);
+    expect((await readSession(root, 'run-1'))?.liveness).toBe('idle');
+    handleA?.stop();
+    handleB?.stop();
+  });
+
+  it('interrupt-idle-no-direct-wake：检测与迁移零 spawn（deps.spawn 计数恒 0）', async () => {
+    const root = makeRoot('xc-intr-b2-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    const spawnCalls: SpawnResumeOptions[] = [];
+    const fakeSpawn = (opts: SpawnResumeOptions): SpawnResumeResult => {
+      spawnCalls.push(opts);
+      return { pid: 1, logFile: opts.logFile };
+    };
+    const resume = vi.fn(async () => {}); // 补醒路径注入为观察哨——spawn 只能来自它内部
+    const handle = await startInterruptRecovery(depsOf(root, fakeSpawn), {
+      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      resume,
+      intervalMs: INTERVAL,
+    });
+    await advance(INTERVAL * 2);
+    expect((await readSession(root, 'run-1'))?.liveness).toBe('idle');
+    expect(spawnCalls).toHaveLength(0); // B2：检测与状态迁移本身不触发任何回合
+    handle?.stop();
+  });
+
+  it('interrupt-recovery-existing-resume-wakes-member：默认补醒 = 既有 sweep（未读派单经 fake spawn 唤醒）', async () => {
+    const root = makeRoot('xc-intr-b4-');
+    const peerRoot = makeRoot('xc-intr-b4-peers-');
+    // 团队：lead a + 成员 b（b 即被中断的会话）。
+    const { newTeamState, writeTeam } = await import('../core/teamstate.js');
+    const { appendMailbox, createMessage } = await import('../core/mailbox.js');
+    const team = newTeamState({
+      teamId: 'default', founderKey: 'a', now: 1,
+      founder: { key: 'a', sessionId: 'sess_a', role: 'worker', joinedAt: 1, lastSeen: 1 },
+    });
+    team.members.push({ key: 'b', sessionId: 'run-1', role: 'worker', joinedAt: 1, lastSeen: 1 });
+    // 任务板在场（未读判据 isCurrentMail 要求任务现行——与 watchdog 补醒测试同款夹具）。
+    team.tasks.push({
+      id: 't-1', title: '派给 b 的单', prompt: 'p', dependsOn: [], status: 'pending', assignee: null,
+      attempt: 0, attemptId: null, createdBy: 'a', createdAt: NOW - 60_000, updatedAt: NOW - 60_000,
+      lastProgressTs: NOW - 60_000, result: null, error: null, evidence: [], history: [], to: 'b',
+    } as Parameters<typeof writeTeam>[1]['tasks'][number]);
+    await writeTeam(root, team);
+    // 未读派单（须处理消息在 b 中断期间积压）。
+    const message = createMessage('a', 'b', 'task-assignment 派给 b 的单', { taskId: 't-1' });
+    await appendMailbox(root, 'default', 'b', message);
+    // b：running（被中断残留）——宿主库有取消标记。
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    const spawnCalls: SpawnResumeOptions[] = [];
+    const fakeSpawn = (opts: SpawnResumeOptions): SpawnResumeResult => {
+      spawnCalls.push(opts);
+      return { pid: 4242, logFile: opts.logFile };
+    };
+    const deps: WatchdogDeps = {
+      stateRoot: root,
+      workspace: root,
+      // XC_MEM_WAKE_GATE=off：请求 env 显式声明容量闸关（docs/TESTING.md §4——单元
+      // 测试不依赖宿主当时可用内存；唤醒判定本身不是本用例的被测面）。
+      env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: 'true', XC_MEM_WAKE_GATE: 'off' },
+      spawn: fakeSpawn,
+    };
+    // 不注入 resume —— 走缺省既有补醒路径（sweepMembersOnce）。
+    const handle = await startInterruptRecovery(deps, {
+      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      intervalMs: INTERVAL,
+    });
+    await advance(INTERVAL * 2);
+    // 缺省补醒是一次完整 sweep（多轮真实 IO）——按事实轮询到 fake spawn 与审计落盘。
+    await waitFor(() => spawnCalls.length >= 1, '未读派单经既有补醒路径真唤醒（fake spawn）');
+    await waitFor(() => readEngineEvents(root).some((event) => event['event'] === 'dispatch-resume'), 'dispatch-resume 审计落盘');
+    expect((await readSession(root, 'run-1'))?.liveness).toBe('idle');
+    // 既有补醒：b 空闲 + 未读派单 → dispatch-resume 真唤醒（fake spawn 恰一次）。
+    expect(spawnCalls).toHaveLength(1);
+    const resumeEvents = readEngineEvents(root).filter((event) => event['event'] === 'dispatch-resume');
+    expect(resumeEvents).toHaveLength(1);
+    expect(resumeEvents[0]).toMatchObject({ to: 'b', sessionId: 'run-1' });
+    handle?.stop();
+  });
+
+  it('interrupt-idle-uncovered-mail-boundary：无 wakeDeferred 且不属既有候选的须处理消息 → 零新增唤醒', async () => {
+    const root = makeRoot('xc-intr-b4-bound-');
+    const peerRoot = makeRoot('xc-intr-b4-bound-peers-');
+    // steer 消息（must-process）但无 taskId、非回执、无 wakeDeferred——不在既有补醒
+    // 候选（派单/紧急回执/延后须处理）里：B4 不新增消息类别，恢复后不唤醒、pull 兜底。
+    const { newTeamState, writeTeam } = await import('../core/teamstate.js');
+    const { appendMailbox, createMessage } = await import('../core/mailbox.js');
+    const team = newTeamState({
+      teamId: 'default', founderKey: 'a', now: 1,
+      founder: { key: 'a', sessionId: 'sess_a', role: 'worker', joinedAt: 1, lastSeen: 1 },
+    });
+    team.members.push({ key: 'b', sessionId: 'run-1', role: 'worker', joinedAt: 1, lastSeen: 1 });
+    await writeTeam(root, team);
+    const message = { ...createMessage('a', 'b', '纠偏：方向错了，停下来'), steer: true } as ReturnType<typeof createMessage>;
+    await appendMailbox(root, 'default', 'b', message);
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    const spawnCalls: SpawnResumeOptions[] = [];
+    const deps: WatchdogDeps = {
+      stateRoot: root,
+      workspace: root,
+      env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: 'true', XC_MEM_WAKE_GATE: 'off' },
+      spawn: (opts: SpawnResumeOptions): SpawnResumeResult => {
+        spawnCalls.push(opts);
+        return { pid: 9, logFile: opts.logFile };
+      },
+    };
+    const handle = await startInterruptRecovery(deps, {
+      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      intervalMs: INTERVAL,
+    });
+    await advance(INTERVAL * 3);
+    await waitFor(async () => (await readSession(root, 'run-1'))?.liveness === 'idle', '检测迁移照常完成');
+    expect(spawnCalls).toHaveLength(0); // 既有路径本来不覆盖的类别：零新增唤醒
+    const resumeEvents = readEngineEvents(root).filter((event) => event['event'] === 'dispatch-resume' || event['event'] === 'report-resume');
+    expect(resumeEvents).toHaveLength(0);
+    // 消息不动（未读仍在邮箱，pull 兜底不丢）。
+    const { readMailbox } = await import('../core/mailbox.js');
+    const box = await readMailbox(root, 'default', 'b');
+    expect(box.find((entry) => entry.id === message.id)?.readAt).toBeUndefined();
+    handle?.stop();
+  });
+
+  it('interrupt-idle-mailbox-unchanged：检测与迁移不改邮箱字节（readAt 不被写坏）', async () => {
+    const root = makeRoot('xc-intr-b4-mail-');
+    const { appendMailbox, createMessage } = await import('../core/mailbox.js');
+    const { inboxFile } = await import('../core/paths.js');
+    const message = createMessage('a', 'b', '积压消息');
+    await appendMailbox(root, 'default', 'b', message);
+    const mailboxFile = inboxFile(root, 'default', 'b');
+    const bytesBefore = readFileSync(mailboxFile);
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    const handle = await startInterruptRecovery(depsOf(root), {
+      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      resume: vi.fn(async () => {}),
+      intervalMs: INTERVAL,
+    });
+    await advance(INTERVAL * 2);
+    expect((await readSession(root, 'run-1'))?.liveness).toBe('idle');
+    expect(readFileSync(mailboxFile).equals(bytesBefore)).toBe(true);
+    handle?.stop();
+  });
+});
+
+// ───────────────── A2/B3/C2：门槛、竞态与未覆盖边界 ─────────────────
+
+describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
+  it('interrupt-then-immediate-prompt-keeps-running：中断后立即输入 → 新 lastTurnTs 让旧标记被忽略', async () => {
+    const root = makeRoot('xc-intr-b3-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    // 用户中断后马上又输入：UserPromptSubmit 盖写 lastTurnTs 并重新标 running。
+    await refreshSessionLastSeen(root, 'run-1', { now: NOW - 1_000 });
+    const record = await readSession(root, 'run-1');
+    expect(record?.liveness).toBe('running');
+    expect(record?.lastTurnTs).toBe(NOW - 1_000);
+    const handle = await startInterruptRecovery(depsOf(root), {
+      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      resume: vi.fn(async () => {}),
+      intervalMs: INTERVAL,
+    });
+    await advance(INTERVAL * 3);
+    expect((await readSession(root, 'run-1'))?.liveness).toBe('running'); // 新回合不被误翻
+    expect(readEngineEvents(root).filter((event) => event['event'] === 'session-idle')).toHaveLength(0);
+    handle?.stop();
+  });
+
+  it('interrupt-marker-start-hook-race：SessionStart 在标记之后改写 lastTurnTs → 标记被忽略、保持 running', async () => {
+    const root = makeRoot('xc-intr-b3-ss-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    // SessionStart 写入路径（refreshSessionLastSeen，与 UserPromptSubmit 同一写入面）。
+    await refreshSessionLastSeen(root, 'run-1', { now: NOW - 2_000, ensureRegToken: true, pid: 4321 });
+    const handle = await startInterruptRecovery(depsOf(root), {
+      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      resume: vi.fn(async () => {}),
+      intervalMs: INTERVAL,
+    });
+    await advance(INTERVAL * 3);
+    const record = await readSession(root, 'run-1');
+    expect(record?.liveness).toBe('running'); // 已知边界：由 60 分钟清扫兜底
+    handle?.stop();
+  });
+
+  it('interrupt-host-crash-not-covered：宿主异常退出不落取消行（最新行 completed）→ 不恢复', async () => {
+    const root = makeRoot('xc-intr-c2-');
+    await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    const host = makeHostDb();
+    // 上一个回合正常结束（宿主崩溃时当前回合不写行——库里最新一行仍是旧的 completed）。
+    host.addCompletedTurn('run-1', 'turn-0', NOW - 8_000);
+    const handle = await startInterruptRecovery(depsOf(root), {
+      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      resume: vi.fn(async () => {}),
+      intervalMs: INTERVAL,
+    });
+    await advance(INTERVAL * 3);
+    expect((await readSession(root, 'run-1'))?.liveness).toBe('running');
+    expect(readEngineEvents(root).filter((event) => event['event'] === 'session-idle')).toHaveLength(0);
+    handle?.stop();
+  });
+
+  it('interrupt-marker-crash-window：进程在写记录与审计之间退出（记录已 idle+台账、审计缺失）→ 后续轮询不补迁移不补审计', async () => {
+    const root = makeRoot('xc-intr-crash-');
+    const host = makeHostDb();
+    host.addMarker('run-1', 'turn-1', NOW - 5_000);
+    // B1 允许的崩溃后形态：writeSession 已落（idle + handledInterruptTurnId）、
+    // logEngineEvent 未及写（engine.jsonl 缺 session-idle 审计）。
+    await writeSession(root, {
+      sessionId: 'run-1', cwd: root, startedAt: NOW - 60_000, lastSeen: NOW,
+      liveness: 'idle', livenessTs: NOW - 4_000, lastEventTs: NOW - 60_000, lastTurnTs: NOW - 10_000,
+      handledInterruptTurnId: 'turn-1', idleReason: 'interrupt-marker',
+    });
+    await writeSessionWitness(root, 'run-1', 'idle', NOW - 4_000);
+    const resume = vi.fn(async () => {});
+    const handle = await startInterruptRecovery(depsOf(root), {
+      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      resume,
+      intervalMs: INTERVAL,
+    });
+    await advance(INTERVAL * 4);
+    // B5 三条件之① 失败（已非 running）且③ 命中：零再迁移、零补审计、零补醒——
+    // 审计缺失被接受（尽力而为、不回滚、不重试），不会由后续轮询补写。
+    expect((await readSession(root, 'run-1'))?.livenessTs).toBe(NOW - 4_000);
+    expect(readEngineEvents(root)).toHaveLength(0);
+    expect(resume).not.toHaveBeenCalled();
+    handle?.stop();
+  });
+});

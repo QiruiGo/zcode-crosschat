@@ -45,6 +45,7 @@ import {
   type SessionRecord,
   type WakeNonce,
 } from './types.js';
+import { INTERRUPT_MARKER_SOURCE, interruptIdleTransitionAllowed, type InterruptMarker } from './interrupt.js';
 
 /**
  * Wake nonce TTL == in-flight wake window (DESIGN.md §2.5-3:
@@ -262,6 +263,8 @@ export async function markSessionIdle(
     reason?: string;
     pidState?: "missing" | "dead" | ((record: SessionRecord) => "missing" | "dead");
     guard?: (record: SessionRecord, now: number) => boolean | Promise<boolean>;
+    /** v0.10.6（B1）：记录级 `idleReason`（stop / interrupt-marker）；缺省清除旧值。 */
+    idleReason?: 'stop' | 'interrupt-marker';
   } = {},
 ): Promise<LivenessTransition | null> {
   let transition: LivenessTransition | null = null;
@@ -277,7 +280,13 @@ export async function markSessionIdle(
       // 翻平/Stop 钩子等「以锁内实况为准」的写入方不传（行为不变）。
       if (options.guard !== undefined && !(await options.guard(existing, now))) return;
       const applied = applyLivenessTransition(existing, 'idle', now);
-      await writeSession(stateRoot, applied.record);
+      // v0.10.6（B1）：idleReason 是「本轮为什么进 idle」——显式传入即写（Stop 钩子
+      // 传 'stop'）；缺省清除旧值（wake-child-exit/stale-sweep 不是 Stop 也不是中断
+      // 恢复，留着上一轮的值会撒谎）。
+      const record: SessionRecord = { ...applied.record };
+      if (options.idleReason === undefined) delete record.idleReason;
+      else record.idleReason = options.idleReason;
+      await writeSession(stateRoot, record);
       const pidState = typeof options.pidState === 'function' ? options.pidState(existing) : options.pidState;
       await logLivenessTransition(stateRoot, sessionId, applied.record, applied.transition, options.reason, pidState);
       // v0.9.1 r3（V090-01）：回合结束同步写证言（豁免输入）。
@@ -287,6 +296,87 @@ export async function markSessionIdle(
     { waitMs: options.waitMs ?? 2_000 },
   );
   return transition;
+}
+
+/**
+ * v0.10.6（B1/B5，中断后恢复空闲）：**宿主取消标记驱动的 running → idle 迁移**。
+ *
+ * 与 Stop 钩子的 {@link markSessionIdle} 同锁同原子写，差别在判据与字段：
+ * - **B5 三条件锁内复验**（`core/interrupt.ts interruptIdleTransitionAllowed`）：锁内
+ *   重读记录后，① 仍 `running`；② `lastTurnTs` 存在且严格早于标记 `completed_at`；
+ *   ③ `handledInterruptTurnId` 未命中该 `turn_id`。任一不成立 → 零写入零事件返回
+ *   null（同一会话多个 MCP server 同拍读到同一取消行时，靠本判据只迁移一次）。
+ * - **记录字段**（B1 增量）：迁移写 `idleReason: "interrupt-marker"` 与
+ *   `handledInterruptTurnId: <turn_id>`，与正常 Stop（`stop`）区分；旧读者忽略。
+ * - **审计尽力而为、至多一条**：迁移成功后写一条 `session-idle` 事件，额外带
+ *   `source: "interrupt-marker"` 与 `turnId`（logEngineEvent 自吞写失败——不回滚
+ *   迁移、不重试；两步之间进程崩溃允许缺这条审计）。
+ * - 证言同步 idle（看门狗补醒/待续跑两条 idle 闸立即可用，与 Stop 路径同款）。
+ *
+ * @returns 迁移结果（null = 三条件未满足/记录缺失，本轮零写入）。
+ */
+export async function markSessionIdleFromInterruptMarker(
+  stateRoot: string,
+  sessionId: string,
+  marker: InterruptMarker,
+  options: { now?: number; waitMs?: number } = {},
+): Promise<LivenessTransition | null> {
+  let transition: LivenessTransition | null = null;
+  await withRegistryLock(
+    stateRoot,
+    async () => {
+      const now = options.now ?? Date.now();
+      const existing = await readSession(stateRoot, sessionId);
+      if (existing === undefined) return;
+      if (!interruptIdleTransitionAllowed(existing, marker)) return; // B5 锁内复验
+      const applied = applyLivenessTransition(existing, 'idle', now);
+      const record: SessionRecord = {
+        ...applied.record,
+        idleReason: INTERRUPT_MARKER_SOURCE,
+        handledInterruptTurnId: marker.turnId,
+      };
+      await writeSession(stateRoot, record);
+      if (applied.transition !== null) {
+        const name = record.boundName ?? record.wakeTicketBound?.name ?? null;
+        await logEngineEvent(stateRoot, {
+          event: SESSION_IDLE_EVENT,
+          sessionId,
+          prev: applied.transition.from,
+          state: applied.transition.to,
+          ...(name !== null ? { name } : {}),
+          source: INTERRUPT_MARKER_SOURCE,
+          turnId: marker.turnId,
+        });
+      }
+      await writeSessionWitness(stateRoot, sessionId, 'idle', now);
+      transition = applied.transition;
+    },
+    { waitMs: options.waitMs ?? 2_000 },
+  );
+  return transition;
+}
+
+/**
+ * v0.10.6（A3）：列出自述 `running` 的会话记录（中断轮询的候选面——仅这些会话
+ * 才查询宿主库；`idle`/`dead`/无记录零查询）。目录缺失/单条读取失败按缺席跳过
+ * （轮询是只读观测面，不为坏记录报错）。
+ */
+export async function listRunningSessionRecords(stateRoot: string): Promise<SessionRecord[]> {
+  let entries: string[];
+  try {
+    entries = await readdir(sessionsDir(stateRoot));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const running: SessionRecord[] = [];
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    const sessionId = entry.slice(0, -'.json'.length);
+    const record = await readSession(stateRoot, sessionId).catch(() => undefined);
+    if (record !== undefined && record.liveness === 'running') running.push(record);
+  }
+  return running;
 }
 
 /**
