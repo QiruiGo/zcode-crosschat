@@ -10,10 +10,9 @@
  * | `held/<sid>/<msgId>.json` | hold quarantine | receiving MCP server | `xc_peer_review` |
  *
  * Drain protocol = rename swap-out (FEASIBILITY-V0.3 §4 T4, measured not to
- * lose messages):
- * 1. `rename(queue/<sid>.jsonl -> queue/<sid>.drain-<ts>-<rand>.jsonl)` — a
- *    concurrent appender keeps writing into the swapped-out file on Windows
- *    (T4 F3: 51 + 2 = 53 all consumed);
+ * lose messages), serialized with appenders by one cross-process per-file lock:
+ * 1. `rename(queue/<sid>.jsonl -> queue/<sid>.drain-<ts>-<rand>.jsonl)` — while
+ *    the lock is held, no appender can still target the swapped-out file;
  * 2. parse; the trailing half line (no terminating `\n`) is written BACK to
  *    `queue/<sid>.jsonl` (T4 F4: a half line that straddles two drains is not
  *    recoverable, so it must be handled here);
@@ -39,14 +38,16 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
 import { appendJsonl } from './jsonl.js';
+import { withFileLock } from './lock.js';
 import type { MessageRef } from './types.js';
 // v0.6（C1，M3）：urgent-first 呈现序的唯一实现在 core/mailbox.ts（peermsg 与
 // hooks/shared、peer-drain 共用同一函数，规则不分叉）。
 import { urgentFirst } from './mailbox.js';
 import {
+  canonicalSocketDigest,
   peerHeldDir,
   peerHeldFile,
   peerInboxFile,
@@ -153,6 +154,21 @@ export const PEER_HOLD_TTL_MS = 12 * 60 * 60 * 1000;
 // 写入
 // ---------------------------------------------------------------------------
 
+/** 单文件排空/追加共用锁的等待上限；耗尽后由 lock.ts 抛 LockBusyError。 */
+const PEERMSG_LOCK_WAIT_MS = 5_000;
+
+/**
+ * 同一数据文件的锁身份：peer 根下的 locks/ + 规范化路径摘要。
+ * resolve 消去拼写差异；Windows 再统一大小写与斜杠，确保跨进程落到同一锁文件。
+ */
+function peerMsgFileLock(file: string): { stateRoot: string; name: string } {
+  const resolved = resolve(file);
+  return {
+    stateRoot: dirname(dirname(resolved)),
+    name: `peermsg-${canonicalSocketDigest(resolved).slice(0, 16)}`,
+  };
+}
+
 /** Append one item to the transport-level inbox (degradation path). */
 export async function appendPeerInbox(root: string, sessionId: string, item: PeerQueueItem): Promise<void> {
   await appendPeerQueueFile(peerInboxFile(root, sessionId), item);
@@ -165,7 +181,11 @@ export async function appendPeerQueue(root: string, sessionId: string, item: Pee
 
 async function appendPeerQueueFile(file: string, item: PeerQueueItem): Promise<void> {
   await mkdir(dirname(file), { recursive: true });
-  await appendJsonl(file, [JSON.stringify(item)]);
+  const { stateRoot, name } = peerMsgFileLock(file);
+  // 追加的尾部探测与写入也必须和排空互斥，不能落在换出文件或覆盖回写结果上。
+  await withFileLock(stateRoot, name, () => appendJsonl(file, [JSON.stringify(item)]), {
+    waitMs: PEERMSG_LOCK_WAIT_MS,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -197,10 +217,11 @@ export function isPeerQueueItem(value: unknown): value is PeerQueueItem {
  *
  * The leftovers are the complete lines that exceeded `limit` plus the trailing
  * half line. They logically precede anything a concurrent writer appended
- * after the swap-out, so they are PREPENDED. A fragment (no terminating `\n`)
- * gets a newline terminator so it can never merge with the line that follows
- * it — it then reads back as one malformed line (T4 F4 semantics) instead of
- * corrupting a good message.
+ * after the swap-out, so they are PREPENDED. The per-file lock excludes
+ * appenders until this read-modify-write completes. A fragment (no terminating
+ * `\n`) gets a newline terminator so it can never merge with the line that
+ * follows it — it then reads back as one malformed line (T4 F4 semantics)
+ * instead of corrupting a good message.
  */
 async function writeBackLeftovers(file: string, leftoverLines: string[], fragment: string): Promise<void> {
   const payload = leftoverLines.length > 0
@@ -225,6 +246,14 @@ async function writeBackLeftovers(file: string, leftoverLines: string[], fragmen
  * @param limit maximum number of items to return; the rest stay in the file
  */
 export async function drainPeerFile(file: string, limit?: number): Promise<PeerDrainResult> {
+  const { stateRoot, name } = peerMsgFileLock(file);
+  // 改名、读取、余项回写、删除必须是一个完整临界区；追加共用同一把锁。
+  return withFileLock(stateRoot, name, () => drainPeerFileLocked(file, limit), {
+    waitMs: PEERMSG_LOCK_WAIT_MS,
+  });
+}
+
+async function drainPeerFileLocked(file: string, limit?: number): Promise<PeerDrainResult> {
   const swapped = `${file}.drain-${Date.now()}-${randomUUID().slice(0, 8)}`;
   try {
     await rename(file, swapped);
