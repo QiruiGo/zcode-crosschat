@@ -28,13 +28,22 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   peerRoot: "",
   stateRoot: "",
   sessionId: undefined as string | undefined,
 }));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    // 本文件验证票据与 steer 边界，不验证宿主进程锚；固定 CIM 探测失败以消除真实进程负载。
+    spawnSync: vi.fn(() => ({ status: 1, stdout: "", stderr: "", signal: null, pid: 0, output: [] })),
+  };
+});
 
 vi.mock("./shared.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./shared.js")>();
@@ -61,6 +70,12 @@ vi.mock("./shared.js", async (importOriginal) => {
 vi.setConfig({ testTimeout: 30_000 });
 
 const dirs: string[] = [];
+
+// 模块加载即自启一次；先在 sessionId 未设置时导入，让这次自启成为 no-op，
+// 避免乱序时首个票据用例被隐式自启与显式调用各消费一次。
+beforeAll(async () => {
+  await import("./session-start.js");
+});
 
 beforeEach(() => {
   h.stateRoot = mkdtempSync(join(tmpdir(), "xc-v099-h01-st-"));
@@ -208,13 +223,13 @@ describe("v0.9.9 V098-01（P2）：钩子票据路径不得自签会话记录 bo
     process.env["XC_ADOPT_BY_PPID"] = "1"; // 运营者显式开启 ppid 采纳（adv-1 G1 的触发档）
     await seedTakeoverTeam();
     await seedInteractiveRecord(); // 交互会话自己在跑（活回合 + pid，无 boundName）
-    const token = await seedTicket("m1", "s-m1-takeover");
-
     // 第 1 发 steer（钩子还没跑）：V098-01 直接路径已挡——交互接管形态判 unsupported。
     const first = await steerM1(killSpy());
     expect(first.result).toBe("unsupported");
 
     // 第 3 步：交互会话带开启档重启 → 钩子按 sid 消费票据并「自签」。
+    // 在第一发 steer 之后签票，确保它是钩子按 ts 选中的最新在途票。
+    const token = await seedTicket("m1", "s-m1-takeover");
     await runHook("s-m1-takeover");
 
     // 票据确已消费、队内轴身份绑定落地（「唤醒一次到位」能力保留）。

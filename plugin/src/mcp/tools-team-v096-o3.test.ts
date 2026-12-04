@@ -88,7 +88,10 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await rm(workDir, { recursive: true, force: true });
+  // 生命周期监视器（lifecycleWindowMs 6s）在用例断言完仍会向 stateRoot 追加日志，
+  // Windows 上递归删除撞上在途写入会 ENOTEMPTY（全量并行负载下实测偶发）——带重试
+  // 的 rm 会在写入间隙内完成删除（Node 对 ENOTEMPTY/EPERM/EBUSY 按 retryDelay 重试）。
+  await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function readEngineEvents(): Array<Record<string, unknown>> {

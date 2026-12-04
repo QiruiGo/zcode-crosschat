@@ -75,7 +75,9 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
     reason: "dispatch",
     receiptIds: ["m1"],
     ticket: "计算 17*23",
-    env: { XC_WAKE_ENABLED: "false" }, // 引擎成员免开关（分层），与 v090 锚点同形
+    // XC_MEM_WAKE_GATE=off 显式声明闸状态：本文件不注入容量样本，闸开时唤醒成败取决于
+    // 宿主可用内存（跌破预警线即静默降级 mailbox），与票据字段/prompt 口径的被测行为无关。
+    env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" }, // 引擎成员免开关（分层），与 v090 锚点同形
     cfg: { zcodeExe: "Z.exe", zcodeCjs: "z.cjs" },
     ...overrides,
   };
@@ -167,7 +169,7 @@ describe("v0.9.5 A6：attemptWake 票据签发字段（issuedToSid/name 非空�
     const messageId = await seedMailbox();
     let capturedPrompt = "";
     await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false", XC_ADOPT_BY_PPID: "1" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off", XC_ADOPT_BY_PPID: "1" },
       receiptIds: [messageId],
       watchWindowMs: 0,
       limboTimeoutMs: 3_600_000,

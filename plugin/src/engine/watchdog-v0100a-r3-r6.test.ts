@@ -170,7 +170,10 @@ function deps(overrides: Partial<WatchdogDeps> = {}): WatchdogDeps {
     stateRoot: root,
     workspace: "D:\\ws",
     spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps['spawn'],
-    env: { XC_MESSAGING_DIR: peerRoot },
+    // XC_MEM_WAKE_GATE=off 显式声明闸状态：缺省 deps 不注入容量样本，闸开时唤醒成败
+    // 取决于宿主可用内存（跌破预警线即静默降级 mailbox）。容量闸用例自带完整 env +
+    // 容量样本（红/绿样本成对覆盖），不受本缺省影响。
+    env: { XC_MESSAGING_DIR: peerRoot, XC_MEM_WAKE_GATE: "off" },
     ...overrides,
   };
 }

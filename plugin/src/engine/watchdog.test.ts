@@ -127,7 +127,10 @@ function deps(overrides: Partial<WatchdogDeps> = {}): WatchdogDeps {
     // 唤醒闸关闭（env 层）：看门狗仍会**尝试**唤醒，attemptWake 如实降级 mailbox 并留痕
     // ——「尝试唤醒」与「唤醒成功」是两件事，本测试验证的正是前者与失败记事件。
     spawn: ((opts: { logFile: string }) => ({ pid: 4242, logFile: opts.logFile })) as WatchdogDeps['spawn'],
-    env: { XC_MESSAGING_DIR: peerRoot },
+    // XC_MEM_WAKE_GATE=off 显式声明闸状态：缺省 deps 不注入容量样本，闸开时唤醒成败
+    // 取决于宿主可用内存（跌破预警线即静默降级 mailbox）。容量闸专项用例自会带
+    // XC_WAKE_ENABLED + 容量样本整块覆盖 env（见「锚点3·容量闸约束」），不受本缺省影响。
+    env: { XC_MESSAGING_DIR: peerRoot, XC_MEM_WAKE_GATE: "off" },
     ...overrides,
   };
 }

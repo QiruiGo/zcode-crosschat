@@ -31,10 +31,13 @@ import { engineLogFile } from '../core/paths.js';
 import { readJsonl } from '../core/jsonl.js';
 
 // attemptWake spy：委托真身（XC_WAKE_ENABLED 未设 → 立即 mailbox 降级，不 spawn）。
-const attemptWakeSpy = vi.hoisted(() => vi.fn());
+const { attemptWakeSpy, wakeActual } = vi.hoisted(() => ({
+  attemptWakeSpy: vi.fn(),
+  wakeActual: { attemptWake: undefined as typeof import('../engine/wake.js')['attemptWake'] | undefined },
+}));
 vi.mock('../engine/wake.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../engine/wake.js')>();
-  attemptWakeSpy.mockImplementation(actual.attemptWake);
+  wakeActual.attemptWake = actual.attemptWake;
   return { ...actual, attemptWake: attemptWakeSpy };
 });
 
@@ -43,7 +46,8 @@ let stateRoot: string;
 const REQUEST_ID = 'c6-0001-4f2a-9b31-7c6d5e8f0a12';
 
 beforeEach(() => {
-  attemptWakeSpy.mockClear();
+  attemptWakeSpy.mockReset();
+  attemptWakeSpy.mockImplementation(wakeActual.attemptWake!);
   stateRoot = join(mkdtempSync(join(tmpdir(), 'xc-relay-c6-')), '.crosschat');
 });
 

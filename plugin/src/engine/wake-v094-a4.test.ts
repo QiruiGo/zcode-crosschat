@@ -216,6 +216,9 @@ describe("v0.9.4 A4：wake-consumed 双计时窗口（waitedFromSpawnMs / waited
     expect(await waitUntil(() => eventsOf(WAKE_TIER_EVENT_CONSUMED).length === 1)).toBe(true);
 
     const lifecycleFile = join(root, "logs", readdirLifecycleName(root));
+    expect(await waitUntil(() => existsSync(lifecycleFile) && readFileSync(lifecycleFile, "utf8")
+      .split("\n")
+      .some((line) => line.trim() !== "" && (JSON.parse(line) as Record<string, unknown>)["event"] === "wake-consumed"))).toBe(true);
     const lines = readFileSync(lifecycleFile, "utf8")
       .split("\n")
       .filter((l) => l.trim() !== "")

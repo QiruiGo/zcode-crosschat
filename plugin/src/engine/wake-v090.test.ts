@@ -94,7 +94,9 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
     reason: "dispatch",
     receiptIds: ["m1"],
     ticket: "计算 17*23，把结果只写数字到 result-a2b.txt",
-    env: { XC_WAKE_ENABLED: "true" },
+    // XC_MEM_WAKE_GATE=off 显式声明闸状态：本文件不注入容量样本，闸开时 attemptWake
+    // 会真采宿主内存，可用内存跌破预警线的机器上唤醒静默降级 mailbox（与被测行为无关）。
+    env: { XC_WAKE_ENABLED: "true", XC_MEM_WAKE_GATE: "off" },
     cfg: { zcodeExe: "Z.exe", zcodeCjs: "z.cjs" },
     ...overrides,
   };
@@ -164,7 +166,7 @@ describe("G-4/G-7 唤醒分层（attemptWake 端到端）", () => {
     seedConfig(JSON.stringify({ wake_enabled: false })); // file 层显式关——引擎成员不受约束
     const captured: CapturedSpawn[] = [];
     const res = await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
       spawn: fakeSpawn(71, captured),
     }));
     expect(res.delivered).toBe("wake");
@@ -207,7 +209,7 @@ describe("G-4/G-7 唤醒分层（attemptWake 端到端）", () => {
     await seedMailbox();
     seedConfig(JSON.stringify({ wake_enabled: true }));
     const captured: CapturedSpawn[] = [];
-    const res = await attemptWake(baseReq({ env: {}, spawn: fakeSpawn(72, captured) }));
+    const res = await attemptWake(baseReq({ env: { XC_MEM_WAKE_GATE: "off" }, spawn: fakeSpawn(72, captured) }));
     expect(res.delivered).toBe("wake");
     expect(captured).toHaveLength(1);
     expect(readEngineEvents().find((e) => e["event"] === "wake")!["wakeGateSource"]).toBe("file");
@@ -235,7 +237,7 @@ describe("G-6 畸形 config.json：回落次层 + WARNING 披露（事件与原�
     await seedMailbox();
     seedConfig("{oops");
     const captured: CapturedSpawn[] = [];
-    const res = await attemptWake(baseReq({ env: { XC_WAKE_ENABLED: "true" }, spawn: fakeSpawn(73, captured) }));
+    const res = await attemptWake(baseReq({ env: { XC_WAKE_ENABLED: "true", XC_MEM_WAKE_GATE: "off" }, spawn: fakeSpawn(73, captured) }));
     expect(res.delivered).toBe("wake");
     expect(captured).toHaveLength(1);
     const malformed = readEngineEvents().find((e) => e["event"] === "config-malformed");
@@ -274,7 +276,7 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
     const messageId = await seedMailbox();
     const captured: CapturedSpawn[] = [];
     const res = await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
       reason: "report",
       receiptIds: [messageId],
       watchWindowMs: 1500,
@@ -328,7 +330,7 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
     const messageId = await seedMailbox();
     const captured: CapturedSpawn[] = [];
     await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
       receiptIds: [messageId],
       watchWindowMs: 1500,
       watchPollMs: 20,
@@ -352,22 +354,26 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
   it("F6 sessionNotFound retry uses the shared busy gate and marks wakeDeferred", async () => {
     await seedTeamWithMember("engine", "sess_b");
     await seedSessionRecord("sess_b", "b");
+    // 先固定重绑目标为忙态，避免失败侦听与测试写盘竞态决定重试是否走 busy gate。
+    await seedTeamWithMember("engine", "sess_b2");
+    await writeSession(root, { sessionId: "sess_b2", cwd: "D:\\ws", startedAt: 1, lastSeen: 1,
+      boundName: "b", liveness: "running", livenessTs: Date.now() });
     const messageId = await seedMailbox();
     const captured: CapturedSpawn[] = [];
     await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
       receiptIds: [messageId],
       watchWindowMs: 1500,
       watchPollMs: 20,
       spawn: spawnThenLog(captured, 100, "Error: Session not found: sess_b"),
     }));
-    await seedTeamWithMember("engine", "sess_b2");
-    await writeSession(root, { sessionId: "sess_b2", cwd: "D:\\ws", startedAt: 1, lastSeen: 1,
-      boundName: "b", liveness: "running", livenessTs: Date.now() });
     expect(await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-retry-skipped"
       && e["reason"] === "recipient-turn-running: 目标会话回合进行中，只落邮箱，交由 Stop 或看门狗补醒"))).toBe(true);
     expect(captured).toHaveLength(1);
-    expect((await readMailbox(root, "default", "b"))[0]?.wakeDeferred).toBe("recipient-turn-running");
+    await expect.poll(
+      async () => (await readMailbox(root, "default", "b")).find((message) => message.id === messageId)?.wakeDeferred,
+      { timeout: 3_000 },
+    ).toBe("recipient-turn-running");
   });
 
   it("F6 explicit steer retry still runs while the rebound target is busy", async () => {
@@ -378,7 +384,7 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
     const captured: CapturedSpawn[] = [];
     let alive = true;
     await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
       receiptIds: [messageId],
       watchWindowMs: 1500,
       watchPollMs: 20,
@@ -398,7 +404,7 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
     const messageId = await seedMailbox();
     const captured: CapturedSpawn[] = [];
     await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
       receiptIds: [messageId],
       watchWindowMs: 1200,
       watchPollMs: 20,
@@ -456,7 +462,7 @@ describe("V090-05 attemptWake：engine 标行被交互式会话接管后不被�
     await seedMailbox();
     seedConfig(JSON.stringify({ wake_enabled: true }));
     const captured: CapturedSpawn[] = [];
-    const res = await attemptWake(baseReq({ env: {}, spawn: fakeSpawn(74, captured) }));
+    const res = await attemptWake(baseReq({ env: { XC_MEM_WAKE_GATE: "off" }, spawn: fakeSpawn(74, captured) }));
     expect(res.delivered).toBe("wake");
     expect(captured).toHaveLength(1);
     const wake = readEngineEvents().find((e) => e["event"] === "wake")!;
@@ -470,7 +476,7 @@ describe("V090-05 attemptWake：engine 标行被交互式会话接管后不被�
     await seedSessionRecord("sess_b", "b");
     await seedMailbox();
     const captured: CapturedSpawn[] = [];
-    const res = await attemptWake(baseReq({ env: { XC_WAKE_ENABLED: "false" }, spawn: fakeSpawn(75, captured) }));
+    const res = await attemptWake(baseReq({ env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" }, spawn: fakeSpawn(75, captured) }));
     expect(res.delivered).toBe("wake");
     expect(captured).toHaveLength(1);
     expect(readEngineEvents().find((e) => e["event"] === "wake")!["wakeGateSource"]).toBe("engine-member");
@@ -484,7 +490,7 @@ describe("V090-06 attemptWake：重试前复检成员状态门（removed 成员�
     const messageId = await seedMailbox();
     const captured: CapturedSpawn[] = [];
     const res = await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
       receiptIds: [messageId],
       watchWindowMs: 1500,
       watchPollMs: 20,
@@ -515,7 +521,7 @@ describe("V090-06 attemptWake：重试前复检成员状态门（removed 成员�
     const messageId = await seedMailbox();
     const captured: CapturedSpawn[] = [];
     await attemptWake(baseReq({
-      env: { XC_WAKE_ENABLED: "false" },
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
       receiptIds: [messageId],
       watchWindowMs: 1500,
       watchPollMs: 20,
@@ -620,7 +626,7 @@ describe("V090-04 attemptWake：自签被封死后用户显式关闭配置恒生
     await seedMailbox();
     seedConfig(JSON.stringify({ wake_enabled: false }));
     const captured: CapturedSpawn[] = [];
-    const res = await attemptWake(baseReq({ env: {}, spawn: fakeSpawn(81, captured) }));
+    const res = await attemptWake(baseReq({ env: { XC_MEM_WAKE_GATE: "off" }, spawn: fakeSpawn(81, captured) }));
     expect(res.delivered).toBe("wake");
     expect(captured).toHaveLength(1);
     expect(readEngineEvents().find((e) => e["event"] === "wake")!["wakeGateSource"]).toBe("engine-member");

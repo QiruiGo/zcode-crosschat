@@ -127,7 +127,9 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
     reason: "message",
     receiptIds: ["m1"],
     ticket: "重踢：BD869",
-    env: { XC_WAKE_ENABLED: "true" },
+    // XC_MEM_WAKE_GATE=off 显式声明闸状态：本文件不注入容量样本，闸开时唤醒成败取决于
+    // 宿主可用内存（跌破预警线即静默降级 mailbox），与 nonce 安全面的被测行为无关。
+    env: { XC_WAKE_ENABLED: "true", XC_MEM_WAKE_GATE: "off" },
     cfg: { zcodeExe: "Z.exe", zcodeCjs: "z.cjs" },
     limboTimeoutMs: 3_600_000,
     wakeSlowMs: 3_600_000,

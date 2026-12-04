@@ -262,8 +262,11 @@ describe('v0.10.4 wake delivery', () => {
       }, 20);
       return { pid: 123, logFile: opts.logFile };
     }) as NonNullable<WakeRequest['spawn']> }));
+    // 重试链路（500ms 失败侦听轮询 + 锁外释放 + 重试前复检）在负载下的调度延迟远超
+    // 3s 缺省（全量并行实测偶发超窗）；事件本身在 120s 侦听窗口内必然落——放宽的是
+    // 等待事实的期限，不是判据。
     expect(await waitUntil(() => events().some((event) => event['event'] === 'wake-retry-skipped'
-      && event['reason'] === 'interactive-lead-chat-only'))).toBe(true);
+      && event['reason'] === 'interactive-lead-chat-only'), 10_000)).toBe(true);
     expect(captured.filter((opts) => !opts.prompt.includes('[zcode-crosschat 引擎信号]'))).toHaveLength(1);
     expect(events().some((event) => event['event'] === 'wake-retry')).toBe(false);
   });

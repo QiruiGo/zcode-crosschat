@@ -52,7 +52,12 @@ afterAll(() => {
 });
 
 function makeDeps(env: NodeJS.ProcessEnv = {}): ToolDeps {
-  return { stateRoot, workspace: workDir, env };
+  // peer 根钉在本测试的临时目录（XC_MESSAGING_DIR 优先于一切回退路径）：缺省根是
+  // 机器全局真实注册表（~/.zcode/...），清扫每拍的 scanPeers 会真扫它（本机已累积
+  // 上百条记录），xc_register 也会往里写真记录——定时清扫用例（25ms 节拍 + 5s 观察
+  // 窗）在真实根上每一拍都耗在扫描里，全量并行负载下一拍都完不成，任务停在 claimed。
+  // 隔离后扫描对象是空目录，时序与宿主上积累了多少真实记录解耦。
+  return { stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: join(workDir, "peer-root"), ...env } };
 }
 
 function makeCore(deps: ToolDeps): ToolCore {

@@ -42,6 +42,7 @@ let stateRoot: string;
 let deps: ToolDeps;
 
 beforeEach(async () => {
+  identityStore.unbind("conn-ghost");
   workDir = await mkdtemp(join(tmpdir(), "xc-read-handoff-"));
   stateRoot = join(workDir, ".crosschat");
   deps = { stateRoot, workspace: workDir, env: { ...GREEN_ENV } };

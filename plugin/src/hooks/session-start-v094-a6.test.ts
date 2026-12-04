@@ -21,7 +21,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   peerRoot: "",
@@ -29,6 +29,15 @@ const h = vi.hoisted(() => ({
   workspace: "",
   sessionId: undefined as string | undefined,
 }));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    // 票据绑定用例不验证宿主进程锚；钉死 CIM 探测失败，避免真实 PowerShell 负载与耗时。
+    spawnSync: vi.fn(() => ({ status: 1, stdout: "", stderr: "", signal: null, pid: 0, output: [] })),
+  };
+});
 
 vi.mock("./shared.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./shared.js")>();
@@ -60,6 +69,12 @@ vi.mock("./shared.js", async (importOriginal) => {
 vi.setConfig({ testTimeout: 30_000 });
 
 const dirs: string[] = [];
+
+// 模块加载即自启一次；先在 sessionId 未设置时导入，让这次自启成为 no-op，
+// 之后用例里的显式调用才不会双跑并重复消费票据。
+beforeAll(async () => {
+  await import("./session-start.js");
+});
 
 // v0.9.5（A1/V094-02）：ppid 采纳默认关——钩子的票据消费+自动绑定随之默认关
 //（XC_ADOPT_BY_PPID=1 才执行）。本文件锁「开启档」的绑定回归，beforeEach 显式开启；
@@ -106,7 +121,7 @@ async function seedTeam(memberSid: string): Promise<void> {
 
 /** 签一张唤醒票据（attemptWake 的落盘形状：teamId/agentKey/sid/voiceOwner + A6 新字段）。 */
 async function seedTicket(input: {
-  agentKey: string; sid: string; issuedToSid?: string; name?: string; withLegacyShape?: boolean;
+  agentKey: string; sid: string; issuedToSid?: string; name?: string; withLegacyShape?: boolean; now?: number;
 }): Promise<string> {
   const { createWakeNonce, readWakeNonce } = await import("../core/registry.js");
   const { token } = await createWakeNonce(h.stateRoot, {
@@ -114,6 +129,7 @@ async function seedTicket(input: {
     agentKey: input.agentKey,
     sid: input.sid,
     voiceOwner: input.sid,
+    now: input.now,
     ...(input.withLegacyShape === true ? {} : {
       ...(input.issuedToSid !== undefined ? { issuedToSid: input.issuedToSid } : {}),
       ...(input.name !== undefined ? { name: input.name } : {}),
@@ -262,9 +278,8 @@ describe("v0.9.4 A6：唤醒票据一次性消费 + 自动绑定身份（队内�
 
   it("多次唤醒在途（同 sid 两张票）→ 消费 ts 最新的一张", async () => {
     await seedTeam("sess_b");
-    const older = await seedTicket({ agentKey: "b", sid: "sess_b", issuedToSid: "sess_b", name: "b" });
-    await new Promise((r) => setTimeout(r, 5));
-    const newer = await seedTicket({ agentKey: "b", sid: "sess_b", issuedToSid: "sess_b", name: "b" });
+    const older = await seedTicket({ agentKey: "b", sid: "sess_b", issuedToSid: "sess_b", name: "b", now: Date.now() - 1_000 });
+    const newer = await seedTicket({ agentKey: "b", sid: "sess_b", issuedToSid: "sess_b", name: "b", now: Date.now() });
 
     await runHook("sess_b");
     expect(await readNonceUsed(newer)).toBe(true);

@@ -47,10 +47,13 @@ import type { WakeRequest } from '../engine/wake.js';
 
 // attemptWake 换成 spy（实现委托真身——XC_WAKE_ENABLED 未设时立即 mailbox 降级，
 // 不触 spawn；调用入参用于断言撤回唤醒不带 urgent）。
-const attemptWakeSpy = vi.hoisted(() => vi.fn());
+const { attemptWakeSpy, wakeActual } = vi.hoisted(() => ({
+  attemptWakeSpy: vi.fn(),
+  wakeActual: { attemptWake: undefined as typeof import('../engine/wake.js')['attemptWake'] | undefined },
+}));
 vi.mock('../engine/wake.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../engine/wake.js')>();
-  attemptWakeSpy.mockImplementation(actual.attemptWake);
+  wakeActual.attemptWake = actual.attemptWake;
   return { ...actual, attemptWake: attemptWakeSpy };
 });
 
@@ -58,7 +61,8 @@ let workDir: string;
 let stateRoot: string;
 
 beforeEach(() => {
-  attemptWakeSpy.mockClear();
+  attemptWakeSpy.mockReset();
+  attemptWakeSpy.mockImplementation(wakeActual.attemptWake!);
   workDir = mkdtempSync(join(tmpdir(), 'xc-relay-v090-'));
   stateRoot = join(workDir, '.crosschat');
   clearPeerSessionContext();

@@ -33,6 +33,7 @@ import { readSession, writeSession, writeSessionWitness } from "../core/registry
 import type { SessionWitnessKind, Task, TeamMember } from "../core/types.js";
 import { readTeam, writeTeam } from "../core/teamstate.js";
 import { localPidDomain } from "../core/peerdir.js";
+import { resetPeerServicesForTests } from "./peer-services.js";
 import type { TeamState } from "../core/types.js";
 
 const dirs: string[] = [];
@@ -48,6 +49,7 @@ const GREEN_ENV = {
 };
 
 beforeEach(() => {
+  resetPeerServicesForTests();
   workDir = mkdtempSync(join(tmpdir(), "xc-liveness-e2e-"));
   dirs.push(workDir);
   stateRoot = join(workDir, ".crosschat");

@@ -487,10 +487,14 @@ describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
     await markMailboxConsumed(root, "default", "b", [messageId], Date.now());
     try {
       expect(await waitUntil(async () => (await readSession(root, "sess_b"))?.liveness === "idle", 5_000)).toBe(true);
+      // 迁移事件与证言在记录翻转之后落盘（markSessionIdle 锁内顺序：记录 → 事件 → 证言）。
+      // 与【锚点】用例同口径轮询等齐再断言：liveness 刚翻 idle 就读 engine.jsonl 会撞上
+      // 写入中间态（全量并行负载下实测偶发：事件行尚未落，rows 为空）。
+      expect(await waitUntil(() => sessionIdleEvents().length >= 1, 5_000)).toBe(true);
       const rows = sessionIdleEvents();
       expect(rows).toHaveLength(1);
       expect(rows[0]!["reason"]).toBe("wake-child-exit");
-      expect((await readSessionWitness(root, "sess_b"))?.kind).toBe("idle");
+      expect(await waitUntil(async () => (await readSessionWitness(root, "sess_b"))?.kind === "idle", 5_000)).toBe(true);
       // 生命周期账：wake-consumed 在前、wake-child-exit 在后——退出观测确实活过了落定点。
       const lines = readLifecycleLines();
       const consumedAt = lines.findIndex((l) => l["event"] === "wake-consumed");

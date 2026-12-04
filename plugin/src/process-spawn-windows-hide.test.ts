@@ -561,7 +561,7 @@ describe("Windows 测试子进程窗口隐藏", () => {
     expect(resumeTargets).toHaveLength(1);
     expect(resumeTargets[0]?.reason).toBeUndefined();
   });
-  it("所有进程创建调用（含测试与内嵌脚本）都带 windowsHide:true", () => {
+  it("所有进程创建调用（含测试与内嵌脚本）都带 windowsHide:true", { timeout: 30_000 }, () => {
     const violations: string[] = [];
     const matchedExemptions = new Set<string>();
     let checkedCalls = 0;

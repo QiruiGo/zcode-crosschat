@@ -123,7 +123,10 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
     reason: "message",
     receiptIds: ["m1"],
     ticket: "重踢：BD869",
-    env: { XC_WAKE_ENABLED: "true" },
+    // XC_MEM_WAKE_GATE=off 显式声明闸状态：本文件不注入容量样本，闸开时唤醒成败取决于
+    // 宿主可用内存（跌破预警线即静默降级 mailbox + spawn-failed note 被 capacity-red 覆盖），
+    // 与 limbo/降级/唤醒子生命周期的被测行为无关。
+    env: { XC_WAKE_ENABLED: "true", XC_MEM_WAKE_GATE: "off" },
     cfg: { zcodeExe: "Z.exe", zcodeCjs: "z.cjs" },
     ...overrides,
   };
@@ -255,12 +258,16 @@ describe("v0.9.1 组A：limbo 降级（G-12v3 机制 B）", () => {
     await seedTeam();
     await seedSessionRecord("sess_b");
     const messageId = await seedMailbox();
+    // 时序说明（锚点 2/2b/2c 同）：消费回写发生在 await attemptWake 返回之后，而 limbo
+    // 判据从盖章时刻（deliveredAt）起算——冷启动/负载下 attemptWake 返回可能超过 400ms，
+    // 消费回写就会输给 limbo 超时而误降级（单独首跑实测复现）。超时拉到 2s 给回写留
+    // 出真实余量；观察窗同步拉大保持 > 超时（否则监视器先收工，用例会因无关原因通过）。
     await attemptWake(baseReq({
       receiptIds: [messageId],
-      limboTimeoutMs: 400,
+      limboTimeoutMs: 2_000,
       wakeSlowMs: 3_600_000,
       lifecyclePollMs: 20,
-      lifecycleWindowMs: 2_000,
+      lifecycleWindowMs: 6_000,
       spawn: fakeSpawn(4244),
     }));
     // 成员回合实际消费：xc_read({scope:"inbox"}) 的 acknowledge（现在同时写 consumedAt）
@@ -269,7 +276,10 @@ describe("v0.9.1 组A：limbo 降级（G-12v3 机制 B）", () => {
     expect(consumed[0]!.readAt).toBeDefined();
     expect(consumed[0]!.consumedAt).toBeDefined();
 
-    await new Promise((r) => setTimeout(r, 900)); // 越过 limbo 超时
+    // 越点判据用真实盖章时刻（deliveredAt）而非固定 sleep：等「已越过超时点 + 余量」
+    // 这个事实本身，不猜固定 900ms（attemptWake 返回偏晚时它可能没真正越过超时点）。
+    const stampedAt = consumed[0]!.deliveredAt as number;
+    expect(await waitUntil(() => Date.now() > stampedAt + 2_000 + 300, 5_000)).toBe(true);
     expect(readEngineEvents().some((e) => e["event"] === "message-limbo")).toBe(false);
     const box = await readMailbox(root, "default", "b");
     expect(box[0]!.deliveredAt).toBeDefined(); // 盖章未被清
@@ -282,10 +292,10 @@ describe("v0.9.1 组A：limbo 降级（G-12v3 机制 B）", () => {
     const messageId = await seedMailbox();
     await attemptWake(baseReq({
       receiptIds: [messageId],
-      limboTimeoutMs: 400,
+      limboTimeoutMs: 2_000,
       wakeSlowMs: 3_600_000,
       lifecyclePollMs: 20,
-      lifecycleWindowMs: 2_000,
+      lifecycleWindowMs: 6_000,
       spawn: fakeSpawn(4245),
     }));
     // 钩子侧真实实现（hooks/shared.ts）：团队锁内回写 consumedAt
@@ -295,7 +305,8 @@ describe("v0.9.1 组A：limbo 降级（G-12v3 机制 B）", () => {
     expect(after[0]!.consumedAt).toBeDefined();
     expect(after[0]!.readAt).toBeUndefined(); // 注入≠已读，未读态保留（下回合继续提醒）
 
-    await new Promise((r) => setTimeout(r, 900));
+    const stampedAt = after[0]!.deliveredAt as number;
+    expect(await waitUntil(() => Date.now() > stampedAt + 2_000 + 300, 5_000)).toBe(true);
     expect(readEngineEvents().some((e) => e["event"] === "message-limbo")).toBe(false);
     expect((await readMailbox(root, "default", "b"))[0]!.deliveredAt).toBeDefined();
   });
@@ -306,14 +317,15 @@ describe("v0.9.1 组A：limbo 降级（G-12v3 机制 B）", () => {
     const messageId = await seedMailbox();
     await attemptWake(baseReq({
       receiptIds: [messageId],
-      limboTimeoutMs: 400,
+      limboTimeoutMs: 2_000,
       wakeSlowMs: 3_600_000,
       lifecyclePollMs: 20,
-      lifecycleWindowMs: 2_000,
+      lifecycleWindowMs: 6_000,
       spawn: fakeSpawn(4246),
     }));
     await markMailboxConsumed(root, "default", "b", [messageId]);
-    await new Promise((r) => setTimeout(r, 900));
+    const stampedAt = (await readMailbox(root, "default", "b"))[0]!.deliveredAt as number;
+    expect(await waitUntil(() => Date.now() > stampedAt + 2_000 + 300, 5_000)).toBe(true);
     expect(readEngineEvents().some((e) => e["event"] === "message-limbo")).toBe(false);
     expect((await readMailbox(root, "default", "b"))[0]!.deliveredAt).toBeDefined();
   });

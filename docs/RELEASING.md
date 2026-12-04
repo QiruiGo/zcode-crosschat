@@ -11,7 +11,7 @@
 
 ## 1. 前置（全部满足才开工）
 - [ ] 本版功能与文档已合入 main（README 与 docs 反映本版能力；本机路径/会话 id 等敏感信息不入库）
-- [ ] `cd plugin && npm run typecheck && npm test` 全绿（上一版基线不回退：v0.9.2 全量 = 118 文件 / 1999 例，口径见 `plugin/vitest.config.ts` 注释；retry=3 三判法不变）
+- [ ] `cd plugin && npm run typecheck && npm test` 全绿（上一版基线不回退：v0.9.2 全量 = 118 文件 / 1999 例，口径见 `plugin/vitest.config.ts` 注释；默认不重试（vitest 配置 retry 0）；失败必须修复后重跑，不得靠重试放行）
 - [ ] `docs/RELEASE-RECON.md` 已提交；README 走查通过（DESIGN-V0.4 §4.5 检查单）
 
 ## 2. 版本冻结（唯一写入窗口）

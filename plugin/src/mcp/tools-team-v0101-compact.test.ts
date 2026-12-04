@@ -716,20 +716,19 @@ describe("v0.10.1 G-26：并发与互斥（评审 F6/F12/F24/F14/F5/F1）", () =
     await seedCheckpoint("m1");
     let releaseFirst!: () => void;
     const firstDone = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
     vi.mocked(compactMemberSession).mockImplementationOnce(async () => {
       // 第一路：执行期间标记已置位（F12 断言在 mock 内）
       const during = (await readTeam(stateRoot, "default"))!;
       expect(during.members.find((m) => m.key === "m1")!.compactInProgressAt).toBeDefined();
+      markFirstStarted();
       await firstDone;
       return { preCompactTokenCount: 1, postCompactTokenCount: 1, durationMs: 1 };
     });
     const first = compact("m1");
-    // 等第一路真正置位（轮询标记出现，避免时序猜测）
-    for (let i = 0; i < 100; i++) {
-      const t = (await readTeam(stateRoot, "default"))!;
-      if (t.members.find((m) => m.key === "m1")!.compactInProgressAt !== undefined) break;
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    // 等第一路真正进入压缩并完成置位断言，避免用固定轮询窗猜测异步进度。
+    await firstStarted;
     const { payload: second } = await compact("m1");
     expect(second).toMatchObject({ error: "member_busy", name: "m1" });
     // 第二路没有直压：协议调用仍恰 1 次
