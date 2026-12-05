@@ -28,7 +28,7 @@ describe('v0.10.4 docs and surface', () => {
       expect(read(file)).toContain('thread');
       if (file !== 'CHANGELOG.md') expect(read(file)).toContain('interactive-lead');
     }
-    expect(read('plugin/.zcode-plugin/plugin.json')).toContain('"version": "0.10.5"');
+    expect(read('plugin/.zcode-plugin/plugin.json')).toContain('"version": "0.10.6"');
   });
 
   it('F13-F14 watchdog docs match busy-gate-first lead wake semantics', () => {
