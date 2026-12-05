@@ -8,13 +8,21 @@
  * - 契约 C1 L4：`interrupt-detection-latency-documented-and-measured`——真实定时器
  *   下测两种轮询相位（标记落在刚过拍点 vs 临近下一拍点）的检出延迟，验证「延迟
  *   取决于轮询相位」（0–间隔 + 宿主持久化耗时），不把它当严格上界。
+ * - 覆盖表补齐轮（2026-12-05 第二轮）：A2（门槛早于/等于/缺失在真实轮询进程多拍
+ *   后仍 running）、A4（三种宿主库形态的启动降级——stderr 恰一行、stdout 空、
+ *   stdin 关闭后正常退出）、B2/B4（恢复 idle 后既有补醒经真实唤醒链恰拉起 1 个
+ *   夹具子进程、空邮箱 0 个、多拍不叠加、下一次真实 prompt-submit 摘要不变）、
+ *   B3（真实钩子进程盖写 lastTurnTs 后轮询多拍不误翻）、C2（无取消标记的夹具库
+ *   多拍不恢复 + 既有 stale 清扫在真实进程里兜底翻 idle）。
  *
  * 子进程载荷用 esbuild（devDependency）从真实源码模块打包到 TEMP（stdin entry +
  * resolveDir=plugin/src），子进程跑的是与生产同一份 `core/interrupt.ts` /
- * `core/registry.ts`。spawn 一律 `windowsHide: true`。
+ * `core/registry.ts` / `engine/interrupt-recovery.ts` / `hooks/prompt-submit.ts`。
+ * 唤醒链走真实 spawnResume → 真实 wake-helper（esbuild 打包仓库源码）→ 自写唤醒
+ * 夹具进程（绝不拉起真实 ZCode 宿主）。spawn 一律 `windowsHide: true`。
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,8 +31,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createNodeSqliteConnector, lookupInterruptMarker, INTERRUPT_POLL_INTERVAL_MS } from '../core/interrupt.js';
 import { startInterruptRecovery } from './interrupt-recovery.js';
-import { readSession, writeSession } from '../core/registry.js';
+import { readSession, writeSession, writeNames } from '../core/registry.js';
 import { engineLogFile } from '../core/paths.js';
+import { appendMailbox, createMessage } from '../core/mailbox.js';
+import { newTeamState, writeTeam } from '../core/teamstate.js';
 
 const PLUGIN_SRC = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dirs: string[] = [];
@@ -52,10 +62,27 @@ async function bundleEntry(outFile: string, contents: string): Promise<string> {
   return outFile;
 }
 
+/**
+ * 子进程 env：继承宿主 env，但剥掉钩子真实入口按 env 优先解析的三个键
+ * （ZCODE_PROJECT_DIR / CLAUDE_PROJECT_DIR → workspace，CLAUDE_SESSION_ID → 会话）——
+ * 不剥的话子进程里的钩子/上下文解析会被宿主会话劫持，写到宿主自己的状态根。
+ * runNode 与 runNodePiped 共用，今后任何 harness 都继承不到这三个键。
+ */
+function childEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) env[key] = value;
+  }
+  delete env['ZCODE_PROJECT_DIR'];
+  delete env['CLAUDE_PROJECT_DIR'];
+  delete env['CLAUDE_SESSION_ID'];
+  return { ...env, ...extra };
+}
+
 /** 跑一个真实 Node 子进程，收齐 stdout 的单行 JSON 与退出码。 */
-function runNode<T>(entry: string, args: string[]): Promise<{ code: number; out: T | null; stderr: string }> {
+function runNode<T>(entry: string, args: string[], env: Record<string, string> = {}): Promise<{ code: number; out: T | null; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [entry, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(process.execPath, [entry, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv(env) });
     let out = '';
     let err = '';
     child.stdout.on('data', (chunk: Buffer) => { out += chunk.toString('utf8'); });
@@ -87,6 +114,15 @@ function addMarker(dbPath: string, sid: string, turnId: string, completedAt: num
   w.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
     .run(sid, turnId, 'cancelled', completedAt - 5_000, completedAt, 1, 'turn_cancelled', 'TURN_CANCELLED');
   w.prepare('INSERT OR REPLACE INTO session VALUES (?,?,?)').run(sid, 'interrupted', completedAt);
+  w.close();
+}
+
+/** 夹具库对照行：最新一行正常 completed（宿主异常退出/正常结束都不落取消标记）。 */
+function addCompletedTurn(dbPath: string, sid: string, turnId: string, completedAt: number): void {
+  const w = new DatabaseSync(dbPath);
+  w.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
+    .run(sid, turnId, 'completed', completedAt - 5_000, completedAt, 0, null, null);
+  w.prepare('INSERT OR REPLACE INTO session VALUES (?,?,?)').run(sid, 'completed', completedAt);
   w.close();
 }
 
@@ -215,4 +251,497 @@ console.log(JSON.stringify({ transitioned: transition !== null, from: transition
     expect(latencyB).toBeLessThan(interval * 0.6); // 临近下一拍：明显短于一个间隔
     handleB?.stop();
   });
+});
+
+// ─────────────── 覆盖表补齐轮（2026-12-05 第二轮）：A2/A4/B2/B3/B4/C2 的 L4 ───────────────
+
+/** esbuild 打包真实 wake-helper 源码到 TEMP 插件根（ZCODE_PLUGIN_ROOT 指向它）。 */
+async function buildRealHelper(caseDir: string): Promise<string> {
+  const pluginRoot = join(caseDir, 'pluginroot');
+  const outFile = join(pluginRoot, 'dist', 'mcp', 'wake-helper.mjs');
+  await build({
+    entryPoints: [join(PLUGIN_SRC, 'engine', 'wake-helper.ts')],
+    outfile: outFile,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    logLevel: 'silent',
+  });
+  return pluginRoot;
+}
+
+/** 唤醒子进程夹具：node 进程，把收到的 sid 与 pid 落 marker 后退出（不碰真实宿主）。 */
+function writeWakeTarget(caseDir: string): string {
+  const target = join(caseDir, 'wake-target.mjs');
+  writeFileSync(target, [
+    "import { mkdirSync, writeFileSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    "const arg = (name) => { const i = process.argv.indexOf(name); return i >= 0 ? process.argv[i + 1] ?? '' : ''; };",
+    "const sid = arg('--resume');",
+    "const markerDir = process.env.XC_L4_MARKER_DIR ?? '';",
+    "if (markerDir !== '') { mkdirSync(markerDir, { recursive: true }); writeFileSync(join(markerDir, `wake-${sid}-${process.pid}.json`), JSON.stringify({ pid: process.pid, sid, ts: Date.now() })); }",
+    "process.stdout.write(JSON.stringify({ sessionId: sid, response: 'wake-fixture-ok' }) + '\\n');",
+    '',
+  ].join('\n'), 'utf8');
+  return target;
+}
+
+/** 轮询 harness：真实 startInterruptRecovery + 真实连接器；config 经 argv JSON 传入。 */
+const POLLER_HARNESS = `
+import { startInterruptRecovery } from './engine/interrupt-recovery.js';
+import { createNodeSqliteConnector } from './core/interrupt.js';
+import { readSession } from './core/registry.js';
+import { DatabaseSync } from 'node:sqlite';
+const config = JSON.parse(process.argv[2]!);
+const env = {
+  XC_MESSAGING_DIR: config.peersRoot,
+  XC_MEM_WAKE_GATE: 'off',
+  ...(config.wake === true ? {
+    XC_WAKE_ENABLED: 'true',
+    XC_ZCODE_EXE: process.env.XC_ZCODE_EXE ?? '',
+    XC_ZCODE_CJS: process.env.XC_ZCODE_CJS ?? '',
+  } : {}),
+};
+const connector = createNodeSqliteConnector({ DatabaseSync }, config.dbPath);
+const handles = [];
+for (const target of config.targets) {
+  handles.push(await startInterruptRecovery(
+    { stateRoot: target.root, workspace: target.root, env },
+    { connector, intervalMs: config.intervalMs },
+  ));
+}
+const livenessOf = async (target) => (await readSession(target.root, target.sid))?.liveness ?? null;
+async function allIdle() {
+  for (const target of config.targets) {
+    if ((await livenessOf(target)) !== 'idle') return false;
+  }
+  return true;
+}
+if (config.waitForIdle === true) {
+  const deadline = Date.now() + (config.idleTimeoutMs ?? 20_000);
+  while (Date.now() < deadline && !(await allIdle())) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+await new Promise((resolve) => setTimeout(resolve, config.extraTicksMs ?? 0));
+for (const handle of handles) handle?.stop();
+const targets = [];
+for (const target of config.targets) {
+  const record = await readSession(target.root, target.sid);
+  targets.push({ sid: target.sid, liveness: record?.liveness ?? null, idleReason: record?.idleReason ?? null });
+}
+console.log(JSON.stringify({ targets }));
+`;
+
+/** 降级 harness：不注入 connector——生产路径自己 loadNodeSqlite + ZCODE_HOME 解析；stdin 关闭即退出。 */
+const DEGRADE_HARNESS = `
+import { startInterruptRecovery } from './engine/interrupt-recovery.js';
+const [zcodeHome, stateRoot, peersRoot] = process.argv.slice(2);
+process.stdin.resume();
+process.stdin.on('data', () => {});
+process.stdin.on('end', () => { process.exit(0); });
+await startInterruptRecovery(
+  { stateRoot, workspace: stateRoot, env: { ZCODE_HOME: zcodeHome!, XC_MESSAGING_DIR: peersRoot! } },
+  { intervalMs: 200 },
+);
+`;
+
+/** stale 清扫 harness：真实 sweepStaleRunningResiduals。 */
+const SWEEP_HARNESS = `
+import { sweepStaleRunningResiduals } from './engine/watchdog.js';
+const [stateRoot] = process.argv.slice(2);
+const swept = await sweepStaleRunningResiduals(stateRoot!, Date.now());
+console.log(JSON.stringify({ swept }));
+`;
+
+/** 真实钩子 harness：prompt-submit 模块自启 main()，stdin 收宿主载荷 JSON。 */
+const PROMPT_HOOK_HARNESS = `
+import './hooks/prompt-submit.js';
+`;
+
+/** 向子进程 stdin 写宿主钩子载荷并关闭（stdio pipe 下 stdin 非空）。 */
+function feedHookStdin(run: ReturnType<typeof runNodePiped>, payload: Record<string, string>): void {
+  run.child.stdin!.write(JSON.stringify(payload));
+  run.child.stdin!.end();
+}
+
+/** 起真实子进程（stdin 可写），收齐 stdout/stderr 与退出码。 */
+function runNodePiped(entry: string, args: string[], env: Record<string, string>): {
+  child: ReturnType<typeof spawn>;
+  stdout: () => string;
+  stderr: () => string;
+  closed: Promise<{ code: number }>;
+} {
+  const child = spawn(process.execPath, [entry, ...args], {
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: childEnv(env),
+  });
+  let out = '';
+  let err = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk: string) => { out += chunk; });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => { err += chunk; });
+  const closed = new Promise<{ code: number }>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code: code ?? -1 }));
+  });
+  return { child, stdout: () => out, stderr: () => err, closed };
+}
+
+function rootEvents(root: string): Array<Record<string, unknown>> {
+  const file = engineLogFile(root);
+  return existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line) as Record<string, unknown>) : [];
+}
+
+/** 数 marker 目录里指定 sid 的唤醒夹具进程 marker 文件数（进程退出后的终数口径）。 */
+function countMarkers(markerDir: string, sid: string): number {
+  return existsSync(markerDir)
+    ? readdirSync(markerDir).filter((name) => name.includes(`-${sid}-`)).length : 0;
+}
+
+/** 轮询等 marker 目录里指定 sid 的唤醒夹具进程 marker 到场（只证明链路跑通 ≥1）。 */
+async function waitMarkers(markerDir: string, sid: string, atLeast: number, timeoutMs: number): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const count = countMarkers(markerDir, sid);
+    if (count >= atLeast || Date.now() > deadline) return count;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/**
+ * 进程退出后的终数断言口径：harness 结束时所有 tick 已跑完、该发生的 spawn 都已
+ * 发生，只剩在途夹具子进程落 marker 的尾巴——等一个宽限后重数目录，恰为 expected。
+ * （waitMarkers 只能看到「第一次达到 atLeast 时的计数」，之后才落的第二个 marker
+ * 它看不到，不能用来断言「恰 1」。）
+ */
+async function expectFinalMarkers(markerDir: string, sid: string, expected: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  expect(countMarkers(markerDir, sid)).toBe(expected);
+}
+
+/** B2/B4 共用夹具：lead a + 成员 b（被中断会话），b 邮箱有一条须处理未读派单。 */
+async function seedInterruptedMemberWithMail(root: string, sid: string): Promise<void> {
+  const now = Date.now();
+  const team = newTeamState({
+    teamId: 'default', founderKey: 'a', now,
+    founder: { key: 'a', sessionId: 'sess-lead-a', role: 'worker', joinedAt: now, lastSeen: now },
+  });
+  team.members.push({ key: 'b', sessionId: sid, role: 'worker', joinedAt: now, lastSeen: now });
+  team.tasks.push({
+    id: 't-1', title: '派给 b 的单', prompt: 'p', dependsOn: [], status: 'pending', assignee: null,
+    attempt: 0, attemptId: null, createdBy: 'a', createdAt: now - 60_000, updatedAt: now - 60_000,
+    lastProgressTs: now - 60_000, result: null, error: null, evidence: [], history: [], to: 'b',
+  } as Parameters<typeof writeTeam>[1]['tasks'][number]);
+  await writeTeam(root, team);
+  await writeNames(root, { b: { sessionId: sid, role: 'worker', registeredAt: now - 60_000 } });
+  await appendMailbox(root, 'default', 'b', createMessage('a', 'b', 'task-assignment 派给 b 的单', { taskId: 't-1' }));
+  await writeSession(root, {
+    sessionId: sid, cwd: root, startedAt: now - 60_000, lastSeen: now,
+    liveness: 'running', livenessTs: now, lastEventTs: now, lastTurnTs: now - 10_000,
+  });
+}
+
+describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、钩子竞态与清扫兜底（真实子进程）', () => {
+  it('interrupt-marker-threshold-ignored-across-ticks-in-subprocess：早于、等于、缺失门槛经多拍轮询仍 running，同进程命中对照翻 idle', async () => {
+    const dir = dirs[0]!;
+    const dbPath = makeHostDb(dir);
+    const base = Date.now() - 60_000;
+    const roots: Array<{ root: string; sid: string; lastTurnTs?: number }> = [
+      // 命中向对照：标记晚于它的 lastTurnTs——证明轮询真的在跑、真的读了库。
+      { root: mkdtempSync(join(dir, 'a2-hit-')), sid: 'sess-a2-hit', lastTurnTs: base - 2_000 },
+      { root: mkdtempSync(join(dir, 'a2-earlier-')), sid: 'sess-a2-earlier', lastTurnTs: base },
+      { root: mkdtempSync(join(dir, 'a2-equal-')), sid: 'sess-a2-equal', lastTurnTs: base },
+      { root: mkdtempSync(join(dir, 'a2-missing-')), sid: 'sess-a2-missing' },
+    ];
+    for (const target of roots) {
+      await writeSession(target.root, {
+        sessionId: target.sid, cwd: target.root, startedAt: base - 60_000, lastSeen: Date.now(),
+        liveness: 'running', livenessTs: Date.now(), lastEventTs: Date.now(),
+        ...(target.lastTurnTs !== undefined ? { lastTurnTs: target.lastTurnTs } : {}),
+      });
+    }
+    // 标记与门槛的关系：hit=晚 1 秒（命中）、earlier=早 1 秒、equal=同毫秒、missing=记录无 lastTurnTs。
+    addMarker(dbPath, 'sess-a2-hit', 'turn-a2-hit', base - 1_000);
+    addMarker(dbPath, 'sess-a2-earlier', 'turn-a2-e', base - 1_000);
+    addMarker(dbPath, 'sess-a2-equal', 'turn-a2-q', base);
+    addMarker(dbPath, 'sess-a2-missing', 'turn-a2-m', base);
+    const entry = await bundleEntry(join(dir, 'a2-poller.mjs'), POLLER_HARNESS);
+    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null; idleReason: string | null }> }>(entry, [JSON.stringify({
+      dbPath,
+      peersRoot: join(dir, 'peers'),
+      intervalMs: 150,
+      extraTicksMs: 600, // 首拍要等第一个间隔——至少跑满 4 拍，不是启动即停
+      targets: roots.map((target) => ({ root: target.root, sid: target.sid })),
+    })]);
+    expect(result.code, result.stderr).toBe(0);
+    // 对照先行：命中向会话被迁移为 idle（轮询确实在跑且读了库），随后才是三个忽略向。
+    expect(result.out?.targets).toEqual([
+      { sid: 'sess-a2-hit', liveness: 'idle', idleReason: 'interrupt-marker' },
+      { sid: 'sess-a2-earlier', liveness: 'running', idleReason: null },
+      { sid: 'sess-a2-equal', liveness: 'running', idleReason: null },
+      { sid: 'sess-a2-missing', liveness: 'running', idleReason: null },
+    ]);
+    const hitRecord = await readSession(roots[0]!.root, 'sess-a2-hit');
+    expect(hitRecord?.handledInterruptTurnId).toBe('turn-a2-hit');
+    expect(rootEvents(roots[0]!.root).filter((event) => event['event'] === 'session-idle')).toHaveLength(1);
+    for (const target of roots.slice(1)) {
+      const record = await readSession(target.root, target.sid);
+      expect(record?.liveness).toBe('running');
+      expect(record?.idleReason).toBeUndefined();
+      expect(record?.handledInterruptTurnId).toBeUndefined();
+      expect(rootEvents(target.root).filter((event) => event['event'] === 'session-idle')).toEqual([]);
+    }
+  }, 30_000);
+
+  it('interrupt-detect-degrade-forms-in-subprocess：缺库、非 SQLite、缺表各起真实进程——stderr 恰一行、stdout 空、stdin 关闭后正常退出', async () => {
+    const dir = dirs[0]!;
+    const entry = await bundleEntry(join(dir, 'degrade.mjs'), DEGRADE_HARNESS);
+    const forms: Array<{ name: string; reason: string; setup: (dbPath: string) => void }> = [
+      { name: 'missing', reason: 'db-missing', setup: () => {} },
+      { name: 'notadb', reason: 'not-a-database', setup: (dbPath) => writeFileSync(dbPath, 'this file is definitely not a sqlite database', 'utf8') },
+      {
+        name: 'schema', reason: 'schema-missing',
+        setup: (dbPath) => {
+          const db = new DatabaseSync(dbPath);
+          db.exec('CREATE TABLE session (session_id text primary key, last_outcome text, time_updated integer);');
+          db.close();
+        },
+      },
+    ];
+    for (const form of forms) {
+      const home = join(dir, `home-${form.name}`);
+      const dbDir = join(home, 'cli', 'db');
+      mkdirSync(dbDir, { recursive: true });
+      form.setup(join(dbDir, 'db.sqlite'));
+      const stateRoot = mkdtempSync(join(dir, `state-${form.name}-`));
+      const run = runNodePiped(entry, [home, stateRoot, join(dir, 'peers')], {});
+      // 等降级原因行落 stderr（上限 10s），再关 stdin 验证「关闭后正常退出」。
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && run.stderr().trim() === '') {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      run.child.stdin!.end();
+      const closed = await run.closed;
+      expect(closed.code, `${form.name}: ${run.stderr()}`).toBe(0);
+      expect(run.stdout(), `${form.name} stdout 必须只归协议（此处无协议即空）`).toBe('');
+      const lines = run.stderr().trim().split('\n').filter((line) => line.trim() !== '');
+      expect(lines, `${form.name} stderr 恰一行`).toHaveLength(1);
+      expect(lines[0]).toContain(`interrupt-idle detection disabled (${form.reason})`);
+      // 检测关闭不落任何审计。
+      expect(rootEvents(stateRoot)).toEqual([]);
+    }
+  }, 30_000);
+
+  it('interrupt-idle-resume-spawns-exactly-one-fixture-and-zero-when-empty-in-subprocess：须处理未读恰 1 个唤醒子进程、空邮箱 0 个', async () => {
+    const dir = dirs[0]!;
+    const pluginRoot = await buildRealHelper(dir);
+    const wakeTarget = writeWakeTarget(dir);
+    const markerDir = join(dir, 'markers');
+    const dbPath = makeHostDb(dir);
+    const sidMail = 'sess-b2-mail';
+    const sidEmpty = 'sess-b2-empty';
+    const rootMail = mkdtempSync(join(dir, 'b2-mail-'));
+    const rootEmpty = mkdtempSync(join(dir, 'b2-empty-'));
+    await seedInterruptedMemberWithMail(rootMail, sidMail);
+    const now = Date.now();
+    await writeSession(rootEmpty, {
+      sessionId: sidEmpty, cwd: rootEmpty, startedAt: now - 60_000, lastSeen: now,
+      liveness: 'running', livenessTs: now, lastEventTs: now, lastTurnTs: now - 10_000,
+    });
+    addMarker(dbPath, sidMail, 'turn-b2-mail', now - 5_000);
+    addMarker(dbPath, sidEmpty, 'turn-b2-empty', now - 5_000);
+    const entry = await bundleEntry(join(dir, 'b2-poller.mjs'), POLLER_HARNESS);
+    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null }> }>(entry, [JSON.stringify({
+      dbPath,
+      peersRoot: join(dir, 'peers'),
+      wake: true,
+      intervalMs: 250,
+      waitForIdle: true,
+      idleTimeoutMs: 20_000,
+      extraTicksMs: 1_000, // 迁移后再跑 4 拍：补醒不叠加
+      targets: [
+        { root: rootMail, sid: sidMail },
+        { root: rootEmpty, sid: sidEmpty },
+      ],
+    })], {
+      ZCODE_PLUGIN_ROOT: pluginRoot,
+      XC_ZCODE_EXE: process.execPath,
+      XC_ZCODE_CJS: wakeTarget,
+      XC_L4_MARKER_DIR: markerDir,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.out?.targets).toEqual([
+      { sid: sidMail, liveness: 'idle', idleReason: 'interrupt-marker' },
+      { sid: sidEmpty, liveness: 'idle', idleReason: 'interrupt-marker' },
+    ]);
+    // 须处理未读：既有补醒经真实唤醒链拉起唤醒子进程；空邮箱：0 个（检测与迁移不触发回合）。
+    // 进程退出后重数终值：恰 1 / 恰 0（waitMarkers 只用于等链路落盘）。
+    expect(await waitMarkers(markerDir, sidMail, 1, 15_000)).toBeGreaterThanOrEqual(1);
+    await expectFinalMarkers(markerDir, sidMail, 1);
+    await expectFinalMarkers(markerDir, sidEmpty, 0);
+  }, 60_000);
+
+  it('interrupt-then-immediate-prompt-subprocess-keeps-running：真实钩子盖写 lastTurnTs 后多拍轮询不误翻，同根命中对照翻 idle', async () => {
+    const dir = dirs[0]!;
+    const dbPath = makeHostDb(dir);
+    const ws = mkdtempSync(join(dir, 'b3-ws-'));
+    const root = join(ws, '.crosschat');
+    const sid = 'sess-b3';
+    const ctl = 'sess-b3-ctl';
+    const now = Date.now();
+    await writeSession(root, {
+      sessionId: sid, cwd: ws, startedAt: now - 120_000, lastSeen: now - 60_000,
+      liveness: 'running', livenessTs: now - 60_000, lastEventTs: now - 60_000, lastTurnTs: now - 30_000,
+    });
+    // 同根对照会话：旧 lastTurnTs、标记晚于它——钩子只盖写被测会话，对照保持可命中，
+    // 证明轮询多拍确实在读库（对照被迁移）而被测会话不被误翻。
+    await writeSession(root, {
+      sessionId: ctl, cwd: ws, startedAt: now - 120_000, lastSeen: now - 60_000,
+      liveness: 'running', livenessTs: now - 60_000, lastEventTs: now - 60_000, lastTurnTs: now - 30_000,
+    });
+    // 用户 5 秒前手动中断（标记已落盘；若先轮询会命中——门槛晚于旧 lastTurnTs）。
+    const markerAt = now - 5_000;
+    addMarker(dbPath, sid, 'turn-b3', markerAt);
+    addMarker(dbPath, ctl, 'turn-b3-ctl', markerAt);
+    // ① 真实 UserPromptSubmit 钩子进程：stdin 收宿主载荷，盖写被测会话的 lastTurnTs 并标 running。
+    const hookEntry = await bundleEntry(join(dir, 'b3-hook.mjs'), PROMPT_HOOK_HARNESS);
+    const hook = runNodePiped(hookEntry, [], { XC_MESSAGING_DIR: join(dir, 'peers') });
+    feedHookStdin(hook, { session_id: sid, cwd: ws });
+    const hookClosed = await hook.closed;
+    expect(hookClosed.code, hook.stderr()).toBe(0);
+    const hookLines = hook.stdout().split('\n').filter((line) => line.trim() !== '');
+    expect(hookLines).toHaveLength(1);
+    expect(() => JSON.parse(hookLines[0]!)).not.toThrow();
+    const afterHook = await readSession(root, sid);
+    expect(afterHook?.liveness).toBe('running');
+    expect(afterHook?.lastTurnTs).toBeGreaterThan(markerAt);
+    expect((await readSession(root, ctl))?.lastTurnTs).toBe(now - 30_000); // 钩子没碰对照
+    // ② 真实轮询进程多拍（至少 4 拍）：旧标记被新门槛忽略，新回合不被误翻。
+    const entry = await bundleEntry(join(dir, 'b3-poller.mjs'), POLLER_HARNESS);
+    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null; idleReason: string | null }> }>(entry, [JSON.stringify({
+      dbPath,
+      peersRoot: join(dir, 'peers'),
+      intervalMs: 150,
+      extraTicksMs: 600,
+      targets: [{ root, sid: ctl }, { root, sid }],
+    })]);
+    expect(result.code, result.stderr).toBe(0);
+    // 对照先行：对照会话被迁移（轮询在读库）；被测会话仍 running。
+    expect(result.out?.targets).toEqual([
+      { sid: ctl, liveness: 'idle', idleReason: 'interrupt-marker' },
+      { sid, liveness: 'running', idleReason: null },
+    ]);
+    const idles = rootEvents(root).filter((event) => event['event'] === 'session-idle');
+    expect(idles.filter((event) => event['sessionId'] === ctl)).toHaveLength(1);
+    expect(idles.filter((event) => event['sessionId'] === sid)).toEqual([]);
+  }, 30_000);
+
+  it('interrupt-idle-resume-exactly-once-and-prompt-summary-unchanged-in-subprocess：多拍补醒恰 1 个唤醒子进程，下一次真实钩子摘要照常', async () => {
+    const dir = dirs[0]!;
+    const pluginRoot = await buildRealHelper(dir);
+    const wakeTarget = writeWakeTarget(dir);
+    const markerDir = join(dir, 'markers');
+    const dbPath = makeHostDb(dir);
+    const sid = 'sess-b4';
+    const ws = mkdtempSync(join(dir, 'b4-ws-'));
+    const root = join(ws, '.crosschat');
+    await seedInterruptedMemberWithMail(root, sid);
+    addMarker(dbPath, sid, 'turn-b4', Date.now() - 5_000);
+    // ① 真实轮询进程：命中迁移 + 既有补醒；迁移后多跑 6 拍（1.5s）验证补醒恰一次。
+    const entry = await bundleEntry(join(dir, 'b4-poller.mjs'), POLLER_HARNESS);
+    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null }> }>(entry, [JSON.stringify({
+      dbPath,
+      peersRoot: join(dir, 'peers'),
+      wake: true,
+      intervalMs: 250,
+      waitForIdle: true,
+      idleTimeoutMs: 20_000,
+      extraTicksMs: 1_500,
+      targets: [{ root, sid }],
+    })], {
+      ZCODE_PLUGIN_ROOT: pluginRoot,
+      XC_ZCODE_EXE: process.execPath,
+      XC_ZCODE_CJS: wakeTarget,
+      XC_L4_MARKER_DIR: markerDir,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.out?.targets).toEqual([{ sid, liveness: 'idle', idleReason: 'interrupt-marker' }]);
+    // 进程退出后重数终值恰 1（多拍的补醒不叠加；与 B2 同一口径）。
+    expect(await waitMarkers(markerDir, sid, 1, 15_000)).toBeGreaterThanOrEqual(1);
+    await expectFinalMarkers(markerDir, sid, 1);
+    // ② 下一次真实 UserPromptSubmit 钩子进程：stdout 恰一行 JSON，摘要照常含未读与积压消息。
+    const hookEntry = await bundleEntry(join(dir, 'b4-hook.mjs'), PROMPT_HOOK_HARNESS);
+    const hook = runNodePiped(hookEntry, [], { XC_MESSAGING_DIR: join(dir, 'peers') });
+    feedHookStdin(hook, { session_id: sid, cwd: ws });
+    const hookClosed = await hook.closed;
+    expect(hookClosed.code, hook.stderr()).toBe(0);
+    const hookLines = hook.stdout().split('\n').filter((line) => line.trim() !== '');
+    expect(hookLines).toHaveLength(1);
+    const parsed = JSON.parse(hookLines[0]!) as { additionalContext: string };
+    expect(Object.keys(parsed)).toEqual(['additionalContext']);
+    expect(parsed.additionalContext).toContain('未读');
+    expect(parsed.additionalContext).toContain('派给 b 的单');
+  }, 60_000);
+
+  it('interrupt-host-crash-form-stays-running-until-stale-sweep-in-subprocess：无标记会话多拍不恢复，同根命中对照翻 idle、清扫兜底', async () => {
+    const dir = dirs[0]!;
+    const dbPath = makeHostDb(dir);
+    const root = mkdtempSync(join(dir, 'c2-ws-'));
+    const sid = 'sess-c2';
+    const ctl = 'sess-c2-ctl';
+    const now = Date.now();
+    // 宿主被结束的形态（刚发生）：注册表自述 running（自述尚新鲜——清扫豁免窗内，
+    // 隔离「检测不据此恢复」与「60 分钟后清扫兜底」两个观察窗），宿主库最新一行是
+    // 正常 completed（没有取消标记）。
+    await writeSession(root, {
+      sessionId: sid, cwd: root, startedAt: now - 60_000, lastSeen: now,
+      liveness: 'running', livenessTs: now, lastEventTs: now, lastTurnTs: now - 30_000,
+    });
+    addCompletedTurn(dbPath, sid, 'turn-c2-done', now - 30_000);
+    // 同根对照会话：库里有它的取消标记（晚于 lastTurnTs）——证明轮询多拍确实在读库。
+    await writeSession(root, {
+      sessionId: ctl, cwd: root, startedAt: now - 60_000, lastSeen: now,
+      liveness: 'running', livenessTs: now, lastEventTs: now, lastTurnTs: now - 10_000,
+    });
+    addMarker(dbPath, ctl, 'turn-c2-ctl', now - 5_000);
+    // ① 真实轮询进程多拍（至少 4 拍）：被测会话没有取消标记 → 不恢复 idle、零中断审计。
+    const entry = await bundleEntry(join(dir, 'c2-poller.mjs'), POLLER_HARNESS);
+    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null; idleReason: string | null }> }>(entry, [JSON.stringify({
+      dbPath,
+      peersRoot: join(dir, 'peers'),
+      intervalMs: 150,
+      extraTicksMs: 600,
+      targets: [{ root, sid: ctl }, { root, sid }],
+    })]);
+    expect(result.code, result.stderr).toBe(0);
+    // 对照先行：有标记的对照会话恢复 idle（轮询在读库）；无标记的被测会话仍 running。
+    expect(result.out?.targets).toEqual([
+      { sid: ctl, liveness: 'idle', idleReason: 'interrupt-marker' },
+      { sid, liveness: 'running', idleReason: null },
+    ]);
+    const phaseOneIdles = rootEvents(root).filter((event) => event['event'] === 'session-idle');
+    expect(phaseOneIdles.filter((event) => event['sessionId'] === ctl)).toHaveLength(1);
+    expect(phaseOneIdles.filter((event) => event['sessionId'] === sid)).toEqual([]);
+    // 时间流逝（夹具回拨自述到 61 分钟前，跨过 60 分钟清扫门槛；阈值常量无 env 旋钮）。
+    const aged = Date.now();
+    await writeSession(root, {
+      sessionId: sid, cwd: root, startedAt: aged - 62 * 60_000, lastSeen: aged - 61 * 60_000,
+      liveness: 'running', livenessTs: aged - 61 * 60_000, lastEventTs: aged - 61 * 60_000, lastTurnTs: aged - 62 * 60_000,
+    });
+    // ② 既有 stale 清扫兜底（真实子进程跑 sweepStaleRunningResiduals；阈值常量无 env
+    //    旋钮，用回拨 61 分钟的夹具记录满足 60 分钟门槛）。
+    const sweepEntry = await bundleEntry(join(dir, 'c2-sweep.mjs'), SWEEP_HARNESS);
+    const sweep = await runNode<{ swept: string[] }>(sweepEntry, [root]);
+    expect(sweep.code, sweep.stderr).toBe(0);
+    expect(sweep.out?.swept).toEqual([sid]);
+    const swept = await readSession(root, sid);
+    expect(swept?.liveness).toBe('idle');
+    expect(swept?.idleReason).toBeUndefined(); // stale-sweep 不是中断恢复，不冒名
+    const sweepIdles = rootEvents(root).filter((event) => event['event'] === 'session-idle' && event['sessionId'] === sid);
+    expect(sweepIdles).toHaveLength(1);
+    expect(sweepIdles[0]?.['reason']).toBe('stale-sweep');
+    expect(sweepIdles[0]?.['source']).toBeUndefined();
+  }, 30_000);
 });

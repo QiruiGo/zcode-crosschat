@@ -16,6 +16,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { registerRelay } from './tools-relay.js';
+import { registerReadTools } from './tools-read.js';
 
 vi.mock('../engine/wake.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../engine/wake.js')>();
@@ -64,6 +65,25 @@ async function connectRelay(mode?: string): Promise<Client> {
   await client.connect(clientTransport);
   relayClients.push({ client, server });
   return client;
+}
+/** 经真实 McpServer + Client 连接 xc_read（v0.10.4 覆盖表 D1/L2、D5/L2 补齐）。 */
+async function connectRead(envExtra: Record<string, string> = {}): Promise<Client> {
+  identityStore.bind('__stdio__', {
+    sessionKey: 'xc:default:b', teamId: 'default', name: 'b', agentKey: 'b', sessionId: 'sess_b', role: 'worker', boundAt: 1,
+  });
+  const server = new McpServer({ name: 'xc-read-client-test', version: '0.10.4' });
+  const registry = new Map();
+  const readDeps = { ...deps(), env: { ...deps().env, ...envExtra } };
+  registerReadTools(server, readDeps, composeCore(readDeps), registry);
+  const client = new Client({ name: 'xc-read-client-test-client', version: '0.10.4' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  relayClients.push({ client, server });
+  return client;
+}
+async function readViaClient(client: Client, args: Record<string, unknown>): Promise<ToolResult> {
+  return await client.callTool({ name: 'xc_read', arguments: args }) as ToolResult;
 }
 async function relay(client: Client, args: Record<string, unknown>): Promise<ToolResult> {
   return await client.callTool({ name: 'xc_relay', arguments: args }) as ToolResult;
@@ -204,5 +224,66 @@ describe('v0.10.4 relay/read threading', () => {
     const empty = payload(await core.xc_check_inbox({ thread: 'no-match' }, 'conn-b'));
     expect(empty['messages']).toEqual([]);
     expect(empty['thread']).toMatchObject({ matched: 0, returned: 0, group: null });
+  });
+
+  it('client-read-inbox-default-priority-order-and-count-fallback', async () => {
+    await seed();
+    // 固定优先级（纠错 > 插队 > 普通）+ 同级按 ts；低优先级大消息被批次预算留在窗外退成计数。
+    const chatEarly = createMessage('a', 'b', '最早普通');
+    chatEarly.ts = 1_000;
+    const receiptBlocked = createMessage('a', 'b', JSON.stringify({ type: 'task-receipt', taskId: 't1', status: 'blocked', error: '缺输入' }));
+    receiptBlocked.ts = 1_500;
+    const urgentEarly = createMessage('a', 'b', '较早插队', { urgent: true });
+    urgentEarly.ts = 2_000;
+    const urgentLate = createMessage('a', 'b', '较晚插队', { urgent: true });
+    urgentLate.ts = 4_000;
+    const interruptLast = createMessage('a', 'b', '纠错置顶', { interrupt: true });
+    interruptLast.ts = 5_000;
+    const chatHuge = createMessage('a', 'b', `低优先级大消息 ${'x'.repeat(5_000)}`);
+    chatHuge.ts = 6_000;
+    // 物理写入顺序打乱（呈现序与物序解耦）。
+    for (const message of [chatHuge, urgentLate, chatEarly, interruptLast, receiptBlocked, urgentEarly]) {
+      await appendMailbox(stateRoot, 'default', 'b', message);
+    }
+    const client = await connectRead({ XC_INJECT_ITEM_CHARS: '4000', XC_INJECT_TOTAL_CHARS: '8000' });
+    const result = await readViaClient(client, { scope: 'inbox' });
+    const body = payload(result);
+    expect((body['messages'] as Array<{ id: string }>).map((entry) => entry.id))
+      .toEqual([interruptLast.id, urgentEarly.id, urgentLate.id, chatEarly.id, receiptBlocked.id]);
+    expect(body['unreadCount']).toBe(1);
+    expect(body['batchTruncated']).toBe(true);
+    expect(body['batchTotalUnread']).toBe(6);
+    // 低优先级退成计数：信封尾部披露「本批消费 5/6 条」，窗外消息保持未读。
+    const envelope = result.content[2];
+    expect(envelope !== undefined && 'text' in envelope ? envelope.text : '').toContain('本批消费 5/6 条');
+    const after = await readMailbox(stateRoot, 'default', 'b');
+    expect(after.find((message) => message.id === chatHuge.id)?.readAt).toBeUndefined();
+    for (const consumed of [interruptLast, urgentEarly, urgentLate, chatEarly, receiptBlocked]) {
+      expect(after.find((message) => message.id === consumed.id)?.readAt).toBeDefined();
+    }
+  });
+
+  it('client-read-inbox-thread-only-unread-outside-untouched-empty-match', async () => {
+    await seed();
+    const root = createMessage('a', 'b', 'client thread root');
+    const child = createMessage('a', 'b', 'client thread child', { replyTo: root.id });
+    const outside = createMessage('a', 'b', 'outside client thread');
+    const otherRoot = createMessage('a', 'b', 'second root');
+    const otherChild = createMessage('a', 'b', 'second child', { replyTo: otherRoot.id });
+    for (const message of [root, otherRoot, outside, child, otherChild]) await appendMailbox(stateRoot, 'default', 'b', message);
+    const client = await connectRead();
+    const result = payload(await readViaClient(client, { scope: 'inbox', thread: root.id }));
+    expect((result['messages'] as Array<{ id: string }>).map((entry) => entry.id)).toEqual([root.id, child.id]);
+    expect(result['thread']).toMatchObject({ key: root.id, matched: 2, returned: 2, group: { kind: 'thread', count: 2 } });
+    // 窗口外不消费：其余线索与散件保持未读。
+    const after = await readMailbox(stateRoot, 'default', 'b');
+    for (const untouched of [outside, otherRoot, otherChild]) {
+      expect(after.find((message) => message.id === untouched.id)?.readAt).toBeUndefined();
+    }
+    expect(after.find((message) => message.id === root.id)?.readAt).toBeDefined();
+    // 无匹配返回空。
+    const miss = payload(await readViaClient(client, { scope: 'inbox', thread: 'no-such-thread' }));
+    expect(miss['messages']).toEqual([]);
+    expect(miss['thread']).toMatchObject({ key: 'no-such-thread', matched: 0, returned: 0, group: null });
   });
 });
