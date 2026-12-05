@@ -49,7 +49,7 @@ describe('v0.10.6 C3：文档同步与 CHANGELOG 条目', () => {
     const changelog = readRepo('CHANGELOG.md');
     const entry = changelog.split('\n').find((line) => line.startsWith('- **v0.10.6**'));
     expect(entry, 'CHANGELOG 缺 v0.10.6 条目').toBeDefined();
-    expect(entry!).toContain('未发布');
+    expect(entry!).toContain('2026-12-06');
     expect(entry!).toContain('中断后恢复空闲');
     expect(entry!).toContain('发出未读');
     // 发出未读是本版第二部分的正式描述（E5）：只读拉取（零消息/零唤醒/零写入）+
