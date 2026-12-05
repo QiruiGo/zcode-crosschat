@@ -4,6 +4,8 @@ import { join } from "node:path";
 
 export default defineConfig({
   test: {
+    // 每个 worker 启动时剥掉宿主注入的工作区/会话变量，避免测试回落到真实状态根。
+    setupFiles: ["./src/test-setup/isolate-host-env.js"],
     // 不靠重试：默认 retry 0。失败必须暴露出来，用确定性夹具修复，不用重试吸收。
     // 背景：v0.9.2 收尾时曾用 retry 3 吸收一次负载抖动；0.10.4 的流水线证明重试会放过
     // 顺序相关的失败（一条 mock 一次性实现队列污染造成的稳定失败被门禁放过），所以撤掉。

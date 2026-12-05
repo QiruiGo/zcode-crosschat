@@ -39,6 +39,7 @@
 
 - 测试一律在隔离的状态根里跑，不读写真实用户目录。
 - Peer 根由 vitest 配置全局指向 TEMP 目录；要测「未设置时的回落」须显式 `vi.stubEnv`/`delete`，逐文件钉根仍是推荐做法，守卫测试是第二道防线。
+- 测试 worker 启动时由 `setupFiles` 删除宿主注入的 `ZCODE_PROJECT_DIR`、`CLAUDE_PROJECT_DIR`、`CLAUDE_SESSION_ID`，测试进程及其默认继承环境的子进程都不会带这三个键。要验证「按 env 优先解析」的用例必须自己显式设置（`vi.stubEnv` 或写进子进程的 `env`），用完恢复。真实进程用例若要跑真实钩子入口，给子进程的 `env` 也必须确保不带这三个键：`setupFiles` 只清理测试 worker 自己的 `process.env`，手工拼一份 `env` 会绕过它。
 - 会 spawn 进程的用例必须带 `windowsHide`（仓库里已有守卫测试）。
 - 真实宿主联调必须重定向 `HOME`，且不得改动用户已安装的插件。
 

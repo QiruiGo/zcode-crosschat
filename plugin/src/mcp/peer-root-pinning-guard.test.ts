@@ -144,6 +144,12 @@ describe("测试 peer 根隔离", () => {
     }
   });
 
+  it("测试 worker 不继承宿主注入的工作区与会话环境变量", () => {
+    for (const key of ["ZCODE_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "CLAUDE_SESSION_ID"]) {
+      expect(process.env[key], `${key} 必须由 setupFiles 从测试 worker 环境删除`).toBeUndefined();
+    }
+  });
+
   it.each([
     ["createToolCore({ stateRoot, env: {} })", "createToolCore"],
     ["core.xc_register({})", "xc_register"],
