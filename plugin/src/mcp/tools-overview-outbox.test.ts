@@ -18,21 +18,27 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { payloadOf, type ToolResult } from "./protocol.js";
-import { handleOverview } from "./tools-overview.js";
+import { registerOverviewTools } from "./tools-overview.js";
+import * as outboxModule from "./tools-overview-outbox.js";
 import {
-  collectOutboxUnseen,
   OUTBOX_RECIPIENT_LIMIT,
+  createOutboxUnseenCollector,
   outboxPayloadOf,
   renderOutboxLine,
-  summarizeOutboxUnseen,
+  type OutboxUnseenSummary,
 } from "./tools-overview-outbox.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
-import { appendMailbox, messageStatusOf, readMailbox } from "../core/mailbox.js";
+import * as mailboxModule from "../core/mailbox.js";
+import { appendMailbox, messageStatusOf, readMailbox, readMailboxQuiet, scanMailboxQuiet } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
 import { newTeamState, writeTeam } from "../core/teamstate.js";
 import type { Task, TeamMember, TeamMessage, TeamState } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
+import { createToolCore } from "./core.js";
 
 /** 容量颜色钉成 GREEN（三条 red 规则都不命中；同 tools-overview-views.test.ts）。 */
 const GREEN_ENV = {
@@ -59,7 +65,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 const MIN = 60_000;
-const T0 = Date.now();
+const T0 = 1_700_000_000_000;
 /** 相对当前时刻的固定过去时刻（渲染成「1 分钟前」——测试执行余量远小于 30 秒）。 */
 const AGE_90S = T0 - 90_000;
 const AGE_30S = T0 - 30_000;
@@ -72,6 +78,8 @@ let deps: ToolDeps;
 const boundConns: string[] = [];
 
 beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(T0);
   workDir = await mkdtemp(join(tmpdir(), "xc-overview-outbox-"));
   stateRoot = join(workDir, ".crosschat");
   peerRoot = join(workDir, "peer-root");
@@ -85,12 +93,13 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const conn of boundConns) identityStore.unbind(conn);
   boundConns.length = 0;
   await rm(workDir, { recursive: true, force: true });
 });
 
-function bindConn(conn: string, name: string): void {
+function bindConn(_conn: string, name: string): void {
   const identity: BoundIdentity = {
     sessionKey: `sess-${name}:${name}`,
     teamId: "default",
@@ -98,10 +107,11 @@ function bindConn(conn: string, name: string): void {
     agentKey: name,
     sessionId: `sess-${name}`,
     role: "peer" as const,
-    boundAt: Date.now(),
+    boundAt: T0,
   };
-  identityStore.bind(conn, identity);
-  boundConns.push(conn);
+  // InMemoryTransport 的 SDK extra 没有 sessionId，真实 connectionKeyOf 落 "__stdio__"。
+  identityStore.bind("__stdio__", identity);
+  boundConns.push("__stdio__");
 }
 
 function member(key: string): TeamMember {
@@ -155,11 +165,62 @@ function msg(from: string, to: string, ts: number, extra: Partial<TeamMessage> =
   return { id: `m-${idSeq}`, from, to, content: "hi", ts, ...extra };
 }
 
-async function view(conn: string, envOverride: Record<string, string> = {}): Promise<ToolResult> {
+/** 测试侧全量扫描基准：独立实现筛选/排序/截断，不与生产 collector 共用。 */
+function summarizeOutboxUnseen(
+  senderKey: string,
+  boxes: ReadonlyArray<{ key: string; messages: readonly TeamMessage[] }>,
+): OutboxUnseenSummary {
+  const rows = new Map<string, { to: string; count: number; oldestTs: number }>();
+  let unseen = 0;
+  for (const box of boxes) {
+    for (const message of box.messages) {
+      if (message.from !== senderKey) continue;
+      const status = messageStatusOf(message, false);
+      if (status !== "queued" && status !== "delivered") continue;
+      unseen += 1;
+      const row = rows.get(box.key);
+      if (row === undefined) rows.set(box.key, { to: box.key, count: 1, oldestTs: message.ts });
+      else {
+        row.count += 1;
+        if (message.ts < row.oldestTs) row.oldestTs = message.ts;
+      }
+    }
+  }
+  const all = [...rows.values()].sort((a, b) => a.oldestTs - b.oldestTs || (a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
+  return { unseen, recipients: all.slice(0, OUTBOX_RECIPIENT_LIMIT), totalRecipients: all.length };
+}
+
+/** 测试侧全量文件读取基准，用于对拍生产 status 的有界流式扫描。 */
+async function collectOutboxUnseen(
+  stateRoot: string,
+  teamId: string,
+  senderKey: string,
+  memberKeys: readonly string[],
+): Promise<OutboxUnseenSummary> {
+  const boxes: Array<{ key: string; messages: TeamMessage[] }> = [];
+  for (const key of memberKeys) {
+    try { boxes.push({ key, messages: (await readMailboxQuiet(stateRoot, teamId, key)).messages }); }
+    catch { /* 与生产 E4 降级口径一致 */ }
+  }
+  return summarizeOutboxUnseen(senderKey, boxes);
+}
+
+async function view(_conn: string, envOverride: Record<string, string> = {}): Promise<ToolResult> {
   const use: ToolDeps = Object.keys(envOverride).length > 0
     ? { ...deps, env: { ...deps.env, ...envOverride } }
     : deps;
-  return handleOverview(use, { view: "status" }, conn);
+  const server = new McpServer({ name: "xc-outbox-l2", version: "0.10.6" });
+  registerOverviewTools(server, use, createToolCore(use), new Map());
+  const client = new Client({ name: "xc-outbox-l2-client", version: "0.10.6" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    return await client.callTool({ name: "xc_overview", arguments: { view: "status" } }) as ToolResult;
+  } finally {
+    await client.close();
+    await server.close();
+  }
 }
 
 function textOf(res: ToolResult): string {
@@ -195,6 +256,12 @@ async function dirSnapshot(root: string): Promise<Record<string, { size: number;
 
 describe("v0.10.6 E1 L1：发出未读纯函数（汇总/排序/截断/渲染）", () => {
   const NOW = 1_700_000_000_000;
+
+  it("生产模块只保留流式 collector 与渲染函数，不导出无调用全量扫描入口", () => {
+    expect(outboxModule).not.toHaveProperty("summarizeOutboxUnseen");
+    expect(outboxModule).not.toHaveProperty("collectOutboxUnseen");
+    expect(mailboxModule).not.toHaveProperty("scanMailboxForStatus");
+  });
 
   it("outbox-status-empty-and-single：零值写「无」；单收件人 count/oldestTs 逐值", () => {
     const empty = summarizeOutboxUnseen("alice", [{ key: "bob", messages: [] }]);
@@ -373,7 +440,12 @@ describe("v0.10.6 E2/E4 L1：发出未读只读采集（真实邮箱文件）", 
         if (message.ts < row.oldestTs) row.oldestTs = message.ts;
       }
     }
-    const summary = await collectOutboxUnseen(stateRoot, "default", "alice", ["bob"]);
+    const quietRead = vi.spyOn(mailboxModule, "readMailboxQuiet");
+    const collector = createOutboxUnseenCollector("alice");
+    await scanMailboxQuiet(stateRoot, "default", "bob", (message) => collector.add("bob", message));
+    const summary = collector.summary();
+    expect(quietRead).not.toHaveBeenCalled(); // 生产 outbox 走有界流式扫描，不整箱读
+    quietRead.mockRestore();
     expect(summary.unseen).toBe(expectedUnseen);
     expect(summary.unseen).toBeGreaterThan(1_000); // 真被统计到了，不是空跑
     expect(summary.recipients).toEqual([...expectedRows.values()].map((r) => ({ to: "bob", ...r })));
@@ -510,6 +582,48 @@ describe("v0.10.6 E1–E4 L2：xc_overview view=status 的发出未读（真实�
     expect(spawnProbe.count).toBe(0);
   });
 
+  it("outbox-status-bad-rows-and-rejected-frame-no-audit（L2）：其他成员箱坏行与拒帧零审计、零落盘", async () => {
+    await seedTeamWith(["alice", "bob"]);
+    bindConn("conn-alice", "alice");
+    await view("conn-alice"); // 预热既有 capacity 缓存，对账窗口从此后开始
+    const valid = msg("alice", "bob", AGE_90S);
+    const rejected = { ...msg("alice", "bob", AGE_30S), content: JSON.stringify({ type: "bogus-frame" }) };
+    await mkdir(join(stateRoot, "teams", "default", "inbox"), { recursive: true });
+    await writeFile(
+      join(stateRoot, "teams", "default", "inbox", "bob.jsonl"),
+      [JSON.stringify(valid), "{not json", JSON.stringify(rejected)].join("\n") + "\n",
+      "utf8",
+    );
+    const before = await dirSnapshot(workDir);
+    const res = await view("conn-alice");
+    expect(res.isError).toBeUndefined();
+    expect(payloadOf(res)["outbox"]).toEqual({ unseen: 1, recipients: [{ to: "bob", count: 1, oldestTs: AGE_90S }] });
+    expect(await dirSnapshot(workDir)).toEqual(before);
+    const engine = await readFile(join(stateRoot, "logs", "engine.jsonl"), "utf8").catch(() => "");
+    expect(engine).not.toContain('"event":"malformed-lines"');
+    expect(engine).not.toContain('"event":"frame-rejected"');
+  });
+
+  it("outbox-status-concurrent-half-line-no-audit（L2）：追加未完成的半行零审计、零落盘", async () => {
+    await seedTeamWith(["alice", "bob"]);
+    bindConn("conn-alice", "alice");
+    await view("conn-alice");
+    const valid = msg("alice", "bob", AGE_90S);
+    await mkdir(join(stateRoot, "teams", "default", "inbox"), { recursive: true });
+    await writeFile(
+      join(stateRoot, "teams", "default", "inbox", "bob.jsonl"),
+      JSON.stringify(valid) + '\n{"id":"unfinished"',
+      "utf8",
+    );
+    const before = await dirSnapshot(workDir);
+    const res = await view("conn-alice");
+    expect(res.isError).toBeUndefined();
+    expect(payloadOf(res)["outbox"]).toEqual({ unseen: 1, recipients: [{ to: "bob", count: 1, oldestTs: AGE_90S }] });
+    expect(await dirSnapshot(workDir)).toEqual(before);
+    const engine = await readFile(join(stateRoot, "logs", "engine.jsonl"), "utf8").catch(() => "");
+    expect(engine).not.toContain('"event":"malformed-lines"');
+  });
+
   it("outbox-status-mailbox-bytes-unchanged（L2）：邮箱/隔离区/注册表/team/engine 字节与 mtime 不变，消息状态字段不变", async () => {
     await seedTeamWith(["alice", "bob", "carol"]);
     const seeded = [msg("alice", "bob", AGE_90S), msg("alice", "bob", AGE_30S, { deliveredAt: AGE_20S })];
@@ -541,6 +655,31 @@ describe("v0.10.6 E1–E4 L2：xc_overview view=status 的发出未读（真实�
       seeded.map((m) => ({ id: m.id, from: m.from, ts: m.ts, deliveredAt: m.deliveredAt })),
     );
     expect(payloadOf(res)["outbox"]).toEqual({ unseen: 2, recipients: [{ to: "bob", count: 2, oldestTs: AGE_90S }] });
+  });
+
+  it("outbox-status-member-read-failure-degrades（L2）：单箱真实读取异常不中止视图，其余字段完整", async () => {
+    await seedTeamWith(["alice", "bob", "carol"]);
+    await appendMailbox(stateRoot, "default", "bob", msg("alice", "bob", AGE_90S));
+    await mkdir(join(stateRoot, "teams", "default", "inbox", "carol.jsonl"), { recursive: true });
+    bindConn("conn-alice", "alice");
+    const res = await view("conn-alice");
+    expect(res.isError).toBeUndefined();
+    const payload = payloadOf(res) as Record<string, unknown>;
+    expect(payload["unread"]).toEqual({ lead: 0, alice: 0, bob: 1, carol: 0 });
+    expect(payload["outbox"]).toEqual({ unseen: 1, recipients: [{ to: "bob", count: 1, oldestTs: AGE_90S }] });
+    expect(payload["checkpoints"]).toHaveProperty("carol");
+  });
+
+  it("outbox-status-scans-each-member-mailbox-once：status 的 unread/context/outbox 共用一次有界扫描，不走整箱 readMailbox", async () => {
+    await seedTeamWith(["alice", "bob"]);
+    await appendMailbox(stateRoot, "default", "bob", msg("alice", "bob", AGE_90S));
+    bindConn("conn-alice", "alice");
+    const readSpy = vi.spyOn(mailboxModule, "readMailbox");
+    const res = await view("conn-alice");
+    expect(res.isError).toBeUndefined();
+    expect(payloadOf(res)["outbox"]).toEqual({ unseen: 1, recipients: [{ to: "bob", count: 1, oldestTs: AGE_90S }] });
+    expect(readSpy).not.toHaveBeenCalled(); // 旧实现会为 unread 与 outbox 各整箱读一次
+    readSpy.mockRestore();
   });
 
   it("outbox-status-member-read-failure-degrades（L2）：坏行/超长行/缺箱下仍返回完整 status（复看零写入）", async () => {

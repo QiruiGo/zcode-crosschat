@@ -26,7 +26,7 @@ import { identityStore } from "./identity.js";
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { getTask, leadKeyOf, memberOpenTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
-import { groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage } from "../core/mail-summary.js";
+import { groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority } from "../core/mail-summary.js";
 // v0.9.6（A8/V095-21）：死亡成员名下任务的「待回池 + 回池时刻」面——判死判据与
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
 import { memberLivenessView } from "../core/liveness.js";
@@ -233,9 +233,12 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
           const current = await readCurrentMailboxLocked(stateRoot, team, me.agentKey, undefined, diagnostics);
           const unreadAll = current.filter((m) => m.readAt === undefined);
           const thread = args.thread;
-          const unread = interruptFirst(thread === undefined
-            ? unreadAll
-            : unreadAll.filter((message) => threadKeyOf(message, current) === normalizeThreadKey(thread, current)));
+          const unread = interruptFirst(
+            thread === undefined
+              ? unreadAll
+              : unreadAll.filter((message) => threadKeyOf(message, current) === normalizeThreadKey(thread, current)),
+            thread === undefined ? messagePriority : undefined,
+          );
           const threadGroup = thread === undefined ? undefined : groupMailByThread(unread, current, team)[0];
           // v0.7（C6，DESIGN-V0.7 §2.7）：审批门（inbox 路）——tool_request 帧按台账
           // state 裁决：拒 → 遮蔽占位 + 标记 discarded（不进注入面；首拒已由门回投

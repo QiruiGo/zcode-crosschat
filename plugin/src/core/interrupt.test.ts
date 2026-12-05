@@ -5,7 +5,7 @@
  * 真值表）、A3/A4（错误分类矩阵）。宿主库一律是**测试自建夹具**（TEMP 下真实
  * SQLite 文件或注入内存连接），绝不打开真实 `~/.zcode` 宿主库。
  */
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -81,8 +81,8 @@ function memoryConnector(db: DatabaseSync, onOpen?: (conn: HostDbConnection) => 
   return connector;
 }
 
-describe('v0.10.6 A1：resolveHostDbPath（参数注入，不改环境变量）', () => {
-  it('host-db-path-injected-resolution', () => {
+describe('v0.10.6 A1：resolveHostDbPath（参数注入，不改环境变量）', async () => {
+  it('host-db-path-injected-resolution', async () => {
     // ZCODE_HOME 优先（非空才认）。
     expect(resolveHostDbPath({ ZCODE_HOME: 'D:\\zchome' }, 'C:\\Users\\u')).toBe(
       join('D:\\zchome', 'cli', 'db', 'db.sqlite'),
@@ -100,7 +100,7 @@ describe('v0.10.6 A1：resolveHostDbPath（参数注入，不改环境变量）'
   });
 });
 
-describe('v0.10.6 A1：三条件判定（interruptMarkerOf）', () => {
+describe('v0.10.6 A1：三条件判定（interruptMarkerOf）', async () => {
   const cancelledRow = (over: Partial<HostTurnUsageRow> = {}): HostTurnUsageRow => ({
     turnId: 'turn-1',
     status: 'cancelled',
@@ -112,7 +112,7 @@ describe('v0.10.6 A1：三条件判定（interruptMarkerOf）', () => {
     ...over,
   });
 
-  it('interrupt-marker-three-way-match：仅三条件同时满足才命中', () => {
+  it('interrupt-marker-three-way-match：仅三条件同时满足才命中', async () => {
     expect(interruptMarkerOf(cancelledRow(), 'interrupted')).toEqual({ turnId: 'turn-1', completedAt: 200 });
     // 逐项破坏：status 非 cancelled / cancelled_by_user 非 1 / last_outcome 非 interrupted。
     expect(interruptMarkerOf(cancelledRow({ status: 'completed' }), 'interrupted')).toBeUndefined();
@@ -127,10 +127,10 @@ describe('v0.10.6 A1：三条件判定（interruptMarkerOf）', () => {
   });
 });
 
-describe('v0.10.6 A2：时效门槛（markerFollowsTurnStart，严格边界）', () => {
+describe('v0.10.6 A2：时效门槛（markerFollowsTurnStart，严格边界）', async () => {
   const marker = { turnId: 'turn-1', completedAt: 1_000 };
 
-  it('interrupt-marker-completed-at-strict-boundary', () => {
+  it('interrupt-marker-completed-at-strict-boundary', async () => {
     expect(markerFollowsTurnStart(marker, 999)).toBe(true);    // 回合开始早 1ms、取消后落盘 → 命中
     expect(markerFollowsTurnStart(marker, 1_000)).toBe(false); // completed_at == lastTurnTs → 忽略
     expect(markerFollowsTurnStart(marker, 1_001)).toBe(false); // 回合开始晚于标记（旧回合标记）→ 忽略
@@ -140,11 +140,11 @@ describe('v0.10.6 A2：时效门槛（markerFollowsTurnStart，严格边界）',
   });
 });
 
-describe('v0.10.6 B5：幂等三条件（interruptIdleTransitionAllowed 真值表）', () => {
+describe('v0.10.6 B5：幂等三条件（interruptIdleTransitionAllowed 真值表）', async () => {
   const marker = { turnId: 'turn-9', completedAt: 2_000 };
   const base = { liveness: 'running' as const, lastTurnTs: 1_000, handledInterruptTurnId: undefined as string | undefined };
 
-  it('interrupt-marker-idempotent-three-conditions：三者同时成立才迁移', () => {
+  it('interrupt-marker-idempotent-three-conditions：三者同时成立才迁移', async () => {
     expect(interruptIdleTransitionAllowed(base, marker)).toBe(true);
     expect(interruptIdleTransitionAllowed({ ...base, liveness: 'idle' }, marker)).toBe(false);   // ① 失败
     expect(interruptIdleTransitionAllowed({ ...base, liveness: 'dead' }, marker)).toBe(false);
@@ -157,11 +157,11 @@ describe('v0.10.6 B5：幂等三条件（interruptIdleTransitionAllowed 真值�
   });
 });
 
-describe('v0.10.6 A3/A4：错误分类（classifyHostDbFailure）', () => {
+describe('v0.10.6 A3/A4：错误分类（classifyHostDbFailure）', async () => {
   const err = (message: string, extra: { code?: string; errcode?: number } = {}): Error =>
     Object.assign(new Error(message), extra);
 
-  it('interrupt-detect-error-classification：永久降级与临时错误分流', () => {
+  it('interrupt-detect-error-classification：永久降级与临时错误分流', async () => {
     // A4 永久形态。
     expect(classifyHostDbFailure(err('no such table: turn_usage'))).toEqual({ kind: 'degrade', reason: 'schema-missing' });
     expect(classifyHostDbFailure(err('no such column: cancelled_by_user'))).toEqual({ kind: 'degrade', reason: 'schema-missing' });
@@ -170,6 +170,8 @@ describe('v0.10.6 A3/A4：错误分类（classifyHostDbFailure）', () => {
     expect(classifyHostDbFailure(err('permission denied', { code: 'EACCES' }))).toEqual({ kind: 'degrade', reason: 'permission' });
     expect(classifyHostDbFailure(err('permission denied', { code: 'EPERM' }))).toEqual({ kind: 'degrade', reason: 'permission' });
     // A3 临时形态（locked/busy/schema 中途变化）与未知错误默认临时。
+    expect(classifyHostDbFailure(new TypeError('DatabaseSync.deserialize is not a function')))
+      .toEqual({ kind: 'degrade', reason: 'unsupported' });
     expect(classifyHostDbFailure(err('database is locked', { errcode: 5 }))).toEqual({ kind: 'transient' });
     expect(classifyHostDbFailure(err('database table is locked', { errcode: 6 }))).toEqual({ kind: 'transient' });
     expect(classifyHostDbFailure(err('database schema has changed', { errcode: 17 }))).toEqual({ kind: 'transient' });
@@ -178,8 +180,8 @@ describe('v0.10.6 A3/A4：错误分类（classifyHostDbFailure）', () => {
   });
 });
 
-describe('v0.10.6 A1：真实只读 SQL 路径（TEMP SQLite 夹具 + 生产连接器）', () => {
-  it('interrupt-marker-latest-row-order：ORDER BY started_at DESC, rowid DESC 取最后写入行', () => {
+describe('v0.10.6 A1：真实只读 SQL 路径（TEMP SQLite 夹具 + 生产连接器）', async () => {
+  it('interrupt-marker-latest-row-order：ORDER BY started_at DESC, rowid DESC 取最后写入行', async () => {
     const dbPath = join(dir, 'host.sqlite');
     createFixtureDb(dbPath);
     // 同 started_at 两行：rowid 决胜——后写入的 turn-2 是最新一行（其非取消形态应压过
@@ -188,18 +190,18 @@ describe('v0.10.6 A1：真实只读 SQL 路径（TEMP SQLite 夹具 + 生产连�
     insertTurn(dbPath, { sid: 's1', turnId: 'turn-2', status: 'running', startedAt: 500, completedAt: null, cancelledByUser: 0 });
     setOutcome(dbPath, 's1', 'interrupted');
     const connector = createNodeSqliteConnector({ DatabaseSync }, dbPath);
-    expect(lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'none' });
+    expect(await lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'none' });
     // 再写入一行更晚 started_at 的取消行 → 命中它（started_at 优先于 rowid）。
     insertTurn(dbPath, { sid: 's1', turnId: 'turn-3', status: 'cancelled', startedAt: 900, completedAt: 950, cancelledByUser: 1 });
-    expect(lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'marker', turnId: 'turn-3', completedAt: 950 });
+    expect(await lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'marker', turnId: 'turn-3', completedAt: 950 });
     // 其他会话的取消行不串扰。
     insertTurn(dbPath, { sid: 's2', turnId: 'turn-x', status: 'cancelled', startedAt: 9_000, completedAt: 9_500, cancelledByUser: 1 });
     setOutcome(dbPath, 's2', 'interrupted');
-    expect(lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'marker', turnId: 'turn-3', completedAt: 950 });
-    expect(lookupInterruptMarker(connector, 's-other')).toEqual({ kind: 'none' });
+    expect(await lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'marker', turnId: 'turn-3', completedAt: 950 });
+    expect(await lookupInterruptMarker(connector, 's-other')).toEqual({ kind: 'none' });
   });
 
-  it('interrupt-marker-real-host-cancel-vs-complete：取消与正常结束对照（内存库驱动同一段 SQL）', () => {
+  it('interrupt-marker-real-host-cancel-vs-complete：取消与正常结束对照（内存库驱动同一段 SQL）', async () => {
     const mem = new DatabaseSync(':memory:');
     mem.exec(
       'CREATE TABLE session (session_id text primary key, last_outcome text, time_updated integer);'
@@ -216,13 +218,29 @@ describe('v0.10.6 A1：真实只读 SQL 路径（TEMP SQLite 夹具 + 生产连�
     insert('s-cancel', 't1', 'cancelled', 1);
     insert('s-complete', 't2', 'completed', 0);
     insert('s-error', 't3', 'error', 0);
-    expect(lookupInterruptMarker(connector, 's-cancel')).toEqual({ kind: 'marker', turnId: 't1', completedAt: 200 });
-    expect(lookupInterruptMarker(connector, 's-complete')).toEqual({ kind: 'none' });
-    expect(lookupInterruptMarker(connector, 's-error')).toEqual({ kind: 'none' });
+    expect(await lookupInterruptMarker(connector, 's-cancel')).toEqual({ kind: 'marker', turnId: 't1', completedAt: 200 });
+    expect(await lookupInterruptMarker(connector, 's-complete')).toEqual({ kind: 'none' });
+    expect(await lookupInterruptMarker(connector, 's-error')).toEqual({ kind: 'none' });
     mem.close();
   });
 
-  it('interrupt-marker-readonly-sqlite：只读打开、用完即关、库文件字节不变', () => {
+  it('interrupt-marker-real-host-session-id-column：真实宿主 session.id 主键形态可查询且不降级', async () => {
+    const dbPath = join(dir, 'real-host.sqlite');
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      'CREATE TABLE session (id text primary key, last_outcome text, time_updated integer);'
+      + 'CREATE TABLE turn_usage (session_id text, turn_id text, status text, started_at integer,'
+      + ' completed_at integer, cancelled_by_user integer, error_type text, error_code text, primary key(session_id, turn_id));',
+    );
+    db.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
+      .run('s-real', 'turn-real', 'cancelled', 100, 200, 1, 'turn_cancelled', 'TURN_CANCELLED');
+    db.prepare('INSERT INTO session VALUES (?,?,?)').run('s-real', 'interrupted', 200);
+    db.close();
+    expect(await lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, dbPath), 's-real'))
+      .toEqual({ kind: 'marker', turnId: 'turn-real', completedAt: 200 });
+  });
+
+  it('interrupt-marker-readonly-sqlite：只读打开、用完即关、库文件字节不变', async () => {
     const dbPath = join(dir, 'ro.sqlite');
     createFixtureDb(dbPath);
     insertTurn(dbPath, { sid: 's1', turnId: 't1', status: 'cancelled', startedAt: 100, completedAt: 200, cancelledByUser: 1 });
@@ -236,32 +254,153 @@ describe('v0.10.6 A1：真实只读 SQL 路径（TEMP SQLite 夹具 + 生产连�
         return { get: conn.get, close: (): void => { closed += 1; conn.close(); } };
       },
     };
-    expect(lookupInterruptMarker(tracked, 's1')).toEqual({ kind: 'marker', turnId: 't1', completedAt: 200 });
+    expect(await lookupInterruptMarker(tracked, 's1')).toEqual({ kind: 'marker', turnId: 't1', completedAt: 200 });
     expect(closed).toBe(1); // 每次查询新开连接、用完即关
     // 库文件字节不变（只读打开不落任何字节）。
     expect(readFileSync(dbPath).equals(bytesBefore)).toBe(true);
     expect(statSync(dbPath).size).toBe(bytesBefore.length);
     // 只读连接上写入被拒（read-only database）——测试夹具自身校验只读语义。
     const conn = connector.open();
-    expect(() => conn.get('CREATE TABLE x (a)')).toThrow(/readonly|read-only/i);
-    conn.close();
+    await expect(Promise.resolve(conn.get('CREATE TABLE x (a)'))).rejects.toThrow(/readonly|read-only/i);
+    await conn.close();
   });
 
-  it('interrupt-marker-query-failures：坏库/缺表/缺列按 A4 降级，locked 按临时忽略', () => {
+  it('interrupt-marker-readonly-wal-zero-write：活动 WAL 首拍只读查询已提交行，不写库与 WAL，仅 -shm 读标记区可变', async () => {
+    const dbPath = join(dir, 'wal.sqlite');
+    const writer = new DatabaseSync(dbPath);
+    writer.exec('PRAGMA journal_mode=WAL;');
+    writer.exec(
+      'CREATE TABLE session (session_id text primary key, last_outcome text, time_updated integer);'
+      + 'CREATE TABLE turn_usage (session_id text, turn_id text, status text, started_at integer,'
+      + ' completed_at integer, cancelled_by_user integer, error_type text, error_code text, primary key(session_id, turn_id));',
+    );
+    writer.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
+      .run('s1', 't1', 'cancelled', 100, 200, 1, 'turn_cancelled', 'TURN_CANCELLED');
+    writer.prepare('INSERT INTO session VALUES (?,?,?)').run('s1', 'interrupted', 200);
+    // 从第一拍开始对拍：不预热。WAL 读者可在 -shm 第 100–119 字节登记读标记。
+    const beforeFiles = readdirSync(dir).sort();
+    const before = new Map(beforeFiles.map((name) => [name, readFileSync(join(dir, name))]));
+    expect(beforeFiles).toContain('wal.sqlite-wal');
+    expect(beforeFiles).toContain('wal.sqlite-shm');
+    try {
+      const result = await lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, dbPath), 's1');
+      expect(result).toEqual({ kind: 'marker', turnId: 't1', completedAt: 200 });
+      expect(readdirSync(dir).sort()).toEqual(beforeFiles);
+      for (const name of beforeFiles) {
+        const previous = before.get(name);
+        if (previous === undefined) throw new Error(`fixture file missing before snapshot: ${name}`);
+        const current = readFileSync(join(dir, name));
+        if (name === 'wal.sqlite' || name === 'wal.sqlite-wal') {
+          expect(current.equals(previous), `${name} 只读查询不得改变字节`).toBe(true);
+        } else if (name === 'wal.sqlite-shm') {
+          expect(current.length).toBe(previous.length);
+          expect(current.subarray(0, 100).equals(previous.subarray(0, 100)), 'wal-index 头部与 nBackfill 不得改变').toBe(true);
+          expect(current.subarray(120).equals(previous.subarray(120)), '-shm 仅第 100–119 字节读标记区可改变').toBe(true);
+        }
+      }
+    } finally {
+      writer.close();
+    }
+  });
+
+  it('interrupt-marker-wal-new-commit-visible-next-connection：首拍无标记，写连接提交后第二拍新连接命中', async () => {
+    const dbPath = join(dir, 'wal-new-commit.sqlite');
+    const writer = new DatabaseSync(dbPath);
+    writer.exec('PRAGMA journal_mode=WAL;');
+    writer.exec(
+      'CREATE TABLE session (session_id text primary key, last_outcome text, time_updated integer);'
+      + 'CREATE TABLE turn_usage (session_id text, turn_id text, status text, started_at integer,'
+      + ' completed_at integer, cancelled_by_user integer, error_type text, error_code text, primary key(session_id, turn_id));',
+    );
+    writer.prepare('INSERT INTO session VALUES (?,?,?)').run('s1', 'completed', 1);
+    const connector = createNodeSqliteConnector({ DatabaseSync }, dbPath);
+    try {
+      expect(await lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'none' });
+      writer.exec('BEGIN IMMEDIATE');
+      writer.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
+        .run('s1', 't2', 'cancelled', 900, 950, 1, 'turn_cancelled', 'TURN_CANCELLED');
+      writer.prepare('UPDATE session SET last_outcome = ? WHERE session_id = ?').run('interrupted', 's1');
+      writer.exec('COMMIT');
+      expect(await lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'marker', turnId: 't2', completedAt: 950 });
+    } finally {
+      writer.close();
+    }
+  });
+
+  it('interrupt-marker-wal-uncommitted-invisible：活动写事务中的未提交回合对只读查询不可见', async () => {
+    const dbPath = join(dir, 'wal-uncommitted.sqlite');
+    const writer = new DatabaseSync(dbPath);
+    writer.exec('PRAGMA journal_mode=WAL;');
+    writer.exec(
+      'CREATE TABLE session (session_id text primary key, last_outcome text, time_updated integer);'
+      + 'CREATE TABLE turn_usage (session_id text, turn_id text, status text, started_at integer,'
+      + ' completed_at integer, cancelled_by_user integer, error_type text, error_code text, primary key(session_id, turn_id));',
+    );
+    writer.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
+      .run('s1', 't1', 'cancelled', 100, 200, 1, 'turn_cancelled', 'TURN_CANCELLED');
+    writer.prepare('INSERT INTO session VALUES (?,?,?)').run('s1', 'interrupted', 200);
+    try {
+      writer.exec('BEGIN IMMEDIATE');
+      writer.prepare('INSERT INTO turn_usage VALUES (?,?,?,?,?,?,?,?)')
+        .run('s1', 't2-uncommitted', 'cancelled', 900, 950, 1, 'turn_cancelled', 'TURN_CANCELLED');
+      expect(await lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, dbPath), 's1'))
+        .toEqual({ kind: 'marker', turnId: 't1', completedAt: 200 });
+    } finally {
+      try { writer.exec('ROLLBACK'); } catch { /* 已回滚则忽略 */ }
+      writer.close();
+    }
+  });
+
+  it('interrupt-marker-large-db-zero-fs-read：256 MB 库查询不经 fs 读取字节', async () => {
+    const dbPath = join(dir, 'large.sqlite');
+    createFixtureDb(dbPath);
+    truncateSync(dbPath, 256 * 1024 * 1024);
+    const conn = createNodeSqliteConnector({ DatabaseSync }, dbPath).open();
+    expect(await conn.get('SELECT 1 AS ok')).toMatchObject({ ok: 1 });
+    await conn.close();
+    expect(conn.metrics?.fsBytesRead).toBe(0); // 关闭回报的最终读数仍为 0
+  });
+
+  it('interrupt-marker-query-does-not-block-event-loop：生产连接查询返回 Promise，事件循环先于查询让路', async () => {
+    const dbPath = join(dir, 'async.sqlite');
+    createFixtureDb(dbPath);
+    const pending = lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, dbPath), 's1');
+    expect(pending).toBeInstanceOf(Promise);
+    let yielded = false;
+    await new Promise<void>((resolve) => setImmediate(() => { yielded = true; resolve(); }));
+    expect(yielded).toBe(true);
+    expect(await pending).toEqual({ kind: 'none' });
+  });
+
+  it('interrupt-marker-sqlite-constructor-runs-off-main-thread：主线程 DatabaseSync 哨兵不被调用', async () => {
+    const dbPath = join(dir, 'worker.sqlite');
+    createFixtureDb(dbPath);
+    insertTurn(dbPath, { sid: 's1', turnId: 't1', status: 'cancelled', startedAt: 100, completedAt: 200, cancelledByUser: 1 });
+    setOutcome(dbPath, 's1', 'interrupted');
+    const mainThreadSqlite = {
+      DatabaseSync: class {
+        constructor() { throw new Error('DatabaseSync must not run on the MCP event-loop thread'); }
+      },
+    } as unknown as Pick<typeof import('node:sqlite'), 'DatabaseSync'>;
+    const result = await lookupInterruptMarker(createNodeSqliteConnector(mainThreadSqlite, dbPath), 's1');
+    expect(result).toEqual({ kind: 'marker', turnId: 't1', completedAt: 200 });
+  });
+
+  it('interrupt-marker-query-failures：坏库/缺表/缺列按 A4 降级，locked 按临时忽略', async () => {
     // 非 SQLite 文件：open 不报错、prepare 时才暴露（errcode 26）。
     const badPath = join(dir, 'bad.sqlite');
     writeFileSync(badPath, 'this is not a sqlite database');
-    expect(lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, badPath), 's1'))
+    expect(await lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, badPath), 's1'))
       .toEqual({ kind: 'degrade', reason: 'not-a-database' });
     // 库存在但缺表 → schema-missing。
     const emptyDb = join(dir, 'empty.sqlite');
     const w = new DatabaseSync(emptyDb);
     w.exec('CREATE TABLE session (session_id text primary key, last_outcome text)');
     w.close();
-    expect(lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, emptyDb), 's1'))
+    expect(await lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, emptyDb), 's1'))
       .toEqual({ kind: 'degrade', reason: 'schema-missing' });
     // 库不存在 → db-missing（A1：路径不存在按 A4 降级）。
-    expect(lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, join(dir, 'missing.sqlite')), 's1'))
+    expect(await lookupInterruptMarker(createNodeSqliteConnector({ DatabaseSync }, join(dir, 'missing.sqlite')), 's1'))
       .toEqual({ kind: 'degrade', reason: 'db-missing' });
     // 注入连接抛 busy 形态错误 → 临时忽略（A3）。
     const busyConnector: HostDbConnector = {
@@ -270,6 +409,6 @@ describe('v0.10.6 A1：真实只读 SQL 路径（TEMP SQLite 夹具 + 生产连�
         throw error;
       },
     };
-    expect(lookupInterruptMarker(busyConnector, 's1')).toEqual({ kind: 'transient' });
+    expect(await lookupInterruptMarker(busyConnector, 's1')).toEqual({ kind: 'transient' });
   });
 });

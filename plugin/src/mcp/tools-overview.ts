@@ -51,7 +51,7 @@ import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
 import { readTeam } from "../core/teamstate.js";
 import { headlessTurnMembers, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
-import { orphanTaskIds, readMailbox, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
+import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
 import { receiverInjectBudget, contextCharsFromEnv, batchWindowCount, truncateField } from "../core/budget.js";
 import { sha256Of } from "../core/msgstore.js";
@@ -66,9 +66,9 @@ import { leadKeyOf } from "./tools-team.js";
 // v0.10.6（契约 E 组）：发出未读汇总（status 视图的「发出未读」行与 outbox 负载，
 // 纯只读——零消息、零唤醒、零写入）。
 import {
-  collectOutboxUnseen,
   outboxPayloadOf,
   renderOutboxLine,
+  createOutboxUnseenCollector,
   type OutboxUnseenSummary,
 } from "./tools-overview-outbox.js";
 // v0.7（C8，M4）：离线成员挂载（DESIGN-V0.7.md §4.3）。
@@ -1283,31 +1283,38 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
     const unreadEntries: Array<{ key: string; count: number }> = [];
     const unreadMap: Record<string, number> = {};
     const contextByMember: Record<string, ContextSizeSample & { overThreshold: boolean }> = {};
+    const outboxCollector = me === undefined ? undefined : createOutboxUnseenCollector(me.agentKey);
     for (const m of team.members) {
-      const msgs = await readMailbox(deps.stateRoot, teamId, m.key);
-      const count = countUnreadFor(team, msgs);
+      let count = 0;
+      let messageCount = 0;
+      const memberOutbox = me === undefined ? undefined : createOutboxUnseenCollector(me.agentKey);
+      try {
+        // 一次有界流式读取同时供 unread/context/outbox 使用；单箱故障只降级该箱。
+        // status 是纯读观测：坏行/拒帧只跳过，不写 malformed-lines/frame-rejected 审计。
+        await scanMailboxQuiet(deps.stateRoot, teamId, m.key, (message) => {
+          count += countUnreadFor(team, [message]);
+          messageCount += 1;
+          memberOutbox?.add(m.key, message);
+        });
+        if (memberOutbox !== undefined) outboxCollector?.merge(memberOutbox);
+      } catch {
+        count = 0;
+        messageCount = 0;
+      }
       unreadMap[m.key] = count;
       unreadEntries.push({ key: m.key, count });
       const bytes = await readMailboxBytes(deps.stateRoot, m.key, teamId);
-      const sample: ContextSizeSample = { bytes, messages: msgs.length };
+      const sample: ContextSizeSample = { bytes, messages: messageCount };
       contextByMember[m.key] = { ...sample, overThreshold: contextOverThreshold(sample) };
     }
     const contextOverKeys = team.members
       .map((m) => m.key)
       .filter((key) => contextByMember[key]?.overThreshold === true);
 
-    // v0.10.6（E1–E4）：发出未读——本队每个成员主箱里 from === 调用者 且状态为
-    // queued/delivered 的只读汇总（collectOutboxUnseen 内部用不落审计的
-    // readMailboxQuiet：坏行/拒帧不写 engine 审计，纯读面零写入；单个成员读取
-    // 失败只降级该成员）。未注册（me === undefined）时该行与 payload 块都不出现。
-    const outbox = me !== undefined
-      ? await collectOutboxUnseen(
-        deps.stateRoot,
-        teamId,
-        me.agentKey,
-        team.members.map((m) => m.key),
-      )
-      : null;
+    // v0.10.6（E1–E4）：复用上方同一份流式扫描，不再逐箱二次全量读取。
+    // scanMailboxQuiet 保证坏行/拒帧零审计；outbox 只累加主箱 queued/delivered，
+    // 不读取隔离区、不写消息状态。单箱读取失败已在循环内降级。
+    const outbox = outboxCollector?.summary() ?? null;
 
     // 检查点年龄：me（已注册时）+ 全部花名册成员（无检查点记 (none)）
     const checkpointKeys: string[] = [];

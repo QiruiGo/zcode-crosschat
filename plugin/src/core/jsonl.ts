@@ -18,6 +18,7 @@
  */
 import { mkdir, open, readFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
+import { StringDecoder } from 'node:string_decoder';
 import { dirname } from 'node:path';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
 
@@ -89,6 +90,68 @@ export async function readJsonl<T>(
     else onMalformed?.({ lineNo: entry.lineNo, error: `invalid item shape: ${JSON.stringify(entry.value)}` });
   }
   return items;
+}
+
+/** 单次流式扫描的有界读取预算；大邮箱分块读取，不一次性载入。 */
+export const JSONL_SCAN_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Bounded streaming scan: only one chunk plus the current line is retained.
+ * The callback observes the same values/malformed entries as readJsonl without
+ * materializing the whole file. Returns the number of bounded chunks read.
+ */
+export async function scanJsonl<T>(
+  file: string,
+  isItem: (value: unknown) => boolean,
+  onEntry: (entry: ParsedJsonlEntry) => void | Promise<void>,
+): Promise<number> {
+  let handle: FileHandle;
+  try {
+    handle = await open(file, 'r');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
+  try {
+    const decoder = new StringDecoder('utf8');
+    const chunk = Buffer.allocUnsafe(JSONL_SCAN_CHUNK_BYTES);
+    let pending = '';
+    let lineNo = 0;
+    let chunks = 0;
+    const consumeLine = async (rawLine: string): Promise<void> => {
+      lineNo += 1;
+      const line = stripLeadingBom(rawLine);
+      if (line.trim() === '') return;
+      let value: unknown;
+      try {
+        value = JSON.parse(line);
+      } catch {
+        await onEntry({ lineNo, error: 'invalid JSON' });
+        return;
+      }
+      if (isItem(value)) await onEntry({ lineNo, value });
+      else await onEntry({ lineNo, error: `invalid item shape: ${JSON.stringify(value)}` });
+    };
+    for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      chunks += 1;
+      pending += decoder.write(chunk.subarray(0, bytesRead));
+      let start = 0;
+      for (;;) {
+        const newline = pending.indexOf('\n', start);
+        if (newline < 0) break;
+        await consumeLine(pending.slice(start, newline));
+        start = newline + 1;
+      }
+      pending = pending.slice(start);
+    }
+    pending += decoder.end();
+    if (pending !== '') await consumeLine(pending);
+    return chunks;
+  } finally {
+    await handle.close();
+  }
 }
 
 /**

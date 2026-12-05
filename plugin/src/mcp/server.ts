@@ -27,7 +27,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, McpError, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { composeCore, resolveDeps, type PrimaryRegistry, type ToolDeps } from "./core.js";
 import { connectionKeyOf, identityStore } from "./identity.js";
 import { countPendingInterrupts } from "../core/mailbox.js";
@@ -42,7 +42,7 @@ import { registerReviewTools } from "./tools-review.js";
 import { registerDoctorTool } from "./doctor-tool.js";
 import { startStaleSweeper } from "./task-edges.js";
 import { startMemberWatchdog } from "../engine/watchdog.js";
-import { startInterruptRecovery } from "../engine/interrupt-recovery.js";
+import { startInterruptRecovery, type InterruptRecoveryOptions } from "../engine/interrupt-recovery.js";
 import { stopPeerEndpoint } from "../transport/pipe.js";
 import { GuardedStdioTransport } from "../transport/mcpstdio.js";
 
@@ -81,6 +81,18 @@ export function pendingInterruptNotice(count: number): string {
 
 /** 工具回调的最小形状（SDK `ToolCallback` 的结构面，避免在本模块依赖 SDK 泛型）。 */
 type ToolCallbackShape = (args: Record<string, unknown>, extra: unknown) => Promise<ToolResult>;
+
+/** MCP 传输的最小结构面；保持与 SDK Transport 结构兼容，但不新增第三方 import。 */
+interface ServerTransport {
+  start(): Promise<void>;
+  send(message: JSONRPCMessage): Promise<void>;
+  close(): Promise<void>;
+  onclose?: (() => void) | undefined;
+  onerror?: ((error: Error) => void) | undefined;
+  onmessage?: (<T extends JSONRPCMessage>(message: T) => void) | undefined;
+  sessionId?: string | undefined;
+  setProtocolVersion?: ((version: string) => void) | undefined;
+}
 
 /**
  * 给单个工具回调套上「插队待读」提示（J3）。
@@ -180,7 +192,14 @@ async function shutdown(): Promise<void> {
   process.exit(0);
 }
 
-export async function main(): Promise<void> {
+export interface MainOptions {
+  /** 测试可替换传输；生产缺省仍为 GuardedStdioTransport。 */
+  transport?: ServerTransport;
+  /** 测试可注入真实轮询器的连接器/时钟；生产缺省不新增任何配置。 */
+  interruptRecovery?: InterruptRecoveryOptions;
+}
+
+export async function main(options: MainOptions = {}): Promise<void> {
   const deps: ToolDeps = resolveDeps(process.cwd(), process.env);
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
   // v0.9.8（J3）：先给注册面套上「插队待读」提示，再让家族注册器注册——
@@ -233,7 +252,7 @@ export async function main(): Promise<void> {
 
   // v0.5.1（CONC-2 修复）：带大帧守卫的 stdio 传输——≥10MiB 帧 JSON-RPC 拒收且
   // server 继续服务（transport/mcpstdio.ts）。
-  const transport = new GuardedStdioTransport();
+  const transport = options.transport ?? new GuardedStdioTransport();
   transport.onclose = () => {
     void shutdown();
   };
@@ -255,8 +274,9 @@ export async function main(): Promise<void> {
   // 残留的 running 由只读轮询宿主库取消标记恢复为 idle（3 秒一拍、unref；仅 running
   // 会话查询；迁移后走一次既有补醒路径）。启动即降级（缺库/Node<22.5 等）时只写一行
   // stderr、检测关闭，其余功能不变（60 分钟 stale 清扫兜底）。stdout 仍只归 MCP 协议。
-  void startInterruptRecovery(deps).then((handle) => {
-    stopInterruptRecoveryPoller = handle?.stop;
+  void startInterruptRecovery(deps, options.interruptRecovery).then((handle) => {
+    if (shuttingDown) handle?.stop();
+    else stopInterruptRecoveryPoller = handle?.stop;
   }).catch(() => undefined);
 
   // v0.3 EOF 纪律（FEASIBILITY-V0.3 §3.3）：SDK 不监听 stdin 'end'，必须自建。

@@ -147,9 +147,9 @@ export function renderReport(
   const honored = urgent?.honored === true;
   const prefix = honored ? "【插队回单】" : "";
   let line: string;
-  if (honored && urgent?.deferredReason !== undefined) {
-    // v0.10.0（R8 补充）：收方回合进行中——没有发起唤醒（无 note 可引），明说
-    // 「已落邮箱、未唤醒：收方回合进行中，回合结束后送达」（补醒由看门狗侧负责）。
+  if ((honored && urgent?.deferredReason !== undefined) || wake?.wakeDeferredReason !== undefined) {
+    // v0.10.0（R8 补充）/ v0.10.6（复审 R1）：普通、urgent、blocked 回单的唤醒被
+    // 「收方回合进行中」挡下时统一明说；判据取 attemptWake 的实际降级原因。
     line = `${prefix}Task ${taskId} ${status}; ${to}; 已落邮箱、未唤醒：收方回合进行中，回合结束后送达.`;
   } else if (honored && wakeBack === "mailbox") {
     // v0.10.0（R8）：插队回单的唤醒被任何闸挡下（容量闸 / 交互会话默认不唤醒 /
@@ -222,6 +222,8 @@ export interface WakeReceiptState {
    * 人可读行原样引用它明说原因；其余调用方不传（缺省 = 旧行为逐字节不变）。
    */
   note?: string;
+  /** v0.10.6（复审 R1）：attemptWake 确实未唤醒且原因是收方回合进行中时的结构化标记。 */
+  wakeDeferredReason?: "recipient-turn-running";
 }
 
 /**

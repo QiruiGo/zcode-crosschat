@@ -18,7 +18,7 @@
  * XC_MEM_WAKE_GATE=off（容量闸读请求 env）；peer 根钉到 TEMP。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
@@ -61,17 +61,39 @@ vi.mock('../engine/zcode-locate.js', async (importOriginal) => {
   };
 });
 
+interface RenameGate { promiseTarget: string; promise: Promise<void>; arrived(): void; release(): void }
+const io = vi.hoisted(() => ({ renameGate: undefined as RenameGate | undefined }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  const normalized = (path: unknown): string => String(path).replaceAll('\\', '/').toLowerCase();
+  return {
+    ...actual,
+    rename: (async (from: unknown, to: unknown) => {
+      const gate = io.renameGate;
+      if (gate !== undefined && normalized(to) === gate.promiseTarget) {
+        io.renameGate = undefined;
+        gate.arrived();
+        await gate.promise;
+      }
+      return actual.rename(from as Parameters<typeof actual.rename>[0], to as Parameters<typeof actual.rename>[1]);
+    }) as typeof actual.rename,
+  };
+});
+
 let workDir: string;
 let stateRoot: string;
 const pairs: Array<{ client: Client; server: McpServer }> = [];
 
 beforeEach(() => {
   spawnCalls.length = 0;
+  io.renameGate = undefined;
   workDir = mkdtempSync(join(tmpdir(), 'xc-l2-wake-'));
   stateRoot = join(workDir, '.crosschat');
 });
 
 afterEach(async () => {
+  io.renameGate?.release();
+  io.renameGate = undefined;
   for (const { client, server } of pairs.splice(0)) {
     await client.close();
     await server.close();
@@ -169,9 +191,198 @@ describe('v0.10.4 L2：Client 调 xc_relay 走 interactive-lead 消息过滤（B
     expect(spawnCalls[0]?.prompt).toContain('须处理消息要唤醒');
     expect(spawnCalls[0]?.prompt).toContain('URGENT');
   });
-});
 
-describe('v0.10.4 L2：Client 调 xc_report 报 blocked（B3）', () => {
+  it('client-relay-busy-target-top-level-wakeDeferred-and-idle-absent', async () => {
+    await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }]);
+    bindStdioAs('b', 'sess_b');
+    const client = await connectClient({ XC_WAKE_ENABLED: 'true' });
+    const now = Date.now();
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'running', livenessTs: now });
+    const busy = await call(client, 'xc_relay', { to: 'a', msg: 'busy urgent', urgent: true });
+    expect(busy['delivered']).toBe('mailbox');
+    expect(busy['wakeDeferred']).toBe('recipient-turn-running');
+    const busyMail = (await readMailbox(stateRoot, 'default', 'a')).find((m) => m.content === 'busy urgent');
+    expect(busyMail?.wakeDeferred).toBe('recipient-turn-running');
+
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'idle', livenessTs: now });
+    const idle = await call(client, 'xc_relay', { to: 'a', msg: 'idle urgent', urgent: true });
+    expect(idle['delivered']).toBe('wake');
+    expect(idle['wakeDeferred']).toBeUndefined();
+  });
+
+  it('client-dispatch-busy-target-top-level-wakeDeferred-and-idle-absent', async () => {
+    await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }, { key: 'c', sid: 'sess_c' }]);
+    bindStdioAs('b', 'sess_b');
+    const client = await connectClient({ XC_WAKE_ENABLED: 'true' });
+    const now = Date.now();
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'running', livenessTs: now });
+    const busy = await call(client, 'xc_dispatch', { to: 'a', title: 'busy dispatch', prompt: 'p' });
+    expect(busy['isError']).toBeUndefined();
+    expect(busy['delivered']).toBe('mailbox');
+    expect(busy['wakeDeferred']).toBe('recipient-turn-running');
+    const taskId = busy['taskId'] as string;
+    const busyMail = (await readMailbox(stateRoot, 'default', 'a')).find((m) => m.content.includes('busy dispatch'));
+    expect(busyMail?.wakeDeferred).toBe('recipient-turn-running');
+    expect(taskId).toBeDefined();
+
+    const idle = await call(client, 'xc_dispatch', { to: 'c', title: 'idle dispatch', prompt: 'p' });
+    expect(idle['delivered']).toBe('wake');
+    expect(idle['wakeDeferred']).toBeUndefined();
+  });
+  it('client-dispatch-running-target-keeps-concurrent-relay-and-inline-deferred-marker', async () => {
+    await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }, { key: 'c', sid: 'sess_c' }]);
+    bindStdioAs('b', 'sess_b');
+    const sender = await connectClient({ XC_WAKE_ENABLED: 'true' });
+    bindStdioAs('c', 'sess_c');
+    const other = await connectClient({ XC_WAKE_ENABLED: 'true' });
+    const now = Date.now();
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'running', livenessTs: now });
+    let arrived!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => { arrived = resolve; });
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const target = join(stateRoot, 'teams', 'default', 'inbox', 'a.jsonl').replaceAll('\\', '/').toLowerCase();
+    io.renameGate = { promiseTarget: target, promise: blocked, arrived, release };
+    const dispatched = call(sender, 'xc_dispatch', { to: 'a', title: 'inline deferred', prompt: '完整派单正文' });
+    try {
+      // 旧实现停在 mutateMailbox 的原子替换点；修复后派单首次追加已完成。
+      const won = await Promise.race([reached.then(() => 'rewrite'), dispatched.then(() => 'append')]);
+      if (won === 'append') io.renameGate = undefined;
+      const relayed = await call(other, 'xc_relay', { to: 'a', msg: '并发追加不能丢', urgent: true });
+      expect(relayed['delivered']).toBe('mailbox');
+      if (won === 'rewrite') release();
+      const result = await dispatched;
+      expect(result['wakeDeferred']).toBe('recipient-turn-running');
+      expect(spawnCalls).toHaveLength(0);
+      const mail = await readMailbox(stateRoot, 'default', 'a');
+      const dispatchMail = mail.find((message) => message.content.includes('inline deferred'));
+      const relayMail = mail.find((message) => message.content === '并发追加不能丢');
+      expect(mail).toHaveLength(2);
+      expect(dispatchMail?.wakeDeferred).toBe('recipient-turn-running');
+      expect(dispatchMail?.content).toContain('完整派单正文');
+      expect(relayMail?.content).toBe('并发追加不能丢');
+    } finally {
+      release();
+    }
+  });
+
+  it('client-report-normal-terminal-busy-top-level-wakeDeferred-audit-and-mailbox', async () => {
+    await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }]);
+    const core = createToolCore(deps());
+    identityStore.bind('conn-a', { sessionKey: 'xc:default:a', teamId: 'default', name: 'a', agentKey: 'a', sessionId: 'sess_a', role: 'peer', boundAt: 1 });
+    identityStore.bind('conn-b', { sessionKey: 'xc:default:b', teamId: 'default', name: 'b', agentKey: 'b', sessionId: 'sess_b', role: 'worker', boundAt: 1 });
+    const taskId = payloadOf(await core.xc_dispatch({ to: 'b', title: '普通终态忙回报', prompt: 'p' }, 'conn-a'))['taskId'] as string;
+    const attemptId = payloadOf(await core.xc_claim({ taskId }, 'conn-b'))['attemptId'] as string;
+    await core.xc_report({ taskId, attemptId, status: 'in_progress', result: '开始处理' }, 'conn-b');
+    const evidencePath = join(workDir, 'report-evidence.txt');
+    writeFileSync(evidencePath, 'evidence');
+    const now = Date.now();
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'running', livenessTs: now });
+    bindStdioAs('b', 'sess_b');
+    const client = await connectClient({ XC_WAKE_ENABLED: 'true' });
+
+    const raw = await client.callTool({ name: 'xc_report', arguments: {
+      taskId, attemptId, status: 'completed', result: '完成', evidence: [{ path: evidencePath }],
+    } }) as ToolResult;
+    const result = payloadOf(raw) as Record<string, unknown>;
+    expect(raw.content[0]).toEqual({ type: 'text', text: expect.stringContaining('已落邮箱、未唤醒：收方回合进行中，回合结束后送达') });
+    expect(result['isError']).toBeUndefined();
+    expect(result).toMatchObject({ status: 'completed', wakeBack: 'mailbox', wakeDeferred: 'recipient-turn-running' });
+    expect(spawnCalls).toHaveLength(0);
+    const mail = await readMailbox(stateRoot, 'default', 'a');
+    expect(mail).toHaveLength(1);
+    expect(mail[0]).toMatchObject({ from: 'b', wakeDeferred: 'recipient-turn-running' });
+    expect(JSON.parse(mail[0]!.content)).toMatchObject({ type: 'task-receipt', taskId, status: 'completed' });
+    const report = events().filter((event) => event['event'] === 'report' && event['taskId'] === taskId && event['status'] === 'completed');
+    expect(report).toHaveLength(1);
+    expect(report[0]).toMatchObject({ status: 'completed', wakeBack: 'mailbox', wakeDeferred: 'recipient-turn-running' });
+  });
+
+  it('client-report-normal-terminal-idle-wakes-without-wakeDeferred', async () => {
+    await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }]);
+    const core = createToolCore(deps());
+    identityStore.bind('conn-a', { sessionKey: 'xc:default:a', teamId: 'default', name: 'a', agentKey: 'a', sessionId: 'sess_a', role: 'peer', boundAt: 1 });
+    identityStore.bind('conn-b', { sessionKey: 'xc:default:b', teamId: 'default', name: 'b', agentKey: 'b', sessionId: 'sess_b', role: 'worker', boundAt: 1 });
+    const taskId = payloadOf(await core.xc_dispatch({ to: 'b', title: '普通终态空闲回报', prompt: 'p' }, 'conn-a'))['taskId'] as string;
+    const attemptId = payloadOf(await core.xc_claim({ taskId }, 'conn-b'))['attemptId'] as string;
+    await core.xc_report({ taskId, attemptId, status: 'in_progress', result: '开始处理' }, 'conn-b');
+    const evidencePath = join(workDir, 'report-evidence.txt');
+    writeFileSync(evidencePath, 'evidence');
+    const now = Date.now();
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'idle', livenessTs: now });
+    bindStdioAs('b', 'sess_b');
+    const client = await connectClient({ XC_WAKE_ENABLED: 'true' });
+
+    const result = await call(client, 'xc_report', {
+      taskId, attemptId, status: 'completed', result: '完成', evidence: [{ path: evidencePath }],
+    });
+    expect(result['isError']).toBeUndefined();
+    expect(result).toMatchObject({ status: 'completed', wakeBack: 'wake' });
+    expect(result['wakeDeferred']).toBeUndefined();
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]?.sessionId).toBe('sess_a');
+    const report = events().find((event) => event['event'] === 'report' && event['taskId'] === taskId && event['status'] === 'completed');
+    expect(report).toMatchObject({ status: 'completed' });
+    expect(report?.['wakeDeferred']).toBeUndefined();
+  });
+
+  it('client-report-normal-in-progress-no-receipt-no-wake-no-wakeDeferred', async () => {
+    await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }]);
+    const core = createToolCore(deps());
+    identityStore.bind('conn-a', { sessionKey: 'xc:default:a', teamId: 'default', name: 'a', agentKey: 'a', sessionId: 'sess_a', role: 'peer', boundAt: 1 });
+    identityStore.bind('conn-b', { sessionKey: 'xc:default:b', teamId: 'default', name: 'b', agentKey: 'b', sessionId: 'sess_b', role: 'worker', boundAt: 1 });
+    const taskId = payloadOf(await core.xc_dispatch({ to: 'b', title: '普通中间态回报', prompt: 'p' }, 'conn-a'))['taskId'] as string;
+    const attemptId = payloadOf(await core.xc_claim({ taskId }, 'conn-b'))['attemptId'] as string;
+    const now = Date.now();
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'running', livenessTs: now });
+    bindStdioAs('b', 'sess_b');
+    const client = await connectClient({ XC_WAKE_ENABLED: 'true' });
+
+    const result = await call(client, 'xc_report', { taskId, attemptId, status: 'in_progress', result: '进行中' });
+    expect(result['isError']).toBeUndefined();
+    expect(result).toMatchObject({ status: 'in_progress', wakeBack: 'mailbox' });
+    expect(result['wakeDeferred']).toBeUndefined();
+    expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(0);
+    expect(spawnCalls).toHaveLength(0);
+    const report = events().find((event) => event['event'] === 'report' && event['taskId'] === taskId);
+    expect(report).toMatchObject({ status: 'in_progress', wakeBack: 'mailbox' });
+    expect(report?.['wakeDeferred']).toBeUndefined();
+  });
+
+  it('client-report-running-recipient-top-level-wakeDeferred-normal-blocked-and-idle-absent', async () => {
+    await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }, { key: 'c', sid: 'sess_c' }]);
+    const core = createToolCore(deps());
+    identityStore.bind('conn-a', { sessionKey: 'xc:default:a', teamId: 'default', name: 'a', agentKey: 'a', sessionId: 'sess_a', role: 'peer', boundAt: 1 });
+    identityStore.bind('conn-b', { sessionKey: 'xc:default:b', teamId: 'default', name: 'b', agentKey: 'b', sessionId: 'sess_b', role: 'worker', boundAt: 1 });
+    identityStore.bind('conn-c', { sessionKey: 'xc:default:c', teamId: 'default', name: 'c', agentKey: 'c', sessionId: 'sess_c', role: 'worker', boundAt: 1 });
+    bindStdioAs('b', 'sess_b');
+    let client = await connectClient({ XC_WAKE_ENABLED: 'true', XC_URGENT_REPORT_MAX: '100' });
+    const now = Date.now();
+    await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'running', livenessTs: now });
+    for (const [index, status] of ['in_progress', 'blocked', 'in_progress'].entries()) {
+      const target = index === 2 ? 'c' : 'b';
+      if (index === 2) {
+        bindStdioAs('c', 'sess_c');
+        client = await connectClient({ XC_WAKE_ENABLED: 'true', XC_URGENT_REPORT_MAX: '100' });
+      }
+      const task = await core.xc_dispatch({ to: target, title: `report gate ${index}`, prompt: 'p' }, 'conn-a');
+      const taskId = payloadOf(task)['taskId'] as string;
+      const claimed = await core.xc_claim({ taskId }, `conn-${target}`);
+      const attemptId = payloadOf(claimed)['attemptId'] as string;
+      if (index === 2) {
+        await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: now, lastSeen: now, liveness: 'idle', livenessTs: now });
+      }
+      const result = await call(client, 'xc_report', { taskId, attemptId, status, error: 'x', urgent: true });
+      if (index < 2) {
+        expect(result).toMatchObject({ wakeBack: 'mailbox', wakeDeferred: 'recipient-turn-running' });
+        await core.xc_report({ taskId, attemptId, status: 'failed', error: 'close fixture' }, 'conn-b');
+      } else {
+        expect(result).toMatchObject({ wakeBack: 'wake' });
+        expect(result['wakeDeferred']).toBeUndefined();
+      }
+    }
+    expect(spawnCalls).toHaveLength(1);
+  });
   it('client-report-blocked-urgent-receipt-wake-audit-and-quota-bypass', async () => {
     await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }]);
     // 建单/认领走 core（conn-a/conn-b 两个身份）；被测的 xc_report 经 Client。

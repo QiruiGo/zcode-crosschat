@@ -52,12 +52,13 @@ export function mustProcessMessage(message: TeamMessage): boolean {
   // Approval-gated transfer bodies are not actionable, even when marked urgent.
   if (frame?.['type'] === 'tool_request') return false;
   if (message.urgent === true || isInterruptOrSteer(message)) return true;
+  if (message.from === 'engine' || message.from === 'system') return true;
   if (frame === undefined) return false;
   if (frame['type'] === 'task-receipt') {
     return ['completed', 'failed', 'blocked', 'in_progress', 'cancelled'].includes(String(frame['status']));
   }
   return ['task-assignment', 'member-provision-receipt', 'unblock-notice', 'shutdown-request', 'lead-transfer', 'delivery-refused']
-    .includes(String(frame['type'])) || message.from === 'engine' || message.from === 'system';
+    .includes(String(frame['type']));
 }
 
 function receiptRank(message: TeamMessage): number {
@@ -326,6 +327,44 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
     urgentCount,
     mustProcessCount,
   };
+}
+
+/** Stop reason 的最终行数预算：包含横幅、正文与行动提示，整体不超过 10 行。 */
+export function compactStopReason(text: string): string {
+  const lines = text.split(/\r?\n/).map((line) => clip(line, SUMMARY_MAX_LINE_CHARS));
+  const actionIndex = lines.findIndex((line) => line.startsWith('行动提示：'));
+  if (actionIndex < 0) return lines.slice(0, SUMMARY_MAX_LINES).join('\n');
+  const beforeAction = lines.slice(0, actionIndex);
+  const banner = beforeAction.find((line) => line.startsWith('⛔'));
+  const header = beforeAction.find((line) => line.startsWith('[zcode-crosschat]'));
+  const body = beforeAction.filter((line) => !line.startsWith('[zcode-crosschat]') && !line.startsWith('⛔'));
+  const actionLines = lines.slice(actionIndex);
+  const actionIntro = actionLines[0] ?? '';
+  const calls = actionLines.slice(1)
+    .map((line) => line.split('。平台边界：')[0] ?? line)
+    .filter((line) => line.startsWith('xc_read('));
+  const fixedPrefix = [...(banner === undefined ? [] : [banner]), ...(header === undefined ? [] : [header])];
+  const bodyBudget = SUMMARY_MAX_LINES - fixedPrefix.length - (calls.length === 0 ? 1 : 2);
+  let keptBody = body.slice(0, bodyBudget);
+  if (body.length > bodyBudget) {
+    keptBody = body.slice(0, bodyBudget - 1);
+    keptBody.push(`其余 ${body.length - bodyBudget + 1} 行摘要见 xc_read`);
+  }
+  const result = [...fixedPrefix, ...keptBody, actionIntro];
+  if (calls.length > 0) {
+    let callLine = '';
+    let used = 0;
+    for (; used < calls.length; used += 1) {
+      const call = calls[used];
+      if (call === undefined) break;
+      const candidate = callLine === '' ? call : `${callLine}；${call}`;
+      if (candidate.length > SUMMARY_MAX_LINE_CHARS) break;
+      callLine = candidate;
+    }
+    if (used < calls.length) callLine += `${callLine === '' ? '' : '；'}其余 ${calls.length - used} 组见 xc_read`;
+    result.push(clip(callLine, SUMMARY_MAX_LINE_CHARS));
+  }
+  return result.slice(0, SUMMARY_MAX_LINES).join('\n');
 }
 
 /** Wake scenes without a message id still map to the same category predicate. */

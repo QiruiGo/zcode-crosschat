@@ -273,6 +273,32 @@ describe("buildWakePrompt", () => {
     expect(p).toContain("成员守则");
   });
 
+  it("idle notify 唤醒 prompt 首位是行动提示与摘要，回执前缀后移", () => {
+    const p = buildWakePrompt({
+      ...base,
+      scene: "idle",
+      bodyText: "收到 CrossChat 空闲通知：from=worker summary=done",
+      includeMemberRules: false,
+    });
+    expect(p.split("\n")[0]).toContain('xc_read({scope:"inbox"})');
+    expect(p.indexOf("收到 CrossChat 空闲通知")).toBeLessThan(p.indexOf("[CrossChat inbox receipt:"));
+    expect(p).toContain("[CrossChat inbox receipt:");
+    expect(p.length).toBeLessThanOrEqual(4000);
+  });
+
+  it("report 唤醒 prompt 首位保留共享摘要要点与行动提示", () => {
+    const p = buildWakePrompt({
+      ...base,
+      scene: "report",
+      summaryText: "[zcode-crosschat] 未读 1 条（须处理 1）\n[须处理] worker: status=failed",
+      bodyText: "report body",
+      includeMemberRules: false,
+    });
+    expect(p.split("\n")[0]).toContain('xc_read({scope:"inbox"})');
+    expect(p.indexOf("status=failed")).toBeLessThan(p.indexOf("[CrossChat inbox receipt:"));
+    expect(p).toContain("report body");
+  });
+
   it("maxChars 显式传小值 → 仍不超过", () => {
     const p = buildWakePrompt({ ...base, bodyText: "x".repeat(500) }, 200);
     expect(p.length).toBeLessThanOrEqual(200);
@@ -345,6 +371,29 @@ describe("attemptWake", () => {
     expect(wake).toBeDefined();
     expect(wake!["pid"]).toBe(4242);
     expect(wake!["to"]).toBe("b");
+  });
+
+  it.each(["report-resume", "dispatch-resume"] as const)("补醒场景 %s 的提示词首行行动、第二行票据", async (reason) => {
+    const team = newTeamState({ teamId: "default", founderKey: "a", now: 0 });
+    team.members.push({ key: "b", sessionId: "sess_b", role: "worker", identity: "engine", joinedAt: 0, lastSeen: 0 });
+    await writeTeam(root, team);
+    const message = await seedMailbox();
+    const captured: CapturedSpawn[] = [];
+    const ticket = `补醒票据 ${reason}：先读未读，再按既有 scene 处理`;
+    const res = await attemptWake(baseReq({
+      reason,
+      receiptIds: [message.id],
+      ticket,
+      now: 1_000_000,
+      spawn: fakeSpawn(4242, captured),
+    }));
+    expect(res.delivered, res.note).toBe("wake");
+    expect(captured).toHaveLength(1);
+    const lines = captured[0]!.prompt.split("\n");
+    expect(lines[0]).toContain('xc_read({scope:"inbox"})');
+    expect(lines[1]).toBe(ticket);
+    expect(captured[0]!.prompt.length).toBeLessThanOrEqual(4000);
+    expect(captured[0]!.prompt.indexOf(ticket)).toBeLessThan(captured[0]!.prompt.indexOf("[CrossChat inbox receipt:"));
   });
 
   it("【G-26】成员行 compactInProgressAt 新鲜（评审 F1：时间戳标记）→ 只入箱不唤醒（wake-skipped member-compacting；不 spawn、消息照常落邮箱）", async () => {

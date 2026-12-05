@@ -24,6 +24,8 @@
  */
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import type { SessionRecord } from './types.js';
 
 /** 轮询间隔（契约 A3：3 秒一拍；不新增配置项，常量写死）。 */
@@ -36,7 +38,7 @@ export const INTERRUPT_MARKER_SOURCE = 'interrupt-marker';
  * 只读连接的 busy 等待上限（A3「短超时」）。不支撑该选项的 Node 版本会静默忽略
  * （node:sqlite 对未知构造参数不报错），届时 SQLITE_BUSY 按临时错误忽略该次轮询。
  */
-const HOST_DB_BUSY_TIMEOUT_MS = 1_000;
+const HOST_DB_BUSY_TIMEOUT_MS = 200;
 
 /** SQLite 结果码（node:sqlite 错误对象带 `errcode`；按值分类，缺省回退消息匹配）。 */
 const SQLITE_BUSY = 5;
@@ -50,7 +52,8 @@ export type HostDbDegradeReason =
   | 'db-missing'
   | 'not-a-database'
   | 'schema-missing'
-  | 'permission';
+  | 'permission'
+  | 'unsupported';
 
 /** 一次只读查询的宿主侧错误分类：A3 临时（忽略该次轮询）或 A4 永久（关闭检测）。 */
 export type HostDbFailure =
@@ -141,6 +144,8 @@ export function interruptIdleTransitionAllowed(
  */
 export function classifyHostDbFailure(error: unknown): HostDbFailure {
   const message = error instanceof Error ? error.message : String(error);
+  const name = error instanceof Error ? error.name : '';
+  if (error instanceof TypeError || name === 'TypeError') return { kind: 'degrade', reason: 'unsupported' };
   const code = (error as NodeJS.ErrnoException | null)?.code;
   const errcode = (error as { errcode?: unknown } | null)?.errcode;
   if (code === 'ENOENT') return { kind: 'degrade', reason: 'db-missing' };
@@ -161,7 +166,9 @@ export function classifyHostDbFailure(error: unknown): HostDbFailure {
 /** 一次只读连接的最小面：单行查询 + 关闭（生产 = node:sqlite DatabaseSync 包装）。 */
 export interface HostDbConnection {
   get(sql: string, ...params: unknown[]): unknown;
-  close(): void;
+  close(): void | Promise<void>;
+  /** 测试观测：worker 内经 fs 读取的字节数，就绪与关闭时各回报一次（生产路径恒为 0）。 */
+  metrics?: { fsBytesRead: number };
 }
 
 /** 连接工厂：每次轮询新开只读连接、用完即关（不缓存长连接）。 */
@@ -195,7 +202,7 @@ export async function loadNodeSqlite(): Promise<typeof import('node:sqlite') | u
  * 免存在性检查——每个连接是独立空库，须由注入方持有建好表结构的那个连接）。
  */
 export function createNodeSqliteConnector(
-  sqlite: Pick<typeof import('node:sqlite'), 'DatabaseSync'>,
+  _sqlite: Pick<typeof import('node:sqlite'), 'DatabaseSync'>,
   dbPath: string,
 ): HostDbConnector {
   return {
@@ -205,11 +212,117 @@ export function createNodeSqliteConnector(
         (error as NodeJS.ErrnoException).code = 'ENOENT';
         throw error;
       }
-      const db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: HOST_DB_BUSY_TIMEOUT_MS });
+      // node:sqlite 的同步 API 会阻塞 MCP 事件循环；生产连接把打开与查询移到
+      // worker。连接以 mode=ro 打开，不写 db 与 -wal、不新建文件；存在 WAL 时加
+      // readonly_shm=1：-shm 可写时读者照常登记读标记，不可写时才由 SQLite 退回
+      // 堆内存维护 wal-index（读标记协调不是库数据写入）。
+      const hasWal = dbPath !== ':memory:' && existsSync(`${dbPath}-wal`);
+      const openPath = dbPath !== ':memory:'
+        ? `${pathToFileURL(dbPath).href}?mode=ro&${hasWal ? 'readonly_shm=1' : 'immutable=1'}`
+        : dbPath;
+      const worker = new Worker(`
+const { parentPort, workerData } = require('node:worker_threads');
+const { DatabaseSync } = require('node:sqlite');
+const fs = require('node:fs');
+let fsBytesRead = 0;
+const readFileSync = fs.readFileSync;
+fs.readFileSync = (...args) => {
+  const value = readFileSync(...args);
+  if (value !== undefined) fsBytesRead += Buffer.byteLength(value);
+  return value;
+};
+let db;
+try {
+  db = new DatabaseSync(workerData.dbPath, { readOnly: true, timeout: workerData.timeoutMs });
+  parentPort.postMessage({ id: 'ready', ok: true, fsBytesRead });
+} catch (error) {
+  parentPort.postMessage({ id: 'ready', ok: false, error: { name: error.name, message: error.message, code: error.code, errcode: error.errcode } });
+}
+parentPort.on('message', (message) => {
+  if (message.close === true) {
+    try { db?.close(); parentPort.postMessage({ id: message.id, ok: true, fsBytesRead }); }
+    catch (error) { parentPort.postMessage({ id: message.id, ok: false, fsBytesRead, error: { name: error.name, message: error.message } }); }
+    return;
+  }
+  try {
+    const row = db.prepare(message.sql).get(...message.params);
+    parentPort.postMessage({ id: message.id, ok: true, row });
+  } catch (error) {
+    parentPort.postMessage({ id: message.id, ok: false, error: { name: error.name, message: error.message, code: error.code, errcode: error.errcode } });
+  }
+});
+`, {
+        eval: true,
+        workerData: { dbPath: openPath, timeoutMs: HOST_DB_BUSY_TIMEOUT_MS },
+      });
+      let sequence = 0;
+      let readyError: unknown;
+      let markReady!: () => void;
+      let failReady!: (error: unknown) => void;
+      const ready = new Promise<void>((resolvePromise, rejectPromise) => {
+        markReady = resolvePromise;
+        failReady = rejectPromise;
+      });
+      const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void }>();
+      const metrics = { fsBytesRead: 0 };
+      worker.on('message', (response: { id: number | string; ok: boolean; row?: unknown; fsBytesRead?: number; error?: { name?: string; message: string; code?: string; errcode?: number } }) => {
+        const responseId: number | undefined = typeof response.id === 'number' ? response.id : undefined;
+        if (response.fsBytesRead !== undefined) metrics.fsBytesRead = response.fsBytesRead;
+        if (response.id === 'ready') {
+          if (!response.ok) {
+            const error = new Error(response.error?.message ?? 'host db open failed');
+            error.name = response.error?.name ?? 'Error';
+            readyError = Object.assign(error, {
+              code: response.error?.code,
+              errcode: response.error?.errcode,
+            });
+            failReady(readyError);
+          } else markReady();
+          return;
+        }
+        if (responseId === undefined) return;
+        const request = pending.get(responseId);
+        if (request === undefined) return;
+        pending.delete(responseId);
+        if (response.ok) request.resolve(response.row);
+        else {
+          const error = new Error(response.error?.message ?? 'host db query failed');
+          error.name = response.error?.name ?? 'Error';
+          request.reject(Object.assign(error, {
+            code: response.error?.code,
+            errcode: response.error?.errcode,
+          }));
+        }
+      });
+      worker.on('error', (error) => {
+        failReady(error);
+        for (const request of pending.values()) request.reject(error);
+        pending.clear();
+      });
       return {
-        get: (sql: string, ...params: unknown[]): unknown =>
-          db.prepare(sql).get(...(params as import('node:sqlite').SQLInputValue[])),
-        close: (): void => { db.close(); },
+        metrics,
+        get: async (sql: string, ...params: unknown[]): Promise<unknown> => {
+          await ready;
+          if (readyError !== undefined) throw readyError;
+          return await new Promise((resolvePromise, rejectPromise) => {
+            const id = ++sequence;
+            pending.set(id, { resolve: resolvePromise, reject: rejectPromise });
+            worker.postMessage({ id, sql, params });
+          });
+        },
+        close: async (): Promise<void> => {
+          if (worker.threadId === -1) return;
+          const id = ++sequence;
+          try {
+            await new Promise<void>((resolvePromise, rejectPromise) => {
+              pending.set(id, { resolve: () => resolvePromise(), reject: rejectPromise });
+              worker.once('exit', () => resolvePromise());
+              worker.postMessage({ id, close: true });
+            });
+          } finally {
+            await worker.terminate();
+          }
+        },
       };
     },
   };
@@ -223,7 +336,18 @@ const LATEST_TURN_SQL =
   + ' ORDER BY started_at DESC, rowid DESC LIMIT 1';
 
 /** `session.last_outcome` 查询（行缺失 = undefined，判定按非 interrupted 处理）。 */
-const LAST_OUTCOME_SQL = 'SELECT last_outcome AS lastOutcome FROM session WHERE session_id = ?';
+const LAST_OUTCOME_BY_ID_SQL = 'SELECT last_outcome AS lastOutcome FROM session WHERE id = ?';
+const LAST_OUTCOME_BY_SESSION_ID_SQL = 'SELECT last_outcome AS lastOutcome FROM session WHERE session_id = ?';
+
+async function readLastOutcome(connection: HostDbConnection, sessionId: string): Promise<unknown> {
+  try {
+    return (await connection.get(LAST_OUTCOME_BY_ID_SQL, sessionId) as { lastOutcome?: unknown } | undefined)?.lastOutcome;
+  } catch (error) {
+    // 真实宿主 session 主键为 id；旧夹具/旧宿主使用 session_id。仅在后者的列缺失时回退。
+    if (!(error instanceof Error) || !error.message.includes('no such column: id')) throw error;
+    return (await connection.get(LAST_OUTCOME_BY_SESSION_ID_SQL, sessionId) as { lastOutcome?: unknown } | undefined)?.lastOutcome;
+  }
+}
 
 /** 一次轮询查询的结果：命中标记 / 无标记 / 临时错误（A3 忽略）/ 永久降级（A4 关闭）。 */
 export type HostTurnLookup =
@@ -242,23 +366,31 @@ function lookupOfFailure(error: unknown): HostTurnLookup {
  * `session.last_outcome` → 三条件判定 → 关闭连接。查询/打开错误按 A3/A4 分类；
  * 关闭失败静默（连接由进程生命周期兜底，不影响只读语义）。
  */
-export function lookupInterruptMarker(connector: HostDbConnector, sessionId: string): HostTurnLookup {
+export async function lookupInterruptMarker(
+  connector: HostDbConnector,
+  sessionId: string,
+  onTransientError?: (error: unknown) => void,
+): Promise<HostTurnLookup> {
   let connection: HostDbConnection;
   try {
     connection = connector.open();
   } catch (error) {
-    return lookupOfFailure(error);
+    const result = lookupOfFailure(error);
+    if (result.kind === 'transient') onTransientError?.(error);
+    return result;
   }
   try {
-    const row = connection.get(LATEST_TURN_SQL, sessionId) as HostTurnUsageRow | undefined;
-    const lastOutcome = (connection.get(LAST_OUTCOME_SQL, sessionId) as { lastOutcome?: unknown } | undefined)?.lastOutcome;
+    const row = await connection.get(LATEST_TURN_SQL, sessionId) as HostTurnUsageRow | undefined;
+    const lastOutcome = await readLastOutcome(connection, sessionId);
     const marker = interruptMarkerOf(row, lastOutcome);
     return marker === undefined ? { kind: 'none' } : { kind: 'marker', ...marker };
   } catch (error) {
-    return lookupOfFailure(error);
+    const result = lookupOfFailure(error);
+    if (result.kind === 'transient') onTransientError?.(error);
+    return result;
   } finally {
     try {
-      connection.close();
+      await connection.close();
     } catch {
       /* 关闭失败不影响本次查询结果 */
     }

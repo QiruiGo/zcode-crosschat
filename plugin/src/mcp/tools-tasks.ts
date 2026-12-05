@@ -444,6 +444,7 @@ interface WakeReceipt extends WakeReceiptState {
   delivered: "wake" | "mailbox";
   wakeLog?: string;
   note?: string;
+  wakeDeferredReason?: "recipient-turn-running";
 }
 
 /** 目标无 sessionId 时的 mailbox 降级 note（wake() 助手与忙闲闸共用，防两处文案漂移）。 */
@@ -724,15 +725,33 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             }, now);
             appendTaskHistory(task, "created", me.agentKey, undefined, now);
 
+            const toSessionId = team.members.find((m) => m.key === toKey)?.sessionId ?? null;
+            const openTaskIds = team.tasks
+              .filter((t) => t.assignee === toKey && (t.status === "claimed" || t.status === "in_progress"))
+              .map((t) => t.id);
+            let sessionRunning = false;
+            if (toSessionId !== null) {
+              try {
+                const record = await readSession(stateRoot, toSessionId);
+                sessionRunning = sessionTurnInProgress(record, now);
+              } catch {
+                // 读盘失败 → 按不忙（fail-open：闸的失败方向是「多唤醒一次」而不是
+                // 「丢单/永不唤醒」，观测面故障不得让派单退化成只落邮箱）。
+                sessionRunning = false;
+              }
+            }
             // source 字段快照（移植 dsh tools.js:2111-2114：发送者当前开放 attempt）。
-            const extras: MessageExtras = {
+            // 忙闲判据与派单追加同在团队锁内：延后标记必须随消息首次落盘，不能锁外
+            // mutateMailbox（其整文件读改写会覆盖并发 appendMailbox 追加的消息）。
+            const messageExtras: MessageExtras = {
               taskId: task.id,
               deliveryClaimedAt: now,
+              ...(sessionRunning ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
               ...(myOpen?.attemptId != null
                 ? { sourceTaskId: myOpen.id, sourceAttemptId: myOpen.attemptId, sourceTaskStatus: myOpen.status }
                 : {}),
             };
-            const message = createMessage(me.agentKey, toKey, ticket, extras);
+            const message = createMessage(me.agentKey, toKey, ticket, messageExtras);
             await appendMailbox(stateRoot, me.teamId, toKey, message);
             await writeTeam(stateRoot, team);
             // v0.10.0（R2/G-28）：**忙闲闸判据采集**（锁内一次读盘；判据本身在锁外
@@ -752,21 +771,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // R2 建议修法里的第三条备用判据（15min 窗内未消费 wake nonce）**未**纳入：
             // 需求 B1 的忙定义只含上述两条，且实测中 nonce 已被 SessionStart 钩子
             // 消费（不能单独依赖，纳入只会误挡）。
-            const toSessionId = team.members.find((m) => m.key === toKey)?.sessionId ?? null;
-            const openTaskIds = team.tasks
-              .filter((t) => t.assignee === toKey && (t.status === "claimed" || t.status === "in_progress"))
-              .map((t) => t.id);
-            let sessionRunning = false;
-            if (toSessionId !== null) {
-              try {
-                const record = await readSession(stateRoot, toSessionId);
-                sessionRunning = sessionTurnInProgress(record, now);
-              } catch {
-                // 读盘失败 → 按不忙（fail-open：闸的失败方向是「多唤醒一次」而不是
-                // 「丢单/永不唤醒」，观测面故障不得让派单退化成只落邮箱）。
-                sessionRunning = false;
-              }
-            }
             return {
               kind: "created" as const,
               taskId: task.id,
@@ -846,6 +850,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             status: prepared.status,
             delivered: sent.delivered,
             ...(deferred !== undefined ? { deferred } : {}),
+            ...(prepared.sessionRunning ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
             ...(args.priority !== undefined ? { priority: args.priority } : {}),
             ...(prepared.teamResetWarning !== undefined ? { teamResetWarning: prepared.teamResetWarning } : {}),
             ...(sent.wakeLog ? { wakeLog: sent.wakeLog } : {}),
@@ -1255,6 +1260,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
 
           // 锁外唤醒派发方（§2.9-2）；blocked 保留 attempt、无回执（暂停而非终态）。
           let wakeBack: "wake" | "mailbox" = "mailbox";
+          // v0.10.6（复审 R1）：普通终态也以 wake() 的实际返回为准披露忙闸延后，
+          // urgent/blocked 仍沿用锁内预判（它们跳过 wake()，分支行为不变）。
+          let wakeDeferred = out.recipientTurnRunning ? RECIPIENT_TURN_RUNNING : undefined;
           // v0.9.7（W3/V096-01）：回执唤醒的三态键（与 dispatch 面同口径；旧实现丢掉）。
           let wakeReceipt: WakeReceiptState | undefined;
           // v0.10.0（R8 补充）：收方回合进行中 → **不调用 attemptWake**（用户追加裁决：
@@ -1273,6 +1281,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             );
             wakeBack = sent.delivered;
             wakeReceipt = sent;
+            wakeDeferred = sent.wakeDeferredReason;
           }
           if (out.leadNotified && out.leadKey !== null && out.leadMessageId !== null
             && out.leadSessionId !== null && !out.leadDeferred) {
@@ -1299,7 +1308,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               : {}),
             // v0.10.0（R8 补充）：唤醒被「收方回合进行中」挡下（未发起）——与容量闸的
             // wakeBack=mailbox 同结果不同因，审计面上必须可分辨。
-            ...(out.recipientTurnRunning ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
+            ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
           });
           // v0.10.0（R8）：插队回单生效 → 专项审计 report-urgent{taskId, from, to, woke}
           // （woke = 本次是否真的发起了唤醒；被闸挡下时 false，原因见 report 事件的
@@ -1365,6 +1374,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             status: out.status,
             reportedAt: out.reportedAt,
             wakeBack,
+            ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
             ...(urgentHonored ? { urgent: true } : {}),
             ...(urgentDowngradedReason !== undefined
               ? { urgentDowngraded: true, urgentDowngradedReason }
@@ -1421,6 +1431,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
       delivered: res.delivered,
       wakeLog: res.wakeLog,
       note: res.note,
+      ...(res.wakeDeferredReason !== undefined ? { wakeDeferredReason: res.wakeDeferredReason } : {}),
       ...(res.startConfirmed !== undefined ? { startConfirmed: res.startConfirmed } : {}),
       ...(res.wakeTiers !== undefined ? { wakeTiers: res.wakeTiers } : {}),
       ...(res.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
@@ -1474,7 +1485,7 @@ export function registerTaskTools(
   );
   reg(
     "xc_report",
-    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a notice and an idle wake attempt), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress (urgent reports never pull a running lead into a headless clone): the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt.",
+    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a notice and an idle wake attempt), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress: terminal reports, urgent reports, and blocked reports then return top-level wakeDeferred:\"recipient-turn-running\", the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt.",
     ReportShape,
     async (args, extra) => taskCore.xc_report(args as unknown as ReportArgs, connectionKeyOf(extra)),
   );

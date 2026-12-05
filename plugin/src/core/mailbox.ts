@@ -31,7 +31,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { open, readFile, readdir } from 'node:fs/promises';
-import { appendJsonl, readJsonl, rewriteJsonl, type MalformedLine } from './jsonl.js';
+import { appendJsonl, scanJsonl, rewriteJsonl, type MalformedLine, type ParsedJsonlEntry } from './jsonl.js';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
 import { sanitizeKey } from './sanitize.js';
 import { isRecord, isTeamMessage, normalizeMessage, TERMINAL_TASK_STATUSES, type TeamMessage, type TeamState } from './types.js';
@@ -220,12 +220,15 @@ export function isInterruptOrSteer(
  *
  * 物序不动（JSONL 追加真源纪律）：只对已读入内存的数组排序，不回写磁盘。
  */
+function defaultInterruptRank<T extends { urgent?: boolean; interrupt?: boolean; steer?: boolean }>(message: T): number {
+  return isInterruptOrSteer(message) ? 0 : message.urgent === true ? 1 : 2;
+}
+
 export function interruptFirst<
   T extends { ts: number; urgent?: boolean; interrupt?: boolean; steer?: boolean },
->(items: readonly T[]): T[] {
-  const rank = (m: T) => (isInterruptOrSteer(m) ? 0 : m.urgent === true ? 1 : 2);
+>(items: readonly T[], rankOf: (message: T) => number = defaultInterruptRank): T[] {
   return items
-    .map((m, i) => ({ m, i, r: rank(m) }))
+    .map((m, i) => ({ m, i, r: rankOf(m) }))
     .sort((a, b) => (a.r !== b.r ? a.r - b.r : a.m.ts - b.m.ts || a.i - b.i))
     .map((x) => x.m);
 }
@@ -417,6 +420,18 @@ function withSteerTolerance(normalized: TeamMessage, raw: unknown): TeamMessage 
   return { ...normalized, steer: true } as TeamMessage;
 }
 
+async function scanMailboxValues(
+  file: string,
+  onMalformed: (malformed: MalformedLine) => void,
+): Promise<TeamMessage[]> {
+  const values: TeamMessage[] = [];
+  await scanJsonl<TeamMessage>(file, isTeamMessage, (entry: ParsedJsonlEntry) => {
+    if (entry.error !== undefined) onMalformed({ lineNo: entry.lineNo, error: entry.error });
+    else values.push(entry.value as TeamMessage);
+  });
+  return values;
+}
+
 /**
  * Detailed read: whole mailbox split into the whitelisted view and rejected
  * named frames. Rejected frames are audited `{event:"frame-rejected"}`
@@ -442,7 +457,7 @@ async function readMailboxDetailed(
   // 逐行从原始值补回布尔 steer，使「读邮箱」之后的每个面都能看见硬插队元数据。
   // v0.9.9（V098-09 复核）：写入侧已落 steer 键（组 W 的 V098-02 修法），本拷贝
   // 随之可达——不是死代码。
-  const rawLines = await readJsonl<TeamMessage>(file, isTeamMessage, collectingSink);
+  const rawLines = await scanMailboxValues(file, collectingSink);
   const messages = rawLines.map((value) => withSteerTolerance(normalizeMessage(value), value));
   // v0.9.3（P0）：缺省坏行汇报 = 一次读取一条汇总审计 + 文件×60s 窗节流；调用方
   // 自带 onMalformed 时仍走原逐行回调（诊断面不变，审计由调用方负责）。
@@ -501,7 +516,7 @@ export async function readMailboxQuiet(
 ): Promise<MailboxRead> {
   const file = mailboxPath(stateRoot, teamId, agentKey);
   const malformed: MalformedLine[] = [];
-  const rawLines = await readJsonl<TeamMessage>(file, isTeamMessage, (info) => malformed.push(info));
+  const rawLines = await scanMailboxValues(file, (info) => malformed.push(info));
   const messages = rawLines.map((value) => withSteerTolerance(normalizeMessage(value), value));
   const kept: TeamMessage[] = [];
   const rejected: TeamMessage[] = [];
@@ -516,6 +531,26 @@ export async function readMailboxQuiet(
     kept.push(message);
   }
   return { messages: kept, rejected, malformed };
+}
+
+/**
+ * v0.10.6（F6）：outbox 纯读观测用的有界流式扫描。与 status 扫描同解析管线，
+ * 但坏行/拒帧只跳过，不写审计、不积累整箱消息。
+ */
+export async function scanMailboxQuiet(
+  stateRoot: string,
+  teamId: string,
+  agentKey: string,
+  onMessage: (message: TeamMessage) => void,
+): Promise<void> {
+  const file = mailboxPath(stateRoot, teamId, agentKey);
+  await scanJsonl<TeamMessage>(file, isTeamMessage, (entry: ParsedJsonlEntry) => {
+    if (entry.error !== undefined) return;
+    const message = withSteerTolerance(normalizeMessage(entry.value as TeamMessage), entry.value);
+    const cls = classifyFrame(message.content);
+    if (cls.kind === 'frame' && !cls.accepted) return;
+    onMessage(message);
+  });
 }
 
 /**

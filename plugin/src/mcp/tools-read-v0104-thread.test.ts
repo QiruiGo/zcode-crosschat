@@ -11,7 +11,7 @@ import { createMailboxReadCore } from './tools-read.js';
 import { composeCore } from './core.js';
 import { heldInboxFile } from '../core/policy.js';
 import { engineLogFile } from '../core/paths.js';
-import { renderMailSummary } from '../core/mail-summary.js';
+import { renderMailSummary, messagePriority } from '../core/mail-summary.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -249,7 +249,7 @@ describe('v0.10.4 relay/read threading', () => {
     const result = await readViaClient(client, { scope: 'inbox' });
     const body = payload(result);
     expect((body['messages'] as Array<{ id: string }>).map((entry) => entry.id))
-      .toEqual([interruptLast.id, urgentEarly.id, urgentLate.id, chatEarly.id, receiptBlocked.id]);
+      .toEqual([interruptLast.id, urgentEarly.id, urgentLate.id, receiptBlocked.id, chatEarly.id]);
     expect(body['unreadCount']).toBe(1);
     expect(body['batchTruncated']).toBe(true);
     expect(body['batchTotalUnread']).toBe(6);
@@ -285,5 +285,40 @@ describe('v0.10.4 relay/read threading', () => {
     const miss = payload(await readViaClient(client, { scope: 'inbox', thread: 'no-such-thread' }));
     expect(miss['messages']).toEqual([]);
     expect(miss['thread']).toMatchObject({ key: 'no-such-thread', matched: 0, returned: 0, group: null });
+  });
+
+  it('client-read-inbox-fixed-category-priority：插队、加急、回执、通知、聊天严格按类别排序', async () => {
+    await seed();
+    const chatOld = createMessage('a', 'b', 'chat-old');
+    const interrupt = createMessage('a', 'b', 'interrupt', { interrupt: true });
+    const urgent = createMessage('a', 'b', 'urgent', { urgent: true });
+    const failed = createMessage('a', 'b', JSON.stringify({ type: 'task-receipt', taskId: 't1', status: 'failed' }));
+    const progress = createMessage('a', 'b', JSON.stringify({ type: 'task-receipt', taskId: 't1', status: 'in_progress' }));
+    const done = createMessage('a', 'b', JSON.stringify({ type: 'task-receipt', taskId: 't1', status: 'completed' }));
+    const notice = createMessage('system', 'b', 'system-notice');
+    expect(messagePriority(notice)).toBe(5);
+    expect(messagePriority(chatOld)).toBe(6);
+    const chatNew = createMessage('a', 'b', 'chat-new');
+    for (const message of [chatOld, notice, done, interrupt, progress, chatNew, failed, urgent]) {
+      await appendMailbox(stateRoot, 'default', 'b', message);
+    }
+    const client = await connectRead();
+    const result = payload(await readViaClient(client, { scope: 'inbox' }));
+    expect((result['messages'] as Array<{ id: string }>).map((entry) => entry.id)).toEqual([
+      interrupt.id, urgent.id, failed.id, progress.id, done.id, notice.id, chatOld.id, chatNew.id,
+    ]);
+  });
+
+  it('client-read-inbox-thread-keeps-three-tier-order：thread 内派单先于其回执，不套用五档类别优先级', async () => {
+    await seed();
+    const assignment = createMessage('a', 'b', JSON.stringify({ type: 'task-assignment', taskId: 't-thread', prompt: 'do work' }));
+    assignment.ts = 1_000;
+    const receipt = createMessage('a', 'b', JSON.stringify({ type: 'task-receipt', taskId: 't-thread', status: 'completed' }), { replyTo: assignment.id });
+    receipt.ts = 2_000;
+    await appendMailbox(stateRoot, 'default', 'b', receipt);
+    await appendMailbox(stateRoot, 'default', 'b', assignment);
+    const client = await connectRead();
+    const result = payload(await readViaClient(client, { scope: 'inbox', thread: 't-thread' }));
+    expect((result['messages'] as Array<{ id: string }>).map((entry) => entry.id)).toEqual([assignment.id, receipt.id]);
   });
 });

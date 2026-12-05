@@ -83,6 +83,8 @@ describe('v0.10.4 wake delivery', () => {
       capacitySample: { sampledAt: Date.now(), totalBytes: 1024, freeBytes: 1, watermark: 0,
         steadyTreeBytes: 0, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } }));
     expect(result.delivered).toBe('mailbox');
+    expect(result.wakeDeferred).toBeUndefined();
+    expect(result.wakeDeferredReason).toBe('recipient-turn-running');
     expect(captured).toHaveLength(0);
     const deferred = (await readMailbox(root, 'default', 'worker')).find((entry) => entry.id === message.id);
     expect(JSON.parse(deferred!.content)).toMatchObject({ type: 'task-receipt', taskId: 't1', status: 'in_progress' });

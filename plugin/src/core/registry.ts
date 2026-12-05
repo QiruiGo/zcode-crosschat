@@ -348,8 +348,13 @@ export async function markSessionIdleFromInterruptMarker(
           turnId: marker.turnId,
         });
       }
-      await writeSessionWitness(stateRoot, sessionId, 'idle', now);
-      transition = applied.transition;
+      try {
+        await writeSessionWitness(stateRoot, sessionId, 'idle', now);
+      } catch {
+        // 记录已原子迁移；证言失败不能把本次迁移伪装成“未迁移”，否则轮询会丢掉
+        // 本次应执行的一次既有补醒。下一轮 idle 记录自然不再进入迁移候选。
+      }
+      transition = applied.transition ?? { from: 'running', to: 'idle' };
     },
     { waitMs: options.waitMs ?? 2_000 },
   );
@@ -361,7 +366,7 @@ export async function markSessionIdleFromInterruptMarker(
  * 才查询宿主库；`idle`/`dead`/无记录零查询）。目录缺失/单条读取失败按缺席跳过
  * （轮询是只读观测面，不为坏记录报错）。
  */
-export async function listRunningSessionRecords(stateRoot: string): Promise<SessionRecord[]> {
+export async function listRunningSessionRecords(stateRoot: string, sessionId?: string): Promise<SessionRecord[]> {
   let entries: string[];
   try {
     entries = await readdir(sessionsDir(stateRoot));
@@ -370,7 +375,8 @@ export async function listRunningSessionRecords(stateRoot: string): Promise<Sess
     throw error;
   }
   const running: SessionRecord[] = [];
-  for (const entry of entries) {
+  const candidates = sessionId === undefined ? entries : [`${sessionId}.json`];
+  for (const entry of candidates) {
     if (!entry.endsWith('.json')) continue;
     const sessionId = entry.slice(0, -'.json'.length);
     const record = await readSession(stateRoot, sessionId).catch(() => undefined);

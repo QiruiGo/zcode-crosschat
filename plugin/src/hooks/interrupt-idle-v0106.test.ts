@@ -22,14 +22,18 @@ import { readSession, writeSession } from '../core/registry.js';
 import { engineLogFile } from '../core/paths.js';
 import { createNodeSqliteConnector } from '../core/interrupt.js';
 
+const NOW = 1_700_000_000_000;
 const dirs: string[] = [];
 let savedMessagingDir: string | undefined;
 
 beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
   savedMessagingDir = process.env.XC_MESSAGING_DIR;
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   if (savedMessagingDir === undefined) delete process.env.XC_MESSAGING_DIR;
   else process.env.XC_MESSAGING_DIR = savedMessagingDir;
@@ -78,9 +82,7 @@ async function runPromptSubmit(stateRoot: string, workspace: string, sessionId: 
   });
   try {
     await import('./prompt-submit.js');
-    for (let i = 0; i < 100 && writes.length === 0; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await vi.waitFor(() => { expect(writes).toHaveLength(1); });
     return writes;
   } finally {
     spy.mockRestore();
@@ -91,7 +93,7 @@ describe('v0.10.6 L3：真实钩子入口（Stop/UserPromptSubmit）', () => {
   it('interrupt-idle-stop-hook-writes-stop-reason：Stop 正常结束写 idleReason=stop、审计不带中断字段', async () => {
     const root = makeRoot('xc-l3-stop-');
     const sid = 'sess-stop-1';
-    const now = Date.now();
+    const now = NOW;
     await writeSession(root, {
       sessionId: sid, cwd: root, startedAt: now - 60_000, lastSeen: now,
       liveness: 'running', livenessTs: now, lastEventTs: now, lastTurnTs: now - 10_000,
@@ -120,7 +122,7 @@ describe('v0.10.6 L3：真实钩子入口（Stop/UserPromptSubmit）', () => {
     const peerRoot = makeRoot('xc-l3-prompt-peers-');
     const hostDb = join(makeRoot('xc-l3-prompt-db-'), 'db.sqlite');
     const sid = 'sess-prompt-1';
-    const now = Date.now();
+    const now = NOW;
     await writeSession(root, {
       sessionId: sid, cwd: root, startedAt: now - 120_000, lastSeen: now - 60_000,
       liveness: 'running', livenessTs: now - 60_000, lastEventTs: now - 60_000, lastTurnTs: now - 60_000,
@@ -138,9 +140,9 @@ describe('v0.10.6 L3：真实钩子入口（Stop/UserPromptSubmit）', () => {
     const { startInterruptRecovery } = await import('../engine/interrupt-recovery.js');
     const handle = await startInterruptRecovery(
       { stateRoot: root, workspace: root, env: {} },
-      { connector: createNodeSqliteConnector({ DatabaseSync }, hostDb), resume: vi.fn(async () => {}), intervalMs: 60 },
+      { connector: createNodeSqliteConnector({ DatabaseSync }, hostDb), sessionId: sid, resume: vi.fn(async () => {}), intervalMs: 60 },
     );
-    await new Promise((resolve) => setTimeout(resolve, 500)); // ≥8 拍
+    await vi.advanceTimersByTimeAsync(500); // ≥8 拍（假时钟）
     handle?.stop();
     const after = await readSession(root, sid);
     expect(after?.liveness).toBe('running'); // B3：不得把正在跑的新回合误判为空闲
@@ -152,7 +154,7 @@ describe('v0.10.6 L3：真实钩子入口（Stop/UserPromptSubmit）', () => {
     const peerRoot = makeRoot('xc-l3-summary-peers-');
     const hostDb = join(makeRoot('xc-l3-summary-db-'), 'db.sqlite');
     const sid = 'sess-summary-1';
-    const now = Date.now();
+    const now = NOW;
     // 队内绑定 + 中断期间积压的未读 urgent 消息（须处理）。
     const { newTeamState, writeTeam } = await import('../core/teamstate.js');
     const { appendMailbox, createMessage, readMailbox } = await import('../core/mailbox.js');
@@ -176,11 +178,10 @@ describe('v0.10.6 L3：真实钩子入口（Stop/UserPromptSubmit）', () => {
     const resume = vi.fn(async () => {});
     const handle = await startInterruptRecovery(
       { stateRoot: root, workspace: root, env: { XC_MESSAGING_DIR: peerRoot } },
-      { connector: createNodeSqliteConnector({ DatabaseSync }, hostDb), resume, intervalMs: 50 },
+      { connector: createNodeSqliteConnector({ DatabaseSync }, hostDb), sessionId: sid, resume, intervalMs: 50 },
     );
-    for (let i = 0; i < 100 && resume.mock.calls.length === 0; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await vi.advanceTimersByTimeAsync(50);
+    await vi.waitFor(() => { expect(resume).toHaveBeenCalledTimes(1); });
     handle?.stop();
     expect(await (async () => (await readSession(root, sid))?.liveness)()).toBe('idle');
     // 下一次 UserPromptSubmit：未读摘要照常输出（既有渲染面不变）。

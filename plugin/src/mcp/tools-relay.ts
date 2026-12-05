@@ -130,6 +130,7 @@ interface WakeReceipt extends WakeReceiptState {
   wakeLog?: string;
   note?: string;
   wakeDeferred?: WakeDeferral;
+  wakeDeferredReason?: "recipient-turn-running";
   /** v0.9.8（S5）：steer 三态回执（steer 请求才有；随结果透出进 payload interrupt 块）。 */
   steer?: SteerOutcome;
 }
@@ -677,6 +678,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
       wakeLog: res.wakeLog,
       note: res.note,
       ...(res.wakeDeferred !== undefined ? { wakeDeferred: res.wakeDeferred } : {}),
+      ...(res.wakeDeferredReason !== undefined ? { wakeDeferredReason: res.wakeDeferredReason } : {}),
       ...(res.startConfirmed !== undefined ? { startConfirmed: res.startConfirmed } : {}),
       ...(res.wakeTiers !== undefined ? { wakeTiers: res.wakeTiers } : {}),
       ...(res.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
@@ -1223,6 +1225,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         let delivered: "wake" | "mailbox" | "duplicate";
         // v0.9.1（G-12-b）：容量闸 deferral（仅 wake 路径产生；tool_request 禁唤醒路径无）。
         let wakeDeferred: WakeDeferral | undefined;
+        let wakeDeferredReason: "recipient-turn-running" | undefined;
         // v0.9.5（A4/V094-06）：wake 回执的 note 原样透传（attemptWake 的降级原因/
         // mailboxOnlyNote 族，或 wake 态的「已发起（非送达确认）」口径）——旧实现把它
         // 整体丢弃，调用方只见 "delivered via mailbox" 一行谎话。
@@ -1266,6 +1269,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           // v0.9.1（G-12-b）：容量闸 deferral 进 payload（delivered 恒为 mailbox——
           // 消息已在箱里，pull 兜底；块里带原因明细与冷却窗，调用方看得见「为何没唤醒」）。
           if (sent.wakeDeferred !== undefined) wakeDeferred = sent.wakeDeferred;
+          if (sent.wakeDeferredReason !== undefined) wakeDeferredReason = sent.wakeDeferredReason;
           // v0.9.7（W3/V096-24）：三态键透传（renderMessage 传 startConfirmed 与失败措辞；
           // payload 四键全带）。
           // v0.9.8（S5）：steer 三态回执透出（payload interrupt 块改带 steer 形状）。
@@ -1393,7 +1397,9 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           // 故只在真实落箱时回显，避免虚报「这条带了新引用」）。
           ...(refs !== undefined && out.delivered !== "duplicate" ? { refs } : {}),
           // v0.9.1（G-12-b）：容量闸 deferral（原因 + 冷却窗；delivered 已降级 mailbox）。
-          ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+          ...(wakeDeferredReason !== undefined
+            ? { wakeDeferred: wakeDeferredReason }
+            : wakeDeferred !== undefined ? { wakeDeferred } : {}),
           ...(toolFrameType === "tool_request" && toolRequestCheck !== undefined
             ? {
                 frame: "tool_request",

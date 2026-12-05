@@ -233,6 +233,14 @@ describe('v0.10.4 Stop delivery guard', () => {
     expect(mailboxMocks.markMailboxGuarded).toHaveBeenCalledWith('<stateRoot>', 'default', 'lead', ['u1']);
   });
 
+  it('stop-guard-blocks-unframed-engine-notice：无帧 engine 通知按须处理拦截', async () => {
+    const { stdout } = await setup([{ id: 'engine-notice', from: 'engine', to: 'lead', content: 'member-dead 告警', ts: 1 }]);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    expect(output(stdout).decision).toBe('block');
+    expect(mailboxMocks.markMailboxGuarded).toHaveBeenCalledWith('<stateRoot>', 'default', 'lead', ['engine-notice']);
+  });
+
   it('stop-guard-once-per-message', async () => {
     const { stdout } = await setup([{ ...urgent, guardAt: 10 }]);
     const { runStopHook } = await importStop();
@@ -339,5 +347,34 @@ describe('v0.10.4 Stop delivery guard', () => {
     expect(reason).toContain('xc_read({scope:"inbox", thread:"u1"})');
     expect(reason).toContain('xc_read({scope:"inbox", thread:"task-2"})');
     expect(reason).toContain('处理完再进下一组；不要一次取全部');
+  });
+
+  it('stop-guard-reason-stays-within-ten-lines-for-mixed-mail', async () => {
+    const messages = [
+      { ...urgent, id: 'mixed-interrupt', interrupt: true, content: '纠偏插队' },
+      ...Array.from({ length: 12 }, (_, index) => ({
+        ...urgent,
+        id: `mixed-${index}`,
+        taskId: `task-${index}`,
+        content: `mixed ${index} ${'x'.repeat(120)}`,
+      })),
+    ];
+    const { stdout } = await setup(messages);
+    const { renderMailSummary } = await import('../core/mail-summary.js');
+    sharedMocks.summarizeBoundUnread.mockImplementation((collection, options) => renderMailSummary({
+      messages: (options?.messages ?? (collection as { messages: import('../core/types.js').TeamMessage[] }).messages) as unknown as import('../core/types.js').TeamMessage[],
+      history: (collection as { history: import('../core/types.js').TeamMessage[] }).history,
+      ...(options?.twoStepAction === true ? { twoStepAction: true } : {}),
+    }) as unknown as ReturnType<typeof sharedMocks.summarizeBoundUnread>);
+    const { runStopHook } = await importStop();
+    await runStopHook();
+    const reason = String(output(stdout).reason);
+    const lines = reason.split('\n');
+    expect(lines[0]?.startsWith('⛔ 插队/纠偏待处理')).toBe(true);
+    expect(lines.length).toBeLessThanOrEqual(10);
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(160);
+    expect(reason).toContain('行动提示');
+    expect(reason).toContain('处理完再进下一组；不要一次取全部');
+    expect(reason.length).toBeLessThanOrEqual(2500);
   });
 });

@@ -1437,6 +1437,73 @@ export async function sweepStaleRunningResiduals(stateRoot: string, now: number)
 }
 
 /**
+ * v0.10.6（B4）：只执行既有空闲补醒路径。
+ *
+ * 与 sweepMembersOnce 的补醒段使用同一组候选谓词、scene、冷却、nonce、容量与
+ * 防风暴闸，但不执行 stale 清扫、判亡、任务回池、limbo/租约处理或死亡通知。
+ * 中断检测只负责恢复 idle；迁移后调用本函数一次。
+ */
+export async function resumeIdleMembersOnce(
+  deps: WatchdogDeps,
+  now: number = Date.now(),
+): Promise<void> {
+  const { stateRoot, env } = deps;
+  const teamId = DEFAULT_TEAM_ID;
+  const team = await readTeam(stateRoot, teamId);
+  if (team === undefined) return;
+  const scan = await scanPeers(peerRootFromEnv(env), now, { sweep: false });
+  const resumeCooldownMs = dispatchResumeCooldownMsFromEnv(env);
+  const resumeWakeMax = resumeWakeMaxFromEnv(env);
+  for (const member of team.members) {
+    if (memberState(member) === 'removed') continue;
+    const sessionId = typeof member.sessionId === 'string' && member.sessionId !== '' ? member.sessionId : null;
+    if (sessionId === null) continue;
+    const record = await readSession(stateRoot, sessionId).catch(() => undefined);
+    if (memberLivenessView(member, record, scan, now).state !== 'idle') continue;
+    const messages = await readMailbox(stateRoot, teamId, member.key).catch(() => []);
+    const unread = currentUnreadMessages(team, messages);
+    const urgentReceipts = unread.filter((m) => isUrgentReceiptMessage(m));
+    const dispatches = unread.filter((m) => isUnreadDispatchMessage(m));
+    const deferred = unread.filter((m) => m.wakeDeferred === 'recipient-turn-running' && mustProcessMessage(m));
+    if (urgentReceipts.length === 0 && dispatches.length === 0 && deferred.length === 0) continue;
+    const urgent = urgentReceipts.length > 0 || deferred.length > 0;
+    const scene = urgent ? RESUME_SCENE_REPORT : RESUME_SCENE_DISPATCH;
+    const resumeIds = [...new Map([...dispatches, ...urgentReceipts, ...deferred]
+      .map((message) => [message.id, message])).values()];
+    const witnessKind = await readSessionWitness(stateRoot, sessionId).then((w) => w?.kind).catch(() => undefined);
+    if (witnessKind !== 'idle') continue;
+    if ((await findLiveInflightWakeNonce(stateRoot, member.key, { teamId, sid: sessionId, now })) !== undefined) continue;
+    if (resumeCooldownMs > 0) {
+      const evidence = await readWakeLifecycleEvidence(stateRoot, member.key, resumeCooldownMs, now);
+      if (evidence.lastResumeTs !== undefined && now - evidence.lastResumeTs < resumeCooldownMs) continue;
+    }
+    const taskIds = resumeIds.flatMap((m) => (m.taskId !== undefined ? [m.taskId] : []));
+    if (await countRecentResumeWakes(stateRoot, member.key, now) >= resumeWakeMax) {
+      await logEngineEvent(stateRoot, {
+        event: RESUME_WAKE_DEFERRED_EVENT, teamId, to: member.key, sessionId, scene,
+        reason: RESUME_WAKE_CAP_REASON, taskIds, messageIds: resumeIds.map((m) => m.id!), resumeWakeMax,
+      });
+      continue;
+    }
+    const sent = await attemptWake({
+      stateRoot, teamId, toAgentKey: member.key, toSessionId: sessionId, workspace: deps.workspace,
+      reason: scene, receiptIds: resumeIds.map((m) => m.id!),
+      ticket: scene === RESUME_SCENE_REPORT
+        ? `[zcode-crosschat 看门狗·补醒] 成员 "${member.key}" 回合已结束而收件箱有未读紧急回执——请 xc_read({scope:"inbox"}) 优先消费。`
+        : `[zcode-crosschat 看门狗·补醒] 成员 "${member.key}" 回合已结束而收件箱有未读派单——请 xc_read({scope:"inbox"}) 消费并按需 xc_claim。`,
+      ...(urgent ? { urgent: true } : {}), env,
+      ...(deps.capacitySample !== undefined ? { capacitySample: deps.capacitySample } : {}),
+      ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}),
+    });
+    await logEngineEvent(stateRoot, {
+      event: scene, teamId, to: member.key, sessionId, taskIds,
+      messageIds: resumeIds.map((m) => m.id!), delivered: sent.delivered, cooldownMs: resumeCooldownMs,
+      ...(sent.wakeDeferred !== undefined ? { wakeDeferred: true, retryAfterMs: sent.wakeDeferred.retryAfterMs } : {}),
+    });
+  }
+}
+
+/**
  * 跑一轮看门狗扫描（永不抛——定时器回调的纪律；任何意外只落 `watchdog-sweep-failed`）。
  *
  * v0.9.5（A7）：`options.resume` 在场 = 定时器面检测到扫描间隔异常（> 2×周期，

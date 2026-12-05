@@ -76,6 +76,17 @@ describe('v0.10.6 C3：文档同步与 CHANGELOG 条目', () => {
       expect(readRepo(rel), `${rel} 缺宿主异常退出（断电）边界`).toContain('断电');
     }
   });
+  it('v0106-resume-dedup-race-disclosed：CHANGELOG 与 LIMITATIONS 写明双路补醒的现象、条件、后果与 0.10.7 锁计划', () => {
+    for (const rel of ['CHANGELOG.md', 'docs/LIMITATIONS.md']) {
+      const text = readRepo(rel);
+      expect(text).toContain('同一会话可能出现两路短暂并发的无头补醒回合');
+      expect(text).toContain('多个 MCP 服务器进程且看门狗拍点');
+      expect(text).toContain('第一张唤醒票据尚未签发');
+      expect(text).toContain('派单类消息有认领互斥，不会重复执行');
+      expect(text).toContain('转述类消息可能被处理两次，多耗一次回合');
+      expect(text).toContain('0.10.7 让在途检查与票据签发在同一把锁内完成');
+    }
+  });
 });
 
 describe('v0.10.6 D1：依赖/配置/面不变式', () => {

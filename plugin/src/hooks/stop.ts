@@ -6,7 +6,7 @@
 import { refreshSnapshot } from '../core/snapshot.js';
 import { markSessionIdle } from '../core/registry.js';
 import { markMailboxGuarded } from '../core/mailbox.js';
-import { mustProcessMessage } from '../core/mail-summary.js';
+import { compactStopReason, mustProcessMessage } from '../core/mail-summary.js';
 import { DEFAULT_TEAM_ID } from '../core/types.js';
 import { SessionTurnBusyError, withSessionTurnLock, withTeamLock } from '../core/lock.js';
 import {
@@ -109,7 +109,7 @@ export async function runStopHook(): Promise<void> {
         threadKeys: summary.groups.map((group) => group.key),
         guardRecorded,
       });
-      process.stdout.write(`${JSON.stringify({ decision: 'block', reason: summary.text })}\n`);
+      process.stdout.write(`${JSON.stringify({ decision: 'block', reason: compactStopReason(summary.text) })}\n`);
     });
   } catch (error) {
     if (error instanceof MailboxReadError) {

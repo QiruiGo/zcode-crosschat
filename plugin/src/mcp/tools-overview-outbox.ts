@@ -4,16 +4,16 @@
  *
  * 设计约束（E1–E5）：
  * - **按需拉取的纯只读观测**：零消息、零唤醒、零写入——不靠回执/通知/状态同步消息
- *   实现「对方读没读」（这是本功能的存在理由）；邮箱读取用 {@link readMailboxQuiet}
- *   （不落审计的读形态，坏行/拒帧不写 engine 审计）。
+ *   实现「对方读没读」（这是本功能的存在理由）；邮箱读取用 {@link scanMailboxQuiet}
+ *   （不落审计的有界流式读形态，坏行/拒帧不写 engine 审计）。
  * - 统计口径（E2）：本队每个成员**主箱**里 `from === 调用者` 且 `messageStatusOf(
  *   message, false)` 判定为 queued/delivered 的消息；injected/read/discarded 不计，
  *   隔离区 `<key>.held.jsonl` 不读，他人与系统消息不进入计数与收件人列表。
- * - 文本与 JSON 同源（E1）：{@link summarizeOutboxUnseen} 产出唯一结构化结果，
+ * - 文本与 JSON 同源（E1）：{@link createOutboxUnseenCollector} 产出唯一结构化结果，
  *   {@link renderOutboxLine} 与 {@link outboxPayloadOf} 都从它渲染——排序/截断只有
  *   一份实现，两面永不漂移。
  */
-import { messageStatusOf, readMailboxQuiet } from "../core/mailbox.js";
+import { messageStatusOf } from "../core/mailbox.js";
 import { relativeAge } from "../core/peeraddr.js";
 import type { TeamMessage } from "../core/types.js";
 
@@ -47,34 +47,56 @@ function countsAsOutboxUnseen(message: TeamMessage, senderKey: string): boolean 
   return status === "queued" || status === "delivered";
 }
 
-/**
- * 纯汇总（E1/E2）：对每个成员邮箱的一批已读消息，按调用者聚合出 unseen、每收件人
- * count/oldestTs（各自最老一条的 ts），再按「最老时间从早到晚、同刻按收件人名称
- * 字典序升序」排序并截断到 8 个。排序用原始 `oldestTs`，不用渲染后的时长文本。
- */
-export function summarizeOutboxUnseen(
-  senderKey: string,
-  boxes: ReadonlyArray<{ key: string; messages: readonly TeamMessage[] }>,
-): OutboxUnseenSummary {
-  const rows = new Map<string, OutboxRecipientRow>();
-  let unseen = 0;
-  for (const box of boxes) {
-    for (const message of box.messages) {
-      if (!countsAsOutboxUnseen(message, senderKey)) continue;
-      unseen += 1;
-      const row = rows.get(box.key);
-      if (row === undefined) {
-        rows.set(box.key, { to: box.key, count: 1, oldestTs: message.ts });
-      } else {
-        row.count += 1;
-        if (message.ts < row.oldestTs) row.oldestTs = message.ts;
+export interface OutboxUnseenCollector {
+  add(key: string, message: TeamMessage): void;
+  merge(other: OutboxUnseenCollector): void;
+  summary(): OutboxUnseenSummary;
+}
+
+class OutboxUnseenCollectorImpl implements OutboxUnseenCollector {
+  readonly rows = new Map<string, OutboxRecipientRow>();
+  unseen = 0;
+
+  add(key: string, message: TeamMessage): void {
+    this.unseen += 1;
+    const row = this.rows.get(key);
+    if (row === undefined) this.rows.set(key, { to: key, count: 1, oldestTs: message.ts });
+    else {
+      row.count += 1;
+      if (message.ts < row.oldestTs) row.oldestTs = message.ts;
+    }
+  }
+
+  merge(other: OutboxUnseenCollector): void {
+    if (!(other instanceof OutboxUnseenCollectorImpl)) return;
+    this.unseen += other.unseen;
+    for (const row of other.rows.values()) {
+      const current = this.rows.get(row.to);
+      if (current === undefined) this.rows.set(row.to, { ...row });
+      else {
+        current.count += row.count;
+        if (row.oldestTs < current.oldestTs) current.oldestTs = row.oldestTs;
       }
     }
   }
-  const recipients = [...rows.values()]
-    .sort((a, b) => a.oldestTs - b.oldestTs || (a.to < b.to ? -1 : a.to > b.to ? 1 : 0))
-    .slice(0, OUTBOX_RECIPIENT_LIMIT);
-  return { unseen, recipients, totalRecipients: rows.size };
+
+  summary(): OutboxUnseenSummary {
+    const recipients = [...this.rows.values()]
+      .sort((a, b) => a.oldestTs - b.oldestTs || (a.to < b.to ? -1 : a.to > b.to ? 1 : 0))
+      .slice(0, OUTBOX_RECIPIENT_LIMIT);
+    return { unseen: this.unseen, recipients, totalRecipients: this.rows.size };
+  }
+}
+
+/** 流式汇总器：status 每读到一条消息即加入，不保留整箱消息。 */
+export function createOutboxUnseenCollector(senderKey: string): OutboxUnseenCollector {
+  const collector = new OutboxUnseenCollectorImpl();
+  const add = collector.add.bind(collector);
+  collector.add = (key: string, message: TeamMessage): void => {
+    if (!countsAsOutboxUnseen(message, senderKey)) return;
+    add(key, message);
+  };
+  return collector;
 }
 
 /** E1 文本行：`发出未读：<unseen> 条——<收件人> <n>（最老 <时长>）、…`；0 条写「无」。 */
@@ -95,27 +117,4 @@ export function outboxPayloadOf(summary: OutboxUnseenSummary): {
   recipients: OutboxRecipientRow[];
 } {
   return { unseen: summary.unseen, recipients: summary.recipients };
-}
-
-/**
- * E2/E4 的读取编排：逐成员主箱 quiet 读取（{@link readMailboxQuiet}，零写入）+ 汇总。
- * 单个成员邮箱读取失败（权限/IO 意外）只让该成员贡献为零，不让整个视图失败
- * （E4：按既有 readMailbox 口径——缺箱=空、坏行跳过；不区分「空」与「读失败」）；
- * 隔离区 `<key>.held.jsonl` 不枚举不读取（E2）。
- */
-export async function collectOutboxUnseen(
-  stateRoot: string,
-  teamId: string,
-  senderKey: string,
-  memberKeys: readonly string[],
-): Promise<OutboxUnseenSummary> {
-  const boxes: Array<{ key: string; messages: TeamMessage[] }> = [];
-  for (const key of memberKeys) {
-    try {
-      boxes.push({ key, messages: (await readMailboxQuiet(stateRoot, teamId, key)).messages });
-    } catch {
-      // E4 降级：读不出来的成员不计入（视图其余部分照常返回，观测面永不为难）。
-    }
-  }
-  return summarizeOutboxUnseen(senderKey, boxes);
 }

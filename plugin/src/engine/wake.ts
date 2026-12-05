@@ -1197,20 +1197,36 @@ export function buildWakePrompt(input: WakePromptInput, maxChars: number = WAKE_
     ? `${URGENT_WAKE_BANNER}\n${carriedBody}`
     : carriedBody;
 
+  // v0.10.6（S13）：report/alert/notify/idle 的正文首位必须是摘要要点与行动提示，
+  // 机器回执前缀保留但后移，不能盖住模型首先应读的内容。
+  const summaryFirst = input.scene !== undefined
+    && ['report', 'watchdog-alert', 'lead-notice', 'idle', 'report-resume', 'dispatch-resume'].includes(input.scene);
+  const leadingBody = summaryFirst ? `${action}\n${body}` : undefined;
+
   // 分隔符开销：parts 以 "\n\n" 连接（v0.9.8 R1：队友行计入分隔符与预算）。
-  const sepCount = ((rules === undefined ? 3 : 4) + (rosterLine === undefined ? 0 : 1)) * 2;
+  const basePartCount = rules === undefined ? 3 : 4;
+  const sepCount = (basePartCount + (rosterLine === undefined ? 0 : 1) - (summaryFirst ? 1 : 0)) * 2;
   const bodyBudget = Math.max(
     0,
-    maxChars - receipt.length - identity.length - action.length - (rosterLine?.length ?? 0) - (rules?.length ?? 0) - sepCount,
+    maxChars - receipt.length - identity.length - (rosterLine?.length ?? 0) - (rules?.length ?? 0) - sepCount
+      - (summaryFirst ? 0 : action.length),
   );
-  const parts = [
-    receipt,
-    identity,
-    ...(rosterLine !== undefined ? [rosterLine] : []),
-    action,
-    truncateBody(body, bodyBudget),
-    ...(rules !== undefined ? [rules] : []),
-  ];
+  const parts = summaryFirst
+    ? [
+      truncateBody(leadingBody ?? '', bodyBudget),
+      receipt,
+      identity,
+      ...(rosterLine !== undefined ? [rosterLine] : []),
+      ...(rules !== undefined ? [rules] : []),
+    ]
+    : [
+      receipt,
+      identity,
+      ...(rosterLine !== undefined ? [rosterLine] : []),
+      action,
+      truncateBody(body, bodyBudget),
+      ...(rules !== undefined ? [rules] : []),
+    ];
   let prompt = parts.join("\n\n");
   if (prompt.length > maxChars) {
     // 兜底硬切（结构性部分自身超限时才会走到这里）。
@@ -3638,6 +3654,8 @@ export interface WakeResult {
   receiptIds?: string[];
   /** v0.9.1（G-12-b）：唤醒结果可携带容量闸 deferral 块（不 spawn 的原因与冷却窗）。 */
   wakeDeferred?: WakeDeferral;
+  /** 忙闸的结构化原因；工具面映射为顶层 wakeDeferred 字符串，不污染容量闸对象类型。 */
+  wakeDeferredReason?: "recipient-turn-running";
   /** 本次写下的 wake nonce 令牌（wake 态才有）。 */
   nonce?: string;
   /**
@@ -4077,7 +4095,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       event: 'wake-skipped',
       scene: req.reason,
     });
-    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
+    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), wakeDeferredReason: "recipient-turn-running" }, { skipReason: reason });
   }
 
   // v0.10.4 B2: the interactive-lead default filters this delivery, not the whole inbox.
