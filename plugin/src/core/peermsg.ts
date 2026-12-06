@@ -37,6 +37,7 @@
  * @module core/peermsg
  */
 import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
@@ -158,13 +159,49 @@ export const PEER_HOLD_TTL_MS = 12 * 60 * 60 * 1000;
 const PEERMSG_LOCK_WAIT_MS = 5_000;
 
 /**
- * 同一数据文件的锁身份：peer 根下的 locks/ + 规范化路径摘要。
+ * v0.10.7：peermsg 跨进程锁的集中锁根目录名——建在 peer 根的**父目录**下。
+ * 同一父目录下的所有 peer 根共用这一个锁目录（锁名按数据文件路径摘要区分，
+ * 不同 peer 根不会串锁）；peer 根保持纯数据目录，锁文件不再混进真实 peer 注册表。
+ */
+const PEERMSG_LOCK_ROOT_DIR_NAME = 'zcode-crosschat-peermsg';
+
+/** 旁置锁根可用性缓存（peer 根 → 是否创建成功；失败后不再每次取锁都做系统调用）。 */
+const peerMsgLockRootOk = new Map<string, boolean>();
+
+/**
+ * v0.10.7：peermsg 锁的 stateRoot。
+ *
+ * 首选 peer 根父目录下的 `zcode-crosschat-peermsg`（父目录不可写——mkdirSync 抛
+ * EACCES/EPERM/EROFS——时退回原位置：peer 根自身，锁落在 `<peer根>/locks/`，
+ * 与 v0.10.6 行为完全一致）；结论按 peer 根缓存。锁目录本身的创建/复用仍由
+ * core/lock.ts 的 acquireFileLock 负责（locks/ 子目录），本函数只决定锁根在哪。
+ */
+function peerMsgLockStateRoot(peerRoot: string): string {
+  const fallback = peerRoot;
+  const external = join(dirname(peerRoot), PEERMSG_LOCK_ROOT_DIR_NAME);
+  const cached = peerMsgLockRootOk.get(peerRoot);
+  if (cached !== undefined) return cached ? external : fallback;
+  try {
+    mkdirSync(external, { recursive: true });
+    peerMsgLockRootOk.set(peerRoot, true);
+    return external;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') throw error;
+    peerMsgLockRootOk.set(peerRoot, false);
+    return fallback;
+  }
+}
+
+/**
+ * 同一数据文件的锁身份：锁根（v0.10.7 起 = peer 根父目录下的
+ * `zcode-crosschat-peermsg`，不可写时退回 peer 根）+ 规范化路径摘要。
  * resolve 消去拼写差异；Windows 再统一大小写与斜杠，确保跨进程落到同一锁文件。
  */
 function peerMsgFileLock(file: string): { stateRoot: string; name: string } {
   const resolved = resolve(file);
   return {
-    stateRoot: dirname(dirname(resolved)),
+    stateRoot: peerMsgLockStateRoot(dirname(dirname(resolved))),
     name: `peermsg-${canonicalSocketDigest(resolved).slice(0, 16)}`,
   };
 }
