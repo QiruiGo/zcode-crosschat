@@ -40,6 +40,15 @@ let stateRoot = "";
 let deps: ToolDeps;
 let sleepers: ReturnType<typeof spawn>[] = [];
 
+/** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就删目录偶发 EPERM。 */
+async function waitChildExit(child: ReturnType<typeof spawn>): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 2_000);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+  });
+}
+
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "xc-a8-ownership-"));
   workDir = await mkdtemp(join(tmpdir(), "xc-a8-ws-"));
@@ -49,7 +58,10 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await stopPeerEndpoint();
-  for (const child of sleepers) child.kill();
+  for (const child of sleepers) {
+    child.kill();
+    await waitChildExit(child);
+  }
   sleepers = [];
   await rm(root, { recursive: true, force: true });
   await rm(workDir, { recursive: true, force: true });

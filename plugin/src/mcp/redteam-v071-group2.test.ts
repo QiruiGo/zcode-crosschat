@@ -303,11 +303,23 @@ describe('规模压-B1：peer 入队闸 dropped 回执带原因与恢复动作',
     clearPeerSessionContext();
   });
 
+  /** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就 rmSync 偶发 EPERM。 */
+  async function waitChildExit(spawned: NonNullable<typeof child>): Promise<void> {
+    if (spawned.exitCode !== null || spawned.signalCode !== null) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2_000);
+      spawned.once('exit', () => { clearTimeout(timer); resolve(); });
+    });
+  }
+
   afterEach(async () => {
     clearPeerSessionContext();
     if (fakeServer !== undefined) await new Promise<void>((r) => fakeServer!.close(() => r()));
     fakeServer = undefined;
-    if (child !== undefined) child.kill();
+    if (child !== undefined) {
+      child.kill();
+      await waitChildExit(child);
+    }
     child = undefined;
     rmSync(workDir, { recursive: true, force: true });
     rmSync(peerRoot, { recursive: true, force: true });

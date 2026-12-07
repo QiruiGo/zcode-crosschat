@@ -39,6 +39,15 @@ let core: ToolCore;
 /** 本文件 spawn 的替身进程（afterEach 统一回收，不留孤儿）。 */
 const children: ChildProcess[] = [];
 
+/** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就删目录偶发 EPERM。 */
+async function waitChildExit(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 2_000);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+  });
+}
+
 beforeEach(async () => {
   workDir = await mkdtemp(join(tmpdir(), "xc-g16-turn-mutex-"));
   stateRoot = join(workDir, ".crosschat");
@@ -59,6 +68,7 @@ afterEach(async () => {
     } catch {
       // 已退出
     }
+    await waitChildExit(child);
   }
   await rm(workDir, { recursive: true, force: true });
 });

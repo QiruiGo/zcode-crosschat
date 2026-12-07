@@ -42,6 +42,15 @@ let deps: ToolDeps;
 let servers: Server[] = [];
 let sleepers: ReturnType<typeof spawn>[] = [];
 
+/** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就删目录偶发 EPERM。 */
+async function waitChildExit(child: ReturnType<typeof spawn>): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 2_000);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+  });
+}
+
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "xc-sec2-"));
   // v0.5.3（a8）：给本文件用到的 sid 落钩子基记录（新锚定闸要求）。
@@ -65,7 +74,10 @@ afterEach(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
   servers = [];
-  for (const child of sleepers) child.kill();
+  for (const child of sleepers) {
+    child.kill();
+    await waitChildExit(child);
+  }
   sleepers = [];
   await rm(root, { recursive: true, force: true });
   await rm(workspace, { recursive: true, force: true });

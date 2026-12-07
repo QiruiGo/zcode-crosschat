@@ -44,9 +44,21 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
 });
-afterEach(() => {
-  vi.useRealTimers();
-  for (const child of sleepers.splice(0)) child.kill();
+/** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就 rmSync 偶发 EPERM。 */
+async function waitChildExit(child: ReturnType<typeof spawn>): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 2_000);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+  });
+}
+
+afterEach(async () => {
+  vi.useRealTimers(); // 先恢复真时钟——下面的退出等待用真实定时器
+  for (const child of sleepers.splice(0)) {
+    child.kill();
+    await waitChildExit(child);
+  }
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
