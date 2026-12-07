@@ -272,11 +272,18 @@ export function memberLivenessView(
     : deriveSessionPidEvidence(record, now, judge.pidAliveProbe ?? pidAlive);
   const liveness = scan !== undefined ? memberLiveness(member, scan, now, { sessionPid }) : null;
   // v0.10.0（组 A / R6）：注册表自述 `dead`（看门狗判亡后的落盘翻转，G-24 修法）——
-  // 无活证据时不落进「按 idle 处理」的分支，显示面如实显示 dead。活证据压过陈旧
-  // 自述：peer 扫描说 live/heartbeat-stale（pid 活着）时记录里的 dead 是上一化身的
-  // 残留（register/回合边界本应翻回），按既有口径呈现（endpointLive 并列展示）。
+  // 无活证据时不落进「按 idle 处理」的分支，显示面如实显示 dead。
+  // v0.10.7：**只有会话专属的正向证据才压过 dead 自述**——`heartbeat-stale` 可由
+  // pid 被系统回收复用制造（offline.ts 的 dead 行 lastSeen-stale 归类与「注册表活
+  // pid 一票否决」两条路，残留 peer 记录/旧记录的 pid 落到无关进程上即成），不是
+  // 该会话活着的证据；旧谓词接受它压过自述，已判死成员被看门狗重新武装（clearSessionDead
+  // 落裸 session-idle{prev:'dead'}）、持有者退出后又被 suspect/session-dead 复死并重复
+  // 发 member-dead 告警（生产实测 2026-12-04~12-06 六次翻转）。自述 dead 的记录只有
+  // 「该会话自己的心跳在 60 秒内」（peer 扫描 live）或「该会话自己的钩子把记录写回
+  // 非 dead」（register/回合边界，走到这里时已不自述 dead）才算复活（endpointLive
+  // 并列展示不变）。
   const recordClaimsDead = record?.liveness === 'dead';
-  const dead = liveness === 'pid-dead' || (recordClaimsDead && liveness !== 'live' && liveness !== 'heartbeat-stale');
+  const dead = liveness === 'pid-dead' || (recordClaimsDead && liveness !== 'live');
   const endpointLive = liveness === 'live';
   const runningTrusted = sessionTurnInProgress(record, now);
   const state: SessionLivenessState = dead ? 'dead' : runningTrusted ? 'running' : 'idle';
