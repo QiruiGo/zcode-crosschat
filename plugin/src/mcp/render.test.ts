@@ -85,6 +85,8 @@ describe("render: 一行摘要", () => {
       "Message 1a2b3c4d a → b 未重发（已存在同文未读件，duplicate；pull 兜底可读）.",
     );
     expect(renderInbox(2, 1, 0)).toBe("Inbox: 2 message(s) consumed, 1 stale discarded, 0 unread remain.");
+    // v0.10.7（N6/P4）：本次新丢弃为 0 时 stale 段缺席（计数口径见 core/mailbox.ts）。
+    expect(renderInbox(2, 0, 0)).toBe("Inbox: 2 message(s) consumed, 0 unread remain.");
     expect(renderClaim("t1", 1, "9f2c1a3b4d5e6f70")).toBe("Task t1 claimed (attempt 1, attemptId 9f2c1a3b).");
   });
 });

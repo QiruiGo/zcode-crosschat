@@ -934,7 +934,7 @@ export async function deleteMailboxMessages(
  * are additionally stamped discardedAt on disk under the lock (the only place
  * a mailbox mutation may run), so later lockless reads stop re-auditing them.
  */
-/** v0.5.1：读取诊断收集器（故障注-3/5）——不可解析行明细 + 就地丢弃的陈旧件数。 */
+/** v0.5.1：读取诊断收集器（故障注-3/5）——不可解析行明细 + 本次新丢弃的陈旧件数。 */
 export interface MailboxReadDiagnostics {
   malformed: MalformedLine[];
   discarded: number;
@@ -947,18 +947,29 @@ export async function readCurrentMailboxLocked(
   onMalformed?: (malformed: MalformedLine) => void,
   // v0.5.1（故障注-3 修复）：调用方可选诊断收集器——本次读取跳过的不可解析行
   // 与就地丢弃的陈旧件数（工具面据此在响应中披露，不再静默当空箱/静默清扫）。
+  // v0.10.7（N6/P4）：discarded 只数**本次才打标**的新丢弃（discardedAt 原先为空）——
+  // 已打标的历史行留在 JSONL 真源里、每次读取都会被重新扫进 staleIds，若按总量
+  // 计数则每次收件都复读同一个非零数；计数不变时不披露（工具面按 >0 才带键）。
   diagnostics?: MailboxReadDiagnostics,
 ): Promise<TeamMessage[]> {
   const read = await readMailboxDetailed(stateRoot, team.teamId, recipient, onMalformed);
   if (diagnostics !== undefined) diagnostics.malformed.push(...read.malformed);
   const current: TeamMessage[] = [];
-  const staleIds: string[] = read.rejected.map((message) => message.id);
+  const staleIds: string[] = [];
+  const newlyDiscardedIds: string[] = [];
+  for (const message of read.rejected) {
+    if (message.discardedAt === undefined) newlyDiscardedIds.push(message.id);
+    staleIds.push(message.id);
+  }
   for (const message of read.messages) {
     if (isCurrentMail(team, message)) current.push(message);
-    else staleIds.push(message.id);
+    else {
+      if (message.discardedAt === undefined) newlyDiscardedIds.push(message.id);
+      staleIds.push(message.id);
+    }
   }
   await discardMailboxMessages(stateRoot, team.teamId, recipient, staleIds);
-  if (diagnostics !== undefined) diagnostics.discarded = staleIds.length;
+  if (diagnostics !== undefined) diagnostics.discarded = newlyDiscardedIds.length;
   // v0.6（C1，DESIGN-V0.6.md §3.1 读取序 1）：消费面 urgent-first——urgent 消息排到
   // 一切未读之前（类内 ts 升序，stable）。xc_check_inbox 的批次窗口（batchWindowCount
   // 按到达序前缀开窗）据此先消费 urgent；JSONL 物理序不动（追加真源纪律）。

@@ -1193,11 +1193,14 @@ export function contextNudgeDecision(input: ContextNudgeInput): ContextNudgeDeci
 
 /**
  * 注入/观测文案（一行）。**不自动压缩**（平台无 PreCompact 钩子，插件也无权压）——
- * 只建议「先 checkpoint 落盘 → 再压缩或开新会话」，并给续接指针。
+ * v0.10.7（N6/P7）改口径：checkpoint 只落未读索引（≤5 条、首行截 80 字符），清不掉
+ * 邮箱积压——先建议 xc_read 消费未读（或 handoff 换新会话），再 checkpoint 落盘摘要，
+ * 并明说 checkpoint 不搬走信箱全文；「不自动压缩」与可关 env 尾句保持不变。
  */
 export function renderContextNudgeLine(sample: { bytes: number; messages: number }): string {
   return `[zcode-crosschat] 会话消息积压估算已超阈值（${sample.messages} 条 / ${sample.bytes} 字节`
     + ` ≥ ${CONTEXT_NUDGE_MESSAGES} 条 / ${CONTEXT_NUDGE_BYTES} 字节）`
-    + '——建议先 xc_team({action:"checkpoint"}) 落盘，再压缩或开新会话（xc_read({scope:"handoff"}) 续上）；'
+    + '——建议先 xc_read({scope:"inbox"}) 消费未读（或 xc_read({scope:"handoff"}) 换新会话续上），'
+    + '再 xc_team({action:"checkpoint"}) 落盘未读摘要；checkpoint 不搬走信箱全文，消费或换会话才能减容；'
     + '本提醒只建议、不自动压缩；估算口径见 xc_overview({view:"status"}) 的 context 块；不需要可设 XC_CONTEXT_NUDGE=0。';
 }

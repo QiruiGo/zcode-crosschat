@@ -1412,7 +1412,10 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       final.text =
         `${final.text}\ncontext: ${detail} 超阈值`
         + `（≥ ${formatBytesShort(CONTEXT_NUDGE_BYTES)} 或 ${CONTEXT_NUDGE_MESSAGES} 条）`
-        + '——建议先 xc_team({action:"checkpoint"}) 落盘，再压缩或开新会话；不自动压缩，XC_CONTEXT_NUDGE=0 可关';
+        // v0.10.7（N6/P7）：与 hook 提醒同口径——checkpoint 只落未读摘要，清不掉积压，
+        // 先 xc_read 消费（或 handoff 换会话），再 checkpoint；明说不搬走信箱全文。
+        + '——建议先 xc_read({scope:"inbox"}) 消费未读（或 xc_read({scope:"handoff"}) 换新会话），'
+        + '再 xc_team({action:"checkpoint"}) 落盘摘要；checkpoint 不搬走信箱全文；不自动压缩，XC_CONTEXT_NUDGE=0 可关';
     }
 
     return okResult(final.text, {

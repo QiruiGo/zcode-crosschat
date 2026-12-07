@@ -86,7 +86,11 @@ export function renderDispatch(
 }
 
 export function renderInbox(consumed: number, discarded: number, unread: number, malformed = 0, batchPointer = ""): string {
-  const base = `Inbox: ${consumed} message(s) consumed, ${discarded} stale discarded, ${unread} unread remain`;
+  // v0.10.7（N6/P4）：stale 段只在**本次新丢弃 > 0** 时出现（与 malformed 段同款条件拼接）
+  // ——discarded 的计数口径已改为「本次才打标的新丢弃」（core/mailbox.ts
+  // readCurrentMailboxLocked），计数不变时不再每轮复读同一句话。
+  const stale = discarded > 0 ? `, ${discarded} stale discarded` : "";
+  const base = `Inbox: ${consumed} message(s) consumed${stale}, ${unread} unread remain`;
   // v0.5.1（故障注-3 修复）：不可解析坏行计数披露——此前坏行被静默跳过（仅审计
   // 留痕），整箱乱码时静默当空箱，调用方无从得知有消息协议层不可恢复。
   const bad = malformed > 0 ? `; ${malformed} unreadable line(s) skipped` : "";

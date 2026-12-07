@@ -266,11 +266,16 @@ describe("v0.9.8 组 O C1：contextNudgeDecision 四态", () => {
 // ---------------------------------------------------------------------------
 
 describe("v0.9.8 组 O C1：renderContextNudgeLine", () => {
-  it("含「建议 checkpoint 后压缩/新会话」+「不自动压缩」+ 可关 env + 阈值事实", () => {
+  // v0.10.7（N6/P7）改口径：旧断言「建议 checkpoint 后压缩/新会话」描述的是被换下的
+  // 旧建议序（checkpoint 先行）——checkpoint 只落未读摘要、清不掉邮箱积压，新序为
+  // 「先 xc_read 消费未读（或 handoff 换新会话），再 checkpoint 落盘摘要」。本用例随
+  // 新口径改写（专项断言在 checkpoint-v0107-n6-nudge-text.test.ts）。
+  it("含「先 xc_read 消费、再 checkpoint」+「不自动压缩」+ 可关 env + 阈值事实", () => {
     const line = renderContextNudgeLine({ bytes: 5 * 1024 * 1024, messages: 777 });
-    expect(line).toContain("xc_team({action:\"checkpoint\"})");
-    expect(line).toContain("压缩或开新会话");
+    expect(line.indexOf('xc_read({scope:"inbox"})')).toBeLessThan(line.indexOf('xc_team({action:"checkpoint"})'));
+    expect(line).toContain("换新会话");
     expect(line).toContain("xc_read({scope:\"handoff\"})");
+    expect(line).toContain("不搬走信箱全文");
     expect(line).toContain("不自动压缩");
     expect(line).toContain("XC_CONTEXT_NUDGE=0");
     expect(line).toContain("777 条");
