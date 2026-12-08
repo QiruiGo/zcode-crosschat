@@ -372,3 +372,39 @@ export function wakeDisabledReason(gate: WakeGate): string {
   // gate.warning 自带 "WARNING " 前缀（readWorkspaceConfigFile 统一标注），原样内联。
   return gate.warning !== undefined ? `${base}；${gate.warning}` : base;
 }
+
+/**
+ * v0.10.7（N1）：wake-disabled 长注释节流的**闸指纹**——来源层 + 接管标记 + 畸形披露。
+ * 任意一分量变化即视为「配置变更」：跳过原因/回执 note 回归全文（wakeDisabledReason），
+ * 其余同指纹的重复挡下只给短码（{@link wakeDisabledShortReason}）。
+ */
+export function wakeDisabledFingerprint(gate: WakeGate): string {
+  return `${gate.source}|${gate.takenOver === true ? "takenOver" : ""}|${gate.warning ?? ""}`;
+}
+
+/**
+ * v0.10.7（N1）：wake-disabled 的**短码原因行**——同指纹重复挡下（冷却窗内的静默返回、
+ * 或过窗后的再次尝试）用它，不再整段重复开启指引。全文见 {@link wakeDisabledReason}
+ * （首见/指纹变更时仍用全文）；开启方法的可查指向落在 PROTOCOL §9 配置 env 全表。
+ */
+export function wakeDisabledShortReason(gate: WakeGate): string {
+  return `wake-disabled: 交互式会话自动唤醒未开启（来源 ${gate.source}）——同因此前已记录完整指引；`
+    + `开启方法见 docs/PROTOCOL.md §9 配置 env 全表（XC_WAKE_ENABLED / ${WORKSPACE_CONFIG_FILENAME} 的 wake_enabled）`;
+}
+
+/**
+ * v0.10.7（N1）：wake 关闭挡下的**按收件人冷却**窗（ms）——读 env
+ * `XC_DISPATCH_RESUME_COOLDOWN_MS`，与看门狗补醒冷却（engine/watchdog.ts
+ * dispatchResumeCooldownMsFromEnv）**同名同语义**：未设/空串 → 缺省 120s；`0` = 显式
+ * 不冷却；负数/非有限/不可解析 → 回落缺省（不静默关闸）。本函数独立于 watchdog 模块
+ * （attemptWake 不得反向依赖 watchdog，避免环）；两处解析刻意逐字同口径。
+ */
+export const WAKE_DISABLED_COOLDOWN_DEFAULT_MS = 120_000;
+
+export function wakeDisabledCooldownMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env["XC_DISPATCH_RESUME_COOLDOWN_MS"];
+  if (raw === undefined || raw.trim() === "") return WAKE_DISABLED_COOLDOWN_DEFAULT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return WAKE_DISABLED_COOLDOWN_DEFAULT_MS;
+  return n;
+}

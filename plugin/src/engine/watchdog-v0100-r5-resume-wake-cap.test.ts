@@ -5,9 +5,10 @@
  * 缺口：补醒只有 120s 冷却窗（一个窗内不重复），没有总次数上限——成员空闲、无在途唤醒、
  * 收件箱有未读派单/未读紧急回执而**始终不认领**时，看门狗每过一个冷却窗就补醒一次
  * （实测 t0 / t0+121s / t0+242s 三次真唤醒），每次补醒一整棵无头进程树 ⇒ 慢速唤醒风暴。
- * 修法（仿 mcp/tools-tasks.ts 的 urgent 回单上限）：同一成员 10min 窗内**真起进程树**的
- * 补醒（dispatch-resume / report-resume ∧ delivered≠mailbox）达 XC_RESUME_WAKE_MAX（缺省 5）
- * → 不补醒、不动邮箱、只落 `resume-wake-deferred` 审计；计数读失败 → 0（fail-open）。
+ * 修法（仿 mcp/tools-tasks.ts 的 urgent 回单上限）：同一成员 10min 窗内的补醒**尝试**
+ * （dispatch-resume / report-resume 行；v0.10.7 N1 起 mailbox 降级也计数）达
+ * XC_RESUME_WAKE_MAX（缺省 5）→ 不补醒、不动邮箱、只落 `resume-wake-deferred` 审计；
+ * 计数读失败 → 0（fail-open）。
  *
  * 覆盖：
  * 1. env 口径（与 urgent 同款：不接受「关闭用 0」）；
@@ -231,18 +232,22 @@ describe("v0.10.0 集成员·R5：countRecentResumeWakes（有界尾读六条判
     appendFileSync(join(root, "logs", "engine.jsonl"), `${JSON.stringify({ ts: NOW - 60_000, ...event })}\n`, "utf8");
   }
 
-  it("只数 dispatch-resume / report-resume ∧ to 命中 ∧ delivered 非 mailbox ∧ 窗内", async () => {
+  it("只数 dispatch-resume / report-resume ∧ to 命中 ∧ 窗内（v0.10.7 N1 起按尝试计数，不再看 delivered）", async () => {
     appendEvent({ event: "dispatch-resume", to: "b", delivered: "wake" });
     appendEvent({ event: "report-resume", to: "b", delivered: "wake", urgent: true });
-    appendEvent({ event: "dispatch-resume", to: "b", delivered: "wake" });
+    appendEvent({ event: "dispatch-resume", to: "b", delivered: "mailbox" });
     expect(await countRecentResumeWakes(root, "b", NOW)).toBe(3);
   });
 
-  it("被闸挡下只落邮箱的行（delivered=mailbox）不占额度——防的是进程树风暴，不是尝试次数", async () => {
+  // v0.10.7（N1）口径变更：mailbox 降级的行**也占额度**。旧口径（只数 delivered!=='mailbox'）
+  // 在唤醒被关闭时上限永不生效——同一批未读被每轮重复补记（每次仍写一条审计，只是不
+  // spawn）；改按「尝试」计数后，wake 关闭期间的上限由 N1 的 120s 冷却 + 尝试计数双闸
+  // 兜住（被冷却压下的尝试零审计行，天然不重复占额度）。
+  it("被闸挡下只落邮箱的行（delivered=mailbox）也占额度——v0.10.7 起防的是尝试风暴（含 wake 关闭时的重复补记）", async () => {
     appendEvent({ event: "dispatch-resume", to: "b", delivered: "mailbox" });
     appendEvent({ event: "report-resume", to: "b", delivered: "mailbox" });
     appendEvent({ event: "dispatch-resume", to: "b", delivered: "wake" });
-    expect(await countRecentResumeWakes(root, "b", NOW)).toBe(1);
+    expect(await countRecentResumeWakes(root, "b", NOW)).toBe(3);
   });
 
   it("别人的 to / 别的补醒无关事件 / 窗外行 全部不数", async () => {

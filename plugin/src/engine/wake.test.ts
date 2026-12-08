@@ -483,8 +483,13 @@ describe("attemptWake", () => {
     await seedMailbox();
     for (const raw of ["TRUE", "1", "", undefined]) {
       const captured: CapturedSpawn[] = [];
+      // v0.10.7（N1）：显式关冷却——本用例逐个 raw 值各断言一条 wake-skipped 行，
+      // 同收件人连续四次尝试在 120s 冷却窗内会被压下（那是 N1 的预期行为，另见
+      // wake-v0107-n1-cooldown.test.ts），与本用例的闸语义断言无关。
+      const env: NodeJS.ProcessEnv = { XC_DISPATCH_RESUME_COOLDOWN_MS: "0" };
+      if (raw !== undefined) env["XC_WAKE_ENABLED"] = raw;
       const res = await attemptWake(baseReq({
-        env: raw === undefined ? {} : { XC_WAKE_ENABLED: raw },
+        env,
         spawn: fakeSpawn(1, captured),
       }));
       expect(res.delivered).toBe("mailbox");

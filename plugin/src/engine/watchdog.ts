@@ -349,8 +349,8 @@ export function dispatchResumeCooldownMsFromEnv(env: NodeJS.ProcessEnv = process
 //
 // 修法（仿 mcp/tools-tasks.ts 的 urgent 回单防风暴上限，同族同纪律）：
 // - 计数真源 = engine.jsonl 有界尾读里 `event ∈ {dispatch-resume, report-resume}`
-//   ∧ `to` = 该成员 ∧ `delivered !== 'mailbox'`（真起进程树的行；被容量闸/唤醒闸挡下
-//   只落邮箱的行不占额度）∧ 时刻落在 10min 窗内；
+//   ∧ `to` = 该成员 ∧ 时刻落在 10min 窗内。v0.10.7（N1）起按**尝试**计数——mailbox
+//   降级的行也占额度（旧口径只数真起进程树的行，唤醒被关闭时上限永不生效）；
 // - 读失败/坏行 → 0（**fail-open**：闸只防风暴、不拦投递，绝不因观测面故障把消息打死）；
 // - 命中上限 → 本轮不进 dispatchResumeCandidates（判据落在 phase 1 冷却判据之后），
 //   只落 `resume-wake-deferred` 审计；**邮箱消息不动**（pull 兜底不变）。
@@ -392,9 +392,14 @@ export function resumeWakeMaxFromEnv(env: NodeJS.ProcessEnv = process.env): numb
 }
 
 /**
- * 统计窗内该成员**已生效**的补醒次数（engine.jsonl 有界尾读；只数
- * `dispatch-resume` / `report-resume` ∧ `to` 命中 ∧ `delivered !== 'mailbox'`
- * ∧ 时刻落窗内的行——被闸挡下只落邮箱的行不占额度）。
+ * 统计窗内该成员的补醒**尝试**次数（engine.jsonl 有界尾读；只数
+ * `dispatch-resume` / `report-resume` ∧ `to` 命中 ∧ 时刻落窗内的行）。
+ *
+ * v0.10.7（N1）口径变更：mailbox 降级的行**也占额度**（按「尝试」计数，不再只数
+ * 真起进程树的行）——旧口径在唤醒被关闭时上限永不生效，同一批未读被每轮重复补记
+ * （每次仍写一条审计，只是不 spawn）。真唤醒风暴防护不减弱：120s 冷却（N1 起对
+ * wake-disabled 挡下也生效）+ 尝试计数双闸叠加。被冷却**压下**的尝试零审计行，
+ * 天然不占额度（没有行就没有尝试）。
  *
  * 纯观测面计数：读失败/坏行一律跳过（返回已数到的部分），绝不因此抛错（fail-open）。
  */
@@ -430,8 +435,8 @@ export async function countRecentResumeWakes(
       const event = value as Record<string, unknown>;
       if (event['event'] !== RESUME_SCENE_DISPATCH && event['event'] !== RESUME_SCENE_REPORT) continue;
       if (event['to'] !== to) continue;
-      // 「真起进程树」= delivered 非 mailbox（容量闸/唤醒闸挡下只落邮箱的行不占额度）。
-      if (event['delivered'] === 'mailbox') continue;
+      // v0.10.7（N1）：按「尝试」计数——mailbox 降级的行也占额度（旧行为只数真唤醒，
+      // 唤醒被关闭时上限永不生效，同一批未读被每轮重复补记）。
       const ts = event['ts'];
       if (typeof ts !== 'number' || !plausibleLivenessTs(ts, now)) continue;
       if (now - ts > windowMs) continue;
@@ -1163,6 +1168,10 @@ async function notifyAndWake(
       // 是为了让「忙闲闸挡下 ⇒ 零 attemptWake」可被 fake spawn 的调用计数直接观测。
       ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}),
     });
+    // v0.10.7（N1）：wake 关闭的按收件人冷却压下（attemptWake 已零审计返回）——告警
+    // 唤醒同样不写 watchdog-wake、不进本轮摘要（renotify 重发路径经本函数同享）。
+    // urgent 告警本身已落邮箱（上方第一段），收方下回合可见，pull 兜底不丢。
+    if (sent.wakeSuppressedCooldownMs !== undefined) continue;
     summary.wakes.push({
       to: recipient.key,
       delivered: sent.delivered,
@@ -1495,6 +1504,9 @@ export async function resumeIdleMembersOnce(
       ...(deps.capacitySample !== undefined ? { capacitySample: deps.capacitySample } : {}),
       ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}),
     });
+    // v0.10.7（N1）：wake 关闭的按收件人冷却压下 → 零审计（与 sweepMembersOnce §4.7
+    // 同口径；中断恢复的一次性补醒不豁免——它也是引擎自动路径）。
+    if (sent.wakeSuppressedCooldownMs !== undefined) continue;
     await logEngineEvent(stateRoot, {
       event: scene, teamId, to: member.key, sessionId, taskIds,
       messageIds: resumeIds.map((m) => m.id!), delivered: sent.delivered, cooldownMs: resumeCooldownMs,
@@ -2459,6 +2471,10 @@ export async function sweepMembersOnce(
         // v0.10.0（集成员·第 5 轮 / 对抗 ADV-02）：测试注入的 spawn（缺省 = 真 spawnResume）。
         ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}),
       });
+      // v0.10.7（N1）：wake 关闭的按收件人冷却压下（attemptWake 已零审计返回）——本路径
+      // 同样不写自己的审计、不进本轮摘要：冷却窗内对同一收件人零新增
+      // dispatch-resume/report-resume（重复补记即噪音源）。邮箱消息不动（pull 兜底）。
+      if (sent.wakeSuppressedCooldownMs !== undefined) continue;
       summary.dispatchResumed.push({
         key: candidate.key,
         scene: candidate.scene,

@@ -430,7 +430,12 @@ describe("v0.9.2 打回 V092-02：已判 pid-dead 的成员一律不作收件人
     const second = await sweepMembersOnce(deps());
     expect(second.dead).toEqual(["b"]);
     expect(second.leadCurrentlyDead).toBe(true);
-    expect(second.wakes.map((w) => w.to)).toEqual(["c"]);
+    // v0.10.7（N1）：本文件 deps 未设 XC_WAKE_ENABLED（成员层默认关）——第 1 轮对 c 的
+    // 唤醒尝试已给 c 记下 120s 按收件人冷却，第 2 轮（间隔远小于冷却窗）被压下：
+    // summary.wakes / watchdog-wake 零新增是预期降噪行为。「改投活成员」由邮箱面断言——
+    // 告警文案在 attemptWake 之前落箱（pull 兜底不丢），c 收到第二条、死 lead a 恒零写入。
+    expect(second.wakes).toEqual([]);
+    expect(await readMailboxLen("c")).toBe(2);
     expect(await readMailboxLen("a")).toBe(0); // 已死 lead 的邮箱仍然零写入
     expect(eventsOf("wake-failed")).toHaveLength(0);
     expect(eventsOf("wake-retry-failed")).toHaveLength(0);

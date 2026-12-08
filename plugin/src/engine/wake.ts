@@ -176,7 +176,10 @@ import {
 } from "../core/capacity";
 import {
   resolveWakeGate,
+  wakeDisabledCooldownMsFromEnv,
+  wakeDisabledFingerprint,
   wakeDisabledReason,
+  wakeDisabledShortReason,
   wakeGateFromRaw,
   workspaceConfigFile,
   type WakeGate,
@@ -1703,6 +1706,12 @@ export interface WakeAlertState {
   deferred: { count: number; windowStartedAt: number; alertedAt: number };
   /** wake 关闭持续态（B3②：生效值连续 false 的起始时刻 + 告警时刻）。 */
   wakeOff: { since: number; alertedAt: number };
+  /**
+   * v0.10.7（N1）：wake 关闭挡下的**按收件人冷却账**——键 = 被唤醒会话 sessionId
+   * （缺省 `teamId/to`），值 = 最近一次未压下尝试的时刻 + 闸指纹（指纹变更即「首次」，
+   * 长注释回归全文）。旧文件无本节 → 空（宽容语义，与 deferred/wakeOff 同族）。
+   */
+  wakeDisabledCooldown: Record<string, { at: number; fingerprint: string }>;
 }
 
 /** 告警状态文件路径：`<stateRoot>/capacity/wake-alert-state.json`（与冷却记录同目录）。 */
@@ -1712,7 +1721,12 @@ export function wakeAlertStateFile(stateRoot: string): string {
 
 /** 空状态（无文件/损坏/版本不匹配时）。 */
 export function emptyWakeAlertState(): WakeAlertState {
-  return { version: 1, deferred: { count: 0, windowStartedAt: 0, alertedAt: 0 }, wakeOff: { since: 0, alertedAt: 0 } };
+  return {
+    version: 1,
+    deferred: { count: 0, windowStartedAt: 0, alertedAt: 0 },
+    wakeOff: { since: 0, alertedAt: 0 },
+    wakeDisabledCooldown: {},
+  };
 }
 
 /** 读告警状态（损坏/缺字段/版本不匹配 → 空状态）。永不抛。 */
@@ -1722,6 +1736,19 @@ export async function readWakeAlertState(stateRoot: string): Promise<WakeAlertSt
     if (parsed["version"] !== 1) return emptyWakeAlertState();
     const deferred = parsed["deferred"] as Record<string, unknown> | null | undefined;
     const wakeOff = parsed["wakeOff"] as Record<string, unknown> | null | undefined;
+    // v0.10.7（N1）：旧文件无 wakeDisabledCooldown → 空；条目畸形（at 非法/指纹非串）丢弃。
+    const cooldownRaw = parsed["wakeDisabledCooldown"];
+    const wakeDisabledCooldown: Record<string, { at: number; fingerprint: string }> = {};
+    if (typeof cooldownRaw === "object" && cooldownRaw !== null) {
+      for (const [key, value] of Object.entries(cooldownRaw as Record<string, unknown>)) {
+        if (typeof value !== "object" || value === null) continue;
+        const at = (value as Record<string, unknown>)["at"];
+        const fingerprint = (value as Record<string, unknown>)["fingerprint"];
+        if (typeof at !== "number" || !Number.isFinite(at) || at < 0) continue;
+        if (typeof fingerprint !== "string") continue;
+        wakeDisabledCooldown[key] = { at, fingerprint };
+      }
+    }
     return {
       version: 1,
       deferred: {
@@ -1730,6 +1757,7 @@ export async function readWakeAlertState(stateRoot: string): Promise<WakeAlertSt
         alertedAt: num(deferred?.["alertedAt"], 0),
       },
       wakeOff: { since: num(wakeOff?.["since"], 0), alertedAt: num(wakeOff?.["alertedAt"], 0) },
+      wakeDisabledCooldown,
     };
   } catch {
     return emptyWakeAlertState();
@@ -1850,9 +1878,16 @@ export async function resetWakeDeferralWindow(stateRoot: string): Promise<void> 
  * （缺省 30min）**且此刻有 pending 消息**（任一成员邮箱有未读）→ urgent lead 一次
  * （`wakeOff.alertedAt` 记账；生效值恢复 true 由 {@link resetWakeOffTracker} 清零）。
  * 没有 pending 不告警——关闭唤醒但无积压时没有说话的必要（防「关了开关还被催」）。
+ *
+ * v0.10.7（N1）起与**按收件人冷却 + 长注释指纹**共用一份 state（见
+ * {@link gateWakeDisabledCooldown}）：本函数改传入的 state 并**自行落盘**（告警分支
+ * 先写盘再发 urgent——进程崩在两者之间靠盘上 alertedAt 防重复催）。冷却压下的尝试
+ * 也调用本函数——B3② 是安全阀，不许被冷却饿死（N1 的「零新增」只约束
+ * wake-skipped/dispatch-resume/report-resume/watchdog-wake，不含 wake-off-alert）。
  */
-export async function trackWakeOff(
+async function trackWakeOffOnState(
   stateRoot: string,
+  state: WakeAlertState,
   env: NodeJS.ProcessEnv,
   now: number,
   teamId: string,
@@ -1863,7 +1898,6 @@ export async function trackWakeOff(
 ): Promise<void> {
   const thresholdMs = wakeOffAlertMsFromEnv(env);
   if (thresholdMs <= 0) return; // 告警关（0=显式关闭）
-  const state = await readWakeAlertState(stateRoot);
   let changed = false;
   if (state.wakeOff.since <= 0) {
     state.wakeOff = { since: now, alertedAt: 0 };
@@ -1900,6 +1934,61 @@ export async function trackWakeOff(
     }
   }
   if (changed) await writeWakeAlertState(stateRoot, state);
+}
+
+/** v0.10.7（N1）：冷却账条目的保留上界（写入时顺手清陈旧键，防只增不减）。 */
+const WAKE_DISABLED_COOLDOWN_RETAIN_MS = 24 * 3_600_000;
+
+/**
+ * v0.10.7（N1）：wake 关闭挡下的**按收件人冷却闸 + 长注释指纹记账**（一次读改写）。
+ *
+ * 判据：冷却键（被唤醒 sessionId，缺省 `teamId/to`）在 `capacity/wake-alert-state.json`
+ * 的 `wakeDisabledCooldown` 节里有**同指纹**且未过 `XC_DISPATCH_RESUME_COOLDOWN_MS`
+ * （缺省 120s，0=显式不冷却）的条目 → 本次尝试**压下**（suppressed=true，调用方零审计，
+ * 回执短码）；否则记账（本次时刻 + 指纹，顺手清 24h 外陈旧条目）并告诉调用方该用
+ * 全文还是短码（首见/指纹变更 → 全文）。冷却只约束「唤醒被关闭」的挡下——闸打开的
+ * 尝试在调用方判定（先判闸、后判冷却），不经本函数。
+ */
+async function gateWakeDisabledCooldown(input: {
+  stateRoot: string;
+  env: NodeJS.ProcessEnv;
+  now: number;
+  teamId: string;
+  to: string;
+  sessionId?: string;
+  scene: string;
+  gate: WakeGate;
+  spawn?: typeof spawnResume;
+}): Promise<{ suppressed: boolean; useFullReason: boolean }> {
+  const cooldownMs = wakeDisabledCooldownMsFromEnv(input.env);
+  const key = input.sessionId !== undefined && input.sessionId !== "" ? input.sessionId : `${input.teamId}/${input.to}`;
+  const fingerprint = wakeDisabledFingerprint(input.gate);
+  const state = await readWakeAlertState(input.stateRoot);
+  const prev = state.wakeDisabledCooldown[key];
+  if (cooldownMs > 0 && prev !== undefined && prev.fingerprint === fingerprint
+    && input.now - prev.at < cooldownMs) {
+    // 压下：冷却账不动（`at` 不前进），但 B3② 持续态照常推进（安全阀不许被冷却饿死；
+    // 它只在达阈值时有输出，不是每拍一条的噪音源）。
+    await trackWakeOffOnState(
+      input.stateRoot, state, input.env, input.now, input.teamId, input.to, input.scene, input.gate.source, input.spawn,
+    );
+    return { suppressed: true, useFullReason: false };
+  }
+  const useFullReason = prev === undefined || prev.fingerprint !== fingerprint;
+  // 记账 + 顺手清 24h 外的陈旧条目（同一把读改写；无锁 last-writer-wins，最坏同窗双记一次）。
+  const retained: Record<string, { at: number; fingerprint: string }> = {};
+  for (const [k, entry] of Object.entries(state.wakeDisabledCooldown)) {
+    if (input.now - entry.at < WAKE_DISABLED_COOLDOWN_RETAIN_MS) retained[k] = entry;
+  }
+  retained[key] = { at: input.now, fingerprint };
+  state.wakeDisabledCooldown = retained;
+  // B3② wake 关闭持续态（G-18）与冷却账同一份 state：告警分支内部自行落盘并返回，
+  // 之后的整写是幂等补写（含冷却条目）。
+  await trackWakeOffOnState(
+    input.stateRoot, state, input.env, input.now, input.teamId, input.to, input.scene, input.gate.source, input.spawn,
+  );
+  await writeWakeAlertState(input.stateRoot, state);
+  return { suppressed: false, useFullReason };
 }
 
 /** B3②：生效值恢复 true 即清零（下一次持续关闭重新起算）。无状态/已空 → 不写。 */
@@ -3656,6 +3745,13 @@ export interface WakeResult {
   wakeDeferred?: WakeDeferral;
   /** 忙闸的结构化原因；工具面映射为顶层 wakeDeferred 字符串，不污染容量闸对象类型。 */
   wakeDeferredReason?: "recipient-turn-running";
+  /**
+   * v0.10.7（N1）：本次 wake-disabled 尝试被**按收件人冷却**压下（值 = 冷却窗 ms）——
+   * 零审计写入，回执 note 为短码。自动路径（看门狗补醒/告警唤醒/重新通知）据此也
+   * 不写自己的审计事件；工具路径照常记账，只透传 note。闸打开的尝试恒不经冷却，
+   * 本键恒缺省。
+   */
+  wakeSuppressedCooldownMs?: number;
   /** 本次写下的 wake nonce 令牌（wake 态才有）。 */
   nonce?: string;
   /**
@@ -4038,7 +4134,34 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 「wake 关闭不能无声」）；owner-present/inflight 等挡下与开关无关，不记持续态。
     // 达 XC_WAKE_OFF_ALERT_MS（缺省 30min）且有 pending 消息 → urgent lead 一次。
     if (gate.enabled === false) {
-      await trackWakeOff(stateRoot, req.env, now, req.teamId, toKey, req.reason, gate.source, req.spawn);
+      // v0.10.7（N1）：wake 关闭 → **按收件人冷却 + 长注释指纹节流**（与 B3② 同一次
+      // 读改写）。冷却窗内的重复尝试**零审计**（wake-skipped 不写、回执短码）——巡检
+      // 实测同一批未读被每轮重复补记（每分钟一条 wake-disabled 长注释）即此形态。
+      // 冷却键 = 被唤醒 sessionId（缺省 teamId/to）；先判闸后判冷却——闸打开的尝试
+      // 恒不受冷却约束（上面 decideDelivery 已按当前闸读数放行/挡下）。
+      const cooldown = await gateWakeDisabledCooldown({
+        stateRoot, env: req.env, now, teamId: req.teamId, to: toKey,
+        sessionId: req.toSessionId, scene: req.reason, gate, spawn: req.spawn,
+      });
+      if (cooldown.suppressed) {
+        const short = wakeDisabledShortReason(gate);
+        return attachSteer({
+          delivered: "mailbox",
+          note: mailboxOnlyNote(short),
+          wakeSuppressedCooldownMs: wakeDisabledCooldownMsFromEnv(req.env),
+        }, { skipReason: short });
+      }
+      // 未压下（首见/指纹变更/过窗/冷却显式关）：照旧落 wake-skipped——reason 按指纹
+      // 选全文（首见或配置变更）或短码（同指纹的再次尝试）。
+      const reason = cooldown.useFullReason ? pre.reason : wakeDisabledShortReason(gate);
+      await logEngineEvent(stateRoot, {
+        event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+        rawWakeEnabled: rawFlag ?? null, wakeGateSource: gate.source,
+        ...(gate.takenOver === true ? { takenOver: true } : {}),
+        ...(gate.warning !== undefined ? { configWarning: gate.warning } : {}),
+      });
+      // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
+      return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
     }
     await logEngineEvent(stateRoot, {
       event: "wake-skipped", reason: pre.reason, scene: req.reason, teamId: req.teamId, to: toKey,
