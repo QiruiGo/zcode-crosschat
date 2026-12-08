@@ -39,6 +39,8 @@ export const INTERRUPT_MARKER_SOURCE = 'interrupt-marker';
  * （node:sqlite 对未知构造参数不报错），届时 SQLITE_BUSY 按临时错误忽略该次轮询。
  */
 const HOST_DB_BUSY_TIMEOUT_MS = 200;
+/** v0.10.7-02：打开、单次查询与关闭各自的硬上限；超时按 transient 放弃本拍并终止 worker。 */
+const HOST_DB_HARD_TIMEOUT_MS = 2_000;
 
 /** SQLite 结果码（node:sqlite 错误对象带 `errcode`；按值分类，缺省回退消息匹配）。 */
 const SQLITE_BUSY = 5;
@@ -239,11 +241,6 @@ try {
   parentPort.postMessage({ id: 'ready', ok: false, error: { name: error.name, message: error.message, code: error.code, errcode: error.errcode } });
 }
 parentPort.on('message', (message) => {
-  if (message.close === true) {
-    try { db?.close(); parentPort.postMessage({ id: message.id, ok: true, fsBytesRead }); }
-    catch (error) { parentPort.postMessage({ id: message.id, ok: false, fsBytesRead, error: { name: error.name, message: error.message } }); }
-    return;
-  }
   try {
     const row = db.prepare(message.sql).get(...message.params);
     parentPort.postMessage({ id: message.id, ok: true, row });
@@ -299,30 +296,40 @@ parentPort.on('message', (message) => {
         for (const request of pending.values()) request.reject(error);
         pending.clear();
       });
+      const terminate = async (): Promise<void> => {
+        if (worker.threadId === -1) return;
+        await worker.terminate();
+      };
+      const withHardTimeout = async <T>(operation: Promise<T>): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            operation,
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                void terminate();
+                reject(new Error('host db worker timed out'));
+              }, HOST_DB_HARD_TIMEOUT_MS);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      };
       return {
         metrics,
         get: async (sql: string, ...params: unknown[]): Promise<unknown> => {
-          await ready;
+          await withHardTimeout(ready);
           if (readyError !== undefined) throw readyError;
-          return await new Promise((resolvePromise, rejectPromise) => {
+          return await withHardTimeout(new Promise((resolvePromise, rejectPromise) => {
             const id = ++sequence;
             pending.set(id, { resolve: resolvePromise, reject: rejectPromise });
             worker.postMessage({ id, sql, params });
-          });
+          }));
         },
-        close: async (): Promise<void> => {
-          if (worker.threadId === -1) return;
-          const id = ++sequence;
-          try {
-            await new Promise<void>((resolvePromise, rejectPromise) => {
-              pending.set(id, { resolve: () => resolvePromise(), reject: rejectPromise });
-              worker.once('exit', () => resolvePromise());
-              worker.postMessage({ id, close: true });
-            });
-          } finally {
-            await worker.terminate();
-          }
-        },
+        // 关闭不再发死代码 close:true：直接 terminate 即释放线程与 SQLite 句柄；
+        // 因此关闭时的 fsBytesRead 回报也随之丢弃（就绪与查询回报不受影响）。
+        close: async (): Promise<void> => { await terminate(); },
       };
     },
   };
