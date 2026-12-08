@@ -18,7 +18,7 @@
  * XC_MEM_WAKE_GATE=off（容量闸读请求 env）；peer 根钉到 TEMP。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
@@ -324,6 +324,40 @@ describe('v0.10.4 L2：Client 调 xc_relay 走 interactive-lead 消息过滤（B
     const report = events().find((event) => event['event'] === 'report' && event['taskId'] === taskId && event['status'] === 'completed');
     expect(report).toMatchObject({ status: 'completed' });
     expect(report?.['wakeDeferred']).toBeUndefined();
+  });
+
+  it('v0107-client-report-absent-recipient-no-top-level-wakeDeferred', async () => {
+    await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }]);
+    const core = createToolCore(deps());
+    identityStore.bind('conn-a', { sessionKey: 'xc:default:a', teamId: 'default', name: 'a', agentKey: 'a', sessionId: 'sess_a', role: 'peer', boundAt: 1 });
+    identityStore.bind('conn-b', { sessionKey: 'xc:default:b', teamId: 'default', name: 'b', agentKey: 'b', sessionId: 'sess_b', role: 'worker', boundAt: 1 });
+    const taskId = payloadOf(await core.xc_dispatch({ to: 'b', title: '收方缺席回报', prompt: 'p' }, 'conn-a'))['taskId'] as string;
+    const attemptId = payloadOf(await core.xc_claim({ taskId }, 'conn-b'))['attemptId'] as string;
+    await core.xc_report({ taskId, attemptId, status: 'in_progress', result: '开始处理' }, 'conn-b');
+    const evidencePath = join(workDir, 'absent-report-evidence.txt');
+    writeFileSync(evidencePath, 'evidence');
+    // 收方（创建者 a）没有会话记录：readSession 缺席，而不是 idle/busy 的阴性对照。
+    const recipientFile = join(stateRoot, 'registry', 'sessions', 'sess_a.json');
+    expect(existsSync(recipientFile)).toBe(true);
+    unlinkSync(recipientFile);
+    expect(existsSync(recipientFile)).toBe(false);
+    bindStdioAs('b', 'sess_b');
+    const client = await connectClient({ XC_WAKE_ENABLED: 'true' });
+
+    const result = await call(client, 'xc_report', {
+      taskId, attemptId, status: 'completed', result: '完成', evidence: [{ path: evidencePath }],
+    });
+    expect(existsSync(recipientFile), 'absent recipient must not be recreated by report').toBe(false);
+    expect(result['isError']).toBeUndefined();
+    expect(result).toMatchObject({ status: 'completed', wakeBack: 'wake' });
+    expect(result['wakeDeferred']).toBeUndefined();
+    // 防空转：终态回报与收方唤醒尝试都真实发生；缺席本身不产生 busy 延后标记。
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]?.sessionId).toBe('sess_a');
+    const report = events().find((event) => event['event'] === 'report' && event['taskId'] === taskId && event['status'] === 'completed');
+    expect(report).toMatchObject({ status: 'completed', wakeBack: 'wake' });
+    expect(report?.['wakeDeferred']).toBeUndefined();
+    expect(events().some((event) => event['event'] === 'wake' && event['scene'] === 'report')).toBe(true);
   });
 
   it('client-report-normal-in-progress-no-receipt-no-wake-no-wakeDeferred', async () => {
