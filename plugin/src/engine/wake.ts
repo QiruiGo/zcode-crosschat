@@ -281,12 +281,51 @@ export function findWakeFailureEvidence(logText: string): string | undefined {
 }
 
 /**
+ * v0.10.7（N3）：唤醒子**回合完成证据**（纯函数）。
+ *
+ * 只认完整 JSON 对象行：有 projection 时仅接受 status==="idle"；没有 projection
+ * 时接受同时携带 response 与 usage 的结果对象。从尾部向前扫描，半行、非 JSON、
+ * 非 idle projection 一律跳过；@returns 命中行及其之前的非空行数，无证据返回 undefined。
+ */
+export function findWakeTurnCompletion(logText: string): number | undefined {
+  const lines = logText.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!.trim();
+    if (line === "" || !line.startsWith("{")) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+      const record = parsed as Record<string, unknown>;
+      const hasProjection = Object.prototype.hasOwnProperty.call(record, "projection");
+      const projection = record["projection"];
+      const completed = hasProjection
+        ? typeof projection === "object" && projection !== null && !Array.isArray(projection)
+          && (projection as Record<string, unknown>)["status"] === "idle"
+        : Object.prototype.hasOwnProperty.call(record, "response")
+          && Object.prototype.hasOwnProperty.call(record, "usage");
+      if (!completed) continue;
+      let evidenceLines = 0;
+      for (let cursor = 0; cursor <= index; cursor += 1) {
+        if (lines[cursor]!.trim() !== "") evidenceLines += 1;
+      }
+      return evidenceLines;
+    } catch {
+      /* 半行/非 JSON：继续向前找上一条完整对象 */
+    }
+  }
+  return undefined;
+}
+
+/**
  * v0.9.8（V097-09/D3）：读一次 wake 日志的失败证据（读不到/不存在 → undefined）。
  * 与 {@link findWakeFailureEvidence} 同判据；抽出来供回执的**有界二次回读**复用。
  */
 function readWakeFailureEvidenceOrUndefined(logFile: string): string | undefined {
   try {
-    return findWakeFailureEvidence(readFileSync(logFile, "utf8"));
+    const text = readFileSync(logFile, "utf8");
+    // v0.10.7（N3）：失败证据之后若已有完整回合收尾，回执不再把它记成失败第三态。
+    if (findWakeTurnCompletion(text) !== undefined) return undefined;
+    return findWakeFailureEvidence(text);
   } catch {
     return undefined; // 日志尚未落盘/不可读：按「未知」处理，不虚构失败
   }
@@ -3684,6 +3723,8 @@ export interface WakeRequest {
   watchWindowMs?: number;
   /** v0.5.1（FI-7）：失败侦听轮询间隔（ms）；缺省 WAKE_WATCH_POLL_MS（500ms）。 */
   watchPollMs?: number;
+  /** v0.10.7（N3）测试注入：每拍回调，用于断言轮询确实执行过。 */
+  watchTickProbe?: () => void;
   /**
    * v0.9.1（G-12v3）：limbo 超时（ms）；缺省 env XC_LIMBO_TIMEOUT_MS 或内置默认
    * 10min。盖章后无消费确认即自动降级回 unread。测试注入用小值。
@@ -5013,7 +5054,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       wakeLog: retryLogFile, receiptIds: retryIds, retried: true,
       ...(req.urgent === true ? { urgent: true } : {}),
     });
-    startFailureWatch(retryLogFile, true, { nonce: retryToken, sid, ids: retryIds, now: retryNow });
+    startFailureWatch(retryLogFile, true, { nonce: retryToken, sid, ids: retryIds, now: retryNow },
+      () => retryChildPidRef.pid ?? retryPid);
     // v0.9.1（G-12v3）：重试也是一次盖章（markMailboxDelivered）——生命周期监视对
     // 重试轮次同等生效（exit 尾行/limbo 降级/假成功检测从重试盖章时刻起算）。
     // v0.9.6（V095-15/adv3-F2）：**双窗口锚首轮 spawn 时刻**——旧实现 stampedAt=retryNow，
@@ -5073,10 +5115,58 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     targetLogFile: string,
     retried: boolean,
     lease?: { nonce: string; sid: string; ids: readonly string[]; now: number },
+    getChildPid: () => number | undefined = () => childPidRef.pid ?? pid,
   ): void => {
     if (watchWindowMs <= 0 || watchPollMs <= 0) return;
     let rateLimitDisclosed = false;
-    const pollTimer = setInterval(() => {
+    let pendingFailure = false;
+    let pendingEvidence: string | undefined;
+    let settled = false;
+    let pollTimer: ReturnType<typeof setInterval>;
+    let stopTimer: ReturnType<typeof setTimeout>;
+    const clearTimers = (): void => {
+      clearInterval(pollTimer);
+      clearTimeout(stopTimer);
+    };
+    const completeWithRetries = (evidenceLines: number): void => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      void logEngineEvent(stateRoot, {
+        event: "wake-completed-with-retries",
+        where: retried ? "wake-retry-child" : "wake-child",
+        evidenceLines,
+        scene: req.reason,
+        teamId: req.teamId,
+        to: toKey,
+        nonce: wakeNonceDigest(lease?.nonce ?? token),
+        ...(retried ? { retried: true } : {}),
+      }).catch(() => undefined);
+    };
+    const settleFailure = (evidence: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      // v0.9.3（A2）：限流致死的根因已由 wake-degraded 披露 ⇒ wake-failed 不再叠加 urgent。
+      const suppressLeadUrgent = rateLimitDisclosed;
+      if (!retried && isSessionNotFoundEvidence(evidence)) {
+        void (async () => {
+          await releaseOnFailure("wake-child", evidence, undefined, "wake-failed", undefined, suppressLeadUrgent);
+          await retryOnceAfterSessionNotFound(evidence);
+        })().catch(() => undefined);
+        return;
+      }
+      void releaseOnFailure(
+        retried ? "wake-retry-child" : "wake-child",
+        evidence,
+        lease,
+        retried ? "wake-retry-failed" : "wake-failed",
+        retried ? SESSION_NOT_FOUND_RECOVERY : undefined,
+        suppressLeadUrgent,
+      ).catch(() => undefined);
+    };
+    pollTimer = setInterval(() => {
+      req.watchTickProbe?.();
       let text = "";
       try {
         text = readFileSync(targetLogFile, "utf8");
@@ -5099,29 +5189,43 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           }).catch(() => undefined);
         }
       }
+      const completionLines = findWakeTurnCompletion(text);
       const evidence = findWakeFailureEvidence(text);
-      if (evidence === undefined) return;
-      clearInterval(pollTimer);
-      // v0.9.3（A2）：限流致死的根因已由 wake-degraded 披露 ⇒ wake-failed 不再叠加 urgent。
-      const suppressLeadUrgent = rateLimitDisclosed;
-      if (!retried && isSessionNotFoundEvidence(evidence)) {
-        void (async () => {
-          await releaseOnFailure("wake-child", evidence, undefined, "wake-failed", undefined, suppressLeadUrgent);
-          await retryOnceAfterSessionNotFound(evidence);
-        })().catch(() => undefined);
+      if (evidence === undefined) {
+        if (pendingFailure && completionLines !== undefined) completeWithRetries(completionLines);
         return;
       }
-      void releaseOnFailure(
-        retried ? "wake-retry-child" : "wake-child",
-        evidence,
-        lease,
-        retried ? "wake-retry-failed" : "wake-failed",
-        retried ? SESSION_NOT_FOUND_RECOVERY : undefined,
-        suppressLeadUrgent,
-      ).catch(() => undefined);
+      // sessionNotFound 保持既有立即结算语义；其余失败先挂起，等回合收尾或子退。
+      if (!pendingFailure && !retried && isSessionNotFoundEvidence(evidence)) {
+        settleFailure(evidence);
+        return;
+      }
+      if (completionLines !== undefined) {
+        completeWithRetries(completionLines);
+        return;
+      }
+      if (!pendingFailure) {
+        pendingFailure = true;
+        pendingEvidence = evidence;
+        clearTimeout(stopTimer);
+        stopTimer = setTimeout(() => {
+          if (pendingEvidence !== undefined) settleFailure(pendingEvidence);
+        }, WAKE_INFLIGHT_MS);
+        stopTimer.unref?.();
+        return;
+      }
+      pendingEvidence = evidence;
+      const childPid = getChildPid();
+      if (childPid !== undefined && !(req.pidAliveProbe ?? pidAlive)(childPid)) settleFailure(evidence);
     }, watchPollMs);
     pollTimer.unref?.();
-    const stopTimer = setTimeout(() => clearInterval(pollTimer), watchWindowMs);
+    stopTimer = setTimeout(() => {
+      if (pendingFailure && pendingEvidence !== undefined) settleFailure(pendingEvidence);
+      else {
+        settled = true;
+        clearInterval(pollTimer);
+      }
+    }, watchWindowMs);
     stopTimer.unref?.();
   };
   startFailureWatch(logFile, false);
