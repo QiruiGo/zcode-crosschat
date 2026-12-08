@@ -3,11 +3,10 @@
 > 红线（RELEASE-RECON 实测）：① `gh release create --target` 必须传 commit SHA（tag 名 422）；
 > ② 禁用 `gh release delete`（连带删远程 tag）；改资产用 `gh release upload --clobber`；
 > ③ 直接创建正式 release（draft 资产对匿名 404）；
-> ④ push 直连失败单命令借代理 `git -c http.proxy=http://127.0.0.1:7897 push ...`（禁写全局配置）。
+> ④ git 协议不通时用 Git Data API 快进推送（§5.1），不强推、不改全局代理配置。
 
 > **版本占位**：下文 `<VER>` = 本次发布版本号（如 `v0.5.0`），`<VERNUM>` = 去掉 `v` 的版本号（如 `0.5.0`）。
 > 每次发布前先把 `<VER>` / `<VERNUM>` 替换为实值——占位未替换即发布是本 runbook 唯一的硬性失败模式。
-> 当前实例：`VER=v0.5.3` / `VERNUM=0.5.3`。
 
 ## 1. 前置（全部满足才开工）
 - [ ] 本版功能与文档已合入 main（README 与 docs 反映本版能力；本机路径/会话 id 等敏感信息不入库）
@@ -20,21 +19,24 @@
 3. `plugin/package.json` version → `<VERNUM>`
 4. `plugin/package-lock.json` 根 `version` 与 `packages[""].version` → `<VERNUM>`
 5. `plugin/src/mcp/server.ts` SERVER_VERSION → `"<VERNUM>"`
-6. `git add -A && git commit` → `git tag <VER>`
-   → 记录 SHA：`git rev-parse <VER>^{commit}`（步骤 5 要用）
+6. 检查 `git diff --name-only` 与 `git ls-files --others --exclude-standard`，确认只有本版文件；
+   按明确路径暂存并提交（示例路径须替换为实际清单，禁止 `git add -A` / `git add .`）：
+   `git add <path>... && git commit`
+   → 记录 SHA：`git rev-parse HEAD`（步骤 5 要用）
+   → 创建附注标签：`git tag -a <VER> -m "zcode-crosschat <VER>"`
 
 ## 3. 打包
-    node scripts/pack-release.mjs <VER>
-（脚本自断言五处版本一致；v0.9.4 瘦身后依次执行：
+    node scripts/pack-release.mjs <VER> [--keep-stage]
+（脚本自断言六处版本一致；v0.9.4 瘦身后依次执行：
 ① worktree 导出 tag 树（git 调用带 `-c core.autocrlf=false`——不变式「包内无 CRLF」，
    Git for Windows 安装级 autocrlf=true 会把 LF blob 检出成 CRLF）；
-② `npm ci → npm run build → npm prune --omit=dev`（recon/02 §2.3 实测序列，build 依赖 devDependencies 的 esbuild）；
+② `npm ci --no-audit --no-fund → npm run build → npm prune --omit=dev`（build 依赖 devDependencies 的 esbuild）；
 ③ 裁包（B1/B2）：移走 `plugin/node_modules`、`src/**/*.test.ts` 与 `plugin/vitest.config.ts`
    （dist 自包含 + 测试运行时零加载；`plugin/scripts/build.mjs`、`tsconfig.json`、src 生产文件保留）；
 ④ 自包含冒测：在**无 node_modules** 的树上跑 dist import（IMPORT_OK）+ MCP stdio 握手
    `tools/list` 恰 10——零件箱缺失即打包失败；
 ⑤ CRLF 全树兜底扫描；⑥ `tar czf` + SHA256（`<hex>  <文件名>`，sha256sum -c 兼容）。
-硬指标：包 ≤8 MB、文件数 ≤300、README ≤220 行（步骤 4 实测）。）
+`--keep-stage` 仅用于失败排障；正常发布不传。硬指标：包 ≤8 MB、文件数 ≤300、README ≤220 行（步骤 4 实测）。）
 
 ## 4. 本地验证（上传前）
 - `tar -tzf .scratch-release/zcode-crosschat-<VERNUM>-prebuilt-slim.tar.gz | head`
@@ -47,24 +49,88 @@
   - 包内无 CRLF：`grep -rl $'\r' <解包目录>` 为空
   - 生产文件在场：`plugin/dist/{mcp/server.mjs,mcp/wake-helper.mjs,hooks/*.mjs}`、`plugin/hooks/hooks.json`、
     `plugin/skills/`（2）、`plugin/commands/`（8）、`docs/`、`plugin/src` 生产文件（70）、`README.md`、`LICENSE`
-- 隔离装一次：预构建包**不需要 npm install**（dist 自包含，零件箱已裁）：
-  `ZCODE_STORAGE_DIR=<临时目录> plugins marketplace add <解包目录>` → `plugins install zcode-crosschat@dev-zcode-crosschat` → [enabled]
-  → `plugins list` 计数非零即装通（hooks/skills/commands 随安装物化）
+- 隔离装一次：预构建包**不需要 npm install**（dist 自包含，零件箱已裁）。必须在临时空目录中同时重写
+  Windows 的 `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`（POSIX 只需 `HOME`），再调用宿主 CLI；
+  这些变量要在同一条命令链中生效，不能只改其中一个。通用 Bash 示例（`<解包目录>` 换成实际绝对路径）：
+
+  ```bash
+  smoke_root="$(mktemp -d)"
+  mkdir -p "$smoke_root/home" "$smoke_root/appdata" "$smoke_root/localappdata"
+  (
+    export HOME="$smoke_root/home" USERPROFILE="$smoke_root/home"
+    export APPDATA="$smoke_root/appdata" LOCALAPPDATA="$smoke_root/localappdata"
+    zcode plugins marketplace add "<解包目录>" &&
+      zcode plugins install zcode-crosschat@dev-zcode-crosschat &&
+      zcode plugins validate &&
+      zcode plugins list
+  )
+  status=$?
+  rm -rf "$smoke_root"
+  [ "$status" -eq 0 ]
+  ```
+
+  `plugins list` 应显示 `[enabled]`，且 hooks/skills/commands 随安装物化。
+  **不使用 `ZCODE_STORAGE_DIR` 做隔离**：它只隔离插件注册表、会话库等，不隔离 `config.json` 与宿主日志；
+  空存储中的插件钩子不会进入宿主钩子链，验证会漏掉真实接线，甚至执行用户真实配置里的钩子。
 
 ## 5. 发布
+
     git push origin main <VER>
-    # 直连失败时：git -c http.proxy=http://127.0.0.1:7897 push origin main <VER>
     gh release create <VER> --target <步骤2的SHA> --title "zcode-crosschat <VER>" \
       --notes-file .scratch-release/notes-<VER>.md
     gh release upload <VER> \
       .scratch-release/zcode-crosschat-<VERNUM>-prebuilt-slim.tar.gz \
       .scratch-release/zcode-crosschat-<VERNUM>-prebuilt-slim.tar.gz.sha256
 
+### 5.1 git 推送不通时的替代通道（Git Data API）
+
+`github.com` 的 git 协议被重置、但 API 可达时，可用 `gh api` 逐对象推送。先演练本地提交，
+确认其 parent 等于远端 `main`；只允许 fast-forward，禁止强推。下列 `<COMMIT>` 是本地发布提交，
+`<PARENT>` 是远端原 `main`，`tree.json` 须列出本版全部变更路径及各自 blob SHA。
+
+```bash
+repo=QiruiGo/zcode-crosschat
+remote_sha="$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)"
+test "<PARENT>" = "$remote_sha" || exit 1
+
+# 对每个变更文件创建 blob，记录返回的 sha；二进制文件须先 base64 编码。
+gh api "repos/$repo/git/blobs" --method POST \
+  -F content=@<file> -f encoding=utf-8 --jq .sha
+# 二进制文件改用：-f content=<base64> -f encoding=base64
+base_tree="$(gh api "repos/$repo/git/commits/$remote_sha" --jq .tree.sha)"
+# tree.json: {"base_tree":"<base-tree-sha>","tree":[{"path":"<path>","mode":"100644","type":"blob","sha":"<blob-sha>"}]}
+# 删文件时对应条目的 sha 写 null。
+tree_sha="$(gh api "repos/$repo/git/trees" --method POST \
+  --input tree.json --jq .sha)"
+commit_sha="$(gh api "repos/$repo/git/commits" --method POST \
+  -f tree="$tree_sha" -f "parents[]=$remote_sha" \
+  -f message="<提交说明>" --jq .sha)"
+
+# 推送前核对树与远端 ref；任一项不符即停止。
+test "$(git rev-parse '<COMMIT>^{tree}')" = "$tree_sha" || exit 1
+test "$(gh api "repos/$repo/git/commits/$commit_sha" --jq .tree.sha)" = "$tree_sha" || exit 1
+test "$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)" = "$remote_sha" || exit 1
+gh api "repos/$repo/git/refs/heads/main" --method PATCH \
+  -f sha="$commit_sha" -F force=false --silent
+
+# 附注标签：先建 tag object，再建 tag ref；不得用轻量 ref 代替。
+gh api "repos/$repo/git/tags" --method POST \
+  -f tag='<VER>' -f message="zcode-crosschat <VER>" \
+  -f object="$commit_sha" -f type=commit --jq .sha
+gh api "repos/$repo/git/refs" --method POST \
+  -f ref='refs/tags/<VER>' -f sha='<tag-object-sha>' --silent
+gh api "repos/$repo/git/ref/tags/<VER>" --jq '.object.type, .object.sha'
+```
+
+Git Bash 会改写以 `/` 开头的 API 端点，故端点不写前导斜杠。发布后复核远端 `main` 的 tree SHA、
+发布提交 SHA 与 tag object 指向的 commit SHA。Release 用 `gh release create <VER> --target <commit-sha>`
+绑定发布提交；更新资产用 `gh release upload --clobber`，**绝不执行 `gh release delete`**。
+
 ## 6. 发布后自检（输出全部记入验收证据）
     gh release view <VER> --json isDraft,tagName,assets   # isDraft=false、两资产在、body 含 SHA256
     # 匿名下载（无凭证语义；保留资产原名——.sha256 内记录的是原名，改名后 -c 会 FAILED open or read，复核轮 F1 实测）：
     curl -LO <browser_download_url> && sha256sum -c *.sha256
-    # 解包 → 隔离 ZCODE_STORAGE_DIR → marketplace add → install → plugins list [enabled]
+    # 解包 → 按 §4 的 HOME 四件套隔离 → marketplace add → install → plugins list [enabled]
 
 ## 7. 从源码安装与安装 FAQ（v0.9.4 B3：自 README 搬迁，逐条比对零丢失）
 
