@@ -39,6 +39,12 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, what: string
 
 const dirs: string[] = [];
 const sleepers: ReturnType<typeof spawn>[] = [];
+/**
+ * v0.10.7-09：本文件创建的生产 SQLite 连接的「已全部关闭」判定——teardown 先等在途
+ * 连接（worker 线程）真正关闭再删夹具目录：Windows 下句柄未释放就 rmSync 偶发 EPERM
+ * （v0.10.7-25 只治了子进程一面，连接句柄这面是同一清理失败的真因）。
+ */
+const connectorSettled: Array<() => boolean> = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -59,8 +65,28 @@ afterEach(async () => {
     child.kill();
     await waitChildExit(child);
   }
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const settled of connectorSettled.splice(0)) {
+    await vi.waitFor(() => { expect(settled(), '在途 SQLite 连接已关闭').toBe(true); }, { timeout: 3_000, interval: 10 });
+  }
+  for (const dir of dirs.splice(0)) await rmTempDir(dir);
 });
+
+/** v0.10.7-09：Windows 下句柄迟释放的短重试兜底（25ms × 至多 80 次 ≈ 2s 上界）。 */
+async function rmTempDir(dir: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (attempt < 80 && (code === 'EPERM' || code === 'EBUSY' || code === 'ENOTEMPTY')) {
+        await new Promise((resolve) => { setTimeout(resolve, 25); });
+        continue;
+      }
+      throw error;
+    }
+  }
+}
 
 function makeRoot(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -130,10 +156,11 @@ function countingConnector(inner: HostDbConnector): HostDbConnector & { queriedS
   const queried: string[] = [];
   let opened = 0;
   let closed = 0;
+  connectorSettled.push(() => opened === closed);
   return {
     open(): HostDbConnection {
+      const conn = inner.open(); // 抛错（启动降级形态）不计 opened——teardown 判定才不被死账卡住
       opened += 1;
-      const conn = inner.open();
       return {
         get: (sql: string, ...params: unknown[]): unknown => {
           if (sql.includes('FROM turn_usage')) queried.push(String(params[0]));
@@ -145,6 +172,23 @@ function countingConnector(inner: HostDbConnector): HostDbConnector & { queriedS
     queriedSessions: () => [...queried],
     openCount: () => opened,
     closeCount: () => closed,
+  };
+}
+
+/** v0.10.7-09：裸生产连接器的最小追踪包装——teardown 等 worker 真正关闭（EPERM 真因）。 */
+function tracked(inner: HostDbConnector): HostDbConnector {
+  let opened = 0;
+  let closed = 0;
+  connectorSettled.push(() => opened === closed);
+  return {
+    open(): HostDbConnection {
+      const conn = inner.open(); // 抛错（启动降级形态）不计 opened——同 countingConnector
+      opened += 1;
+      return {
+        get: (sql: string, ...params: unknown[]): unknown => conn.get(sql, ...params),
+        close: async (): Promise<void> => { await conn.close(); closed += 1; },
+      };
+    },
   };
 }
 
@@ -182,6 +226,9 @@ describe('v0.10.6 A3：轮询（仅 running 查询、3 秒节拍、不叠加）'
     expect(connector.queriedSessions().slice(-1)).toEqual(['run-1']);
     await advance(INTERVAL);
     await waitFor(() => connector.openCount() === 3, '第二拍查询已发生');
+    // v0.10.7-09：否定性断言（resume/stderr 未调用）前等第二拍查询连接已关闭——
+    // 该拍判定（无标记 → 不迁移不补醒）已做出，断言不再是「尚未发生」的假绿。
+    await waitFor(() => connector.closeCount() === 3, '第二拍查询已完成（判定已做出）');
     expect(connector.openCount()).toBe(3);
     expect(connector.queriedSessions().filter((sid) => sid === 'run-1')).toHaveLength(2);
     expect(connector.queriedSessions().some((sid) => sid === 'idle-1' || sid === 'dead-1')).toBe(false);
@@ -209,8 +256,7 @@ describe('v0.10.6 A3：轮询（仅 running 查询、3 秒节拍、不叠加）'
     const connector = countingConnector(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     const resume = vi.fn(async () => {});
     const handle = await startInterruptRecovery(depsOf(root), { connector, sessionId: 'self', resume, intervalMs: INTERVAL });
-    await advance(INTERVAL);
-    await waitFor(() => resume.mock.calls.length === 1, '本会话迁移完成');
+    await handle?.runTick(); // 返回即本拍完整结束，后续对照断言不再抢在判定前
     expect(connector.queriedSessions().filter((sid) => sid !== '__zcode_crosschat_interrupt_probe__')).toEqual(['self']);
     expect((await readSession(root, 'self'))?.liveness).toBe('idle');
     expect((await readSession(root, 'other'))?.liveness).toBe('running');
@@ -237,7 +283,9 @@ describe('v0.10.6 A3：轮询（仅 running 查询、3 秒节拍、不叠加）'
     expect(connector.queriedSessions().filter((sid) => sid === 'run-1')).toHaveLength(1);
     releaseResume?.();
     await advance(1);
-    await advance(INTERVAL); // 释放后下一拍照常（幂等：无二次迁移/补醒）
+    // v0.10.7-09：释放后的一拍改 runTick 直驱（advanceTimersByTimeAsync 不 flush 真实
+    // 查询 IO）——await 返回即整拍完成，「恰 1」断言不再有假绿窗口。
+    await handle?.runTick(); // 释放后下一拍照常（幂等：无二次迁移/补醒）
     expect(resume).toHaveBeenCalledTimes(1);
     handle?.stop();
   });
@@ -245,8 +293,10 @@ describe('v0.10.6 A3：轮询（仅 running 查询、3 秒节拍、不叠加）'
   it('interrupt-poll-transient-errors-silent：locked/busy 忽略该次轮询——不报错、不审计、继续', async () => {
     const root = makeRoot('xc-intr-a3-tr-');
     await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
+    let opens = 0;
     const failing: HostDbConnector = {
       open: (): HostDbConnection => {
+        opens += 1;
         throw Object.assign(new Error('database is locked'), { errcode: 5 });
       },
     };
@@ -254,7 +304,13 @@ describe('v0.10.6 A3：轮询（仅 running 查询、3 秒节拍、不叠加）'
     const resume = vi.fn(async () => {});
     const handle = await startInterruptRecovery(depsOf(root), { connector: failing, stderr, resume, sessionId: 'run-1', intervalMs: INTERVAL });
     expect(handle).toBeDefined(); // 临时错误不降级
-    await advance(INTERVAL * 3);
+    // v0.10.7-09：三拍改 runTick 直驱——await 返回即该拍完整走完（listRunning →
+    // open 抛错 → transient 判定已做出），「不迁移不补醒不报错」不再是「尚未发生」
+    // 的假绿；假时钟的 advanceTimersByTimeAsync 不会 flush 真实 fs IO。
+    await handle?.runTick();
+    await handle?.runTick();
+    await handle?.runTick();
+    expect(opens).toBe(4); // 启动探测 + 三拍：每拍都真实尝试了查询（继续轮询）
     expect(stderr).not.toHaveBeenCalled();
     expect(readEngineEvents(root)).toHaveLength(0);
     expect((await readSession(root, 'run-1'))?.liveness).toBe('running');
@@ -309,7 +365,7 @@ describe('v0.10.6 A4：降级（静默关闭 + 恰一行 stderr + stale 清扫�
     const root = makeRoot('xc-intr-a4-');
     const host = makeHostDb();
     const cases: Array<{ name: string; connector?: HostDbConnector; loadSqlite?: () => Promise<unknown> }> = [
-      { name: 'db-missing', connector: createNodeSqliteConnector({ DatabaseSync }, join(host.dbPath, '..', 'missing.sqlite')) },
+      { name: 'db-missing', connector: tracked(createNodeSqliteConnector({ DatabaseSync }, join(host.dbPath, '..', 'missing.sqlite'))) },
       { name: 'not-a-database', connector: makeBadFileConnector(root) },
       { name: 'schema-missing', connector: makeNoTableConnector() },
       { name: 'permission', connector: makeFailingOpenConnector('EACCES') },
@@ -342,7 +398,7 @@ describe('v0.10.6 A4：降级（静默关闭 + 恰一行 stderr + stale 清扫�
     await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
     const host = makeHostDb();
     let schemaBroken = false;
-    const inner = createNodeSqliteConnector({ DatabaseSync }, host.dbPath);
+    const inner = tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     const connector: HostDbConnector = {
       open: (): HostDbConnection => {
         const conn = inner.open();
@@ -372,7 +428,7 @@ describe('v0.10.6 A4：降级（静默关闭 + 恰一行 stderr + stale 清扫�
     // 检测降级形态：库不存在。
     const stderr = vi.fn();
     const handle = await startInterruptRecovery(depsOf(root), {
-      connector: createNodeSqliteConnector({ DatabaseSync }, join(root, 'missing.sqlite')),
+      connector: tracked(createNodeSqliteConnector({ DatabaseSync }, join(root, 'missing.sqlite'))),
       stderr,
       intervalMs: INTERVAL,
     });
@@ -391,7 +447,7 @@ describe('v0.10.6 A4：降级（静默关闭 + 恰一行 stderr + stale 清扫�
 function makeBadFileConnector(root: string): HostDbConnector {
   const badPath = join(root, 'bad.sqlite');
   writeFileSync(badPath, 'not a sqlite database');
-  return createNodeSqliteConnector({ DatabaseSync }, badPath);
+  return tracked(createNodeSqliteConnector({ DatabaseSync }, badPath));
 }
 
 function makeNoTableConnector(): HostDbConnector {
@@ -400,7 +456,7 @@ function makeNoTableConnector(): HostDbConnector {
   const db = new DatabaseSync(dbPath);
   db.exec('CREATE TABLE session (session_id text primary key, last_outcome text)');
   db.close();
-  return createNodeSqliteConnector({ DatabaseSync }, dbPath);
+  return tracked(createNodeSqliteConnector({ DatabaseSync }, dbPath));
 }
 
 function makeFailingOpenConnector(code: string): HostDbConnector {
@@ -419,7 +475,7 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
     await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
     const host = makeHostDb();
     host.addMarker('run-1', 'turn-1', NOW - 5_000);
-    const connector = createNodeSqliteConnector({ DatabaseSync }, host.dbPath);
+    const connector = tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     const resume = vi.fn(async () => {});
     const handle = await startInterruptRecovery(depsOf(root), { connector, resume, sessionId: 'run-1', intervalMs: INTERVAL });
     await advance(INTERVAL);
@@ -432,7 +488,9 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
     const idles = readEngineEvents(root).filter((event) => event['event'] === 'session-idle');
     expect(idles).toHaveLength(1);
     expect(idles[0]).toMatchObject({ source: 'interrupt-marker', turnId: 'turn-1' });
-    // 后续拍：同 turn 幂等——不再迁移、不再补醒。
+    // 后续拍：同 turn 幂等——不再迁移、不再补醒。v0.10.7-09：此断言无时序窗口——记录
+    // 已 idle，后续拍在 listRunning 候选层就被过滤（零查询零动作），重复 resume 需要
+    // listRunning 过滤与 B5 锁内复验两层同时失效，不属本断言职责，无需等待锚。
     await advance(INTERVAL * 3);
     expect(resume).toHaveBeenCalledTimes(1);
     expect(readEngineEvents(root).filter((event) => event['event'] === 'session-idle')).toHaveLength(1);
@@ -444,7 +502,7 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
     await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
     const host = makeHostDb();
     host.addMarker('run-1', 'turn-1', NOW - 5_000);
-    const connector = createNodeSqliteConnector({ DatabaseSync }, host.dbPath);
+    const connector = tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     const resumeA = vi.fn(async () => {});
     const resumeB = vi.fn(async () => {});
     const handleA = await startInterruptRecovery(depsOf(root), { connector, resume: resumeA, sessionId: 'run-1', intervalMs: INTERVAL });
@@ -491,7 +549,7 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
     await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
     const host = makeHostDb();
     host.addMarker('run-1', 'turn-1', NOW - 5_000);
-    const inner = createNodeSqliteConnector({ DatabaseSync }, host.dbPath);
+    const inner = tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     let release!: () => void;
     let arrived!: () => void;
     const reached = new Promise<void>((resolve) => { arrived = resolve; });
@@ -532,7 +590,7 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
     host.addMarker('run-1', 'turn-1', NOW - 5_000);
     const resume = vi.fn(async () => {});
     const handle = await startInterruptRecovery(depsOf(root), {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath), sessionId: 'run-1', resume, intervalMs: INTERVAL,
+      connector: tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath)), sessionId: 'run-1', resume, intervalMs: INTERVAL,
     });
     await advance(INTERVAL);
     await waitFor(() => resume.mock.calls.length === 1, '证言失败不丢弃本次迁移的补醒');
@@ -553,7 +611,7 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
     };
     const resume = vi.fn(async () => {}); // 补醒路径注入为观察哨——spawn 只能来自它内部
     const handle = await startInterruptRecovery(depsOf(root, fakeSpawn), {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      connector: tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath)),
       sessionId: 'run-1',
       resume,
       intervalMs: INTERVAL,
@@ -609,7 +667,7 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
     };
     // 不注入 resume —— 走缺省既有补醒路径（sweepMembersOnce）。
     const handle = await startInterruptRecovery(deps, {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      connector: tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath)),
       sessionId: 'run-1',
       intervalMs: INTERVAL,
     });
@@ -658,12 +716,16 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
       },
     };
     const handle = await startInterruptRecovery(deps, {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      connector: tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath)),
       sessionId: 'run-1',
       intervalMs: INTERVAL,
     });
-    await advance(INTERVAL * 3);
-    await waitFor(async () => (await readSession(root, 'run-1'))?.liveness === 'idle', '检测迁移照常完成');
+    // v0.10.7-09：改 runTick 直驱——await 返回即「迁移 + 缺省补醒整链已完整返回」，
+    // 「零唤醒/零 resume 审计」的否定性断言不再踩「补醒还在途」的假绿窗口。
+    await handle?.runTick();
+    await advance(INTERVAL * 2);
+    await handle?.runTick(); // 后续一拍同样直驱完成：幂等零新增唤醒
+    expect((await readSession(root, 'run-1'))?.liveness).toBe('idle');
     expect(spawnCalls).toHaveLength(0); // 既有路径本来不覆盖的类别：零新增唤醒
     const resumeEvents = readEngineEvents(root).filter((event) => event['event'] === 'dispatch-resume' || event['event'] === 'report-resume');
     expect(resumeEvents).toHaveLength(0);
@@ -686,7 +748,7 @@ describe('v0.10.6 B1/B4/B5：迁移与既有补醒', () => {
     const host = makeHostDb();
     host.addMarker('run-1', 'turn-1', NOW - 5_000);
     const handle = await startInterruptRecovery(depsOf(root), {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      connector: tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath)),
       sessionId: 'run-1',
       resume: vi.fn(async () => {}),
       intervalMs: INTERVAL,
@@ -712,13 +774,17 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
     const record = await readSession(root, 'run-1');
     expect(record?.liveness).toBe('running');
     expect(record?.lastTurnTs).toBe(NOW - 1_000);
+    const connector = countingConnector(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     const handle = await startInterruptRecovery(depsOf(root), {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      connector,
       sessionId: 'run-1',
       resume: vi.fn(async () => {}),
       intervalMs: INTERVAL,
     });
-    await advance(INTERVAL * 3);
+    // v0.10.7-09：三拍均直驱到完整返回，否定性断言前整拍判定已结束。
+    await handle?.runTick();
+    await handle?.runTick();
+    await handle?.runTick();
     expect((await readSession(root, 'run-1'))?.liveness).toBe('running'); // 新回合不被误翻
     expect(readEngineEvents(root).filter((event) => event['event'] === 'session-idle')).toHaveLength(0);
     handle?.stop();
@@ -729,7 +795,7 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
     await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
     const host = makeHostDb();
     host.addMarker('run-1', 'turn-1', NOW - 5_000);
-    const inner = createNodeSqliteConnector({ DatabaseSync }, host.dbPath);
+    const inner = tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     let release!: () => void;
     let arrived!: () => void;
     const reached = new Promise<void>((resolve) => { arrived = resolve; });
@@ -755,6 +821,9 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
     await reached;
     await refreshSessionLastSeen(root, 'run-1', { now: NOW });
     release();
+    // v0.10.7-09：锁屏障——若本拍发起了迁移，它此刻已在锁内按新 lastTurnTs 复验完，
+    // 「最终保持 running」的断言不再踩「迁移还在途」的假绿窗口。
+    await withRegistryLock(root, async () => {});
     await advance(INTERVAL * 2);
     expect((await readSession(root, 'run-1'))?.liveness).toBe('running');
     expect((await readSession(root, 'run-1'))?.lastTurnTs).toBe(NOW);
@@ -763,6 +832,11 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
   });
 
   it('interrupt-new-turn-wins-lock-queue-race：迁移锁排队期间新回合写入，最终保持 running', async () => {
+    // v0.10.7-09：改真时钟——假时钟下 withFileLock 的退避/冲突重试 setTimeout 无人推进，
+    // 释放与再获取在 Windows 上偶发 unlink/open 冲突时 Promise.all 永久挂起（全量里
+    // 两次 20s 超时的真因：负载越高文件竞争概率越大）。本用例不测节拍，tick 用 runTick
+    // 直驱，不依赖定时器面。
+    vi.useRealTimers();
     const root = makeRoot('xc-intr-b3-lock-');
     await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });
     const host = makeHostDb();
@@ -777,16 +851,17 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
     });
     await lockAcquired;
     const handle = await startInterruptRecovery(depsOf(root), { connector, sessionId: 'run-1', resume: vi.fn(async () => {}), intervalMs: INTERVAL });
-    await advance(INTERVAL);
+    // 第一拍只发起不 await：迁移此刻正在锁队列里排队，await 会与「先观测再 releaseLock」
+    // 的用例时序互等死锁（原 advance(INTERVAL) 的 void tick() 同款 fire-and-forget）。
+    const tick1 = handle?.runTick();
     await waitFor(() => connector.queriedSessions().includes('run-1'), '迁移已进入锁队列');
     const promptWrite = refreshSessionLastSeen(root, 'run-1', { now: NOW });
     releaseLock();
-    await Promise.all([holding, promptWrite]);
-    await advance(INTERVAL * 2);
+    await Promise.all([holding, promptWrite, tick1 ?? Promise.resolve()]); // 真定时器下锁退避自然推进
+    await handle?.runTick(); // 再直驱一拍完成（原 advance(INTERVAL * 2)）
     expect((await readSession(root, 'run-1'))?.liveness).toBe('running');
     expect((await readSession(root, 'run-1'))?.lastTurnTs).toBe(NOW);
     handle?.stop();
-    await waitFor(() => connector.closeCount() === connector.openCount(), '在途 SQLite worker 已关闭后才允许清理夹具');
   });
 
   it('interrupt-marker-start-hook-race：SessionStart 在标记之后改写 lastTurnTs → 标记被忽略、保持 running', async () => {
@@ -796,13 +871,17 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
     host.addMarker('run-1', 'turn-1', NOW - 5_000);
     // SessionStart 写入路径（refreshSessionLastSeen，与 UserPromptSubmit 同一写入面）。
     await refreshSessionLastSeen(root, 'run-1', { now: NOW - 2_000, ensureRegToken: true, pid: 4321 });
+    const connector = countingConnector(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     const handle = await startInterruptRecovery(depsOf(root), {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      connector,
       sessionId: 'run-1',
       resume: vi.fn(async () => {}),
       intervalMs: INTERVAL,
     });
-    await advance(INTERVAL * 3);
+    // v0.10.7-09：三拍均直驱到完整返回，否定性断言前整拍判定已结束。
+    await handle?.runTick();
+    await handle?.runTick();
+    await handle?.runTick();
     const record = await readSession(root, 'run-1');
     expect(record?.liveness).toBe('running'); // 已知边界：由 60 分钟清扫兜底
     handle?.stop();
@@ -814,13 +893,17 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
     const host = makeHostDb();
     // 上一个回合正常结束（宿主崩溃时当前回合不写行——库里最新一行仍是旧的 completed）。
     host.addCompletedTurn('run-1', 'turn-0', NOW - 8_000);
+    const connector = countingConnector(createNodeSqliteConnector({ DatabaseSync }, host.dbPath));
     const handle = await startInterruptRecovery(depsOf(root), {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      connector,
       sessionId: 'run-1',
       resume: vi.fn(async () => {}),
       intervalMs: INTERVAL,
     });
-    await advance(INTERVAL * 3);
+    // v0.10.7-09：三拍均直驱到完整返回，否定性断言前整拍判定已结束。
+    await handle?.runTick();
+    await handle?.runTick();
+    await handle?.runTick();
     expect((await readSession(root, 'run-1'))?.liveness).toBe('running');
     expect(readEngineEvents(root).filter((event) => event['event'] === 'session-idle')).toHaveLength(0);
     handle?.stop();
@@ -840,12 +923,15 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
     await writeSessionWitness(root, 'run-1', 'idle', NOW - 4_000);
     const resume = vi.fn(async () => {});
     const handle = await startInterruptRecovery(depsOf(root), {
-      connector: createNodeSqliteConnector({ DatabaseSync }, host.dbPath),
+      connector: tracked(createNodeSqliteConnector({ DatabaseSync }, host.dbPath)),
       sessionId: 'run-1',
       resume,
       intervalMs: INTERVAL,
     });
     await advance(INTERVAL * 4);
+    // v0.10.7-09：此断言无时序窗口——记录已 idle，后续拍在 listRunning 候选层就被过滤
+    // （零查询零动作）；「零再补醒」需要 listRunning 过滤与 B5 复验两层同时失效才可能
+    // 被违反，无需等待锚（runTick 直驱对 idle 记录也是 no-op）。
     // B5 三条件之① 失败（已非 running）且③ 命中：零再迁移、零补审计、零补醒——
     // 审计缺失被接受（尽力而为、不回滚、不重试），不会由后续轮询补写。
     expect((await readSession(root, 'run-1'))?.livenessTs).toBe(NOW - 4_000);

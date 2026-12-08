@@ -50,8 +50,24 @@ beforeEach(() => {
   dirs.push(dir);
   return dir;
 });
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+  // v0.10.7-09：有界重试删目录——唤醒夹具子进程是孤儿（fire-and-forget），Windows 下
+  // 其句柄迟释放时同步 rmSync 偶发 EPERM；25ms × 至多 80 次 ≈ 2s 上界。
+  for (const dir of dirs.splice(0)) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (attempt < 80 && (code === 'EPERM' || code === 'EBUSY' || code === 'ENOTEMPTY')) {
+          await new Promise((resolve) => { setTimeout(resolve, 25); });
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
 });
 
 /** esbuild 打包一个引用真实源码模块的 ESM 入口到 TEMP，返回产物绝对路径。 */
@@ -86,7 +102,7 @@ function childEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 }
 
 /** 跑一个真实 Node 子进程，收齐 stdout 的单行 JSON 与退出码。 */
-function runNode<T>(entry: string, args: string[], env: Record<string, string> = {}): Promise<{ code: number; out: T | null; stderr: string }> {
+function runNode<T>(entry: string, args: string[], env: Record<string, string> = {}): Promise<{ code: number; out: T | null; stderr: string; stdout: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [entry, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv(env) });
     let out = '';
@@ -96,7 +112,7 @@ function runNode<T>(entry: string, args: string[], env: Record<string, string> =
     child.on('error', reject);
     child.on('close', (code) => {
       const lines = out.split('\n').filter((line) => line.trim() !== '');
-      resolve({ code: code ?? -1, out: lines.length > 0 ? JSON.parse(lines[lines.length - 1]!) as T : null, stderr: err });
+      resolve({ code: code ?? -1, out: lines.length > 0 ? JSON.parse(lines[lines.length - 1]!) as T : null, stderr: err, stdout: out });
     });
   });
 }
@@ -322,6 +338,7 @@ const POLLER_HARNESS = `
 import { startInterruptRecovery } from './engine/interrupt-recovery.js';
 import { createNodeSqliteConnector } from './core/interrupt.js';
 import { readSession } from './core/registry.js';
+import { spawnResume } from './engine/resume-cli.js';
 import { DatabaseSync } from 'node:sqlite';
 const config = JSON.parse(process.argv[2]!);
 const env = {
@@ -333,13 +350,27 @@ const env = {
     XC_ZCODE_CJS: process.env.XC_ZCODE_CJS ?? '',
   } : {}),
 };
+// v0.10.7-09：spawn 计数注入——唤醒决策发生在 resumeIdleMembersOnce 返回之前，计数
+// 不依赖唤醒子进程 marker 的落盘时序，是「恰 0/恰 1」的确定性锚（marker 终数仍按
+// 事件驱动 waitMarkers 等到后核对，作为真实链路证据）。每个 target 预置 0：未唤醒的
+// 会话键也在场，断言不依赖键的存在性。
+const spawnBySid = {};
+for (const target of config.targets) spawnBySid[target.sid] = 0;
+const depsOf = (target) => {
+  const deps = { stateRoot: target.root, workspace: target.root, env };
+  if (config.wake === true) deps.spawn = (opts) => {
+    spawnBySid[opts.sessionId] = (spawnBySid[opts.sessionId] ?? 0) + 1;
+    return spawnResume(opts);
+  };
+  return deps;
+};
 const connector = createNodeSqliteConnector({ DatabaseSync }, config.dbPath);
 globalThis.setInterval = () => ({ unref() {} });
 globalThis.clearInterval = () => {};
 const handles = [];
 for (const target of config.targets) {
   handles.push(await startInterruptRecovery(
-    { stateRoot: target.root, workspace: target.root, env },
+    depsOf(target),
     { connector, sessionId: target.sid, intervalMs: config.intervalMs },
   ));
 }
@@ -369,7 +400,10 @@ for (const target of config.targets) {
   const record = await readSession(target.root, target.sid);
   targets.push({ sid: target.sid, liveness: record?.liveness ?? null, idleReason: record?.idleReason ?? null });
 }
-console.log(JSON.stringify({ targets }));
+// 结果行输出点在全部 runTick（每次 resumeIdleMembersOnce 完整返回）之后——先打确定性
+// 完成行，调用方核 marker 终数前必须看到它；spawnBySid 是唤醒决策的终值。
+console.log('resume-idle-members-returned');
+console.log(JSON.stringify({ targets, spawnBySid }));
 `;
 
 /** 降级 harness：不注入 connector——生产路径自己 loadNodeSqlite + ZCODE_HOME 解析；stdin 关闭即退出。 */
@@ -504,7 +538,9 @@ async function waitMarkers(markerDir: string, sid: string, atLeast: number): Pro
   }
 }
 
-/** 轮询进程已退出且所有 tick 已 await 完成，直接核 marker 终数。 */
+/** 轮询进程已退出且所有 tick 已 await 完成，直接核 marker 终数。
+ * v0.10.7-09：恰 N 的决策性锚是结果行里的 spawnBySid（唤醒决策在 resume 返回前已定），
+ * 此处的 marker 终数是真实链路证据——调用前应已 waitMarkers 等到链路落盘。 */
 async function expectFinalMarkers(markerDir: string, sid: string, expected: number): Promise<void> {
   expect(countMarkers(markerDir, sid)).toBe(expected);
 }
@@ -624,6 +660,7 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
     const pluginRoot = await buildRealHelper(dir);
     const wakeTarget = writeWakeTarget(dir);
     const markerDir = join(dir, 'markers');
+    mkdirSync(markerDir, { recursive: true }); // v0.10.7-09：预创建——waitMarkers 的 watch 不因夹具子进程迟到建目录而 ENOENT
     const dbPath = makeHostDb(dir);
     const sidMail = 'sess-b2-mail';
     const sidEmpty = 'sess-b2-empty';
@@ -638,7 +675,7 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
     addMarker(dbPath, sidMail, 'turn-b2-mail', now - 5_000);
     addMarker(dbPath, sidEmpty, 'turn-b2-empty', now - 5_000);
     const entry = await bundleEntry(join(dir, 'b2-poller.mjs'), POLLER_HARNESS);
-    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null }> }>(entry, [JSON.stringify({
+    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null }>; spawnBySid?: Record<string, number> }>(entry, [JSON.stringify({
       dbPath,
       peersRoot: join(dir, 'peers'),
       wake: true,
@@ -661,8 +698,13 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
       { sid: sidMail, liveness: 'idle', idleReason: 'interrupt-marker' },
       { sid: sidEmpty, liveness: 'idle', idleReason: 'interrupt-marker' },
     ]);
+    // v0.10.7-09：恰 1 / 恰 0 的决策性锚——结果行输出于全部 resume 完整返回之后，
+    // 唤醒决策已做出且不会再变；marker 终数不受唤醒子进程落盘时序影响地下不成立。
+    expect(result.stdout).toContain('resume-idle-members-returned');
+    expect(result.out?.spawnBySid?.[sidMail], '须处理未读：恰 1 次唤醒决策').toBe(1);
+    expect(result.out?.spawnBySid?.[sidEmpty], '空邮箱：0 次唤醒决策').toBe(0);
     // 须处理未读：既有补醒经真实唤醒链拉起唤醒子进程；空邮箱：0 个（检测与迁移不触发回合）。
-    // 进程退出后重数终值：恰 1 / 恰 0（waitMarkers 只用于等链路落盘）。
+    // marker 终数：waitMarkers 事件驱动等链路落盘后核对（真实链路证据，非决策锚）。
     expect(await waitMarkers(markerDir, sidMail, 1)).toBeGreaterThanOrEqual(1);
     await expectFinalMarkers(markerDir, sidMail, 1);
     await expectFinalMarkers(markerDir, sidEmpty, 0);
@@ -674,13 +716,21 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
     const ws = mkdtempSync(join(dir, 'b3-ws-'));
     const root = join(ws, '.crosschat');
     const sid = 'sess-b3';
+    const ctl = 'sess-b3-ctl';
     const now = NOW;
     await writeSession(root, {
       sessionId: sid, cwd: ws, startedAt: now - 120_000, lastSeen: now - 60_000,
       liveness: 'running', livenessTs: now - 60_000, lastEventTs: now - 60_000, lastTurnTs: now - 30_000,
     });
+    // v0.10.7-10：同根对照会话（旧 lastTurnTs、有自己的标记）——补回被改写丢掉的
+    // 「钩子入口没碰对照会话」直接断言；与本用例的 IPC 竞态验证并存、互不干扰。
+    await writeSession(root, {
+      sessionId: ctl, cwd: ws, startedAt: now - 120_000, lastSeen: now - 60_000,
+      liveness: 'running', livenessTs: now - 60_000, lastEventTs: now - 60_000, lastTurnTs: now - 30_000,
+    });
     const markerAt = now - 5_000;
     addMarker(dbPath, sid, 'turn-b3', markerAt);
+    addMarker(dbPath, ctl, 'turn-b3-ctl', markerAt);
     const entry = await bundleEntry(join(dir, 'b3-race-poller.mjs'), PROMPT_QUERY_RACE_HARNESS);
     const poller = runNodePiped(entry, [JSON.stringify({
       dbPath, root, sid, peersRoot: join(dir, 'peers'),
@@ -700,6 +750,10 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
     const afterHook = await readSession(root, sid);
     expect(afterHook?.liveness).toBe('running');
     expect(afterHook?.lastTurnTs).toBeGreaterThan(markerAt);
+    // v0.10.7-10：钩子入口只盖写被测会话——对照会话原样（lastTurnTs 未被新回合覆盖）。
+    const afterHookCtl = await readSession(root, ctl);
+    expect(afterHookCtl?.liveness).toBe('running');
+    expect(afterHookCtl?.lastTurnTs).toBe(now - 30_000); // 钩子没碰对照
     poller.child.send?.({ type: 'release-query' }); // 查询返回后轮询按新 lastTurnTs 复验
     const closed = await poller.closed;
     expect(closed.code, poller.stderr()).toBe(0);
@@ -711,6 +765,10 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
     const finalRecord = await readSession(root, sid);
     expect(finalRecord?.liveness).toBe('running');
     expect(finalRecord?.lastTurnTs).toBeGreaterThan(markerAt);
+    // 对照会话全程未被钩子或轮询触碰（轮询 sessionId 只指向被测会话）。
+    const finalCtl = await readSession(root, ctl);
+    expect(finalCtl?.liveness).toBe('running');
+    expect(finalCtl?.lastTurnTs).toBe(now - 30_000);
     expect(rootEvents(root).filter((event) => event['event'] === 'session-idle')).toEqual([]);
   }, 30_000);
 
@@ -719,6 +777,7 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
     const pluginRoot = await buildRealHelper(dir);
     const wakeTarget = writeWakeTarget(dir);
     const markerDir = join(dir, 'markers');
+    mkdirSync(markerDir, { recursive: true }); // v0.10.7-09：预创建——waitMarkers 的 watch 不因夹具子进程迟到建目录而 ENOENT
     const dbPath = makeHostDb(dir);
     const sid = 'sess-b4';
     const ws = mkdtempSync(join(dir, 'b4-ws-'));
@@ -727,7 +786,7 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
     addMarker(dbPath, sid, 'turn-b4', NOW - 5_000);
     // ① 真实轮询进程：命中迁移 + 既有补醒；迁移后多跑 6 拍（1.5s）验证补醒恰一次。
     const entry = await bundleEntry(join(dir, 'b4-poller.mjs'), POLLER_HARNESS);
-    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null }> }>(entry, [JSON.stringify({
+    const result = await runNode<{ targets: Array<{ sid: string; liveness: string | null }>; spawnBySid?: Record<string, number> }>(entry, [JSON.stringify({
       dbPath,
       peersRoot: join(dir, 'peers'),
       wake: true,
@@ -744,6 +803,9 @@ describe('v0.10.6 L4 补齐：门槛忽略、启动降级、补醒恰一次、�
     });
     expect(result.code, result.stderr).toBe(0);
     expect(result.out?.targets).toEqual([{ sid, liveness: 'idle', idleReason: 'interrupt-marker' }]);
+    // v0.10.7-09：与 B2 同口径——spawn 决策计数先锚「恰 1」（不受 marker 落盘时序影响）。
+    expect(result.stdout).toContain('resume-idle-members-returned');
+    expect(result.out?.spawnBySid?.[sid], '多拍补醒不叠加：恰 1 次唤醒决策').toBe(1);
     // 进程退出后重数终值恰 1（多拍的补醒不叠加；与 B2 同一口径）。
     expect(await waitMarkers(markerDir, sid, 1)).toBeGreaterThanOrEqual(1);
     await expectFinalMarkers(markerDir, sid, 1);
