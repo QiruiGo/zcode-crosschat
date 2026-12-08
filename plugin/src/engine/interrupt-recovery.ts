@@ -125,6 +125,10 @@ export async function startInterruptRecovery(
   }
 
   const sessionId = options.sessionId ?? deps.env['CLAUDE_SESSION_ID']?.trim() ?? '';
+  if (sessionId === '') {
+    // 目标会话未知不等于检测被关闭：轮询仍启动，只跳过目标查询；与 A4 disabled 区分。
+    stderr('[zcode-crosschat] interrupt-idle detection idle: CLAUDE_SESSION_ID not set; polling continues without a target session\n');
+  }
   const resume = options.resume ?? (async (): Promise<void> => {
     // B4：只执行既有 idle 补醒候选与唤醒闸；不夹带 stale 清扫、判亡、回池或通知。
     await resumeIdleMembersOnce(deps);

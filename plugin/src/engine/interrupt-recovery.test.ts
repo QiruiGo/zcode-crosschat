@@ -202,6 +202,44 @@ function readEngineEvents(root: string): Array<Record<string, unknown>> {
 // ───────────────── A3：轮询节奏与范围 ─────────────────
 
 describe('v0.10.6 A3：轮询（仅 running 查询、3 秒节拍、不叠加）', () => {
+  it('interrupt-missing-session-id-warns-once-and-keeps-polling：缺 CLAUDE_SESSION_ID 提示一次且轮询照常', async () => {
+    let opens = 0;
+    const connector: HostDbConnector = {
+      open: (): HostDbConnection => {
+        opens += 1;
+        throw Object.assign(new Error('database is locked'), { errcode: 5 });
+      },
+    };
+    const stderr = vi.fn();
+    const timerSpy = vi.spyOn(globalThis, 'setInterval');
+    const handle = await startInterruptRecovery(depsOf(makeRoot('xc-intr-a3-nosid-')), { connector, stderr, intervalMs: INTERVAL });
+    expect(timerSpy).toHaveBeenCalledWith(expect.any(Function), INTERVAL);
+    expect(handle).toBeDefined();
+    expect(stderr).toHaveBeenCalledTimes(1);
+    expect(stderr.mock.calls[0]?.[0]).toBe('[zcode-crosschat] interrupt-idle detection idle: CLAUDE_SESSION_ID not set; polling continues without a target session\n');
+    await handle?.runTick();
+    await handle?.runTick();
+    expect(opens).toBe(1); // 仅启动探测；无目标会话，后续拍零查询
+    expect(stderr).toHaveBeenCalledTimes(1);
+    handle?.stop();
+    timerSpy.mockRestore();
+  });
+
+  it('interrupt-present-session-id-no-warning：有 CLAUDE_SESSION_ID 时不提示', async () => {
+    const connector: HostDbConnector = {
+      open: (): HostDbConnection => { throw Object.assign(new Error('database is locked'), { errcode: 5 }); },
+    };
+    const stderr = vi.fn();
+    const handle = await startInterruptRecovery(
+      { stateRoot: makeRoot('xc-intr-a3-sid-'), workspace: '', env: { CLAUDE_SESSION_ID: 's-present' } },
+      { connector, stderr, intervalMs: INTERVAL },
+    );
+    expect(handle).toBeDefined();
+    await handle?.runTick();
+    expect(stderr).not.toHaveBeenCalled();
+    handle?.stop();
+  });
+
   it('interrupt-poll-running-only-3s：idle/dead/无记录零查询；running 每 3 秒一拍', async () => {
     const root = makeRoot('xc-intr-a3-');
     await seedRecord(root, 'run-1', { lastTurnTs: NOW - 10_000 });

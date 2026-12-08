@@ -89,6 +89,15 @@ describe('v0.10.6 C3：文档同步与 CHANGELOG 条目', () => {
   });
 });
 
+describe('v0.10.7-06：CLAUDE_SESSION_ID 依赖文档', () => {
+  it('limitations-interrupt-session-id-dependency：LIMITATIONS 第 32 条写明环境变量依赖', () => {
+    const text = readRepo('docs/LIMITATIONS.md');
+    const item = text.split('\n').find((line) => line.startsWith('32. '));
+    expect(item).toBeDefined();
+    expect(item).toContain('依赖宿主注入 `CLAUDE_SESSION_ID`');
+  });
+});
+
 describe('v0.10.6 D1：依赖/配置/面不变式', () => {
   it('v0106-no-new-deps-config-tools-commands：零新增运行时依赖、零新增配置项、轮询间隔为常量', () => {
     const pkg = JSON.parse(readRepo('plugin/package.json')) as {
