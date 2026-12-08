@@ -157,7 +157,7 @@ import { mkdir, readFile, rm as rmAsync, open, readdir } from "node:fs/promises"
 import { readJsonl } from "../core/jsonl";
 import { inboxFile } from "../core/paths";
 import { logEngineEvent } from "../core/log";
-import { LockBusyError, pidAlive, readLockHolder, sessionTurnLockName, withFileLock, withTeamLock } from "../core/lock";
+import { LockBusyError, pidAlive, readLockHolder, sessionTurnLockName, withFileLock, withRegistryLock, withTeamLock } from "../core/lock";
 import { wakeLifecycleFile, wakeLogFile, engineLogFile, wakeDir, wakeFile, logsDir } from "../core/paths";
 import { dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "../core/atomic.js";
@@ -807,7 +807,7 @@ export function wakeTicketHasLiveEvidence(
 export async function findLiveInflightWakeNonce(
   stateRoot: string,
   agentKey: string,
-  options: { teamId?: string; sid?: string; now?: number; graceMs?: number } = {},
+  options: { teamId?: string; sid?: string; now?: number; graceMs?: number; auditCorrupt?: boolean } = {},
 ): Promise<StoredWakeNonce | undefined> {
   const now = options.now ?? Date.now();
   const graceMs = options.graceMs ?? WAKE_TICKET_GRACE_MS;
@@ -822,7 +822,7 @@ export async function findLiveInflightWakeNonce(
   for (const entry of entries) {
     if (!entry.endsWith('.json')) continue;
     const token = entry.slice(0, -'.json'.length);
-    const nonce = await readWakeNonce(stateRoot, token);
+    const nonce = await readWakeNonce(stateRoot, token, { auditCorrupt: options.auditCorrupt });
     if (nonce === undefined) continue;
     if (!isWakeNonceFresh(nonce, now)) continue;
     if (nonce.agentKey !== agentKey) continue;
@@ -3713,6 +3713,11 @@ export interface WakeRequest {
   now?: number;
   /** 测试注入：spawn 实现。 */
   spawn?: typeof spawnResume;
+  /**
+   * v0.10.7（-01）测试接缝：锁外在途预检通过后、签发票据前暂停。
+   * 生产路径不传；用于让两路并发确定性地同时到达签发窗口。
+   */
+  beforeNonceCreate?: () => Promise<void> | void;
   /** 测试注入：spawn 配置（默认 resolveZcodeSpawnConfig(req.env)，v0.4 起 env 缺失时自动探测）。 */
   cfg?: WakeSpawnConfig;
   /**
@@ -4300,7 +4305,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // v0.9.8（S1）：**steer 不受在途去重阻挡**——「有活唤醒回合」正是 steer 的抢占对象：
   // 该在途票据所属的回合将被终止，票据随之作废（终止成功后消费，见 S2 终止块）。
   // 非 steer 路径行为逐字节不变。
-  const inflight = await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now });
+  let inflight = await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now });
   if (inflight !== undefined && req.steer === undefined) {
     const d = decideDelivery({ wakeGate: gate, ownerAbsent: req.ownerAbsent, inflight: true });
     await logEngineEvent(stateRoot, {
@@ -4312,6 +4317,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(d.reason) }, { skipReason: d.reason });
   }
+
+  // v0.10.7（-01）测试接缝：只暂停，不改变任何生产判据。
+  await req.beforeNonceCreate?.();
 
   // 3.7 v0.5.3（A5 修复）：显式 spawn 配置无效（XC_ZCODE_EXE/XC_ZCODE_CJS 配置了但路径
   //     不存在/不可执行等）→ 唤醒通道必然不可用：不写 nonce/租约、**不回落自动探测**
@@ -4379,6 +4387,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   }
 
   // 4. 写一次性 nonce（兼在途标记）+ 盖投递租约（尽力而为）。
+  // v0.10.7（-01）：在途预检与票据签发收进同一把注册表锁。锁内只做 nonce 目录读取、
+  // 生命周期证据读取与单文件原子写；容量闸、团队锁、spawn 全部留在锁外。
+  // **必须在注册表锁外调用**：同 key 的进程锁重入会排队死锁。
   // v0.9.1（G-11）：nonce 显式记录 voiceOwner=原会话（= 目标 sid）——无头 --resume
   // 回合与桌面原会话共享 sid，xc_identify 消费本 nonce 时把 voiceOwner 转记到连接
   // 身份，uservoice 盖章面据此承认「本连接是该 sid 的唤醒续跑」（不再因 sid 被
@@ -4386,12 +4397,47 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // v0.9.5（A6/V094-05）：签发点补 `issuedToSid`/`name`——票据目标 sid 与队内花名
   // 落进票据本体，钩子面/MCP 面的「非目标 sid 拒」判据才有真值可判（旧实现两字段
   // 恒缺，规格宣称不实且 V094-04 的两面判据分裂不可观测）。
-  const { token } = await createWakeNonce(stateRoot, {
-    teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, now,
-    voiceOwner: req.toSessionId,
-    issuedToSid: req.toSessionId,
-    name: toKey,
-  });
+  type NonceIssue =
+    | { kind: "issued"; token: string; inflight?: StoredWakeNonce }
+    | { kind: "blocked"; inflight: StoredWakeNonce };
+  let nonceIssue: NonceIssue;
+  try {
+    nonceIssue = await withRegistryLock(stateRoot, async (): Promise<NonceIssue> => {
+      const lockedInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
+        teamId: req.teamId, now, auditCorrupt: false,
+      });
+      // steer 的抢占对象正是在途回合，保持既有「不受在途去重阻挡」语义；普通唤醒
+      // 则在锁内复验命中后直接 mailbox 降级。
+      if (lockedInflight !== undefined && req.steer === undefined) {
+        return { kind: "blocked", inflight: lockedInflight };
+      }
+      const created = await createWakeNonce(stateRoot, {
+        teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, now,
+        voiceOwner: req.toSessionId,
+        issuedToSid: req.toSessionId,
+        name: toKey,
+      });
+      return { kind: "issued", token: created.token,
+        ...(lockedInflight !== undefined ? { inflight: lockedInflight } : {}) };
+    }, { waitMs: 2_000 });
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    const reason = "inflight-nonce: 注册表锁竞争，疑似已有在途唤醒，不重复 --resume（消息留邮箱，pull 兜底）";
+    await logEngineEvent(stateRoot, {
+      event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+    });
+    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
+  }
+  if (nonceIssue.kind === "blocked") {
+    const d = decideDelivery({ wakeGate: gate, ownerAbsent: req.ownerAbsent, inflight: true });
+    await logEngineEvent(stateRoot, {
+      event: "wake-skipped", reason: d.reason, scene: req.reason, teamId: req.teamId, to: toKey,
+      inflightNonce: wakeNonceDigest(nonceIssue.inflight.token),
+    });
+    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(d.reason) }, { skipReason: d.reason });
+  }
+  const token = nonceIssue.token;
+  if (req.steer !== undefined && nonceIssue.inflight !== undefined) inflight = nonceIssue.inflight;
   const ids = [...req.receiptIds];
   await withLockBestEffort(stateRoot, req.teamId, () =>
     claimMailboxDelivery(stateRoot, req.teamId, toKey, ids, now));

@@ -703,7 +703,11 @@ export async function createWakeNonce(
  * 同口径：跳过该票 + 审计 `wake-ticket-corrupt{path,error}`（error 带 errno 与原文，
  * 运维可分辨「写坏了」与「读不了」），返回 undefined。ENOENT（真缺席）语义不变。
  */
-export async function readWakeNonce(stateRoot: string, token: string): Promise<WakeNonce | undefined> {
+export async function readWakeNonce(
+  stateRoot: string,
+  token: string,
+  options: { auditCorrupt?: boolean } = {},
+): Promise<WakeNonce | undefined> {
   let raw: string;
   try {
     raw = await readFile(wakeFile(stateRoot, token), 'utf8');
@@ -712,12 +716,14 @@ export async function readWakeNonce(stateRoot: string, token: string): Promise<W
     // v0.9.8（D4/V097-12）：ENOENT = 票据真缺席（语义不变、无审计）；其余读取错误
     // （EISDIR/EACCES/EPERM…）= 问题票：跳过 + 审计指向文件，不再整单 internal。
     if (code === 'ENOENT') return undefined;
-    await logEngineEvent(stateRoot, {
-      event: 'wake-ticket-corrupt',
-      path: wakeFile(stateRoot, token),
-      error: `${code ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`,
-      reason: 'read-failed',
-    });
+    if (options.auditCorrupt !== false) {
+      await logEngineEvent(stateRoot, {
+        event: 'wake-ticket-corrupt',
+        path: wakeFile(stateRoot, token),
+        error: `${code ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`,
+        reason: 'read-failed',
+      });
+    }
     return undefined;
   }
   let parsedJson: unknown;
@@ -725,12 +731,14 @@ export async function readWakeNonce(stateRoot: string, token: string): Promise<W
     parsedJson = JSON.parse(raw);
   } catch (error) {
     // 坏票：跳过 + 审计指向文件（不阻断其他票据；logEngineEvent 自身吞写失败）。
-    await logEngineEvent(stateRoot, {
-      event: 'wake-ticket-corrupt',
-      path: wakeFile(stateRoot, token),
-      error: error instanceof Error ? error.message : String(error),
-      reason: 'parse-failed',
-    });
+    if (options.auditCorrupt !== false) {
+      await logEngineEvent(stateRoot, {
+        event: 'wake-ticket-corrupt',
+        path: wakeFile(stateRoot, token),
+        error: `${error instanceof Error ? error.message : String(error)}`,
+        reason: 'parse-failed',
+      });
+    }
     return undefined;
   }
   const parsed = coerceWakeNonce(parsedJson);
