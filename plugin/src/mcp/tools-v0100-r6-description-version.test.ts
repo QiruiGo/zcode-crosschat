@@ -47,14 +47,16 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  工具描述行号随之 1475→1477，内容断言不变。
  *  v0.10.6（发出未读汇总）：tools-overview.ts 顶部新增 outbox import（+8 行）与 statusView/renderStatusLines 增量，xc_overview 两处描述行号随之 1438→1486 / 1442→1490；后续 quiet 扫描注释再 +1 行，内容断言不变。
  *  v0.10.6（M7 投递结果带 wakeDeferred）：xc_dispatch 忙目标投递补写 wakeDeferred；标记后经复审 R0 改为锁内随消息首次落盘，不再新增 import，urgent 参数 describe 仍在 132 行，xc_report 工具描述行号见下一条，内容断言不变。
- *  v0.10.6（复审 R1）：xc_report 普通终态透传 wakeDeferredReason，xc_report 工具描述行号 1482→1488，内容断言不变。 */
+ *  v0.10.6（复审 R1）：xc_report 普通终态透传 wakeDeferredReason，xc_report 工具描述行号 1482→1488，内容断言不变。
+ *  v0.10.7（N2）：requireDispatchTarget 新增 dead 拒绝分支（净 +31 行），xc_report 工具描述行号 1488→1519，内容断言不变。
+ *  v0.10.7（N4/N6）：status 折叠与提醒文案增量（净 +14 行），xc_overview 两处描述行号 1486→1500 / 1490→1504，内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 132, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1488, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1519, what: "xc_report 工具描述" },
   { file: "plugin/src/mcp/tools-team.ts", line: 2978, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 931, what: "xc_identify duty 参数 describe" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1486, what: "xc_overview 描述 duty/headlessTurn（两处）" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1490, what: "xc_overview status 视图描述" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1500, what: "xc_overview 描述 duty/headlessTurn（两处）" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1504, what: "xc_overview status 视图描述" },
 ];
 
 function readRepo(rel: string): string {
@@ -158,11 +160,11 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
       ["plugin/src/mcp/tools-tasks.ts", 132, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1488, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1519, 1],
       ["plugin/src/mcp/tools-team.ts", 2978, 1],
       ["plugin/src/mcp/tools-identify.ts", 931, 1],
-      ["plugin/src/mcp/tools-overview.ts", 1486, 2],
-      ["plugin/src/mcp/tools-overview.ts", 1490, 1],
+      ["plugin/src/mcp/tools-overview.ts", 1500, 2],
+      ["plugin/src/mcp/tools-overview.ts", 1504, 1],
     ];
     for (const [file, line, count] of expected) {
       const text = readRepo(file).split("\n")[line - 1]!;

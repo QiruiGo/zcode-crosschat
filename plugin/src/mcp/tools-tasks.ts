@@ -471,7 +471,7 @@ const NO_SESSION_NOTE = "target has no sessionId on file";
  * 修法同 removed：显式拒绝、不建单、审计留痕、回执给下一步（同名幂等重供给 / 改派）。
  * 正常成员派单不受影响——provisioning 成员仍可收单（供给完成后投产唤醒 E-e 补投）。
  */
-async function requireDispatchTarget(stateRoot: string, team: TeamState, agentKey: string): Promise<void> {
+async function requireDispatchTarget(stateRoot: string, team: TeamState, agentKey: string, now: number): Promise<void> {
   const member = team.members.find((m) => m.key === agentKey);
   if (member !== undefined && memberState(member) === "removed") {
     // 观测面留痕：谁在何时试图给已停机成员派单（与 peer-name-taken-refused 同族）。
@@ -523,6 +523,37 @@ async function requireDispatchTarget(stateRoot: string, team: TeamState, agentKe
         `xc_team({action:"member-add", name:"${agentKey}"}) (idempotent reprovision, §6.4), or re-dispatch ` +
         "to an active member",
     });
+  }
+  // v0.10.7（N2/R13）：ready 成员若已被看门狗判死，派单前显式拒绝；读盘失败或
+  // 时刻不可信一律 fail-open（与下方忙闸同方向，观测故障不得阻断派单）。
+  if (member !== undefined && memberState(member) === "ready") {
+    let record: Awaited<ReturnType<typeof readSession>>;
+    try {
+      record = await readSession(stateRoot, member.sessionId);
+    } catch {
+      return; // 读盘失败 = 无法确认 dead，保持 fail-open。
+    }
+    if (record?.liveness === "dead" && plausibleLivenessTs(record.livenessTs, now)) {
+      const livenessAgeMin = Math.max(0, Math.round((now - record.livenessTs!) / 60_000));
+      await logEngineEvent(stateRoot, {
+        event: "dispatch-refused",
+        teamId: team.teamId,
+        to: agentKey,
+        reason: "member_dead",
+        livenessAgeMin,
+      });
+      throw new ToolError({
+        error: "member_dead",
+        assignee: agentKey,
+        teamId: team.teamId,
+        livenessAgeMin,
+        message:
+          `member "${agentKey}" is marked dead (liveness age ${livenessAgeMin} min); dispatch refused (reason=member_dead) — ` +
+          "a new task would be accepted and then repooled without execution. Verify with "
+          + 'xc_overview({view:"team"}), wait for the member to re-register via xc_team({action:"member-add"}), '
+          + "or re-dispatch to an active member",
+      });
+    }
   }
 }
 
@@ -602,7 +633,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             }
             requireMember(team, toKey); // §2.6：to 必须是已注册成员
             // v0.7.2（C8-B3 修复）：已停机（removed）成员不接受派单（显式拒绝，不建单）。
-            await requireDispatchTarget(stateRoot, team, toKey);
+            await requireDispatchTarget(stateRoot, team, toKey, now);
             for (const dep of args.dependsOn ?? []) {
               const depTask = getTask(team, dep);
               if (depTask === undefined) {
