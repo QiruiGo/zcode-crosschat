@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { waitChildExit } from '../test-setup/wait-child-exit.js';
 import { payloadOf, type ToolResult } from './protocol.js';
 import { createToolCore, type ToolCore } from './core.js';
 import { dispatchDedupKey, sanitizeEvidenceNote, sha256File } from './tools-tasks.js';
@@ -302,15 +303,6 @@ describe('规模压-B1：peer 入队闸 dropped 回执带原因与恢复动作',
     peerRoot = mkdtempSync(join(tmpdir(), 'xc-v071-b1-peers-'));
     clearPeerSessionContext();
   });
-
-  /** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就 rmSync 偶发 EPERM。 */
-  async function waitChildExit(spawned: NonNullable<typeof child>): Promise<void> {
-    if (spawned.exitCode !== null || spawned.signalCode !== null) return;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 2_000);
-      spawned.once('exit', () => { clearTimeout(timer); resolve(); });
-    });
-  }
 
   afterEach(async () => {
     clearPeerSessionContext();

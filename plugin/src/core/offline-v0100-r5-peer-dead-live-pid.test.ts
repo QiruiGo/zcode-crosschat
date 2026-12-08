@@ -23,6 +23,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { waitChildExit } from "../test-setup/wait-child-exit.js";
 import { localPidDomain, peerRecordFile } from "./peerdir.js";
 import { writePeerRecord, scanPeers, type PeerRecord, type PeerScanResult } from "./peerregistry.js";
 import { memberLiveness, type SessionPidEvidence } from "./offline.js";
@@ -127,14 +128,6 @@ beforeEach(() => {
   dirs.push(root, peerRoot);
 });
 
-/** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就 rmSync 偶发 EPERM。 */
-async function waitChildExit(child: ReturnType<typeof spawn>): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, 2_000);
-    child.once('exit', () => { clearTimeout(timer); resolve(); });
-  });
-}
 
 afterAll(async () => {
   for (const child of sleepers) {

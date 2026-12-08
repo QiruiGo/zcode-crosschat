@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { waitChildExit } from '../test-setup/wait-child-exit.js';
 import { startInterruptRecovery } from './interrupt-recovery.js';
 import { sweepStaleRunningResiduals } from './watchdog.js';
 import { createNodeSqliteConnector, type HostDbConnection, type HostDbConnector } from '../core/interrupt.js';
@@ -50,14 +51,6 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
 });
-/** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就 rmSync 偶发 EPERM。 */
-async function waitChildExit(child: ReturnType<typeof spawn>): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, 2_000);
-    child.once('exit', () => { clearTimeout(timer); resolve(); });
-  });
-}
 
 afterEach(async () => {
   vi.useRealTimers(); // 先恢复真时钟——下面的退出等待用真实定时器

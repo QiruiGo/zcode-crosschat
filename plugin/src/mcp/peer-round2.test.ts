@@ -28,6 +28,7 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { waitChildExit } from "../test-setup/wait-child-exit.js";
 import { formatPeerRows } from "../core/peeraddr.js";
 import { writePeerBaseRecord, localPidDomain, peerAuditLogFile } from "../core/peerdir.js";
 import { peerQueueDepth } from "../core/peermsg.js";
@@ -50,14 +51,6 @@ let deps: ToolDeps;
 let servers: Server[] = [];
 let children: ReturnType<typeof spawn>[] = [];
 
-/** v0.10.7-25：kill 后等子进程退出（或 2s 到期）再删目录——Windows 下不等退出就删目录偶发 EPERM。 */
-async function waitChildExit(child: ReturnType<typeof spawn>): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, 2_000);
-    child.once('exit', () => { clearTimeout(timer); resolve(); });
-  });
-}
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "xc-peerint2-"));
