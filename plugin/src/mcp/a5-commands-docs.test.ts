@@ -349,6 +349,25 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.7；README 自 v0.9.
     expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.7');
     expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.7');
     expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.7"');
+    const lock = JSON.parse(readRel('plugin/package-lock.json')) as { version?: string; packages?: Record<string, { version?: string }> };
+    expect(lock.version).toBe('0.10.7');
+    expect(lock.packages?.['']?.version).toBe('0.10.7');
+  });
+
+  it('v0107-changelog-protocol-releasing-and-public-docs-gates：未发布条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {
+    const changelog = readRel('CHANGELOG.md');
+    const entry = changelog.split(/\r?\n/).find((line) => /^-\s*\*\*v0\.10\.7\*\*/.test(line));
+    expect(entry).toBeDefined();
+    expect(entry).toContain('未发布');
+    for (const keyword of ['peermsg', '误复活', 'N1–N6', '补醒去重竞态', 'CLAUDE_SESSION_ID', 'wakeDeferred']) {
+      expect(entry).toContain(keyword);
+    }
+    expect(readRel('docs/PROTOCOL.md')).toContain('## 19. v0.10.7 增量');
+    const releasing = readRel('docs/RELEASING.md');
+    expect(releasing).not.toMatch(/^\s*git\s+add\s+-A\b/m);
+    for (const rel of ['README.md', 'CHANGELOG.md', 'docs/PROTOCOL.md', 'docs/LIMITATIONS.md', 'docs/RELEASING.md', 'plugin/.zcode-plugin/plugin.json']) {
+      expect(readRel(rel), `${rel} 应可读`).not.toBe('');
+    }
   });
 
   // README 自 v0.9.10 起不写死版本：安装段资产名/目录名/安装回显全是 `<版本号>` 占位——

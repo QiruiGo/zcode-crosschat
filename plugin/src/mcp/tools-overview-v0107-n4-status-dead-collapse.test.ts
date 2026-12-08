@@ -14,7 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { payloadOf, type ToolResult } from "./protocol.js";
-import { handleOverview } from "./tools-overview.js";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { connectToolClient, callTool } from "../test-setup/mcp-client.js";
 import { writeSession } from "../core/registry.js";
 import { appendMailbox, createMessage } from "../core/mailbox.js";
 import { newTeamState, writeTeam } from "../core/teamstate.js";
@@ -30,13 +31,15 @@ const GREEN_ENV = {
 let workDir: string;
 let stateRoot: string;
 let deps: ToolDeps;
+let client: Client;
+let closeClient: () => Promise<void>;
 
 function member(key: string): TeamMember {
   return { key, sessionId: `sess-${key}`, role: "worker", joinedAt: 1, lastSeen: 1, state: "ready" };
 }
 
 async function status(): Promise<{ text: string; payload: Record<string, unknown> }> {
-  const res: ToolResult = await handleOverview(deps, { view: "status" }, "conn-anon");
+  const res: ToolResult = await callTool(client, "xc_overview", { view: "status" });
   expect(res.isError).toBeFalsy();
   return {
     text: (res.content[0] as { text?: string }).text ?? "",
@@ -50,10 +53,14 @@ beforeEach(async () => {
   const peerRoot = join(workDir, "peer-root");
   await mkdir(join(peerRoot, "sessions"), { recursive: true });
   deps = { stateRoot, workspace: workDir, env: { ...GREEN_ENV, XC_MESSAGING_DIR: peerRoot } };
+  const connection = await connectToolClient(deps);
+  client = connection.client;
+  closeClient = connection.close;
   await mkdir(join(stateRoot, "teams", "default", "inbox"), { recursive: true });
 });
 
 afterEach(async () => {
+  await closeClient();
   await rm(workDir, { recursive: true, force: true });
 });
 
@@ -62,6 +69,7 @@ describe("v0.10.7 N4：status 折叠 dead 成员（checkpoint/unread/context 三
     const team = newTeamState({ teamId: "default", founderKey: "lead", founder: member("lead"), now: 1 });
     team.members.push(member("alice"), member("bob"), member("carol"), member("dan"));
     await writeTeam(stateRoot, team);
+    const baseline = await status();
     // 判死判据 = 会话记录自述 dead（liveness.ts memberLivenessView：自述 dead ∧ 无活证据）。
     for (const key of ["bob", "carol", "dan"]) {
       await writeSession(stateRoot, {
@@ -90,6 +98,8 @@ describe("v0.10.7 N4：status 折叠 dead 成员（checkpoint/unread/context 三
     expect(liveness.dead).toBe(3);
     expect(liveness.byMember?.["bob"]?.state).toBe("dead");
     expect(liveness.byMember?.["alice"]?.state).toBe("idle");
+    expect(payload["checkpoints"]).toEqual(baseline.payload["checkpoints"]);
+    expect(payload["unread"]).toEqual(baseline.payload["unread"]);
   });
 
   it("dead 成员名下有未读派单 → 汇总行带未读数（待回池事实不因折叠而丢）", async () => {
@@ -136,6 +146,8 @@ describe("v0.10.7 N4：status 折叠 dead 成员（checkpoint/unread/context 三
     expect(contextLine).not.toContain("bob(");
     const context = payload["context"] as { overThreshold?: string[] };
     expect(context.overThreshold).toEqual(expect.arrayContaining(["alice", "bob"]));
+    // 真实联调 S3：dead 汇总必须位于 context 提醒之后，处于整个 status 文本末尾。
+    expect(text.split("\n").at(-1)).toMatch(/^dead: 1 个成员已判死（bob[；)]/);
   });
 
   it("【恒绿】全活成员：无 dead 行，checkpoint/unread 仍全员逐名（折叠只在有 dead 时发生）", async () => {
@@ -159,7 +171,7 @@ describe("v0.10.7 N4：status 折叠 dead 成员（checkpoint/unread/context 三
       liveness: "dead", livenessTs: Date.now() - 5_000,
     });
 
-    const res: ToolResult = await handleOverview(deps, { view: "team" }, "conn-anon");
+    const res: ToolResult = await callTool(client, "xc_overview", { view: "team" });
     expect(res.isError).toBeFalsy();
     const payload = payloadOf(res) as {
       members?: Array<{ key?: string; liveness?: { state?: string } }>;

@@ -43,21 +43,45 @@ const processLocks = new Map<string, Promise<unknown>>();
  * Serialize mutations of one scope across the whole process.
  * Port of dsh withTeamLock(key, fn) with its settled-cleanup discipline.
  */
-export async function withProcessLock<T>(key: string, fn: () => Promise<T> | T): Promise<T> {
+export async function withProcessLock<T>(
+  key: string,
+  fn: () => Promise<T> | T,
+  options: { waitMs?: number } = {},
+): Promise<T> {
   const previous = processLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const tail = previous.then(() => gate, () => gate);
   processLocks.set(key, tail);
-  await previous.catch(() => undefined);
+  const cleanupTail = (): void => {
+    // 只有 tail 自身走完才能删槽；前任仍挂起时删除会让后到者跳过前任。
+    if (processLocks.get(key) === tail) processLocks.delete(key);
+  };
+  if (options.waitMs !== undefined) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        previous.catch(() => undefined),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new LockBusyError(key, `process lock "${key}" is busy`)), Math.max(0, options.waitMs!));
+        }),
+      ]);
+    } catch (error) {
+      // 超时者仍排在链尾但永不执行 fn，放行后续等待者，不留下永久阻塞。
+      release();
+      void tail.finally(cleanupTail);
+      throw error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  } else {
+    await previous.catch(() => undefined);
+  }
   try {
     return await fn();
   } finally {
     release();
-    // Drop this key's queue entry once we are still its tail, so settled
-    // scopes do not leave one resolved promise chained forever. A successor
-    // that already appended itself owns the map slot; keep its entry.
-    if (processLocks.get(key) === tail) processLocks.delete(key);
+    void tail.finally(cleanupTail);
   }
 }
 
@@ -524,7 +548,14 @@ export function withRegistryLock<T>(
   options: FileLockOptions = {},
 ): Promise<T> {
   const names = registryLockNames(stateRoot);
-  return withProcessLock(names.processKey, () => withFileLock(stateRoot, names.file, fn, options));
+  const startedAt = Date.now();
+  return withProcessLock(names.processKey, () => {
+    const remainingMs = options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (Date.now() - startedAt));
+    if (options.waitMs !== undefined && options.waitMs > 0 && remainingMs === 0) {
+      throw new LockBusyError(names.file, `registry lock budget exhausted: ${names.file}`);
+    }
+    return withFileLock(stateRoot, names.file, fn, { ...options, ...(remainingMs === undefined ? {} : { waitMs: remainingMs }) });
+  }, options);
 }
 
 /**

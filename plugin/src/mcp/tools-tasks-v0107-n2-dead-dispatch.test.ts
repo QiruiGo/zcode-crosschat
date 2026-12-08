@@ -17,7 +17,10 @@ vi.mock("../engine/wake.js", async (importOriginal) => {
 });
 
 import { payloadOf, type ToolResult } from "./protocol.js";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { connectToolClient, callTool } from "../test-setup/mcp-client.js";
 import { createToolCore, type ToolCore } from "./core.js";
+import { identityStore } from "./identity.js";
 import { readMailbox } from "../core/mailbox.js";
 import { engineLogFile } from "../core/paths.js";
 import { writeSession } from "../core/registry.js";
@@ -32,6 +35,8 @@ const TICKET = {
 let workDir: string;
 let stateRoot: string;
 let core: ToolCore;
+let client: Client;
+let closeClient: () => Promise<void>;
 
 beforeEach(async () => {
   attemptWakeMock.mockReset();
@@ -45,9 +50,16 @@ beforeEach(async () => {
   });
   await register("conn-a", "a", "sess-a");
   await register("conn-b", "b", "sess-b");
+  const connection = await connectToolClient({ stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: join(workDir, "peers-root"), XC_WAKE_ENABLED: "false" } });
+  client = connection.client;
+  closeClient = connection.close;
+  const bound = identityStore.get("conn-a")!;
+  identityStore.bind("__stdio__", bound);
 });
 
 afterEach(async () => {
+  await closeClient();
+  identityStore.unbind("__stdio__");
   await rm(workDir, { recursive: true, force: true });
 });
 
@@ -84,7 +96,7 @@ function textOf(res: ToolResult): string {
 describe("v0.10.7 N2：dead 成员派单前置拒绝", () => {
   it("可信 dead 记录派单 → member_dead + 零新任务 + 零邮箱 + 零唤醒 + 恰一条拒绝审计", async () => {
     await markDead();
-    const res = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
+    const res = await callTool(client, "xc_dispatch", { to: "b", ...TICKET });
     expect(res.isError).toBe(true);
     const payload = payloadOf(res);
     expect(payload["error"]).toBe("member_dead");
@@ -105,13 +117,13 @@ describe("v0.10.7 N2：dead 成员派单前置拒绝", () => {
   });
 
   it("dead 成员名下已有同票 active 任务 → 仍先拒 member_dead，不新增任务或邮箱", async () => {
-    const first = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
+    const first = await callTool(client, "xc_dispatch", { to: "b", ...TICKET });
     expect(first.isError).toBeFalsy();
     expect(await taskCount()).toBe(1);
     attemptWakeMock.mockClear();
     await markDead();
 
-    const res = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
+    const res = await callTool(client, "xc_dispatch", { to: "b", ...TICKET });
     expect(res.isError).toBe(true);
     expect(payloadOf(res)["error"]).toBe("member_dead");
     expect(await taskCount()).toBe(1);
@@ -123,7 +135,7 @@ describe("v0.10.7 N2：dead 成员派单前置拒绝", () => {
   });
 
   it("【恒绿】idle 成员派单行为不变：原样建单、唤醒与文本，零拒绝审计", async () => {
-    const res = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
+    const res = await callTool(client, "xc_dispatch", { to: "b", ...TICKET });
     expect(res.isError).toBeFalsy();
     const taskId = payloadOf(res)["taskId"];
     expect(typeof taskId).toBe("string");
@@ -137,7 +149,7 @@ describe("v0.10.7 N2：dead 成员派单前置拒绝", () => {
   it("【恒绿】会话记录读失败 → fail-open，照旧派单与唤醒", async () => {
     await rm(join(stateRoot, "registry", "sessions"), { recursive: true, force: true });
     await writeFile(join(stateRoot, "registry", "sessions"), "not-a-directory");
-    const res = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
+    const res = await callTool(client, "xc_dispatch", { to: "b", ...TICKET });
     expect(res.isError).toBeFalsy();
     expect(payloadOf(res)["delivered"]).toBe("wake");
     expect(attemptWakeMock).toHaveBeenCalledTimes(1);
@@ -147,13 +159,13 @@ describe("v0.10.7 N2：dead 成员派单前置拒绝", () => {
 
   it("【恒绿】dead 但 livenessTs 为未来值或缺失 → 不可信，不拒", async () => {
     await markDead(Date.now() + 10 * 60_000);
-    const future = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
+    const future = await callTool(client, "xc_dispatch", { to: "b", ...TICKET });
     expect(future.isError).toBeFalsy();
     expect(payloadOf(future)["delivered"]).toBe("wake");
     expect(await taskCount()).toBe(1);
 
     await markDead(null);
-    const missing = await core.xc_dispatch({ to: "b", title: "另一张票", prompt: "缺失时刻不拒" }, "conn-a");
+    const missing = await callTool(client, "xc_dispatch", { to: "b", title: "另一张票", prompt: "缺失时刻不拒" });
     expect(missing.isError).toBeFalsy();
     expect(payloadOf(missing)["delivered"]).toBe("wake");
     expect(attemptWakeMock).toHaveBeenCalledTimes(2);

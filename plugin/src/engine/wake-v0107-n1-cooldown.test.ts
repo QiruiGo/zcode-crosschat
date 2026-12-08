@@ -304,6 +304,24 @@ describe("v0.10.7 N1：唤醒被关闭时按收件人冷却（XC_DISPATCH_RESUME
     expect(reason3).toContain("一行开启");
     expect(reason3).toContain("来源 file");
   });
+  it("n1-concurrent-cooldown-merge：并发不同收件人读改写不丢条目，每路均输出一次全文", async () => {
+    await seedTeam();
+    for (let i = 0; i < 12; i += 1) {
+      const team = (await readTeam(root, "default"))!;
+      team.members.push({ key: `x${i}`, sessionId: `sess_x${i}`, role: "worker", joinedAt: 1, lastSeen: 1 });
+      await writeTeam(root, team);
+    }
+    const results = await Promise.all(Array.from({ length: 12 }, (_, i) => attemptWake({
+      stateRoot: root, teamId: "default", toAgentKey: `x${i}`, toSessionId: `sess_x${i}`,
+      workspace: root, reason: "dispatch", receiptIds: [], ticket: "并发冷却账",
+      env: { XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" },
+      cfg: { zcodeExe: "Z.exe", zcodeCjs: "z.cjs" },
+    })));
+    expect(results.every((r) => r.delivered === "mailbox")).toBe(true);
+    expect(Object.keys(cooldownEntries()).sort()).toEqual(Array.from({ length: 12 }, (_, i) => `sess_x${i}`).sort());
+    expect(results.filter((r) => String(r.note).includes("一行开启"))).toHaveLength(12);
+    expect(readEngineEvents().filter((e) => e["event"] === "wake-skipped")).toHaveLength(12);
+  });
 });
 
 // ─────────────────────── B：恒绿守护（防实现越界） ───────────────────────

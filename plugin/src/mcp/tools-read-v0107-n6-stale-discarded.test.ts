@@ -14,9 +14,10 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { handleRead } from "./tools-read.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
 import { payloadOf, type ToolResult } from "./protocol.js";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { connectToolClient, callTool } from "../test-setup/mcp-client.js";
 import { newTeamState, writeTeam } from "../core/teamstate.js";
 import { appendMailbox, createMessage, readMailbox } from "../core/mailbox.js";
 import type { ToolDeps } from "./core.js";
@@ -25,6 +26,8 @@ import type { TeamMember } from "../core/types.js";
 let workDir: string;
 let stateRoot: string;
 let deps: ToolDeps;
+let client: Client;
+let closeClient: () => Promise<void>;
 
 function member(key: string, sid: string): TeamMember {
   return { key, sessionId: sid, role: "worker", joinedAt: 1, lastSeen: 1 };
@@ -44,7 +47,7 @@ function bind(name: string, conn: string, sid: string): void {
 }
 
 async function inbox(conn = "conn-bob"): Promise<{ payload: Record<string, unknown>; text: string }> {
-  const res: ToolResult = await handleRead(deps, { scope: "inbox" }, conn);
+  const res: ToolResult = await callTool(client, "xc_read", { scope: "inbox" });
   expect(res.isError).toBeFalsy();
   return {
     payload: payloadOf(res) as Record<string, unknown>,
@@ -67,9 +70,15 @@ beforeEach(async () => {
   await writeTeam(stateRoot, team);
   bind("alice", "conn-alice", "sess-alice");
   bind("bob", "conn-bob", "sess-bob");
+  const connection = await connectToolClient(deps);
+  client = connection.client;
+  closeClient = connection.close;
+  identityStore.bind("__stdio__", identityStore.get("conn-bob")!);
 });
 
 afterEach(async () => {
+  await closeClient();
+  identityStore.unbind("__stdio__");
   for (const conn of ["conn-alice", "conn-bob"]) identityStore.unbind(conn);
   await rm(workDir, { recursive: true, force: true });
 });

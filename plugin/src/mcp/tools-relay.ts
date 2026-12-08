@@ -1067,18 +1067,20 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             if (task === undefined) throw invalidParamsError(`unknown sourceTaskId "${args.sourceTaskId}"`);
             // v0.10.7（N5/P6）：只给 task 时取任务板当前 attempt；归属闸仍双验。
             const sourceAttemptId = args.sourceAttemptId ?? task.attemptId;
-            if (task.assignee !== me.agentKey) {
-              throw new ToolError({
-                error: "stale_source_attempt",
-                sourceTaskId: args.sourceTaskId,
-                message: "stale or foreign source attempt; stop sending results from the revoked task",
-              });
-            }
+            // 未认领任务的 attemptId 为 null（真实 pending 派单 assignee 也为 null）；
+            // 必须先返回可操作指引，不能被下面的外国 assignee 闸误报为撤销/过期。
             if (sourceAttemptId === null) {
               throw new ToolError({
                 error: "source_attempt_unavailable",
                 sourceTaskId: task.id,
                 message: `source task "${task.id}" has no attempt yet; ask the assignee to call xc_claim first`,
+              });
+            }
+            if (task.assignee !== me.agentKey) {
+              throw new ToolError({
+                error: "stale_source_attempt",
+                sourceTaskId: args.sourceTaskId,
+                message: "stale or foreign source attempt; stop sending results from the revoked task",
               });
             }
             if (sourceAttemptId !== task.attemptId) {

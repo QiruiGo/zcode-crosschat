@@ -10,6 +10,8 @@ import { appendPeerQueue, drainPeerQueue } from './peermsg.js';
 // - node:fs/promises 的 readFile 在读到换出文件（.drain- 后缀）时挂在屏障上（并发持锁观测用例）。
 const io = vi.hoisted(() => ({
   lockRootDenied: false,
+  lockLocksDenied: false,
+  lockOpenDenied: false,
   drainBarrier: undefined as { need: number; arrived: number; promise: Promise<void> } | undefined,
 }));
 
@@ -17,11 +19,20 @@ vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    openSync: ((path: unknown, flags?: unknown, ...rest: unknown[]) => {
+      if (io.lockOpenDenied && String(path).replaceAll('\\', '/').includes('/zcode-crosschat-peermsg/locks/')) {
+        throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+      }
+      return (actual.openSync as (...args: unknown[]) => number)(path, flags, ...rest);
+    }) as typeof actual.openSync,
     mkdirSync: ((path: unknown, options?: unknown) => {
       // 必须保持同步抛出：被测的兜底判定是同步 try/catch（async 包装会把异常变成
       // rejected promise，同步 catch 捕不到）。
-      if (io.lockRootDenied && String(path).replaceAll('\\', '/').endsWith('/zcode-crosschat-peermsg')) {
+      if (io.lockRootDenied && String(path).replaceAll('\\', '/').includes('/zcode-crosschat-peermsg')) {
         throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      }
+      if (io.lockLocksDenied && String(path).replaceAll('\\', '/').endsWith('/zcode-crosschat-peermsg/locks')) {
+        throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
       }
       return actual.mkdirSync(path as Parameters<typeof actual.mkdirSync>[0], options as Parameters<typeof actual.mkdirSync>[1]);
     }) as typeof actual.mkdirSync,
@@ -50,6 +61,8 @@ let work: string;
 beforeEach(() => {
   work = mkdtempSync(join(tmpdir(), 'xc-peermsg-loc-'));
   io.lockRootDenied = false;
+  io.lockLocksDenied = false;
+  io.lockOpenDenied = false;
   io.drainBarrier = undefined;
 });
 
@@ -111,6 +124,17 @@ describe('peermsg lock file location', () => {
     expect(existsSync(join(peers, 'locks'))).toBe(true);
     expect(existsSync(join(work, 'zcode-crosschat-peermsg'))).toBe(false);
     expect(collectLockFiles(peers).length).toBe(0);
+  });
+
+  it.each(['locks', 'open'] as const)('falls back when creating %s fails after the sibling root exists', async (stage) => {
+    const peers = join(work, `peers-${stage}`);
+    io.lockLocksDenied = stage === 'locks';
+    io.lockOpenDenied = stage === 'open';
+    await appendPeerQueue(peers, 'sess_a', item('m1'));
+    const drained = await drainPeerQueue(peers, 'sess_a');
+    expect(drained.map((entry) => entry.msgId)).toEqual(['m1']);
+    expect(existsSync(join(peers, 'locks'))).toBe(true);
+    expect(collectLockFiles(peers)).toEqual([]);
   });
 
   it('keeps two peer roots under one parent on distinct locks', async () => {

@@ -1404,13 +1404,15 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       final.text = `${final.text}\nheadless: ${headless.size} 个成员后台回合进行中（${[...headless.keys()].join("、")}；引擎事件判定）`;
     }
     // v0.10.7（N4/P5）：dead 文本折叠为一行；名下有未读时披露待回池数量。
-    if (deadKeys.size > 0) {
+    // 必须在 context 提醒与所有其他尾部行之后追加，契约要求“末尾”。
+    const deadSummary = (() => {
+      if (deadKeys.size === 0) return "";
       const names = team.members.map((m) => m.key).filter((key) => deadKeys.has(key));
       const unread = names.reduce((sum, key) => sum + (unreadMap[key] ?? 0), 0);
-      final.text = `${final.text}\ndead: ${names.length} 个成员已判死（${names.join("、")}`
+      return `\ndead: ${names.length} 个成员已判死（${names.join("、")}`
         + (unread > 0 ? `；名下未读 ${unread} 待回池` : "")
         + '）——明细 xc_overview({view:"team"})';
-    }
+    })();
     if (extraWarnings.length > 0) final.text = `${final.text}\n${extraWarnings.join("\n")}`;
 
     // v0.9.8（组 O C1）：上下文体积提醒行——**只在超阈值且未设 XC_CONTEXT_NUDGE=0 时**
@@ -1428,6 +1430,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
         + '——建议先 xc_read({scope:"inbox"}) 消费未读（或 xc_read({scope:"handoff"}) 换新会话），'
         + '再 xc_team({action:"checkpoint"}) 落盘摘要；checkpoint 不搬走信箱全文；不自动压缩，XC_CONTEXT_NUDGE=0 可关';
     }
+    final.text += deadSummary;
 
     return okResult(final.text, {
       teamId,

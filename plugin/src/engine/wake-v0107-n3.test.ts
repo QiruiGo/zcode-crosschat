@@ -9,7 +9,7 @@
  * 磁盘类测试用系统 TEMP 临时 stateRoot + 真实读写（与 wake.test.ts 同纪律）；
  * 拍数断言经 watchTickProbe 注入（防空转：轮询确实跑过才允许断言终态）。
  */
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,6 +25,7 @@ import { attemptWake, type WakeRequest } from "./wake";
  * 缺席时逐用例失败（“不是函数”），不做 import 期整文件炸掉的假红。
  */
 const findWakeTurnCompletion: (logText: string) => number | undefined = wakeModule.findWakeTurnCompletion;
+const findWakeCompletionAfterFailure: (logText: string) => number | undefined = wakeModule.findWakeCompletionAfterFailure;
 
 const dirs: string[] = [];
 let root: string;
@@ -127,6 +128,19 @@ describe("findWakeTurnCompletion（N3：回合完成判据，只认真源收尾�
     const text = '{"sessionId":"s","response":"ok","usage":{"total_tokens":1}}\n{"subsystem":"logger","level":"info"}\n';
     expect(findWakeTurnCompletion(text)).toBeDefined();
   });
+  it("只接受最后失败证据之后的完成行：完成后的新失败不能借旧收尾报成功", () => {
+    const completion = '{"sessionId":"s","response":"done","usage":{}}\n';
+    expect(findWakeCompletionAfterFailure(`Error: first\n${completion}`)).toBe(2);
+    expect(findWakeCompletionAfterFailure(`${completion}Error: later failure\n`)).toBeUndefined();
+    expect(findWakeCompletionAfterFailure(`${completion}{"isError":true,"message":"later"}\n`)).toBeUndefined();
+    expect(findWakeCompletionAfterFailure(`${completion}Error: later\n${completion}`)).toBe(3);
+  });
+  it("失败行带前导空白时仍覆盖更早完成行，不得误报 completed-with-retries", () => {
+    const completion = '{"sessionId":"s","response":"done","usage":{}}\n';
+    expect(findWakeCompletionAfterFailure(`Error: first\n${completion}   Error: later failure\n`)).toBeUndefined();
+    expect(findWakeCompletionAfterFailure(`   Error: first\n${completion}`)).toBe(2);
+  });
+
   it("不虚报：非 idle projection / 半行 JSON / 错误形状 / 空文本", () => {
     expect(findWakeTurnCompletion('{"sessionId":"s","response":"ok","usage":{},"projection":{"status":"running"}}\n')).toBeUndefined();
     expect(findWakeTurnCompletion('{"sessionId":"s","response":"ok","usage":{"total_tok')).toBeUndefined();
@@ -268,5 +282,90 @@ describe("attemptWake 失败侦听（N3：落 failed 前核对回合完成度）
     // 防空转：回执面之外，失败侦听至少实际轮询过一拍。
     await waitUntil(() => ticks >= 1);
     expect(ticks).toBeGreaterThanOrEqual(1);
+  });
+
+  it("完成行之后又出现失败 → 不记 completed-with-retries，回执仍披露失败", async () => {
+    await seedTeamWithLeadAndMember();
+    await seedMailbox();
+    let childAlive = true;
+    let ticks = 0;
+    const res = await attemptWake(baseReq({
+      watchWindowMs: 1000,
+      watchPollMs: 20,
+      watchTickProbe: () => { ticks += 1; },
+      pidAliveProbe: (pid) => (pid === 4242 ? childAlive : true),
+      spawn: (opts) => {
+        mkdirSync(dirname(opts.logFile), { recursive: true });
+        appendFileSync(opts.logFile,
+          'Error: transient first\n{"sessionId":"sess_b","response":"done","usage":{}}\nError: fatal after completion\n');
+        setTimeout(() => { childAlive = false; }, 60);
+        return { pid: 4242, logFile: opts.logFile };
+      },
+    }));
+    expect(res.delivered).toBe("wake");
+    expect(res.wakeFailureSeen).toBe(true);
+    expect(String(res.failureEvidence)).toContain("fatal after completion");
+    expect(await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-failed"))).toBe(true);
+    expect(ticks).toBeGreaterThanOrEqual(2);
+    expect(readEngineEvents().some((e) => e["event"] === "wake-completed-with-retries")).toBe(false);
+  });
+
+  it("成功回执写明失败后最多等 15 分钟，不再承诺只在 120 秒内处理", async () => {
+    await seedTeamWithLeadAndMember();
+    await seedMailbox();
+    const res = await attemptWake(baseReq({ spawn: fakeSpawn(process.pid, []) }));
+    expect(res.note).toContain("最多 900s");
+    expect(res.note).not.toContain("失败由本进程在 120s");
+  });
+
+  it("sessionNotFound 立即结算并触发一次重绑重试，不等 15 分钟", async () => {
+    vi.useFakeTimers();
+    try {
+      await seedTeamWithLeadAndMember();
+      await seedMailbox();
+      const captured: CapturedSpawn[] = [];
+      await attemptWake(baseReq({
+        spawn: (opts) => {
+          captured.push(opts);
+          if (captured.length === 1) {
+            mkdirSync(dirname(opts.logFile), { recursive: true });
+            appendFileSync(opts.logFile, "Error: Session not found: sess_b\n");
+          }
+          return { pid: process.pid, logFile: opts.logFile };
+        },
+      }));
+      await vi.advanceTimersByTimeAsync(20);
+      await vi.waitFor(() => expect(readEngineEvents().some((e) => e["event"] === "wake-retry")).toBe(true));
+      expect(readEngineEvents().filter((e) => e["event"] === "wake-failed")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("普通失败无收尾时持满 15 分钟才结算，并释放租约", async () => {
+    vi.useFakeTimers();
+    try {
+      await seedTeamWithLeadAndMember();
+      const message = await seedMailbox();
+      const res = await attemptWake(baseReq({
+        receiptIds: [message.id],
+        spawn: (opts) => {
+          mkdirSync(dirname(opts.logFile), { recursive: true });
+          appendFileSync(opts.logFile, "Error: persistent transient failure\n");
+          return { pid: process.pid, logFile: opts.logFile };
+        },
+      }));
+      await vi.advanceTimersByTimeAsync(899_999);
+      expect(readEngineEvents().some((e) => e["event"] === "wake-failed")).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(readEngineEvents().some((e) => e["event"] === "wake-failed")).toBe(true));
+      const after = (await readMailbox(root, "default", "b")).find((m) => m.id === message.id);
+      expect(after?.deliveryClaimedAt).toBeUndefined();
+      const remaining = readdirSync(join(root, "registry", "wake"))
+        .map((name) => JSON.parse(readFileSync(join(root, "registry", "wake", name), "utf8")) as { token?: string });
+      expect(remaining.some((entry) => entry.token === res.nonce)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

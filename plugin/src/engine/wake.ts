@@ -241,6 +241,24 @@ export type DeliveredMode = "wake" | "mailbox" | "duplicate";
 
 // ─────────────────────────── 唤醒子进程失败侦听（v0.5.1 FI-7） ───────────────────────────
 
+function failureEvidenceLine(line: string): string | undefined {
+  if (/^Error\b/i.test(line)) return line.slice(0, 200);
+  if (line.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        if (record["isError"] === true || record["success"] === false) return line.slice(0, 200);
+        const error = record["error"];
+        if (typeof error === "string" && error.trim() !== "") return line.slice(0, 200);
+      }
+    } catch {
+      /* 非 JSON 行（半行/进度文本）继续扫 */
+    }
+  }
+  return undefined;
+}
+
 /**
  * v0.5.1（FI-7/故障注-7）：唤醒子进程的**失败证据**判定（纯函数，单测直测）。
  *
@@ -260,22 +278,8 @@ export type DeliveredMode = "wake" | "mailbox" | "duplicate";
  */
 export function findWakeFailureEvidence(logText: string): string | undefined {
   for (const rawLine of logText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === "") continue;
-    if (/^Error\b/i.test(line)) return line.slice(0, 200);
-    if (line.startsWith("{")) {
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          const record = parsed as Record<string, unknown>;
-          if (record["isError"] === true || record["success"] === false) return line.slice(0, 200);
-          const error = record["error"];
-          if (typeof error === "string" && error.trim() !== "") return line.slice(0, 200);
-        }
-      } catch {
-        /* 非 JSON 行（半行/进度文本）继续扫 */
-      }
-    }
+    const evidence = failureEvidenceLine(rawLine.trim());
+    if (evidence !== undefined) return evidence;
   }
   return undefined;
 }
@@ -288,8 +292,23 @@ export function findWakeFailureEvidence(logText: string): string | undefined {
  * 非 idle projection 一律跳过；@returns 命中行及其之前的非空行数，无证据返回 undefined。
  */
 export function findWakeTurnCompletion(logText: string): number | undefined {
+  return findWakeTurnCompletionFrom(logText, 0);
+}
+
+/** N3：只接受最后一条失败证据之后的完成行，避免先完成后又失败被误报成功。 */
+export function findWakeCompletionAfterFailure(logText: string): number | undefined {
   const lines = logText.split(/\r?\n/);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
+  let lastFailure = -1;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (failureEvidenceLine(lines[index]!.trim()) !== undefined) lastFailure = index;
+  }
+  if (lastFailure < 0) return undefined;
+  return findWakeTurnCompletionFrom(logText, lastFailure + 1);
+}
+
+function findWakeTurnCompletionFrom(logText: string, start: number): number | undefined {
+  const lines = logText.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= start; index -= 1) {
     const line = lines[index]!.trim();
     if (line === "" || !line.startsWith("{")) continue;
     try {
@@ -324,8 +343,13 @@ function readWakeFailureEvidenceOrUndefined(logFile: string): string | undefined
   try {
     const text = readFileSync(logFile, "utf8");
     // v0.10.7（N3）：失败证据之后若已有完整回合收尾，回执不再把它记成失败第三态。
-    if (findWakeTurnCompletion(text) !== undefined) return undefined;
-    return findWakeFailureEvidence(text);
+    if (findWakeCompletionAfterFailure(text) !== undefined) return undefined;
+    const lines = text.split(/\r?\n/);
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const evidence = failureEvidenceLine(lines[index]!.trim());
+      if (evidence !== undefined) return evidence;
+    }
+    return undefined;
   } catch {
     return undefined; // 日志尚未落盘/不可读：按「未知」处理，不虚构失败
   }
@@ -1910,6 +1934,13 @@ export async function resetWakeDeferralWindow(stateRoot: string): Promise<void> 
   await writeWakeAlertState(stateRoot, state);
 }
 
+interface WakeOffAlertNotification {
+  teamId: string;
+  text: string;
+  env: NodeJS.ProcessEnv;
+  spawn?: typeof spawnResume;
+}
+
 /**
  * B3②：wake 关闭持续态跟踪（attemptWake 步骤 0 的挡下面调用）。
  *
@@ -1919,9 +1950,9 @@ export async function resetWakeDeferralWindow(stateRoot: string): Promise<void> 
  * 没有 pending 不告警——关闭唤醒但无积压时没有说话的必要（防「关了开关还被催」）。
  *
  * v0.10.7（N1）起与**按收件人冷却 + 长注释指纹**共用一份 state（见
- * {@link gateWakeDisabledCooldown}）：本函数改传入的 state 并**自行落盘**（告警分支
- * 先写盘再发 urgent——进程崩在两者之间靠盘上 alertedAt 防重复催）。冷却压下的尝试
- * 也调用本函数——B3② 是安全阀，不许被冷却饿死（N1 的「零新增」只约束
+ * {@link gateWakeDisabledCooldown}）：本函数改传入的 state、自行落盘并返回待发告警；
+ * 调用方在状态文件锁释放后执行 notifyLeadUrgent，避免嵌套 attemptWake 自死锁。
+ * 冷却压下的尝试也调用本函数——B3② 是安全阀，不许被冷却饿死（N1 的「零新增」只约束
  * wake-skipped/dispatch-resume/report-resume/watchdog-wake，不含 wake-off-alert）。
  */
 async function trackWakeOffOnState(
@@ -1934,9 +1965,9 @@ async function trackWakeOffOnState(
   scene: string,
   gateSource: string,
   spawn?: typeof spawnResume,
-): Promise<void> {
+): Promise<WakeOffAlertNotification | undefined> {
   const thresholdMs = wakeOffAlertMsFromEnv(env);
-  if (thresholdMs <= 0) return; // 告警关（0=显式关闭）
+  if (thresholdMs <= 0) return undefined; // 告警关（0=显式关闭）
   let changed = false;
   if (state.wakeOff.since <= 0) {
     state.wakeOff = { since: now, alertedAt: 0 };
@@ -1959,20 +1990,19 @@ async function trackWakeOffOnState(
         scene,
         note: `推送唤醒生效值已连续 false ${Math.round(offForMs / 60000)}min（阈值 ${Math.round(thresholdMs / 60000)}min）且当前有 ${pending} 条待投递消息——无人值守成员不会自动开工，消息只在邮箱等 pull`,
       });
-      await notifyLeadUrgent(
-        stateRoot,
+      return {
         teamId,
-        `[zcode-crosschat 唤醒开关告警] 推送唤醒生效值已连续关闭 ${Math.round(offForMs / 60000)}min（阈值 ${Math.round(thresholdMs / 60000)}min，来源 ${gateSource}），`
-        + `当前有 ${pending} 条待投递消息堆在邮箱——无人值守成员不会自动开工。`
-        + "如这是有意的（有人在看/暂不需要自动开工）可忽略；否则在工作区 .crosschat/config.json 写 "
-        + '{"wake_enabled": true} 一行开启（引擎供给成员本就免开关，不受影响）。',
+        text: `[zcode-crosschat 唤醒开关告警] 推送唤醒生效值已连续关闭 ${Math.round(offForMs / 60000)}min（阈值 ${Math.round(thresholdMs / 60000)}min，来源 ${gateSource}），`
+          + `当前有 ${pending} 条待投递消息堆在邮箱——无人值守成员不会自动开工。`
+          + "如这是有意的（有人在看/暂不需要自动开工）可忽略；否则在工作区 .crosschat/config.json 写 "
+          + '{"wake_enabled": true} 一行开启（引擎供给成员本就免开关，不受影响）。',
         env,
-        spawn,
-      );
-      return;
+        ...(spawn !== undefined ? { spawn } : {}),
+      };
     }
   }
   if (changed) await writeWakeAlertState(stateRoot, state);
+  return undefined;
 }
 
 /** v0.10.7（N1）：冷却账条目的保留上界（写入时顺手清陈旧键，防只增不减）。 */
@@ -1998,7 +2028,36 @@ async function gateWakeDisabledCooldown(input: {
   scene: string;
   gate: WakeGate;
   spawn?: typeof spawnResume;
-}): Promise<{ suppressed: boolean; useFullReason: boolean }> {
+}): Promise<{ suppressed: boolean; useFullReason: boolean; alert?: WakeOffAlertNotification }> {
+  // 多个 MCP server 进程会同时改这份整文件台账；进程内 Promise 链不足以保证
+  // 读—改—写原子性。用同状态根下的跨进程文件锁串行化，防止后写快照覆盖前路条目。
+  let result: { suppressed: boolean; useFullReason: boolean; alert?: WakeOffAlertNotification };
+  try {
+    result = await withFileLock(input.stateRoot, 'wake-alert-state', () =>
+      gateWakeDisabledCooldownLocked(input), { waitMs: 2_000 });
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    // 锁长期被占时保守压制本次噪音，不用旧快照冒险覆盖台账。
+    return { suppressed: true, useFullReason: false };
+  }
+  // 通知可能 appendMailbox/attemptWake 并再次申请本锁，必须等 withFileLock 释放后执行。
+  if (result.alert !== undefined) {
+    await notifyLeadUrgent(input.stateRoot, result.alert.teamId, result.alert.text, result.alert.env, result.alert.spawn);
+  }
+  return result;
+}
+
+async function gateWakeDisabledCooldownLocked(input: {
+  stateRoot: string;
+  env: NodeJS.ProcessEnv;
+  now: number;
+  teamId: string;
+  to: string;
+  sessionId?: string;
+  scene: string;
+  gate: WakeGate;
+  spawn?: typeof spawnResume;
+}): Promise<{ suppressed: boolean; useFullReason: boolean; alert?: WakeOffAlertNotification }> {
   const cooldownMs = wakeDisabledCooldownMsFromEnv(input.env);
   const key = input.sessionId !== undefined && input.sessionId !== "" ? input.sessionId : `${input.teamId}/${input.to}`;
   const fingerprint = wakeDisabledFingerprint(input.gate);
@@ -2008,13 +2067,13 @@ async function gateWakeDisabledCooldown(input: {
     && input.now - prev.at < cooldownMs) {
     // 压下：冷却账不动（`at` 不前进），但 B3② 持续态照常推进（安全阀不许被冷却饿死；
     // 它只在达阈值时有输出，不是每拍一条的噪音源）。
-    await trackWakeOffOnState(
+    const alert = await trackWakeOffOnState(
       input.stateRoot, state, input.env, input.now, input.teamId, input.to, input.scene, input.gate.source, input.spawn,
     );
-    return { suppressed: true, useFullReason: false };
+    return { suppressed: true, useFullReason: false, ...(alert !== undefined ? { alert } : {}) };
   }
   const useFullReason = prev === undefined || prev.fingerprint !== fingerprint;
-  // 记账 + 顺手清 24h 外的陈旧条目（同一把读改写；无锁 last-writer-wins，最坏同窗双记一次）。
+  // 记账 + 顺手清 24h 外的陈旧条目；调用方已持跨进程状态锁，不会丢失并发条目。
   const retained: Record<string, { at: number; fingerprint: string }> = {};
   for (const [k, entry] of Object.entries(state.wakeDisabledCooldown)) {
     if (input.now - entry.at < WAKE_DISABLED_COOLDOWN_RETAIN_MS) retained[k] = entry;
@@ -2023,11 +2082,11 @@ async function gateWakeDisabledCooldown(input: {
   state.wakeDisabledCooldown = retained;
   // B3② wake 关闭持续态（G-18）与冷却账同一份 state：告警分支内部自行落盘并返回，
   // 之后的整写是幂等补写（含冷却条目）。
-  await trackWakeOffOnState(
+  const alert = await trackWakeOffOnState(
     input.stateRoot, state, input.env, input.now, input.teamId, input.to, input.scene, input.gate.source, input.spawn,
   );
   await writeWakeAlertState(input.stateRoot, state);
-  return { suppressed: false, useFullReason };
+  return { suppressed: false, useFullReason, ...(alert !== undefined ? { alert } : {}) };
 }
 
 /** B3②：生效值恢复 true 即清零（下一次持续关闭重新起算）。无状态/已空 → 不写。 */
@@ -4422,11 +4481,21 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     }, { waitMs: 2_000 });
   } catch (error) {
     if (!(error instanceof LockBusyError)) throw error;
-    const reason = "inflight-nonce: 注册表锁竞争，疑似已有在途唤醒，不重复 --resume（消息留邮箱，pull 兜底）";
-    await logEngineEvent(stateRoot, {
-      event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
-    });
-    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
+    if (req.steer !== undefined) {
+      // steer 的抢占对象就是在途回合，保留既有例外：锁超时也允许签票继续抢占，
+      // 不把它误降级成普通 mailbox（普通唤醒仍保守降级）。
+      const created = await createWakeNonce(stateRoot, {
+        teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, now,
+        voiceOwner: req.toSessionId, issuedToSid: req.toSessionId, name: toKey,
+      });
+      nonceIssue = { kind: "issued", token: created.token };
+    } else {
+      const reason = "inflight-nonce: 注册表锁竞争，疑似已有在途唤醒，不重复 --resume（消息留邮箱，pull 兜底）";
+      await logEngineEvent(stateRoot, {
+        event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+      });
+      return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
+    }
   }
   if (nonceIssue.kind === "blocked") {
     const d = decideDelivery({ wakeGate: gate, ownerAbsent: req.ownerAbsent, inflight: true });
@@ -5235,12 +5304,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           }).catch(() => undefined);
         }
       }
-      const completionLines = findWakeTurnCompletion(text);
       const evidence = findWakeFailureEvidence(text);
-      if (evidence === undefined) {
-        if (pendingFailure && completionLines !== undefined) completeWithRetries(completionLines);
-        return;
-      }
+      const completionLines = evidence === undefined ? undefined : findWakeCompletionAfterFailure(text);
+      if (evidence === undefined) return;
       // sessionNotFound 保持既有立即结算语义；其余失败先挂起，等回合收尾或子退。
       if (!pendingFailure && !retried && isSessionNotFoundEvidence(evidence)) {
         settleFailure(evidence);
@@ -5295,13 +5361,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   //（!confirmed）/ 失败（wake 日志已见失败证据）三态各自如实；失败态仍保留「已发起」的
   // 事实陈述（spawn 确实发起了），但不再让调用方把发起误读成成功。
   const failureNote = receiptFailureEvidence !== undefined
-    ? `；⚠ 失败侦听：回执时刻 wake 日志已见失败证据（${receiptFailureEvidence.slice(0, 160)}）——本轮唤醒大概率失败（engine.jsonl wake-failed 将留痕、投递租约已/将被释放），消息 pull 兜底，请勿按已开工处理`
+    ? `；⚠ 失败侦听：回执时刻 wake 日志已见失败证据（${receiptFailureEvidence.slice(0, 160)}）——若其后没有完整回合收尾，引擎将按 wake-failed 结算并释放投递租约；已收尾则记 wake-completed-with-retries，消息 pull 兜底，请勿按已开工处理`
     : "";
   const success: WakeResult = {
     delivered: "wake",
     note:
       "spawned: 无头 --resume 已发起（fire-and-forget，非送达确认；" +
-      `失败由本进程在 ${Math.round(WAKE_WATCH_WINDOW_MS / 1000)}s 有界窗口内侦听 wake 日志并记 engine.jsonl wake-failed/wake-retry/wake-retry-failed、释放投递租约，` +
+      `失败由本进程在有界窗口内侦听 wake 日志：普通失败出现后继续等完整回合收尾（最多 ${Math.round(WAKE_INFLIGHT_MS / 1000)}s），` +
+      `期间记 engine.jsonl wake-completed-with-retries；仍无收尾、子进程退出或到时则记 wake-failed/wake-retry/wake-retry-failed 并释放投递租约，` +
       "sessionNotFound 时自动重绑重试恰一次；超窗或本进程退出则以邮箱 pull 兜底（消息不丢，在途 nonce 最多滞留 15min））"
       + wakeFallbackNote(req.env, resolvedCfg)
       + warningNote

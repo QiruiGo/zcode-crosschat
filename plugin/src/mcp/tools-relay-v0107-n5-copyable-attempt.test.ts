@@ -11,6 +11,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { payloadOf, type ToolResult } from "./protocol.js";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { connectToolClient, callTool } from "../test-setup/mcp-client.js";
+import { waitChildExit } from "../test-setup/wait-child-exit.js";
 import { identityStore } from "./identity.js";
 import { readMailbox } from "../core/mailbox.js";
 import { localPidDomain, peerInboxFile } from "../core/peerdir.js";
@@ -23,6 +26,8 @@ import { clearPeerSessionContext, setPeerSessionContext } from "./peer-drain.js"
 let workDir: string;
 let stateRoot: string;
 let peerRoot: string;
+let client: Client;
+let closeClient: () => Promise<void>;
 const children: ChildProcess[] = [];
 
 async function startPeer(sessionId: string, name: string): Promise<{ pid: number; socket: string; ref: string }> {
@@ -57,6 +62,7 @@ async function seedTeam(): Promise<void> {
     sessionKey: "xc:default:a", teamId: "default", name: "a", agentKey: "a",
     sessionId: "sess_a", role: "peer", boundAt: now,
   });
+  identityStore.bind("__stdio__", identityStore.get("conn-a")!);
   setPeerSessionContext({ sessionId: "sess_a", name: "a", pid: process.pid, root: peerRoot });
   await writePeerRecord(peerRoot, {
     pid: process.pid, sessionId: "sess_a", messagingSocketPath: `\\\\.\\pipe\\xc-v0107-n5-self-${process.pid}`,
@@ -79,16 +85,24 @@ function task(id: string, attemptId: string | null): Task {
   };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   clearPeerSessionContext();
   workDir = mkdtempSync(join(tmpdir(), "xc-v0107-n5-"));
   stateRoot = join(workDir, ".crosschat");
   peerRoot = mkdtempSync(join(tmpdir(), "xc-v0107-n5-peers-"));
+  const connection = await connectToolClient({ stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: "false" } });
+  client = connection.client;
+  closeClient = connection.close;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await closeClient();
+  identityStore.unbind("__stdio__");
   clearPeerSessionContext();
-  for (const child of children.splice(0)) child.kill();
+  for (const child of children.splice(0)) {
+    child.kill();
+    await waitChildExit(child);
+  }
   rmSync(workDir, { recursive: true, force: true });
   rmSync(peerRoot, { recursive: true, force: true });
 });
@@ -99,7 +113,7 @@ describe("v0.10.7 N5：relay 可复制消歧与来源 attempt 自动补", () => 
     const peer = await startPeer("sess-dual-peer", "b");
     await writePeerKeyFile(peerRoot, peer.pid, peer.socket, { peerToken: "a".repeat(32), pidDomain: localPidDomain() });
     const relay = createTeamRelayCore(deps());
-    const result = await xcRelay(deps(), relay, { to: "b", msg: "dual" }, "conn-a", false);
+    const result = await callTool(client, "xc_relay", { to: "b", msg: "dual" });
     expect(payload(result)["error"]).toBe("ambiguous_target");
     const message = String(payload(result)["message"]);
     expect(message).toContain('"b[team]"');
@@ -107,13 +121,13 @@ describe("v0.10.7 N5：relay 可复制消歧与来源 attempt 自动补", () => 
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(0);
 
     const teamCopy = message.match(/"b\[team\]"/)![0].slice(1, -1);
-    const teamResult = await xcRelay(deps(), relay, { to: teamCopy, msg: "team-copy" }, "conn-a", false);
+    const teamResult = await callTool(client, "xc_relay", { to: teamCopy, msg: "team-copy" });
     expect(teamResult.isError).toBeFalsy();
     expect(payload(teamResult)["delivered"]).toBe("mailbox");
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
 
     const peerCopy = message.match(/"b\[peer\]"/)![0].slice(1, -1);
-    const peerResult = await xcRelay(deps(), relay, { to: peerCopy, msg: "peer-copy" }, "conn-a", false);
+    const peerResult = await callTool(client, "xc_relay", { to: peerCopy, msg: "peer-copy" });
     expect(peerResult.isError).toBeFalsy();
     expect(payload(peerResult)["receipt"]).toBe("delivered");
     expect(existsSync(peerInboxFile(peerRoot, "sess-dual-peer"))).toBe(true);
@@ -125,7 +139,7 @@ describe("v0.10.7 N5：relay 可复制消歧与来源 attempt 自动补", () => 
     const second = await startPeer("sess-dup-two", "dup");
     await writePeerKeyFile(peerRoot, first.pid, first.socket, { peerToken: "b".repeat(32), pidDomain: localPidDomain() });
     await writePeerKeyFile(peerRoot, second.pid, second.socket, { peerToken: "c".repeat(32), pidDomain: localPidDomain() });
-    const result = await xcRelay(deps(), createTeamRelayCore(deps()), { to: "dup[peer]", msg: "peer-dup" }, "conn-a", false);
+    const result = await callTool(client, "xc_relay", { to: "dup[peer]", msg: "peer-dup" });
     expect(payload(result)["error"]).toBe("ambiguous_target");
     const message = String(payload(result)["message"]);
     const candidates = payload(result)["candidates"] as Array<{ name: string; ref: string }>;
@@ -133,7 +147,7 @@ describe("v0.10.7 N5：relay 可复制消歧与来源 attempt 自动补", () => 
     const expected = candidates.map((c) => `"${c.name} [${c.ref}]"`);
     for (const literal of expected) expect(message).toContain(literal);
     const copy = message.match(/"dup \[[^"\]]+\]"/)![0].slice(1, -1);
-    const resent = await xcRelay(deps(), createTeamRelayCore(deps()), { to: copy, msg: "peer-copy" }, "conn-a", false);
+    const resent = await callTool(client, "xc_relay", { to: copy, msg: "peer-copy" });
     expect(resent.isError).toBeFalsy();
     expect(payload(resent)["receipt"]).toBe("delivered");
     const firstDelivered = existsSync(peerInboxFile(peerRoot, "sess-dup-one"));
@@ -146,10 +160,7 @@ describe("v0.10.7 N5：relay 可复制消歧与来源 attempt 自动补", () => 
     const team = (await readTeam(stateRoot, "default"))!;
     team.tasks.push(task("source-claimed", "attempt-a-1"));
     await writeTeam(stateRoot, team);
-    const result = await createTeamRelayCore(deps()).xc_message(
-      { to: "b", msg: "auto-attempt", sourceTaskId: "source-claimed" } as RelayArgs,
-      "conn-a",
-    );
+    const result = await callTool(client, "xc_relay", { to: "b", msg: "auto-attempt", sourceTaskId: "source-claimed" });
     expect(result.isError).toBeFalsy();
     expect(payload(result)["delivered"]).toBe("mailbox");
     const box = await readMailbox(stateRoot, "default", "b");
@@ -157,15 +168,48 @@ describe("v0.10.7 N5：relay 可复制消歧与来源 attempt 自动补", () => 
     expect(box[0]).toMatchObject({ sourceTaskId: "source-claimed", sourceAttemptId: "attempt-a-1", sourceTaskStatus: "in_progress" });
   });
 
+  it("真实 pending 派单 assignee=null 且 attemptId=null：返回 source_attempt_unavailable，零消息写入", async () => {
+    await seedTeam();
+    const team = (await readTeam(stateRoot, "default"))!;
+    team.tasks.push({ ...task("source-real-pending", null), assignee: null });
+    await writeTeam(stateRoot, team);
+    const result = await callTool(client, "xc_relay", { to: "b", msg: "real-pending", sourceTaskId: "source-real-pending" });
+    expect(result.isError).toBe(true);
+    expect(payload(result)["error"]).toBe("source_attempt_unavailable");
+    expect(String(payload(result)["message"])).toContain("xc_claim");
+    expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(0);
+  });
+
+  it("sourceTaskId 属于外国 assignee：拒绝且零消息写入", async () => {
+    await seedTeam();
+    const team = (await readTeam(stateRoot, "default"))!;
+    team.tasks.push({ ...task("source-foreign", "attempt-b-1"), assignee: "b" });
+    await writeTeam(stateRoot, team);
+    const result = await callTool(client, "xc_relay", { to: "b", msg: "foreign", sourceTaskId: "source-foreign" });
+    expect(result.isError).toBe(true);
+    expect(payload(result)["error"]).toBe("stale_source_attempt");
+    expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(0);
+  });
+
+  it("sourceTaskId 配显式旧 attempt：拒绝且零消息写入", async () => {
+    await seedTeam();
+    const team = (await readTeam(stateRoot, "default"))!;
+    team.tasks.push(task("source-claimed", "attempt-a-2"));
+    await writeTeam(stateRoot, team);
+    const result = await callTool(client, "xc_relay", {
+      to: "b", msg: "old-attempt", sourceTaskId: "source-claimed", sourceAttemptId: "attempt-a-1",
+    });
+    expect(result.isError).toBe(true);
+    expect(payload(result)["error"]).toBe("stale_source_attempt");
+    expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(0);
+  });
+
   it("sourceTaskId 指向未认领任务：结构化错误含先 xc_claim 指引，零消息写入", async () => {
     await seedTeam();
     const team = (await readTeam(stateRoot, "default"))!;
     team.tasks.push(task("source-pending", null));
     await writeTeam(stateRoot, team);
-    const result = await createTeamRelayCore(deps()).xc_message(
-      { to: "b", msg: "no-attempt", sourceTaskId: "source-pending" } as RelayArgs,
-      "conn-a",
-    );
+    const result = await callTool(client, "xc_relay", { to: "b", msg: "no-attempt", sourceTaskId: "source-pending" });
     expect(result.isError).toBe(true);
     expect(payload(result)["error"]).toBe("source_attempt_unavailable");
     expect(String(payload(result)["message"])).toContain("xc_claim");

@@ -24,6 +24,7 @@ import { engineLogFile } from '../core/paths.js';
 import { startInterruptRecovery } from './interrupt-recovery.js';
 import { resumeIdleMembersOnce, type WatchdogDeps } from './watchdog.js';
 import { attemptWake, type WakeRequest } from './wake.js';
+import { withRegistryLock } from '../core/lock.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 
 const dirs: string[] = [];
@@ -145,6 +146,39 @@ describe('v0.10.7 -01a：同一目标两路并发 attemptWake 恰一次签票（
     expect(skips.some((e) => String(e['reason']).includes('inflight-nonce'))).toBe(true);
     expect(skips.some((e) => typeof e['inflightNonce'] === 'string')).toBe(true);
   });
+});
+
+// ─────────────────────── R1 锁预算与 steer 例外 ───────────────────────
+
+describe('v0.10.7 R1：注册表进程内排队也受 2s 预算约束', () => {
+  it.each([false, true])('锁被前一个临界区挂住，steer=%s：普通唤醒降级邮箱、steer 保留抢占例外', async (steer) => {
+    const root = makeRoot('xc-wake-01-lock-budget-');
+    await seedTeam(root);
+    const message = createMessage('a', 'b', '锁超时预算');
+    await appendMailbox(root, 'default', 'b', message);
+    let entered!: () => void;
+    const atLock = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const holder = withRegistryLock(root, async () => { entered(); await hold; });
+    await atLock;
+    const spawned: CapturedSpawn[] = [];
+    const started = Date.now();
+    try {
+      const res = await attemptWake(baseReq(root, {
+        receiptIds: [message.id], spawn: fakeSpawn(303, spawned),
+        ...(steer ? { steer: { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {} } } : {}),
+      }));
+      expect(Date.now() - started).toBeGreaterThanOrEqual(1_900);
+      expect(Date.now() - started).toBeLessThan(4_000);
+      expect(res.delivered).toBe(steer ? 'wake' : 'mailbox');
+      expect(spawned).toHaveLength(steer ? 1 : 0);
+      expect(existsSync(join(root, 'registry', 'wake')) ? readdirSync(join(root, 'registry', 'wake')) : []).toHaveLength(steer ? 1 : 0);
+    } finally {
+      release();
+      await holder;
+    }
+  }, 15_000);
 });
 
 // ─────────────────────── -01c：后到者被挡（迁移后补醒前的门闩交错） ───────────────────────

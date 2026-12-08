@@ -37,7 +37,7 @@
  * @module core/peermsg
  */
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, unlinkSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
@@ -182,7 +182,14 @@ function peerMsgLockStateRoot(peerRoot: string): string {
   const cached = peerMsgLockRootOk.get(peerRoot);
   if (cached !== undefined) return cached ? external : fallback;
   try {
-    mkdirSync(external, { recursive: true });
+    const locks = join(external, 'locks');
+    mkdirSync(locks, { recursive: true });
+    // 根目录已存在不代表可写：继续创建/打开/删除一个探测锁文件，覆盖后续 mkdir
+    // locks 与实际 open 的权限失败（父目录只读、ACL 拒绝、只读文件系统）。
+    const probe = join(locks, `.probe-${randomUUID()}.lock`);
+    const fd = openSync(probe, 'wx');
+    closeSync(fd);
+    unlinkSync(probe);
     peerMsgLockRootOk.set(peerRoot, true);
     return external;
   } catch (error) {

@@ -445,6 +445,7 @@ interface WakeReceipt extends WakeReceiptState {
   wakeLog?: string;
   note?: string;
   wakeDeferredReason?: "recipient-turn-running";
+  wakeSuppressedCooldownMs?: number;
 }
 
 /** 目标无 sessionId 时的 mailbox 降级 note（wake() 助手与忙闲闸共用，防两处文案漂移）。 */
@@ -886,6 +887,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             ...(prepared.teamResetWarning !== undefined ? { teamResetWarning: prepared.teamResetWarning } : {}),
             ...(sent.wakeLog ? { wakeLog: sent.wakeLog } : {}),
             ...(sent.note ? { note: sent.note } : {}),
+            ...(sent.wakeSuppressedCooldownMs !== undefined ? { wakeSuppressedCooldownMs: sent.wakeSuppressedCooldownMs } : {}),
             ...(sent.startConfirmed !== undefined ? { startConfirmed: sent.startConfirmed } : {}),
             ...(sent.wakeTiers !== undefined ? { wakeTiers: sent.wakeTiers } : {}),
             ...(sent.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
@@ -1463,6 +1465,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
       wakeLog: res.wakeLog,
       note: res.note,
       ...(res.wakeDeferredReason !== undefined ? { wakeDeferredReason: res.wakeDeferredReason } : {}),
+      ...(res.wakeSuppressedCooldownMs !== undefined ? { wakeSuppressedCooldownMs: res.wakeSuppressedCooldownMs } : {}),
       ...(res.startConfirmed !== undefined ? { startConfirmed: res.startConfirmed } : {}),
       ...(res.wakeTiers !== undefined ? { wakeTiers: res.wakeTiers } : {}),
       ...(res.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),

@@ -346,13 +346,13 @@ const LATEST_TURN_SQL =
 const LAST_OUTCOME_BY_ID_SQL = 'SELECT last_outcome AS lastOutcome FROM session WHERE id = ?';
 const LAST_OUTCOME_BY_SESSION_ID_SQL = 'SELECT last_outcome AS lastOutcome FROM session WHERE session_id = ?';
 
-async function readLastOutcome(connection: HostDbConnection, sessionId: string): Promise<unknown> {
+async function readLastOutcome(connection: HostDbConnection, sessionId: string, closeOnce: () => Promise<void>): Promise<unknown> {
   try {
-    return (await connection.get(LAST_OUTCOME_BY_ID_SQL, sessionId) as { lastOutcome?: unknown } | undefined)?.lastOutcome;
+    return (await getWithHardTimeout(connection, LAST_OUTCOME_BY_ID_SQL, sessionId, closeOnce) as { lastOutcome?: unknown } | undefined)?.lastOutcome;
   } catch (error) {
     // 真实宿主 session 主键为 id；旧夹具/旧宿主使用 session_id。仅在后者的列缺失时回退。
-    if (!(error instanceof Error) || !error.message.includes('no such column: id')) throw error;
-    return (await connection.get(LAST_OUTCOME_BY_SESSION_ID_SQL, sessionId) as { lastOutcome?: unknown } | undefined)?.lastOutcome;
+    if (!(error instanceof Error) || !error.message.includes("no such column: id")) throw error;
+    return (await getWithHardTimeout(connection, LAST_OUTCOME_BY_SESSION_ID_SQL, sessionId, closeOnce) as { lastOutcome?: unknown } | undefined)?.lastOutcome;
   }
 }
 
@@ -366,6 +366,44 @@ export type HostTurnLookup =
 function lookupOfFailure(error: unknown): HostTurnLookup {
   const failure = classifyHostDbFailure(error);
   return failure.kind === 'degrade' ? { kind: 'degrade', reason: failure.reason } : { kind: 'transient' };
+}
+
+/** 单次查询的通用硬上限；超时先关闭连接（生产实现会 terminate worker），再回临时错误。 */
+async function getWithHardTimeout(
+  connection: HostDbConnection,
+  sql: string,
+  sessionId: unknown,
+  closeOnce: () => Promise<void>,
+): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => connection.get(sql, sessionId)),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          try { void closeOnce(); } catch { /* best-effort */ }
+          reject(new Error('host db query timed out'));
+        }, HOST_DB_HARD_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** 关闭不得让单拍永久挂起：正常关闭等完，原生阻塞最多再等 100ms 后放弃。 */
+async function closeConnectionBestEffort(connection: HostDbConnection): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => connection.close()).catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 100); }),
+    ]);
+  } catch {
+    /* best-effort */
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
@@ -386,9 +424,14 @@ export async function lookupInterruptMarker(
     if (result.kind === 'transient') onTransientError?.(error);
     return result;
   }
+  let closePromise: Promise<void> | undefined;
+  const closeOnce = (): Promise<void> => {
+    closePromise ??= closeConnectionBestEffort(connection);
+    return closePromise;
+  };
   try {
-    const row = await connection.get(LATEST_TURN_SQL, sessionId) as HostTurnUsageRow | undefined;
-    const lastOutcome = await readLastOutcome(connection, sessionId);
+    const row = await getWithHardTimeout(connection, LATEST_TURN_SQL, sessionId, closeOnce) as HostTurnUsageRow | undefined;
+    const lastOutcome = await readLastOutcome(connection, sessionId, closeOnce);
     const marker = interruptMarkerOf(row, lastOutcome);
     return marker === undefined ? { kind: 'none' } : { kind: 'marker', ...marker };
   } catch (error) {
@@ -396,10 +439,6 @@ export async function lookupInterruptMarker(
     if (result.kind === 'transient') onTransientError?.(error);
     return result;
   } finally {
-    try {
-      await connection.close();
-    } catch {
-      /* 关闭失败不影响本次查询结果 */
-    }
+    await closeOnce();
   }
 }

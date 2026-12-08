@@ -96,11 +96,20 @@ describe('v0.10.6 C3：文档同步与 CHANGELOG 条目', () => {
 });
 
 describe('v0.10.7-06：CLAUDE_SESSION_ID 依赖文档', () => {
+  it('v0107-wakeDeferred-union-type-documented：顶层联合类型说明与不改名边界在场', () => {
+    const protocol = readRepo('docs/PROTOCOL.md');
+    expect(protocol).toContain('wakeDeferred');
+    expect(protocol).toContain('联合类型');
+    expect(protocol).toContain('不改名');
+  });
+
   it('limitations-interrupt-session-id-dependency：LIMITATIONS 第 32 条写明环境变量依赖', () => {
     const text = readRepo('docs/LIMITATIONS.md');
     const item = text.split('\n').find((line) => line.startsWith('32. '));
     expect(item).toBeDefined();
     expect(item).toContain('依赖宿主注入 `CLAUDE_SESSION_ID`');
+    expect(item).toContain('无法强行中断同步原生 SQLite C++ 调用');
+    expect(item).toContain('200ms `busy_timeout`');
   });
 });
 
