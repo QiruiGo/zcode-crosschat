@@ -218,7 +218,7 @@ describe('xc_relay 队内轴（urgent/interrupt）', () => {
     expect(box[0]!.urgent).toBe(true);
   });
 
-  it('硬校验平移：自发拒、source 不成对拒、unknown 成员拒（错误→结构化信封，核心永不抛出）', async () => {
+  it('硬校验平移：自发拒、sourceAttemptId 单独拒、unknown 成员拒（错误→结构化信封，核心永不抛出）', async () => {
     await seedTeam();
     bindIdentity();
     const selfResult = await core().xc_message({ to: 'a', msg: 'self' }, 'conn-a');
@@ -226,12 +226,13 @@ describe('xc_relay 队内轴（urgent/interrupt）', () => {
     expect(payloadOf_(selfResult)['error']).toBe('invalid_params');
     expect(String(payloadOf_(selfResult)['message'])).toContain('cannot message yourself');
 
+    // v0.10.7（N5）：sourceTaskId 可独立使用并从任务板补 attempt；反向仍无法反查，必须拒。
     const pairResult = await core().xc_message(
-      { to: 'b', msg: 'x', sourceTaskId: 't1' } as RelayArgs,
+      { to: 'b', msg: 'x', sourceAttemptId: 'attempt-unknown' } as RelayArgs,
       'conn-a',
     );
     expect(pairResult.isError).toBe(true);
-    expect(String(payloadOf_(pairResult)['message'])).toContain('must be provided together');
+    expect(String(payloadOf_(pairResult)['message'])).toContain('sourceAttemptId requires sourceTaskId');
 
     const ghost = await core().xc_message({ to: 'ghost', msg: 'x' }, 'conn-a');
     expect(payloadOf_(ghost)['error']).toBe('not_a_member');

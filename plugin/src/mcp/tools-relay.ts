@@ -146,7 +146,7 @@ export const RelayShape = {
   interrupt: z.boolean().optional().describe("软中断（v0.9 G-2）：发结构化 INTERRUPT 信封（urgent 置顶语义不变）；宿主无回合中注入原语，收方在下一回合 inbox-check 撞见后按安全点纪律回确认，payload 如实回报"),
   steer: z.boolean().optional().describe("硬插队（v0.9.8 组 S）：仅对引擎供给成员且存在活唤醒回合时执行「终止旧回合 → --resume 新回合，纠偏作新回合首条指令」；目标空闲降级为普通唤醒；交互式会话降级为软中断（回执 unsupported，请人工 Esc）。仅 lead 或用户（origin=user）可用；成员互发一律拒绝（只允许软 interrupt）；peer 轴拒绝。不传 = 不触发任何终止（soft-interrupt/urgent 语义不变）"),
   summary: z.string().optional().describe("一句话摘要（peer 轴帧携带；队内轴进审计）"),
-  sourceTaskId: z.string().optional().describe("与 sourceAttemptId 成对；任务上下文关联（过期自动作废）"),
+  sourceTaskId: z.string().optional().describe("来源任务；可单独提供并从任务板补当前 attempt（过期自动作废）"),
   sourceAttemptId: z.string().optional(),
   replyTo: z.string().min(1).optional().describe("可选：回复的既有消息 id；只校验消息存在，不校验链是否有环；找不到整单拒绝"),
   // v0.9.1（G-10）：文件引用——「传引用不传内容」：图片/二进制/大文件一律以工作区内
@@ -694,9 +694,9 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         const toKey = sanitizeKey(args.to);
         if (toKey === "") throw invalidParamsError(`target ${JSON.stringify(args.to)} sanitizes to an empty member key`);
         if (toKey === me.agentKey) throw invalidParamsError("cannot message yourself");
-        if ((args.sourceTaskId === undefined) !== (args.sourceAttemptId === undefined)) {
-          // dsh 同款：source 两字段必须成对。
-          throw invalidParamsError("sourceTaskId and sourceAttemptId must be provided together");
+        if (args.sourceAttemptId !== undefined && args.sourceTaskId === undefined) {
+          // v0.10.7（N5/P6）：task 可独立提供；attempt 无法从 task id 反查，仍必须成对。
+          throw invalidParamsError("sourceAttemptId requires sourceTaskId");
         }
 
         // v0.9（G-3）：撤回模式（PROTOCOL §7.1 冻结）——与消息发送完全互斥（不静默
@@ -1065,7 +1065,23 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           if (args.sourceTaskId !== undefined) {
             const task = getTask(team, args.sourceTaskId);
             if (task === undefined) throw invalidParamsError(`unknown sourceTaskId "${args.sourceTaskId}"`);
-            if (task.assignee !== me.agentKey || task.attemptId !== args.sourceAttemptId) {
+            // v0.10.7（N5/P6）：只给 task 时取任务板当前 attempt；归属闸仍双验。
+            const sourceAttemptId = args.sourceAttemptId ?? task.attemptId;
+            if (task.assignee !== me.agentKey) {
+              throw new ToolError({
+                error: "stale_source_attempt",
+                sourceTaskId: args.sourceTaskId,
+                message: "stale or foreign source attempt; stop sending results from the revoked task",
+              });
+            }
+            if (sourceAttemptId === null) {
+              throw new ToolError({
+                error: "source_attempt_unavailable",
+                sourceTaskId: task.id,
+                message: `source task "${task.id}" has no attempt yet; ask the assignee to call xc_claim first`,
+              });
+            }
+            if (sourceAttemptId !== task.attemptId) {
               throw new ToolError({
                 error: "stale_source_attempt",
                 sourceTaskId: args.sourceTaskId,
@@ -1073,7 +1089,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
               });
             }
             src.sourceTaskId = task.id;
-            src.sourceAttemptId = args.sourceAttemptId;
+            src.sourceAttemptId = sourceAttemptId;
             src.sourceTaskStatus = task.status;
           } else {
             const myOpen = memberOpenTasks(team.tasks, me.agentKey)[0];
@@ -1516,15 +1532,17 @@ export async function relayPeerSend(
     );
   }
   if (resolved.kind === "ambiguous") {
+    const message = `multiple peers match "${target}"; copy one candidate: `
+      + resolved.candidates.map((row) => JSON.stringify(`${row.name} [${row.ref}]`)).join(" or ");
     throw new ToolError(
       {
         error: "ambiguous_target",
         to: target,
         axis: "peer",
         candidates: resolved.candidates.map((row) => ({ name: row.name, ref: row.ref })),
-        message: `multiple peers match "${target}"; disambiguate with "<name> [ref]"`,
+        message,
       },
-      `multiple peers match "${target}"; disambiguate with "<name> [ref]"`,
+      message,
     );
   }
   const row = resolved.row as PeerRow & { record: PeerRecord; pid: number; socketPath: string };
@@ -1885,6 +1903,11 @@ export async function xcRelay(
     const peerHit = resolved.kind === "found";
 
     if (teamHit !== undefined && peerHit) {
+      const teamCandidate = `${sanitizeKey(target)}[team]`;
+      // peer 轴解析成功 = 该 peer 名唯一；双轴同名时短后缀 [peer] 即可复制。
+      const peerCandidate = `${resolved.row.name}[peer]`;
+      const message = `"${target}" matches both a team member and a cross-session peer; copy one candidate: `
+        + `${JSON.stringify(teamCandidate)} or ${JSON.stringify(peerCandidate)}`;
       throw new ToolError(
         {
           error: "ambiguous_target",
@@ -1893,11 +1916,9 @@ export async function xcRelay(
             { name: sanitizeKey(target), axis: "team" },
             { name: resolved.row.name, ref: resolved.row.ref, axis: "peer" },
           ],
-          message: `"${target}" matches both a team member and a cross-session peer; ` +
-            "disambiguate with \"name[team]\" or \"name[peer]\"",
+          message,
         },
-        `"${target}" matches both a team member and a cross-session peer; ` +
-          'disambiguate with "name[team]" or "name[peer]"',
+        message,
       );
     }
     if (teamHit !== undefined) {

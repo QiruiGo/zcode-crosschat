@@ -214,7 +214,8 @@ describe("withGuards: hold 策略（§7.4-I4）", () => {
     expect(heldRaw.sourceTaskId).toBe(taskId);
     expect(heldRaw.sourceAttemptId).toBe(attemptId);
 
-    const unpaired = await guarded.xc_message({ to: "a", msg: "x", sourceTaskId: taskId }, connB);
+    // v0.10.7（N5）：task 可单独提供；只有 attempt 无法反查，仍须显式拒绝。
+    const unpaired = await guarded.xc_message({ to: "a", msg: "x", sourceAttemptId: attemptId }, connB);
     expect(unpaired.isError).toBe(true);
     expect(payloadOf(unpaired)["error"]).toBe("invalid_params");
   });
