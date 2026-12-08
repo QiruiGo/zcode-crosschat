@@ -303,6 +303,28 @@ describe('v0.10.6 A1：真实只读 SQL 路径（TEMP SQLite 夹具 + 生产连�
     }
   });
 
+  it('interrupt-marker-rollback-new-commit-visible-next-connection：回滚日志库提交后下一拍读到新标记且不写库', async () => {
+    const dbPath = join(dir, 'rollback-new-commit.sqlite');
+    createFixtureDb(dbPath);
+    const writer = new DatabaseSync(dbPath);
+    const before = readFileSync(dbPath);
+    const connector = createNodeSqliteConnector({ DatabaseSync }, dbPath);
+    try {
+      expect(await lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'none' });
+      insertTurn(dbPath, { sid: 's1', turnId: 't2', status: 'cancelled', startedAt: 900, completedAt: 950, cancelledByUser: 1 });
+      setOutcome(dbPath, 's1', 'interrupted');
+      expect(await lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'marker', turnId: 't2', completedAt: 950 });
+      expect(readdirSync(dir).filter((name) => /-(wal|shm|journal)$/.test(name))).toEqual([]);
+      // 写者提交改变了主库字节；查询本身不得再改变它。
+      const afterWrite = readFileSync(dbPath);
+      expect(afterWrite.equals(before)).toBe(false);
+      expect(await lookupInterruptMarker(connector, 's1')).toEqual({ kind: 'marker', turnId: 't2', completedAt: 950 });
+      expect(readFileSync(dbPath).equals(afterWrite)).toBe(true);
+    } finally {
+      writer.close();
+    }
+  });
+
   it('interrupt-marker-wal-new-commit-visible-next-connection：首拍无标记，写连接提交后第二拍新连接命中', async () => {
     const dbPath = join(dir, 'wal-new-commit.sqlite');
     const writer = new DatabaseSync(dbPath);
