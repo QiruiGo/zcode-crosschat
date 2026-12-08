@@ -1510,6 +1510,10 @@ export async function resumeIdleMembersOnce(
     await logEngineEvent(stateRoot, {
       event: scene, teamId, to: member.key, sessionId, taskIds,
       messageIds: resumeIds.map((m) => m.id!), delivered: sent.delivered, cooldownMs: resumeCooldownMs,
+      // v0.10.7（-08）：与 sweepMembersOnce 补醒段同口径留下 attemptWake 的降级原因；
+      // 忙闸/容量闸的 mailbox 审计不能只有 delivered，否则中断恢复后无法区分原因。
+      ...(sent.note !== undefined ? { note: sent.note } : {}),
+      ...(sent.wakeDeferredReason !== undefined ? { wakeDeferredReason: sent.wakeDeferredReason } : {}),
       ...(sent.wakeDeferred !== undefined ? { wakeDeferred: true, retryAfterMs: sent.wakeDeferred.retryAfterMs } : {}),
     });
   }
