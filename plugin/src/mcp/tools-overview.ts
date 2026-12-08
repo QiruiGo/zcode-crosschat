@@ -1260,6 +1260,8 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
     const offlineMount = await offlineMembersMount(deps, team, now, peerScan);
     const offlineCount = offlineMount === null ? null : offlineMount.members.length;
     const liveness = await livenessMount(deps, team, now, peerScan);
+    // v0.10.7（N4/P5）：文本三行折叠 dead 逐名条目；payload 仍保留全员事实。
+    const deadKeys = new Set(team.members.filter((m) => liveness.views.get(m.key)?.state === "dead").map((m) => m.key));
     // v0.10.0（组 D / R4）：后台回合进行中（引擎事件判据；status 给一行汇总，
     // payload 给清单——与 team/panel 同一函数同一形状，三视图不矛盾）。
     const headless = await headlessTurnMembers(deps.stateRoot, team);
@@ -1302,7 +1304,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
         messageCount = 0;
       }
       unreadMap[m.key] = count;
-      unreadEntries.push({ key: m.key, count });
+      if (!deadKeys.has(m.key)) unreadEntries.push({ key: m.key, count });
       const bytes = await readMailboxBytes(deps.stateRoot, m.key, teamId);
       const sample: ContextSizeSample = { bytes, messages: messageCount };
       contextByMember[m.key] = { ...sample, overThreshold: contextOverThreshold(sample) };
@@ -1310,6 +1312,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
     const contextOverKeys = team.members
       .map((m) => m.key)
       .filter((key) => contextByMember[key]?.overThreshold === true);
+    const textContextOverKeys = contextOverKeys.filter((key) => !deadKeys.has(key));
 
     // v0.10.6（E1–E4）：复用上方同一份流式扫描，不再逐箱二次全量读取。
     // scanMailboxQuiet 保证坏行/拒帧零审计；outbox 只累加主箱 queued/delivered，
@@ -1325,7 +1328,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
     for (const key of checkpointKeys) {
       const entry = await latestCheckpointAgeSafe(deps.stateRoot, key, now);
       checkpointMap[key] = entry;
-      checkpointEntries.push({ key, ageMin: entry.ageMin });
+      if (!deadKeys.has(key)) checkpointEntries.push({ key, ageMin: entry.ageMin });
     }
 
     const renderInput: StatusRenderInput = {
@@ -1400,13 +1403,21 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
     if (headless.size > 0) {
       final.text = `${final.text}\nheadless: ${headless.size} 个成员后台回合进行中（${[...headless.keys()].join("、")}；引擎事件判定）`;
     }
+    // v0.10.7（N4/P5）：dead 文本折叠为一行；名下有未读时披露待回池数量。
+    if (deadKeys.size > 0) {
+      const names = team.members.map((m) => m.key).filter((key) => deadKeys.has(key));
+      const unread = names.reduce((sum, key) => sum + (unreadMap[key] ?? 0), 0);
+      final.text = `${final.text}\ndead: ${names.length} 个成员已判死（${names.join("、")}`
+        + (unread > 0 ? `；名下未读 ${unread} 待回池` : "")
+        + '）——明细 xc_overview({view:"team"})';
+    }
     if (extraWarnings.length > 0) final.text = `${final.text}\n${extraWarnings.join("\n")}`;
 
     // v0.9.8（组 O C1）：上下文体积提醒行——**只在超阈值且未设 XC_CONTEXT_NUDGE=0 时**
     // 出现一次（status 是拉取式观测，不节流；回合提醒面的 30min 节流属钩子）。
     // 放在固定降级序列**之后**（行序冻结纪律：不新增降级级、不动既有行序）。
-    if (contextOverKeys.length > 0 && deps.env['XC_CONTEXT_NUDGE'] !== '0') {
-      const detail = contextOverKeys
+    if (textContextOverKeys.length > 0 && deps.env['XC_CONTEXT_NUDGE'] !== '0') {
+      const detail = textContextOverKeys
         .map((key) => `${key}(${formatBytesShort(contextByMember[key]!.bytes)}/${contextByMember[key]!.messages} 条)`)
         .join("、");
       final.text =
