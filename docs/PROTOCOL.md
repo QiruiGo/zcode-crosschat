@@ -1627,7 +1627,7 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 
 非紧急 task-receipt（stale 清扫回执等）且无上述延后标记时**不**触发补醒。三类共用同一冷却窗（缺省 120s，env `XC_DISPATCH_RESUME_COOLDOWN_MS` 覆盖；`0` = 不冷却），照常经过容量闸、补醒防风暴闸与在途 nonce 闸（紧急不豁免）。收件人回合进行中（活性视图非 idle / 引擎证言非 idle / 有在途 nonce）**绝不补醒**。
 
-**补醒防风暴闸（第 5 轮，对抗 ADV-02）**：同一成员 **10 分钟窗内最多 5 次真唤醒补醒**（常量 `RESUME_WAKE_WINDOW_MS = 600000`、`RESUME_WAKE_MAX_DEFAULT = 5`，env `XC_RESUME_WAKE_MAX` 覆盖；正整数，未设/空串/非正/不可解析 → 缺省 5，**不接受「`0` = 关闭」**——把配错当成关了会让风暴重现，要停补醒语义请把冷却设成正数的大值或关看门狗）。计数真源 = engine.jsonl 的 `dispatch-resume`/`report-resume` 事件 ∧ `to` 命中 ∧ `delivered !== "mailbox"` ∧ 时刻落窗内（有界尾读；被任何闸挡下只落邮箱的行不占额度）。达标后**不调 attemptWake、不动邮箱**（零 nonce、零生命周期账），消息仍留邮箱未读、pull 兜底不丢，只落审计（事件键集见下面两个冻结块）：
+**补醒防风暴闸（第 5 轮，对抗 ADV-02；v0.10.4–v0.10.6 口径）**：同一成员 **10 分钟窗内最多 5 次真唤醒补醒**（常量 `RESUME_WAKE_WINDOW_MS = 600000`、`RESUME_WAKE_MAX_DEFAULT = 5`，env `XC_RESUME_WAKE_MAX` 覆盖；正整数，未设/空串/非正/不可解析 → 缺省 5，**不接受「`0` = 关闭」**——把配错当成关了会让风暴重现，要停补醒语义请把冷却设成正数的大值或关看门狗）。计数真源 = engine.jsonl 的 `dispatch-resume`/`report-resume` 事件 ∧ `to` 命中 ∧ `delivered !== "mailbox"` ∧ 时刻落窗内（有界尾读；被任何闸挡下只落邮箱的行不占额度）。达标后**不调 attemptWake、不动邮箱**（零 nonce、零生命周期账），消息仍留邮箱未读、pull 兜底不丢，只落审计（事件键集见下面两个冻结块）。**v0.10.7 起改为按尝试计数，且中断恢复补醒审计增加可选 `note`/`wakeDeferredReason`，见 §19.3 与 §19.7**：
 
 **engine 事件 `dispatch-resume` / `report-resume`**（键集冻结，行级 `ts` 除外；`wakeDeferred`/`retryAfterMs` 仅补醒被容量闸挡下时在场）：
 
@@ -1750,7 +1750,7 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 **边界**：成员回合进行中不能压（闸 5 是插件侧判断，`liveness` 由回合钩子写）；交互式会话/peer 轴不在闸面内（闸 3 拒）；压缩发生时成员实例内存里的历史不会自动刷新——成员下一回合经 resume 后由宿主按压缩后上下文续跑（宿主行为，实验 Q2/Q3 实测：外部压缩不回灌已驻留实例）。
 
 
-## 18. v0.10.4 消息必达（未发布）
+## 18. v0.10.4 消息必达（2026-12-02）
 
 - Stop 与 UserPromptSubmit 共用全部绑定邮箱汇总（按消息 id 去重）和 `core/mail-summary.ts` 单一渲染器。须处理 = interrupt/steer、urgent、任何状态回执、派单/团队动作通知、看门狗告警；普通聊天不唤醒。
 - Stop 有未拦截须处理未读时输出单行 `{"decision":"block","reason":"..."}`，不调用 `markSessionIdle`；写入 `guardAt` 并审计 `stop-guard-block{sessionId,messageIds,threadKeys?,guardRecorded}`。邮箱任一 JSONL 行不可解析或形状非法时按整箱读取失败处理：block、不 idle、审计 `guardRecorded:false`，reason 写明坏行数。写失败仍 block、审计 false；第二次 Stop 不再拦同批消息。无未读不输出，普通/已 guard 未读输出 `additionalContext` 后 idle。
@@ -1759,3 +1759,66 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 - blocked 回报不论 urgent 都给任务创建者 urgent 回执并尝试唤醒，不占也不受 `XC_URGENT_REPORT_MAX` 约束；审计 `urgentSource:"blocked"`。三类主控通知（urgent 回执 lead 通知、看门狗告警、唤醒失败/容量告警）空闲时尝试唤醒，忙时只落邮箱。report/告警/notify 唤醒正文首位携带同一摘要要点，行动提示保留，总长 ≤4000。
 - `xc_relay` 可选 `replyTo:string`（仅队内轴）：只校验目标存在于队内邮箱历史，找不到整单拒绝且零写入，不在此处检查环；消息落盘 replyTo。`xc_read({scope:"inbox",thread})` 可选 `thread:string`（taskId 或消息 id）：按同一线索键只取该组未读（含 replyTo 链），保持原排序/审批门/窗口，窗口外不消费，payload `thread{key,matched,returned,group}` 标明组头。
 - 边界：插件没有已证实的外部回合中注入/排队通道；空闲唤醒是另起无头回合；Stop 连续拦截上限以宿主为准（3 次）；跨 app-server 并发保护未核实。详见 LIMITATIONS 第 3/31/32 条。
+
+## 19. v0.10.7 增量：peermsg 锁位置、活性纠正与唤醒降噪
+
+### 19.1 peermsg 队列锁位置与跨版本限制
+
+peer 队列文件追加与排空共用的跨进程锁文件从 peer 根下的 `locks/` 移到 peer 根父目录下的 `zcode-crosschat-peermsg/locks/`；同一父目录下的 peer 根共用该目录，锁名仍按数据文件路径区分。父目录不可写时退回原位置。`zcode-crosschat-peermsg` 目录长期保留、无需清理，锁文件用完即删。
+
+**升级窗口限制**：新旧版本进程各用一把锁（旧版在 peer 根下、新版在父目录），跨版本并发保护不共享；重启宿主后统一使用新版位置。该限制不影响同版进程之间的互斥。
+
+### 19.2 活性视图与看门狗误复活修复
+
+活性视图不再接受 `heartbeat-stale` 作为自述 `dead` 会话的复活证据：系统回收复用旧 pid 可制造该归类。只有该会话自己的心跳在 60 秒内（peer live），或自己的钩子把记录写回非 `dead`，才算复活；残留 peer 记录按 pid 存活归类的 `lastSeen-stale`，与注册表记录 pid 存活的「一票否决」两路判据保持区分。
+
+看门狗不再把已判死成员错误「重新武装」并重复发送 `member-dead` 告警；死成员不再混入告警收件人名单。派单与回执的既有认领、归属校验不放松。
+
+### 19.3 唤醒降噪（N1）
+
+唤醒被关闭（`wake_enabled` 生效值 false）时，挡下按**收件人**进入 120 秒冷却：键为被唤醒会话的 sessionId（无则 teamId + 成员名），窗内重复尝试零审计（不写 `wake-skipped`）；回执返回短码并带 `wakeSuppressedCooldownMs`。看门狗补醒、告警唤醒、重新通知与中断恢复补醒等引擎自动路径据该标记同样不写 `dispatch-resume`/`report-resume`/`watchdog-wake`。闸在冷却期内重新打开时，下一次尝试立即照常唤醒（先判闸、后判冷却）。
+
+冷却窗沿用 `XC_DISPATCH_RESUME_COOLDOWN_MS` 的语义（缺省 120s、0 = 显式不冷却、非法值回落缺省）；冷却账与闸指纹存于 `capacity/wake-alert-state.json` 的 `wakeDisabledCooldown` 节，写入时清理超过 24 小时的陈旧条目。wake-disabled 的跳过原因行与回执 note 按闸指纹（来源层、takenOver 标记、畸形披露）节流：首见或指纹变更给全文，同指纹后续尝试给短码。30 分钟 wake-off 持续告警不受冷却压下影响。
+
+**行为变更**：补醒防风暴上限改为按**尝试**计数，不再只看 `delivered !== "mailbox"` 的真唤醒行。10 分钟窗与缺省 5 次上限不变；mailbox 降级也占额度。唤醒关闭期间同一收件人 10 分钟内至多 5 次尝试，被冷却压下的尝试零审计、天然不占额度。
+
+### 19.4 派单死成员拒绝与来源 attempt 补全（N2/N5）
+
+`xc_dispatch` 在团队锁内、建单与写邮箱前检查 ready 目标的会话记录：已自述 `dead` 且 `livenessTs` 可信时以 `member_dead` 拒绝，落 `dispatch-refused` 审计，回执给出核实、等待重注册或改派指引。读盘失败或时刻不可信继续 fail-open；`xc_relay` 不受影响。
+
+`xc_relay` 的双轴与 peer 轴同名报错在 message 中给出可直接复制的候选。只给 `sourceTaskId` 时从任务板补当前 attempt；未认领返回 `source_attempt_unavailable`。归属与过期校验不放松，仅给 `sourceAttemptId` 仍拒。
+
+### 19.5 唤醒失败证据与回合收尾（N3）
+
+唤醒子进程日志出现失败证据后不再立即判 `wake-failed`，而是继续等到回合收尾，上限复用 15 分钟在途窗。有完整收尾证据则记新事件 `wake-completed-with-retries{where:"wake-child",evidenceLines:N}` 并停止等待；子进程已退出或到时仍无收尾才走原 `wake-failed` 路径。`sessionNotFound` 分支保持立即结算；回执面的失败标记同接完成判据。
+
+### 19.6 状态与上下文提醒（N4/N6）
+
+`xc_overview({view:"status"})` 文本的 checkpoint/unread/context 三行折叠已判死成员，末尾追加一行 dead 汇总；成员名下有未读时带待回池数。team 视图与 status payload 的全员明细不变。
+
+hook 与 status 的上下文积压提醒改为「先 `xc_read({scope:"inbox"})` 消费未读（或 handoff 换新会话），再 `xc_team checkpoint` 落盘摘要」，并明说 checkpoint 不搬走信箱全文。`staleDiscarded` 只数本次新丢弃；为 0 时收件文本不出该段。
+
+### 19.7 补醒去重竞态与审计对齐
+
+`attemptWake` 把在途复验与唤醒票据签发收进同一把注册表锁，修复多个 MCP server 进程在「会话已迁移为 idle、第一张票据尚未签发」窗口重复补醒的竞态。锁等待上限 2 秒；拿不到锁按疑似在途降级到邮箱。显式纠偏保留既有例外。
+
+中断恢复的 `resumeIdleMembersOnce` 与清扫补醒段保持审计口径：`dispatch-resume`/`report-resume` 在 attemptWake 返回 `note` 时原样记录，并在 `wakeDeferredReason` 存在时记录该原因；忙闸返回 `wakeDeferredReason:"recipient-turn-running"`。容量闸仍使用既有 `wakeDeferred`/`retryAfterMs` 标记。`wakeSuppressedCooldownMs` 路径继续零审计。
+
+### 19.8 中断检测硬超时与缺变量提示
+
+中断检测对宿主库的单拍读取加 2 秒硬超时；超时终止工作线程并按临时错误静默重试，下一拍照常。既有 3 秒轮询相位、只读连接、Node 22.5 要求与手动中断覆盖边界不变。
+
+缺少 `CLAUDE_SESSION_ID` 时，启动阶段经 stderr 提示一次（`interrupt-idle detection idle`），轮询照常，但不查询任何会话。该环境变量依赖与 SessionStart 改写 `lastTurnTs` 等既有边界见 LIMITATIONS 第 32 条。
+
+### 19.9 工具返回的 `wakeDeferred` 联合类型
+
+`xc_relay` / `xc_dispatch` / `xc_report` 返回值顶层的 `wakeDeferred` 是同名双类型，本版不改名：
+
+- 忙闸：字符串 `"recipient-turn-running"`；
+- 容量闸：`WakeDeferral` 对象 `{reason:"capacity-red",detail:string[],watermark:number,freeBytes:number,cooldownMs:number,retryAfterMs:number,cooldownActive:boolean}`。
+
+调用方须先区分字符串与对象，再读取对应字段；未延后时该键缺席。工具入参 schema 不变。
+
+### 19.10 测试与兼容边界
+
+本版测试覆盖锁位置与跨版本回退、死会话复活证据、N1–N6、补醒去重（含真实子进程形态）、中断单拍超时、缺变量提示与审计对齐。工具仍恰 10、命令仍 8、0 新增必填配置；既有配置项语义除上文明确标出的行为变更外不变。

@@ -76,16 +76,22 @@ describe('v0.10.6 C3：文档同步与 CHANGELOG 条目', () => {
       expect(readRepo(rel), `${rel} 缺宿主异常退出（断电）边界`).toContain('断电');
     }
   });
-  it('v0106-resume-dedup-race-disclosed：CHANGELOG 与 LIMITATIONS 写明双路补醒的现象、条件、后果与 0.10.7 锁计划', () => {
-    for (const rel of ['CHANGELOG.md', 'docs/LIMITATIONS.md']) {
-      const text = readRepo(rel);
-      expect(text).toContain('同一会话可能出现两路短暂并发的无头补醒回合');
-      expect(text).toContain('多个 MCP 服务器进程且看门狗拍点');
-      expect(text).toContain('第一张唤醒票据尚未签发');
-      expect(text).toContain('派单类消息有认领互斥，不会重复执行');
-      expect(text).toContain('转述类消息可能被处理两次，多耗一次回合');
-      expect(text).toContain('0.10.7 让在途检查与票据签发在同一把锁内完成');
-    }
+  it('v0106-resume-dedup-race-disclosed-and-v0107-fixed：历史条目保留现象与旧计划，LIMITATIONS 写明已修复', () => {
+    const changelog = readRepo('CHANGELOG.md');
+    const entry = changelog.split('\n').find((line) => line.startsWith('- **v0.10.6**'));
+    expect(entry).toBeDefined();
+    // v0.10.6 发布条目一字不改：保留当时的现象、条件、后果与计划。
+    expect(entry!).toContain('同一会话可能出现两路短暂并发的无头补醒回合');
+    expect(entry!).toContain('多个 MCP 服务器进程且看门狗拍点');
+    expect(entry!).toContain('第一张唤醒票据尚未签发');
+    expect(entry!).toContain('派单类消息有认领互斥，不会重复执行');
+    expect(entry!).toContain('转述类消息可能被处理两次，多耗一次回合');
+    expect(entry!).toContain('计划在 0.10.7 让在途检查与票据签发在同一把锁内完成');
+    const limitations = readRepo('docs/LIMITATIONS.md');
+    expect(limitations).toContain('补醒去重竞态（v0.10.6 提出，v0.10.7 已修复）');
+    expect(limitations).toContain('在途复验与票据签发在同一把注册表锁内完成');
+    expect(limitations).toContain('锁等待上限 2 秒');
+    expect(limitations).toContain('拿不到锁按疑似在途降级到邮箱');
   });
 });
 
