@@ -354,11 +354,11 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.7；README 自 v0.9.
     expect(lock.packages?.['']?.version).toBe('0.10.7');
   });
 
-  it('v0107-changelog-protocol-releasing-and-public-docs-gates：未发布条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {
+  it('v0107-changelog-protocol-releasing-and-public-docs-gates：2026-12-09 条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {
     const changelog = readRel('CHANGELOG.md');
     const entry = changelog.split(/\r?\n/).find((line) => /^-\s*\*\*v0\.10\.7\*\*/.test(line));
     expect(entry).toBeDefined();
-    expect(entry).toContain('未发布');
+    expect(entry).toContain('2026-12-09');
     for (const keyword of ['peermsg', '误复活', 'N1–N6', '补醒去重竞态', 'CLAUDE_SESSION_ID', 'wakeDeferred']) {
       expect(entry).toContain(keyword);
     }
