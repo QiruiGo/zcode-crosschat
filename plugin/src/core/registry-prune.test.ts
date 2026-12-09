@@ -247,11 +247,12 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     expect(await readSession(root, 'sess-disabled')).toBeDefined();
   });
 
-  it('caps deletions at 500 files per tick', async () => {
-    for (let i = 0; i < PRUNE_LIMIT_DEFAULT + 1; i += 1) await seed(`sess-${i}`, {}, false);
+  it('caps deletions at 100 files per tick', async () => {
+    for (let i = 0; i < 101; i += 1) await seed(`sess-${i}`, {}, false);
     const result = await pruneDeadSessionRecords(root, { now: NOW });
-    expect(result.sessions).toBe(PRUNE_LIMIT_DEFAULT);
+    expect(result.sessions).toBe(100);
     expect(result.witnesses).toBe(0);
+    expect(PRUNE_LIMIT_DEFAULT).toBe(100);
   });
 
   it('two real service processes delete and audit only once', async () => {

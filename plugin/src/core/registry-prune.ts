@@ -15,7 +15,7 @@ import { lastTeamRecoveryNotice, readTeam } from './teamstate.js';
 import type { NameBindings, SessionRecord, SessionWitness, TeamState } from './types.js';
 
 export const DEAD_RETENTION_DAYS_DEFAULT = 7;
-export const PRUNE_LIMIT_DEFAULT = 500;
+export const PRUNE_LIMIT_DEFAULT = 100;
 const DAY_MS = 86_400_000;
 
 export interface SessionPruneInput {
@@ -44,6 +44,11 @@ export function latestSessionActivityTs(record: SessionRecord, fileMtimeMs?: num
 
 function olderThanRetention(ts: number | undefined, now: number, retentionDays: number): boolean {
   return finiteTimestamp(ts) && now - ts > retentionDays * DAY_MS;
+}
+
+/** Discovery-only coarse filter; correctness is guaranteed by locked revalidation. */
+function mtimeOutsideRetention(mtimeMs: number, now: number, retentionDays: number): boolean {
+  return now - mtimeMs > retentionDays * DAY_MS;
 }
 
 /** All five approved gates must pass; running self-report alone is not life. */
@@ -243,6 +248,9 @@ export async function pruneDeadSessionRecords(
   if (discoveryContext === undefined) return result;
   const sessionCandidates: string[] = [];
   for (const file of await listCandidateFiles(sessionsDir(stateRoot))) {
+    // 粗筛：mtime 是四个活动来源之一，仍在保留期内必然不是候选，直接不读内容。
+    // 这里只减少发现开销；正确性完全由下方锁内完整重读与五道判据保证。
+    if (!mtimeOutsideRetention(file.mtimeMs, now, retentionDays)) continue;
     const record = await readSession(stateRoot, file.sessionId).catch(() => undefined);
     if (record === undefined) continue;
     if (sessionPruneCandidate(sessionInput(file.sessionId, record, file.mtimeMs, discoveryContext, resolved))) {
@@ -253,6 +261,8 @@ export async function pruneDeadSessionRecords(
   const orphanCandidates: string[] = [];
   for (const file of await listCandidateFiles(witnessDir(stateRoot))) {
     if (sessionFiles.has(file.sessionId)) continue;
+    // 同登记发现循环：mtime 粗筛后再读见证内容；锁内复验仍完整读取并重判。
+    if (!mtimeOutsideRetention(file.mtimeMs, now, retentionDays)) continue;
     const witness = await readSessionWitness(stateRoot, file.sessionId).catch(() => undefined);
     if (witness === undefined) continue;
     if (orphanWitnessPruneCandidate({
