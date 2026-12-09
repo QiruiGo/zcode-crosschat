@@ -209,6 +209,57 @@ describe("v0.10.8-03：回执密度", () => {
     expect(JSON.parse(receipts[0]!.content)).toMatchObject({ status: "in_progress", note: "已定位慢查询，正在补索引。" });
   });
 
+  it("补钉：空白 note 返回 invalid_params 且零写入", async () => {
+    const taskId = await dispatch("空白说明单");
+    const attemptId = await claimAndStart(taskId);
+    const before = (await readTeam(stateRoot, "default"))!.tasks.find((task) => task.id === taskId)!;
+    const eventsBefore = events().length;
+    as("b");
+    const result = await callTool(client, "xc_report", { taskId, attemptId, status: "in_progress", note: "   " });
+    expect(result.isError).toBe(true);
+    expect(toolPayload(result)["error"]).toBe("invalid_params");
+    expect((await readTeam(stateRoot, "default"))!.tasks.find((task) => task.id === taskId)).toEqual(before);
+    expect(await readMailbox(stateRoot, "default", "a")).toHaveLength(0);
+    expect(events()).toHaveLength(eventsBefore);
+  });
+
+  it("补钉：同任务不同发送方不合并，两条独立信封都进入本批", async () => {
+    const team = (await readTeam(stateRoot, "default"))!;
+    const task = makeTask(team, { title: "跨发送方单", prompt: "p", createdBy: "a" });
+    await writeTeam(stateRoot, team);
+    const receipt = createMessage("b", "a", JSON.stringify({ type: "task-receipt", taskId: task.id, status: "completed", result: "成员回执", evidence: [] }), { taskId: task.id });
+    const notice = createMessage("engine", "a", "引擎通知：任务已回待领池", { taskId: task.id });
+    await appendMailbox(stateRoot, "default", "a", receipt);
+    await appendMailbox(stateRoot, "default", "a", notice);
+
+    const result = await inbox();
+    expect(result.payload["messages"]).toHaveLength(2);
+    expect(result.envelope.match(/<crosschat-team-message /g)).toHaveLength(2);
+    expect(result.envelope).not.toContain("[1/2]");
+    expect(result.envelope).toContain("成员回执");
+    expect(result.envelope).toContain("引擎通知：任务已回待领池");
+  });
+
+  it("补钉：同发送方消息带 refs 时保持独立，不进入合并块", async () => {
+    const team = (await readTeam(stateRoot, "default"))!;
+    const task = makeTask(team, { title: "带引用单", prompt: "p", createdBy: "a" });
+    await writeTeam(stateRoot, team);
+    const plain = createMessage("b", "a", "普通说明正文", { taskId: task.id });
+    const withRefs = createMessage("b", "a", "带文件引用的说明正文", {
+      taskId: task.id,
+      refs: [{ path: "evidence.txt", sha256: "a".repeat(64) }],
+    });
+    await appendMailbox(stateRoot, "default", "a", plain);
+    await appendMailbox(stateRoot, "default", "a", withRefs);
+
+    const result = await inbox();
+    expect(result.payload["messages"]).toHaveLength(2);
+    expect(result.envelope.match(/<crosschat-team-message /g)).toHaveLength(2);
+    expect(result.envelope).not.toContain("[1/2]");
+    expect(result.envelope).toContain("普通说明正文");
+    expect(result.envelope).toContain("带文件引用的说明正文");
+  });
+
   it("note 与 continuation 同用按既有组合拒绝，零写入", async () => {
     const taskId = await dispatch("组合拒绝单");
     const attemptId = await claimAndStart(taskId);
