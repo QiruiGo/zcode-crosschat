@@ -28,6 +28,7 @@ import { groupMailByThread, messagePriority, mustProcessMessage, renderMailSumma
 import { handoffUnreadView } from "../core/handoff.js";
 import { createOutboxUnseenCollector } from "./tools-overview-outbox.js";
 import { engineLogFile, witnessFile } from "../core/paths.js";
+import { shortId } from "./render.js";
 import { markSessionIdle, writeSession } from "../core/registry.js";
 import { sweepStaleTasksOnce } from "./task-edges.js";
 import * as wakeModule from "../engine/wake.js";
@@ -384,6 +385,35 @@ describe("v0.10.8-02：旧 attempt 续接说明（xc_report status=continuation�
     expect(unknown.isError).toBe(true);
     expect(toolPayload(unknown)).toMatchObject({ error: "continuation_attempt_unknown", taskId });
     expect(existsSync(join(stateRoot, "tasks", taskId, "journal.md"))).toBe(false);
+  });
+
+  it("无续接说明：claim 文本与 payload 保持原形", async () => {
+    const taskId = await dispatchToB("无续接单");
+    as("b");
+    const claim = await callTool(client, "xc_claim", { taskId });
+    expect(claim.isError).toBeFalsy();
+    const attemptId = toolPayload(claim)["attemptId"] as string;
+    expect(claim.content[0]).toMatchObject({
+      type: "text", text: `Task ${taskId} claimed (attempt 1, attemptId ${shortId(attemptId)}).`,
+    });
+    expect(toolPayload(claim)).toEqual({
+      taskId, attemptId, attempt: 1, title: "无续接单", dependsOn: [],
+      prompt: "做 无续接单", acceptance: "",
+    });
+  });
+
+  it("有续接说明：claim 文本提示先读 journal，payload 带计数", async () => {
+    const { taskId, attemptId } = await sweptFixture();
+    as("b");
+    const note = await callTool(client, "xc_report", { taskId, attemptId, status: "continuation", result: "接手指引" });
+    expect(note.isError).toBeFalsy();
+    as("c");
+    const claim = await callTool(client, "xc_claim", { taskId });
+    expect(claim.isError).toBeFalsy();
+    expect(toolPayload(claim)["continuationCount"]).toBe(1);
+    expect(claim.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(
+      `任务日志中有 1 条续接说明；先调用 xc_read({scope:"journal", id:"${taskId}"}) 阅读。`,
+    ) });
   });
 
   it("重新 claim 后：旧 attempt 续接被拒（not_assignee）；新认领者经 xc_read journal 读到续接说明", async () => {

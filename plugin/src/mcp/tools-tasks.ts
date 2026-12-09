@@ -1022,6 +1022,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               prompt: task.prompt,
               acceptance: task.acceptance ?? "",
               dependsOn: task.dependsOn,
+              continuationCount: task.history.filter((entry) => entry.event === "continuation").length,
             };
           });
           await logEngineEvent(stateRoot, {
@@ -1035,7 +1036,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           const claimBudget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
           const promptCut = truncateField(out.prompt, claimBudget.item, sha256Of);
           const acceptanceCut = truncateField(out.acceptance, claimBudget.item, sha256Of);
-          return okResult(renderClaim(out.taskId, out.attempt, out.attemptId), {
+          return okResult(renderClaim(out.taskId, out.attempt, out.attemptId, out.continuationCount), {
             taskId: out.taskId,
             attemptId: out.attemptId,
             attempt: out.attempt,
@@ -1043,6 +1044,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             dependsOn: out.dependsOn,
             prompt: promptCut.text,
             acceptance: acceptanceCut.text,
+            ...(out.continuationCount > 0 ? { continuationCount: out.continuationCount } : {}),
             ...(promptCut.truncated
               ? { promptTruncated: promptCut.truncated, promptPointer: "xc_read" }
               : {}),
@@ -1601,7 +1603,7 @@ export function registerTaskTools(
   );
   reg(
     "xc_claim",
-    "Atomically claim a pending task; returns the attempt token required by xc_report. Only the member the task was dispatched to may claim it (not_assignee otherwise, same gate as xc_report). Refuses with rollback_conflict when the dispatcher's mailbox already holds a completed receipt for this task (team state was rolled back by a stale backup restore).",
+    "Atomically claim a pending task; returns the attempt token required by xc_report. If the task history contains continuation notes, read them with xc_read({scope:\"journal\", id:taskId}) before starting. Only the member the task was dispatched to may claim it (not_assignee otherwise, same gate as xc_report). Refuses with rollback_conflict when the dispatcher's mailbox already holds a completed receipt for this task (team state was rolled back by a stale backup restore).",
     ClaimShape,
     async (args, extra) => taskCore.xc_claim(args as unknown as ClaimArgs, connectionKeyOf(extra)),
   );

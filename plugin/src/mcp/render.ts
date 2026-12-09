@@ -99,8 +99,10 @@ export function renderInbox(consumed: number, discarded: number, unread: number,
   return `${base}${bad}${batch}.`;
 }
 
-export function renderClaim(taskId: string, attempt: number, attemptId: string): string {
-  return `Task ${taskId} claimed (attempt ${attempt}, attemptId ${shortId(attemptId)}).`;
+export function renderClaim(taskId: string, attempt: number, attemptId: string, continuationCount = 0): string {
+  const base = `Task ${taskId} claimed (attempt ${attempt}, attemptId ${shortId(attemptId)}).`;
+  if (continuationCount === 0) return base;
+  return base + `\n任务日志中有 ${continuationCount} 条续接说明；先调用 xc_read({scope:"journal", id:${JSON.stringify(taskId)}}) 阅读。`;
 }
 
 /**
