@@ -883,7 +883,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // wakeFailureSeen/failureEvidence 四键。
           // v0.10.0（R2）：忙闲闸降级时行内写「成员在途，已落邮箱，回合结束后补醒」+
           // payload 给 deferred{reason:"busy", openTaskIds}（不忙时两键均缺席）。
-          const deferred: DispatchDeferredState | undefined = !mailboxOnly && prepared.busy
+          const deferred: DispatchDeferredState | undefined = prepared.busy
             ? { reason: "busy", openTaskIds: prepared.openTaskIds }
             : undefined;
           return okResult(renderDispatch(prepared.taskId, toKey, sent.delivered, sent, deferred), {

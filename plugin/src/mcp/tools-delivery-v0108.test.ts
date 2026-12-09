@@ -116,7 +116,7 @@ describe("v0.10.8-01：xc_dispatch 投递方式", () => {
     expect(events().filter((event) => event["event"] === "wake-skipped")).toHaveLength(1);
   });
 
-  it("收方正忙：mailbox 不标 busy deferral，不发起唤醒", async () => {
+  it("收方正忙：mailbox 不发起唤醒，但回执照常带 busy 延后说明", async () => {
     const now = Date.now();
     await writeSession(stateRoot, {
       sessionId: "sess_b", cwd: root, startedAt: now - 60_000, lastSeen: now - 10_000,
@@ -126,7 +126,7 @@ describe("v0.10.8-01：xc_dispatch 投递方式", () => {
     const result = await callTool(client, "xc_dispatch", { to: "b", title: "busy", prompt: "wait", delivery: "mailbox" });
     expect(result.isError).toBeFalsy();
     expect(toolPayload(result)).toMatchObject({ delivered: "mailbox", delivery: "mailbox" });
-    expect(toolPayload(result)["deferred"]).toBeUndefined();
+    expect(toolPayload(result)["deferred"]).toEqual({ reason: "busy", openTaskIds: [] });
     expect(attempt).not.toHaveBeenCalled();
     expect(events().filter((event) => event["event"] === "dispatch-deferred-busy")).toHaveLength(0);
   });
@@ -179,7 +179,7 @@ describe("v0.10.8-01：xc_relay 投递方式", () => {
     expect(events().filter((event) => event["event"] === "message").every((event) => event["delivery"] === undefined)).toBe(true);
   });
 
-  it.each([{ urgent: true }, { steer: true }, { urgent: true, steer: true }])("mailbox 与 %o 冲突：整单拒绝、零写入", async (flags) => {
+  it.each([{ urgent: true }, { steer: true }, { interrupt: true }, { urgent: true, steer: true }])("mailbox 与 %o 冲突：整单拒绝、零写入", async (flags) => {
     const result = await callTool(client, "xc_relay", { to: "b", msg: "conflict", delivery: "mailbox", ...flags });
     expect(result.isError).toBe(true);
     expect(toolPayload(result)).toMatchObject({ error: "delivery_exclusive_params" });

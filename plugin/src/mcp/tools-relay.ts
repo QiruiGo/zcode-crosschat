@@ -163,7 +163,7 @@ export const RelayShape = {
     )
     .optional()
     .describe("v0.9.1（G-10）文件引用（队内轴与 peer 轴均可）：每条 = 工作区内一个真实普通文件 + sha256（缺省现算）+ 可选 mime/note；三道硬闸复用 evidence 口径（evidence_path_outside_workspace / evidence_not_a_file / evidence_file_missing），sha256 声明值与现算值不符整单拒绝（evidence_checksum_mismatch）。接收面在信封内渲染「用 Read 打开该路径」提示，内容不内联、不做 base64"),
-  delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒（看门狗补醒照常）；不能与 urgent/steer 同用"),
+  delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒（看门狗补醒照常）；不能与 urgent、steer、interrupt 同用"),
   withdrawMessageIds: z.array(z.string().min(1)).min(1).optional().describe("撤回（v0.9 G-3，仅队内轴）：要撤回的 messageId 数组——只允许撤回**自己发给该目标且仍未读**的消息（整行删除 + 给收方投一条 withdrawal-notice 通知帧 + engine 事件）；含已读/非本人/不存在/已作废/通知帧（withdrawal-notice 自身不可撤——链式撤回会架空对账契约）件时整单拒绝并逐条报状态。撤回模式下 msg/urgent/interrupt/summary/source*/refs 一律不接受"),
 };
 
@@ -1863,10 +1863,10 @@ export async function xcRelay(
     const me = identityStore.require(connectionKey);
     await assertCallerNotRemoved(deps.stateRoot, me);
 
-    if (args.delivery === "mailbox" && (args.urgent === true || args.steer === true)) {
+    if (args.delivery === "mailbox" && (args.urgent === true || args.steer === true || args.interrupt === true)) {
       throw invalidParamsError(
-        "delivery=mailbox cannot be combined with urgent=true or steer=true; mailbox suppresses this call's wake attempt",
-        { error: "delivery_exclusive_params", offenders: [...(args.urgent === true ? ["urgent"] : []), ...(args.steer === true ? ["steer"] : [])] },
+        "delivery=mailbox cannot be combined with urgent=true, steer=true, or interrupt=true; mailbox suppresses this call's wake attempt",
+        { error: "delivery_exclusive_params", offenders: [...(args.urgent === true ? ["urgent"] : []), ...(args.steer === true ? ["steer"] : []), ...(args.interrupt === true ? ["interrupt"] : [])] },
       );
     }
     const interruptRequested = args.interrupt === true;
