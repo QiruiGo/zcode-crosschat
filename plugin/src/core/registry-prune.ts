@@ -1,0 +1,302 @@
+/**
+ * v0.10.8-06: confirmed-dead session registration and witness pruning.
+ *
+ * The five session gates are pure and exported for negative-control tests.
+ * Discovery is read-only; every candidate is re-read and re-evaluated while
+ * holding the registry lock. Roster/name/task reads fail closed.
+ */
+import { readdir, stat, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pidAlive as processPidAlive, withRegistryLock } from './lock.js';
+import { logEngineEvent } from './log.js';
+import { isValidTeamId, sessionFile, sessionsDir, witnessDir, witnessFile } from './paths.js';
+import { namesBoundToSession, readNames, readSession, readSessionWitness } from './registry.js';
+import { lastTeamRecoveryNotice, readTeam } from './teamstate.js';
+import type { NameBindings, SessionRecord, SessionWitness, TeamState } from './types.js';
+
+export const DEAD_RETENTION_DAYS_DEFAULT = 7;
+export const PRUNE_LIMIT_DEFAULT = 500;
+const DAY_MS = 86_400_000;
+
+export interface SessionPruneInput {
+  sessionId: string;
+  record: SessionRecord;
+  fileMtimeMs?: number;
+  rosterSessionIds: ReadonlySet<string>;
+  nameBound: boolean;
+  openTaskAssignees: ReadonlySet<string>;
+  currentSessionId?: string;
+  pidAlive: boolean;
+  now: number;
+  retentionDays: number;
+}
+
+function finiteTimestamp(value: number | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+/** Newest of the four activity sources fixed by the approved design. */
+export function latestSessionActivityTs(record: SessionRecord, fileMtimeMs?: number): number | undefined {
+  const values = [record.lastEventTs, record.lastSeen, record.livenessTs, fileMtimeMs];
+  const valid = values.filter(finiteTimestamp);
+  return valid.length === 0 ? undefined : Math.max(...valid);
+}
+
+function olderThanRetention(ts: number | undefined, now: number, retentionDays: number): boolean {
+  return finiteTimestamp(ts) && now - ts > retentionDays * DAY_MS;
+}
+
+/** All five approved gates must pass; running self-report alone is not life. */
+export function sessionPruneCandidate(input: SessionPruneInput): boolean {
+  if (input.rosterSessionIds.has(input.sessionId)) return false;
+  if (input.currentSessionId === input.sessionId) return false;
+  if (input.nameBound) return false;
+  if (input.record.pid !== undefined && input.pidAlive) return false;
+  if (!olderThanRetention(latestSessionActivityTs(input.record, input.fileMtimeMs), input.now, input.retentionDays)) return false;
+  const taskKeys = [input.sessionId, input.record.boundName, input.record.wakeTicketBound?.name];
+  return !taskKeys.some((key) => key !== undefined && input.openTaskAssignees.has(key));
+}
+
+export interface OrphanWitnessPruneInput {
+  sessionId: string;
+  witness: SessionWitness;
+  fileMtimeMs?: number;
+  rosterSessionIds: ReadonlySet<string>;
+  nameBound: boolean;
+  openTaskAssignees: ReadonlySet<string>;
+  currentSessionId?: string;
+  now: number;
+  retentionDays: number;
+}
+
+/** Orphans still honor roster/name/current-session exclusions and strict age. */
+export function orphanWitnessPruneCandidate(input: OrphanWitnessPruneInput): boolean {
+  if (input.rosterSessionIds.has(input.sessionId)) return false;
+  if (input.nameBound || input.currentSessionId === input.sessionId) return false;
+  if (input.openTaskAssignees.has(input.sessionId)) return false;
+  const latest = [input.witness.ts, input.fileMtimeMs].filter(finiteTimestamp);
+  return latest.length > 0 && olderThanRetention(Math.max(...latest), input.now, input.retentionDays);
+}
+
+export function deadRetentionDaysFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env['XC_DEAD_RETENTION_DAYS'];
+  if (raw === undefined || raw.trim() === '') return DEAD_RETENTION_DAYS_DEFAULT;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? value : DEAD_RETENTION_DAYS_DEFAULT;
+}
+
+interface PruneContext {
+  rosterSessionIds: Set<string>;
+  namedSessionIds: Set<string>;
+  names: NameBindings;
+  openTaskAssignees: Set<string>;
+}
+
+async function loadPruneContext(stateRoot: string): Promise<PruneContext | undefined> {
+  let names: NameBindings;
+  try {
+    names = await readNames(stateRoot);
+  } catch {
+    return undefined; // name references unknown: fail closed
+  }
+  let teamIds: string[];
+  try {
+    teamIds = (await readdir(join(stateRoot, 'teams'))).filter(isValidTeamId);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    teamIds = [];
+  }
+  const rosterSessionIds = new Set<string>();
+  const openTaskAssignees = new Set<string>();
+  for (const teamId of teamIds) {
+    let team: TeamState | undefined;
+    try {
+      team = await readTeam(stateRoot, teamId);
+    } catch {
+      return undefined;
+    }
+    if (team === undefined || lastTeamRecoveryNotice(stateRoot, teamId) !== undefined) return undefined;
+    for (const member of team.members) {
+      if (member.sessionId !== '') rosterSessionIds.add(member.sessionId);
+    }
+    for (const task of team.tasks) {
+      if (task.assignee !== null && ['pending', 'claimed', 'in_progress', 'blocked'].includes(task.status)) {
+        openTaskAssignees.add(task.assignee);
+      }
+    }
+  }
+  return {
+    rosterSessionIds,
+    namedSessionIds: new Set(Object.values(names).map((binding) => binding.sessionId)),
+    names,
+    openTaskAssignees,
+  };
+}
+
+function sessionInput(
+  sessionId: string,
+  record: SessionRecord,
+  fileMtimeMs: number | undefined,
+  context: PruneContext,
+  options: PruneOptions & { now: number; retentionDays: number },
+): SessionPruneInput {
+  return {
+    sessionId, record, fileMtimeMs,
+    rosterSessionIds: context.rosterSessionIds,
+    nameBound: context.namedSessionIds.has(sessionId),
+    // Task assignees are member keys. Resolve this session's current/historical
+    // names as well as the literal sid, so an old assignment cannot be orphaned.
+    openTaskAssignees: new Set(
+      [sessionId, record.boundName, record.wakeTicketBound?.name, ...namesBoundToSession(context.names, sessionId)]
+        .filter((key): key is string => key !== undefined && context.openTaskAssignees.has(key)),
+    ),
+    currentSessionId: options.currentSessionId,
+    pidAlive: record.pid === undefined ? false : (options.pidAlive ?? processPidAlive)(record.pid),
+    now: options.now,
+    retentionDays: options.retentionDays,
+  };
+}
+
+export interface PruneOptions {
+  now?: number;
+  retentionDays?: number;
+  currentSessionId?: string;
+  pidAlive?: (pid: number) => boolean;
+  waitMs?: number;
+  maxPerSweep?: number;
+}
+
+export interface PruneResult {
+  sessions: number;
+  witnesses: number;
+  retentionDays: number;
+}
+
+interface CandidateFile {
+  sessionId: string;
+  mtimeMs: number;
+}
+
+async function mtime(file: string): Promise<number | undefined> {
+  try {
+    return (await stat(file)).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fileExists(file: string): Promise<boolean | undefined> {
+  try {
+    await stat(file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    return undefined;
+  }
+}
+
+async function unlinkIfExists(file: string): Promise<boolean> {
+  try {
+    await unlink(file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function listCandidateFiles(directory: string): Promise<CandidateFile[]> {
+  let entries: string[];
+  try {
+    entries = await readdir(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const files: CandidateFile[] = [];
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    const sessionId = entry.slice(0, -'.json'.length);
+    const mtimeMs = await mtime(join(directory, entry));
+    if (mtimeMs !== undefined) files.push({ sessionId, mtimeMs });
+  }
+  return files.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+}
+
+/**
+ * Prune at most maxPerSweep files. The registry lock is the cross-process
+ * claim: the second server observes absent files and emits no second audit.
+ */
+export async function pruneDeadSessionRecords(
+  stateRoot: string,
+  options: PruneOptions = {},
+): Promise<PruneResult> {
+  const retentionDays = options.retentionDays ?? deadRetentionDaysFromEnv();
+  const result: PruneResult = { sessions: 0, witnesses: 0, retentionDays };
+  if (retentionDays === 0) return result;
+  const now = options.now ?? Date.now();
+  const maxPerSweep = options.maxPerSweep ?? PRUNE_LIMIT_DEFAULT;
+  const currentSessionId = options.currentSessionId ?? (process.env['CLAUDE_SESSION_ID']?.trim() || undefined);
+  const resolved: PruneOptions & { now: number; retentionDays: number } = { ...options, now, retentionDays, currentSessionId };
+
+  const discoveryContext = await loadPruneContext(stateRoot);
+  if (discoveryContext === undefined) return result;
+  const sessionCandidates: string[] = [];
+  for (const file of await listCandidateFiles(sessionsDir(stateRoot))) {
+    const record = await readSession(stateRoot, file.sessionId).catch(() => undefined);
+    if (record === undefined) continue;
+    if (sessionPruneCandidate(sessionInput(file.sessionId, record, file.mtimeMs, discoveryContext, resolved))) {
+      sessionCandidates.push(file.sessionId);
+    }
+  }
+  const sessionFiles = new Set((await listCandidateFiles(sessionsDir(stateRoot))).map((file) => file.sessionId));
+  const orphanCandidates: string[] = [];
+  for (const file of await listCandidateFiles(witnessDir(stateRoot))) {
+    if (sessionFiles.has(file.sessionId)) continue;
+    const witness = await readSessionWitness(stateRoot, file.sessionId).catch(() => undefined);
+    if (witness === undefined) continue;
+    if (orphanWitnessPruneCandidate({
+      sessionId: file.sessionId, witness, fileMtimeMs: file.mtimeMs,
+      rosterSessionIds: discoveryContext.rosterSessionIds,
+      nameBound: discoveryContext.namedSessionIds.has(file.sessionId),
+      openTaskAssignees: discoveryContext.openTaskAssignees,
+      currentSessionId, now, retentionDays,
+    })) orphanCandidates.push(file.sessionId);
+  }
+
+  await withRegistryLock(stateRoot, async () => {
+    const context = await loadPruneContext(stateRoot);
+    if (context === undefined) return;
+    for (const sessionId of sessionCandidates) {
+      if (result.sessions + result.witnesses >= maxPerSweep) break;
+      const record = await readSession(stateRoot, sessionId).catch(() => undefined);
+      if (record === undefined) continue;
+      const sessionMtime = await mtime(sessionFile(stateRoot, sessionId));
+      if (!sessionPruneCandidate(sessionInput(sessionId, record, sessionMtime, context, resolved))) continue;
+      if (!(await unlinkIfExists(sessionFile(stateRoot, sessionId)))) continue;
+      result.sessions += 1;
+      if (await unlinkIfExists(witnessFile(stateRoot, sessionId))) result.witnesses += 1;
+    }
+    for (const sessionId of orphanCandidates) {
+      if (result.sessions + result.witnesses >= maxPerSweep) break;
+      if (await fileExists(sessionFile(stateRoot, sessionId)) !== false) continue;
+      const witness = await readSessionWitness(stateRoot, sessionId).catch(() => undefined);
+      if (witness === undefined) continue;
+      const witnessMtime = await mtime(witnessFile(stateRoot, sessionId));
+      if (!orphanWitnessPruneCandidate({
+        sessionId, witness, fileMtimeMs: witnessMtime,
+        rosterSessionIds: context.rosterSessionIds,
+        nameBound: context.namedSessionIds.has(sessionId),
+        openTaskAssignees: context.openTaskAssignees,
+        currentSessionId, now, retentionDays,
+      })) continue;
+      if (await unlinkIfExists(witnessFile(stateRoot, sessionId))) result.witnesses += 1;
+    }
+    if (result.sessions > 0 || result.witnesses > 0) {
+      await logEngineEvent(stateRoot, {
+        event: 'registry-prune', sessions: result.sessions, witnesses: result.witnesses, retentionDays,
+      });
+    }
+  }, { waitMs: options.waitMs ?? 2_000 });
+  return result;
+}

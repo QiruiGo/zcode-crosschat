@@ -69,6 +69,7 @@ import {
 import { scanPeers, type PeerRecord, type PeerScanResult } from '../core/peerregistry.js';
 import { peerRootFromEnv } from '../core/peerdir.js';
 import { logEngineEvent } from '../core/log.js';
+import { deadRetentionDaysFromEnv, pruneDeadSessionRecords } from '../core/registry-prune.js';
 import { mustProcessMessage, renderMailSummary } from '../core/mail-summary.js';
 // v0.9.3 打回第 2 轮（V093-01 残留①）：重发路径补发 member-dead 事件前的「是否已有」判据，
 // 复用 M1 的 engine.jsonl 尾部窗口读单一实现（不复制一套 tail 读）。
@@ -1592,6 +1593,18 @@ export async function sweepMembersOnce(
     }
   }
   try {
+    // v0.10.8-06：确认已死的登记与见证清理。无团队时也必须执行；清理器在
+    // registry 锁内逐条复验五道判据，失败则整轮放弃（下拍再试）。必须早于
+    // stale-running 清扫，后者会写新鲜 idle 证言，反过来遮蔽本可确认的死亡。
+    try {
+      await pruneDeadSessionRecords(stateRoot, {
+        now,
+        retentionDays: deadRetentionDaysFromEnv(env),
+        currentSessionId: env['CLAUDE_SESSION_ID']?.trim() || undefined,
+      });
+    } catch {
+      /* 锁忙/IO：本轮不清理，不阻断成员扫描 */
+    }
     // v0.10.2（活性残留修复③）：注册表 stale 清扫——放在团队读取之前（无团队时也
     // 要扫：僵尸残留恰恰多见于「从未入队/已解散」的会话，早退会漏掉整个清扫面）。
     // 自带 try/catch：清扫失败不阻断成员扫描（下轮再判）。

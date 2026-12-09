@@ -1,0 +1,287 @@
+/** v0.10.8-06: confirmed-dead session/witness pruning, with negative controls. */
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { acquireFileLock } from './lock.js';
+import { registryLockNames, sessionFile, witnessFile } from './paths.js';
+import { bindName, readSession, readSessionWitness, writeSession, writeSessionWitness } from './registry.js';
+import { newTeamState, writeTeam } from './teamstate.js';
+import type { SessionRecord, Task } from './types.js';
+import {
+  DEAD_RETENTION_DAYS_DEFAULT,
+  PRUNE_LIMIT_DEFAULT,
+  deadRetentionDaysFromEnv,
+  orphanWitnessPruneCandidate,
+  pruneDeadSessionRecords,
+  sessionPruneCandidate,
+} from './registry-prune.js';
+
+const DAY = 86_400_000;
+const NOW = Date.now();
+const OLD = NOW - 8 * DAY;
+const GHOST_PID = 0x7fffffe0;
+const pluginRoot = fileURLToPath(new URL('../../', import.meta.url));
+const dirs: string[] = [];
+let root: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'xc-registry-prune-'));
+  dirs.push(root);
+  mkdirSync(join(root, 'registry', 'sessions'), { recursive: true });
+  mkdirSync(join(root, 'registry', 'witness'), { recursive: true });
+});
+
+afterAll(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function record(sessionId: string, overrides: Partial<SessionRecord> = {}): SessionRecord {
+  return {
+    sessionId, cwd: '/workspace', startedAt: OLD, lastSeen: OLD,
+    liveness: 'running', livenessTs: OLD, lastEventTs: OLD, pid: GHOST_PID,
+    ...overrides,
+  };
+}
+
+function candidate(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: 'sess-target', record: record('sess-target'), fileMtimeMs: OLD,
+    rosterSessionIds: new Set<string>(), nameBound: false, openTaskAssignees: new Set<string>(),
+    currentSessionId: 'sess-current', pidAlive: false, now: NOW, retentionDays: 7,
+    ...overrides,
+  };
+}
+
+async function seed(sessionId: string, overrides: Partial<SessionRecord> = {}, withWitness = true): Promise<void> {
+  await writeSession(root, record(sessionId, overrides));
+  const file = sessionFile(root, sessionId);
+  utimesSync(file, new Date(OLD), new Date(OLD));
+  if (withWitness) {
+    await writeSessionWitness(root, sessionId, 'idle', OLD);
+    utimesSync(witnessFile(root, sessionId), new Date(OLD), new Date(OLD));
+  }
+}
+
+function task(assignee: string, status: Task['status']): Task {
+  return {
+    id: `t-${status}`, title: 't', prompt: 'p', dependsOn: [], status, assignee,
+    attempt: status === 'pending' ? 0 : 1, attemptId: status === 'pending' ? null : 'a',
+    createdBy: 'lead', createdAt: OLD, updatedAt: OLD, result: null, error: null,
+    evidence: [], history: [],
+  };
+}
+
+async function seedTeam(members: Array<{ key: string; sessionId: string }>, tasks: Task[] = []): Promise<void> {
+  const team = newTeamState({
+    teamId: 'default', founderKey: members[0]!.key, now: OLD,
+    founder: { ...members[0]!, role: 'worker', joinedAt: OLD, lastSeen: OLD },
+  });
+  team.members.push(...members.slice(1).map((m) => ({ ...m, role: 'worker' as const, joinedAt: OLD, lastSeen: OLD })));
+  team.tasks = tasks;
+  await writeTeam(root, team);
+}
+
+function events(): Array<Record<string, unknown>> {
+  const file = join(root, 'logs', 'engine.jsonl');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8').trim().split('\n').filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('waitUntil timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe('v0.10.8-06 pure five-criterion predicate', () => {
+  it('positive: stale running self-report, dead pid, no references', () => {
+    expect(sessionPruneCandidate(candidate())).toBe(true);
+  });
+
+  it('negative 1: roster reference is the only blocker', () => {
+    expect(sessionPruneCandidate(candidate({ rosterSessionIds: new Set(['sess-target']) }))).toBe(false);
+  });
+
+  it('negative 2a: live pid is the only blocker', () => {
+    expect(sessionPruneCandidate(candidate({ pidAlive: true }))).toBe(false);
+  });
+
+  it.each(['lastEventTs', 'lastSeen', 'livenessTs'] as const)('negative 2b: fresh %s is the only blocker', (field) => {
+    expect(sessionPruneCandidate(candidate({ record: record('sess-target', { [field]: NOW - 1_000 }) }))).toBe(false);
+  });
+
+  it('negative 2c: fresh file mtime is the only blocker', () => {
+    expect(sessionPruneCandidate(candidate({ fileMtimeMs: NOW - 1_000 }))).toBe(false);
+  });
+
+  it('negative 2d: exactly retention old is retained; one ms older is eligible', () => {
+    expect(sessionPruneCandidate(candidate({ record: record('sess-target', { lastEventTs: NOW - 7 * DAY }) }))).toBe(false);
+    expect(sessionPruneCandidate(candidate({ record: record('sess-target', { lastEventTs: NOW - 7 * DAY - 1 }) }))).toBe(true);
+  });
+
+  it('negative 2e: no activity source and no file mtime fails closed', () => {
+    expect(sessionPruneCandidate(candidate({
+      record: record('sess-target', { lastEventTs: undefined, lastSeen: undefined, livenessTs: undefined }),
+      fileMtimeMs: undefined,
+    }))).toBe(false);
+  });
+
+  it('negative 3: names binding is the only blocker', () => {
+    expect(sessionPruneCandidate(candidate({ nameBound: true }))).toBe(false);
+  });
+
+  it.each(['pending', 'claimed', 'in_progress', 'blocked'] as const)('negative 4: open task is the only blocker', () => {
+    expect(sessionPruneCandidate(candidate({ openTaskAssignees: new Set(['sess-target']) }))).toBe(false);
+  });
+
+  it('negative 5: current process session is the only blocker', () => {
+    expect(sessionPruneCandidate(candidate({ currentSessionId: 'sess-target' }))).toBe(false);
+  });
+
+  it('orphan witness: stale and unreferenced is eligible; fresh or referenced is not', () => {
+    const input = {
+      sessionId: 'sess-orphan', witness: { sessionId: 'sess-orphan', kind: 'idle' as const, ts: OLD },
+      fileMtimeMs: OLD, rosterSessionIds: new Set<string>(), nameBound: false,
+      openTaskAssignees: new Set<string>(), currentSessionId: 'sess-current', now: NOW, retentionDays: 7,
+    };
+    expect(orphanWitnessPruneCandidate(input)).toBe(true);
+    expect(orphanWitnessPruneCandidate({ ...input, witness: { ...input.witness, ts: NOW } })).toBe(false);
+    expect(orphanWitnessPruneCandidate({ ...input, rosterSessionIds: new Set(['sess-orphan']) })).toBe(false);
+    expect(orphanWitnessPruneCandidate({ ...input, nameBound: true })).toBe(false);
+    expect(orphanWitnessPruneCandidate({ ...input, currentSessionId: 'sess-orphan' })).toBe(false);
+  });
+});
+
+describe('v0.10.8-06 locked prune and watchdog integration', () => {
+  it('deletes session and witness once and emits count-only audit', async () => {
+    await seed('sess-dead');
+    const first = await pruneDeadSessionRecords(root, { now: NOW });
+    expect(first).toEqual({ sessions: 1, witnesses: 1, retentionDays: 7 });
+    expect(await readSession(root, 'sess-dead')).toBeUndefined();
+    expect(await readSessionWitness(root, 'sess-dead')).toBeUndefined();
+    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    const rows = events().filter((event) => event['event'] === 'registry-prune');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ sessions: 1, witnesses: 1, retentionDays: 7 });
+    expect(Object.keys(rows[0]!)).not.toContain('sessionId');
+  });
+
+  it('keeps roster, names, current, live-pid and open-task sessions', async () => {
+    await seed('sess-roster');
+    await seed('sess-named');
+    await seed('sess-current');
+    await seed('sess-live', { pid: process.pid });
+    await seed('sess-task', { boundName: 'worker' });
+    await seedTeam([
+      { key: 'lead', sessionId: 'sess-roster' },
+      { key: 'worker', sessionId: 'sess-other' },
+    ], [task('worker', 'blocked')]);
+    await bindName(root, 'named', { sessionId: 'sess-named', role: 'worker', registeredAt: OLD });
+    const result = await pruneDeadSessionRecords(root, { now: NOW, currentSessionId: 'sess-current' });
+    expect(result).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    for (const sid of ['sess-roster', 'sess-named', 'sess-current', 'sess-live', 'sess-task']) {
+      expect(await readSession(root, sid), sid).toBeDefined();
+      expect(await readSessionWitness(root, sid), sid).toBeDefined();
+    }
+  });
+
+  it.each(['pending', 'claimed', 'in_progress', 'blocked'] as const)('open %s assignment resolved through boundName prevents pruning', async (status) => {
+    await seed('sess-task', { boundName: 'worker' });
+    await seedTeam([{ key: 'lead', sessionId: 'sess-lead' }], [task('worker', status)]);
+    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await readSession(root, 'sess-task')).toBeDefined();
+  });
+
+  it.each(['completed', 'failed', 'cancelled'] as const)('terminal %s assignment does not prevent pruning', async (status) => {
+    await seed('sess-task', { boundName: 'worker' });
+    await seedTeam([{ key: 'lead', sessionId: 'sess-lead' }], [task('worker', status)]);
+    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 1, witnesses: 1, retentionDays: 7 });
+  });
+
+  it('removes only stale orphan witnesses and keeps corrupt session files fail-closed', async () => {
+    await writeSessionWitness(root, 'sess-orphan', 'idle', OLD);
+    utimesSync(witnessFile(root, 'sess-orphan'), new Date(OLD), new Date(OLD));
+    await writeSessionWitness(root, 'sess-fresh-orphan', 'idle', NOW);
+    writeFileSync(sessionFile(root, 'sess-corrupt'), '{broken');
+    await writeSessionWitness(root, 'sess-corrupt', 'idle', OLD);
+    const result = await pruneDeadSessionRecords(root, { now: NOW });
+    expect(result).toEqual({ sessions: 0, witnesses: 1, retentionDays: 7 });
+    expect(await readSessionWitness(root, 'sess-orphan')).toBeUndefined();
+    expect(await readSessionWitness(root, 'sess-fresh-orphan')).toBeDefined();
+    expect(await readSessionWitness(root, 'sess-corrupt')).toBeDefined();
+    expect(existsSync(sessionFile(root, 'sess-corrupt'))).toBe(true);
+  });
+
+  it('queue-window race: activity refreshed while waiting for registry lock prevents deletion', async () => {
+    await seed('sess-race');
+    const lock = await acquireFileLock(root, registryLockNames(root).file);
+    let settled = false;
+    const pending = pruneDeadSessionRecords(root, { now: NOW, waitMs: 5_000 })
+      .finally(() => { settled = true; });
+    try {
+      await waitUntil(() => !settled);
+      expect(settled).toBe(false);
+      await writeSession(root, record('sess-race', { lastEventTs: NOW, lastSeen: NOW, livenessTs: NOW }));
+    } finally {
+      await lock.release();
+    }
+    expect(await pending).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await readSession(root, 'sess-race')).toBeDefined();
+  });
+
+  it('watchdog tick invokes pruning even without a team; env 0 disables it', async () => {
+    await seed('sess-watchdog');
+    const { sweepMembersOnce } = await import('../engine/watchdog.js');
+    const deps = { stateRoot: root, workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers') } };
+    await sweepMembersOnce(deps, NOW);
+    expect(await readSession(root, 'sess-watchdog')).toBeUndefined();
+    await seed('sess-disabled');
+    await sweepMembersOnce({ ...deps, env: { ...deps.env, XC_DEAD_RETENTION_DAYS: '0' } }, NOW);
+    expect(await readSession(root, 'sess-disabled')).toBeDefined();
+  });
+
+  it('caps deletions at 500 files per tick', async () => {
+    for (let i = 0; i < PRUNE_LIMIT_DEFAULT + 1; i += 1) await seed(`sess-${i}`, {}, false);
+    const result = await pruneDeadSessionRecords(root, { now: NOW });
+    expect(result.sessions).toBe(PRUNE_LIMIT_DEFAULT);
+    expect(result.witnesses).toBe(0);
+  });
+
+  it('two real service processes delete and audit only once', async () => {
+    await seed('sess-concurrent');
+    const bundle = join(root, 'prune-worker.mjs');
+    await build({
+      entryPoints: [join(pluginRoot, 'src', 'core', 'registry-prune.ts')],
+      outfile: bundle, bundle: true, platform: 'node', format: 'esm', packages: 'external', logLevel: 'silent',
+    });
+    const run = (): Promise<void> => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e',
+        `import { pruneDeadSessionRecords } from ${JSON.stringify(new URL(`file://${bundle.replaceAll('\\', '/')}`).href)}; await pruneDeadSessionRecords(process.argv[1], { now: ${NOW} });`,
+        root], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      child.once('error', reject);
+      child.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`worker exit ${code}: ${stderr}`)));
+    });
+    await Promise.all([run(), run()]);
+    expect(events().filter((event) => event['event'] === 'registry-prune')).toHaveLength(1);
+  }, 20_000);
+});
+
+describe('v0.10.8-06 env parsing', () => {
+  it('defaults to seven days; zero disables; invalid values fail safe to default', () => {
+    expect(DEAD_RETENTION_DAYS_DEFAULT).toBe(7);
+    expect(deadRetentionDaysFromEnv({})).toBe(7);
+    expect(deadRetentionDaysFromEnv({ XC_DEAD_RETENTION_DAYS: '0' })).toBe(0);
+    expect(deadRetentionDaysFromEnv({ XC_DEAD_RETENTION_DAYS: '14' })).toBe(14);
+    expect(deadRetentionDaysFromEnv({ XC_DEAD_RETENTION_DAYS: '-1' })).toBe(7);
+    expect(deadRetentionDaysFromEnv({ XC_DEAD_RETENTION_DAYS: 'nope' })).toBe(7);
+  });
+});
