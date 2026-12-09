@@ -18,9 +18,10 @@ import { z } from "zod";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { open, stat } from "node:fs/promises";
-import { resolve, sep } from "node:path";
+import { appendFile, mkdir, open, stat } from "node:fs/promises";
+import { dirname, resolve, sep } from "node:path";
 import { checkLinkContainment } from "../core/paths.js";
+import { taskJournalPath } from "../core/archive.js";
 import {
   invalidParamsError,
   okResult,
@@ -51,6 +52,7 @@ import {
   getTask,
   leadKeyOf,
   makeTask,
+  memberExecutingTasks,
   memberOpenTasks,
   newTeamState,
   noteTeamReset,
@@ -108,8 +110,8 @@ export const ClaimShape = { taskId: z.string().min(1).describe("要认领的任�
 export const ReportShape = {
   taskId: z.string().min(1),
   attemptId: z.string().min(1).describe("xc_claim 返回的 attempt 令牌；不匹配即硬拒"),
-  status: z.enum(["in_progress", "completed", "failed", "blocked"]),
-  result: z.string().optional().describe("completed 必填"),
+  status: z.enum(["in_progress", "completed", "failed", "blocked", "continuation"]).describe("continuation: one note from the revoked attempt after stale sweep; only while pending and before re-claim"),
+  result: z.string().optional().describe("completed 必填；continuation 必填非空续接说明"),
   error: z.string().optional().describe("failed 建议填写；status=blocked 时必填=阻塞原因"),
   evidence: z
     .array(
@@ -138,7 +140,7 @@ export type ClaimArgs = { taskId: string };
 export type ReportArgs = {
   taskId: string;
   attemptId: string;
-  status: "in_progress" | "completed" | "failed" | "blocked";
+  status: "in_progress" | "completed" | "failed" | "blocked" | "continuation";
   result?: string;
   error?: string;
   evidence?: Array<{ path: string; note?: string; sha256?: string | null }>;
@@ -984,7 +986,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 message: `task ${task.id} depends on [${unmet.join(", ")}] which are not completed`,
               });
             }
-            const open = memberOpenTasks(team.tasks, me.agentKey)[0];
+            const open = memberExecutingTasks(team.tasks, me.agentKey)[0];
             if (open !== undefined) {
               // 防一人双线（§2.6，移植 dsh memberOpenTask 约束）。
               throw new ToolError({
@@ -1051,6 +1053,14 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
         // v0.9.2（B3）：id 长度闸在 turn 锁外（与 xc_claim 同口径；attemptId 是工具
         // 铸造的短令牌，不回显调用方原值，不设闸）。
         assertToolIdWithinLimit(args.taskId, "taskId");
+        if (args.status === "continuation") {
+          if (args.urgent !== undefined || (args.evidence?.length ?? 0) > 0) {
+            throw invalidParamsError("status=continuation does not accept urgent or evidence");
+          }
+          if ((args.result ?? "").trim() === "") {
+            throw new ToolError({ error: "continuation_note_required", taskId: args.taskId, message: "continuation requires a non-blank result note" });
+          }
+        }
         // v0.9.1（G-16）：turn 互斥在 team 锁之外（锁序 turn → team）。证据门是锁外
         // 慢操作（sha256 现算），一并纳入 turn 临界区——「回报」这个写操作从校验到
         // 落盘对同一 sessionId 只允许一个回合在做。
@@ -1166,6 +1176,53 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             requireMember(team, me.agentKey);
             const task = getTask(team, args.taskId);
             if (task === undefined) throw invalidParamsError(`unknown task "${args.taskId}"`);
+            if (task.assignee !== null && task.assignee !== me.agentKey) {
+              throw new ToolError({
+                error: "not_assignee",
+                taskId: task.id,
+                assignee: task.assignee,
+                message: `task ${task.id} is assigned to "${task.assignee}", not you`,
+              });
+            }
+            if (args.status === "continuation") {
+              const revoked = task.history.find(
+                (entry) => entry.event === "revoked-stale" && entry.attemptId === args.attemptId,
+              );
+              if (task.status !== "pending") {
+                throw new ToolError({
+                  error: "continuation_not_available", taskId: task.id,
+                  message: `continuation is only available for a task swept back to pending; task ${task.id} is ${task.status}`,
+                });
+              }
+              if (revoked === undefined) {
+                throw new ToolError({
+                  error: "continuation_attempt_unknown", taskId: task.id,
+                  message: `attempt ${args.attemptId} is not a stale-revoked attempt of task ${task.id}`,
+                });
+              }
+              const owned = task.history.some(
+                (entry) => entry.event === "claimed" && entry.attemptId === args.attemptId && entry.by === me.agentKey,
+              );
+              if (!owned) {
+                throw new ToolError({
+                  error: "not_attempt_owner", taskId: task.id,
+                  message: `only the member who claimed attempt ${args.attemptId} may file its continuation note`,
+                });
+              }
+              if (task.history.some((entry) => entry.event === "continuation" && entry.attemptId === args.attemptId)) {
+                throw new ToolError({
+                  error: "continuation_already_filed", taskId: task.id,
+                  message: `attempt ${args.attemptId} already filed its continuation note`,
+                });
+              }
+              appendTaskHistory(task, "continuation", me.agentKey, args.attemptId);
+              await writeTeam(stateRoot, team);
+              const journalPath = taskJournalPath(stateRoot, task.id);
+              await mkdir(dirname(journalPath), { recursive: true });
+              await appendFile(journalPath,
+                `## 续接说明（attempt ${args.attemptId}，by ${me.agentKey}）\n\n${args.result!.trim()}\n\n`, "utf8");
+              return { continuation: true as const, taskId: task.id, status: "continuation" as const, attemptId: args.attemptId };
+            }
             // ---- §2.6 硬校验（结构化错误码优先，M1 纯函数兜底复核）----
             if (task.assignee !== null && task.assignee !== me.agentKey) {
               throw new ToolError({
@@ -1284,6 +1341,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               }
             }
             return {
+              continuation: false as const,
               taskId: task.id,
               status: args.status,
               reportedAt: Date.now(),
@@ -1300,6 +1358,17 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 : null,
             };
           });
+
+          if (out.continuation) {
+            await logEngineEvent(stateRoot, {
+              event: "task-continuation",
+              teamId: me.teamId,
+              taskId: out.taskId,
+              by: me.agentKey,
+              attemptId: out.attemptId,
+            });
+            return okResult("Continuation note recorded.", { taskId: out.taskId, status: out.status, attemptId: out.attemptId });
+          }
 
           // 锁外唤醒派发方（§2.9-2）；blocked 保留 attempt、无回执（暂停而非终态）。
           let wakeBack: "wake" | "mailbox" = "mailbox";
@@ -1529,7 +1598,7 @@ export function registerTaskTools(
   );
   reg(
     "xc_report",
-    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a notice and an idle wake attempt), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress: terminal reports, urgent reports, and blocked reports then return top-level wakeDeferred:\"recipient-turn-running\", the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt.",
+    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. status=continuation is only for the original owner of a stale-revoked attempt while its task is pending and before re-claim: result is one non-blank handover note; it changes no task state, produces no receipt or wake, and may be filed once per attempt (not accepted with evidence or urgent). urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a notice and an idle wake attempt), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress: terminal reports, urgent reports, and blocked reports then return top-level wakeDeferred:\"recipient-turn-running\", the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt.",
     ReportShape,
     async (args, extra) => taskCore.xc_report(args as unknown as ReportArgs, connectionKeyOf(extra)),
   );

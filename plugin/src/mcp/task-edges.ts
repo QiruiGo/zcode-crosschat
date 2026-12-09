@@ -11,7 +11,7 @@
  * - xc_report（E-b 终态报告边沿，任何一次成功 report 后）：
  *   ① 僵尸清扫（§5.4）：claimed/in_progress ∧ updatedAt 超过 XC_STALE_TASK_MINUTES
  *      （默认 30 分钟）∧ 该成员无在途 wake nonce → revokeAttempt（引擎特权重置回
- *      pending）+ 给派发方邮箱写 task-receipt(status:"failed", error:"stale-swept: …")
+ *      pending）+ 给派发方邮箱写 task-receipt(status:"pending", error:"stale-swept: …")
  *      回执 + 锁外唤醒派发方（lead 主导派发时即 §5.4 的「唤醒 lead」）；
  *   ② 依赖解除（status=completed 专属）：downstreamReady 的每个就绪下游任务 →
  *      findTaskRecipient 定位派发对象 → unblock-notice 帧（携 collectDependencyOutputs
@@ -358,15 +358,15 @@ async function sweepStaleTasksLocked(
       teamId,
       taskId: task.id,
       attemptId: revokedAttemptId,
-      status: "failed",
+      status: "pending",
       result: null,
-      error: `stale-swept: no update for ${staleMinutes} min`,
+      error: `stale-swept: no update for ${staleMinutes} min; returned to pending pool`,
       evidence: [],
     });
     const msg = createMessage("engine", task.createdBy, receipt, {
       taskId: task.id,
       sourceTaskId: task.id,
-      sourceTaskStatus: "failed",
+      sourceTaskStatus: "pending",
       deliveryClaimedAt: now,
     });
     await appendMailbox(stateRoot, teamId, task.createdBy, msg);

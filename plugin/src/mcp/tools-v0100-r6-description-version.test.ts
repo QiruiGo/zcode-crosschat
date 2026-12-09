@@ -54,8 +54,8 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.8（-05）：status 残留审计与只读容量采样增量，xc_overview 两处描述 1503→1516 / 1507→1520，内容断言不变。
  *  v0.10.8（-01）：dispatch schema 新增可选 delivery（净 +1 行）与显式 mailbox 分支（再 +8 行），urgent 参数 describe 132→133，xc_report 描述 1522→1532，内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 133, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1532, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 135, what: "xc_report urgent 参数 describe" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1601, what: "xc_report 工具描述" },
   { file: "plugin/src/mcp/tools-team.ts", line: 2978, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 931, what: "xc_identify duty 参数 describe" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1516, what: "xc_overview 描述 duty/headlessTurn（两处）" },
@@ -162,8 +162,8 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
   it("这 6 处合共 7 个版本标签（1516 行有两处：duty 与 headlessTurn）", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
-      ["plugin/src/mcp/tools-tasks.ts", 133, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1532, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 135, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1601, 1],
       ["plugin/src/mcp/tools-team.ts", 2978, 1],
       ["plugin/src/mcp/tools-identify.ts", 931, 1],
       ["plugin/src/mcp/tools-overview.ts", 1516, 2],

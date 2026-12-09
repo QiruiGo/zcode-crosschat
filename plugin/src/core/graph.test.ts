@@ -232,6 +232,9 @@ describe("revokeAttempt（引擎特权重置：claimed|in_progress → pending�
     const last = t.history[t.history.length - 1]!;
     expect(last.event).toBe("revoked-stale");
     expect(last.by).toBe("engine");
+    // v0.10.8（-02）：被 revoke 的 attemptId 记进 history 事件——旧 attempt 续接说明
+    // 的匹配真源（否则无法判「这个 attemptId 是否本任务被扫掉的那一代」）。
+    expect(last.attemptId).toBe("at-1");
   });
 
   it("in_progress 同样可重置；缺省 event 为 revoked-stale、by 为 engine", () => {

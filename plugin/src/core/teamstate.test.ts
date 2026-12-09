@@ -11,6 +11,7 @@ import {
   canTransition,
   getTask,
   makeTask,
+  memberExecutingTasks,
   memberOpenTasks,
   newTeamState,
   nextTaskId,
@@ -91,6 +92,25 @@ describe('unsatisfiedDependencies / memberOpenTasks', () => {
       evidence: [{ path: 'p', sha256: null, note: '' }],
     }, 'b');
     expect(memberOpenTasks(team.tasks, 'b')).toEqual([]);
+  });
+
+  // v0.10.8（-02）：领单闸的「可执行槽」口径与 OPEN 刻意不同——blocked 是认领者
+  // 显式申报的合法暂停（有属主、attempt 保留），不占可执行槽；memberOpenTasks
+  // （OPEN 口径，含 blocked）继续服务观测/收回/交接面，两口径并存。
+  it('v0.10.8-02 memberExecutingTasks 不数 blocked；memberOpenTasks 仍数（口径分工）', () => {
+    const team = setup();
+    const t1 = makeTask(team, { title: 'one', prompt: 'p', createdBy: 'a' });
+    const attempt = beginTaskAttempt(t1, 'b');
+    applyReport(t1, { status: 'in_progress', attemptId: attempt }, 'b');
+    applyReport(t1, { status: 'blocked', attemptId: attempt, error: '等上游' }, 'b');
+    expect(memberOpenTasks(team.tasks, 'b').map((t) => t.id)).toEqual([t1.id]); // OPEN 含 blocked
+    expect(memberExecutingTasks(team.tasks, 'b')).toEqual([]); // 可执行槽空 → 可领新单
+    const t2 = makeTask(team, { title: 'two', prompt: 'p', createdBy: 'a' });
+    beginTaskAttempt(t2, 'b');
+    expect(memberExecutingTasks(team.tasks, 'b').map((t) => t.id)).toEqual([t2.id]); // claimed 占槽
+    applyReport(t2, { status: 'in_progress', attemptId: t2.attemptId! }, 'b');
+    expect(memberExecutingTasks(team.tasks, 'b').map((t) => t.id)).toEqual([t2.id]); // in_progress 占槽
+    expect(memberExecutingTasks(team.tasks, 'c')).toEqual([]); // 他人名下不计
   });
 });
 

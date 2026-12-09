@@ -232,13 +232,14 @@ export function revokeAttempt(
 ): boolean {
   if (!OPEN_TASK_STATUSES.includes(task.status)) return false;
   const now = options.now ?? Date.now();
+  const revokedAttemptId = task.attemptId;
   task.status = "pending";
   task.assignee = null;
   task.attemptId = null;
   task.attempt = (task.attempt ?? 0) + 1;
   delete task.to; // 安全对-3 修复：引擎回池 = 共享待领池（见上方声明）
   clearAttemptResult(task);
-  appendTaskHistory(task, options.event ?? "revoked-stale", options.by ?? "engine", undefined, now);
+  appendTaskHistory(task, options.event ?? "revoked-stale", options.by ?? "engine", revokedAttemptId ?? undefined, now);
   return true;
 }
 

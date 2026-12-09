@@ -138,12 +138,13 @@ describe("sweepStaleTasksOnce（周期清扫轮）", () => {
     // 重置回待领（revokeAttempt 语义）。
     expect(await taskOf(taskId)).toMatchObject({ status: "pending", assignee: null });
 
-    // 派发方（lead 主导派发流中即队长）邮箱收到 stale-swept 失败回执。
+    // 派发方（lead 主导派发流中即队长）邮箱收到 stale-swept 回待领回执。
     const boxA = await readMailbox(stateRoot, "default", "a");
     const receipts = boxA.filter((m) => m.content.includes("stale-swept"));
     expect(receipts).toHaveLength(1);
     const frame = JSON.parse(receipts[0]!.content) as Record<string, unknown>;
-    expect(frame).toMatchObject({ type: "task-receipt", taskId, status: "failed" });
+    expect(frame).toMatchObject({ type: "task-receipt", taskId, status: "pending" });
+    expect(receipts[0]!.sourceTaskStatus).toBe("pending");
     expect(String(frame["error"])).toContain("stale-swept");
 
     // engine.jsonl 清扫审计行（红队实测为 0 条的地方现在有 1 条）。

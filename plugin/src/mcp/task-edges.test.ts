@@ -437,7 +437,8 @@ describe("withTaskEdges: 僵尸清扫（E-b ①）", () => {
     expect(receipts).toHaveLength(1);
     const frame = JSON.parse(receipts[0]!.content) as Record<string, unknown>;
     expect(frame["type"]).toBe("task-receipt");
-    expect(frame["status"]).toBe("failed");
+    expect(frame["status"]).toBe("pending");
+    expect(receipts[0]!.sourceTaskStatus).toBe("pending");
     expect(String(frame["error"])).toContain("stale-swept");
 
     // engine.jsonl 审计行。

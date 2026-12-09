@@ -554,9 +554,16 @@ export function unsatisfiedDependencies(tasks: readonly Task[], dependencies: re
   return dependencies.filter((id) => byId.get(id)?.status !== 'completed');
 }
 
-/** Open (claimed/in_progress/blocked——v0.6 C2 起含 blocked 单开槽位) tasks owned by one member. */
+/** Open (claimed/in_progress/blocked) tasks owned by one member. */
 export function memberOpenTasks(tasks: readonly Task[], assignee: string): Task[] {
   return tasks.filter((task) => task.assignee === assignee && OPEN_TASK_STATUSES.includes(task.status));
+}
+
+/** Tasks occupying a member's executable slot (claimed/in_progress, not blocked). */
+export function memberExecutingTasks(tasks: readonly Task[], assignee: string): Task[] {
+  return tasks.filter(
+    (task) => task.assignee === assignee && (task.status === 'claimed' || task.status === 'in_progress'),
+  );
 }
 
 // ---------------------------------------------------------------------------

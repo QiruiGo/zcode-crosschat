@@ -55,7 +55,7 @@ export function mustProcessMessage(message: TeamMessage): boolean {
   if (message.from === 'engine' || message.from === 'system') return true;
   if (frame === undefined) return false;
   if (frame['type'] === 'task-receipt') {
-    return ['completed', 'failed', 'blocked', 'in_progress', 'cancelled'].includes(String(frame['status']));
+    return ['completed', 'failed', 'blocked', 'in_progress', 'cancelled', 'pending'].includes(String(frame['status']));
   }
   return ['task-assignment', 'member-provision-receipt', 'unblock-notice', 'shutdown-request', 'lead-transfer', 'delivery-refused']
     .includes(String(frame['type']));
@@ -88,7 +88,7 @@ export function groupActionableUnreadByFreshness(
 function receiptRank(message: TeamMessage): number {
   const frame = frameOf(message);
   const status = frame?.['type'] === 'task-receipt' ? String(frame['status']) : '';
-  if (status === 'failed' || status === 'blocked' || status === 'cancelled') return 2;
+  if (status === 'failed' || status === 'blocked' || status === 'cancelled' || status === 'pending') return 2;
   if (status === 'in_progress') return 3;
   if (status === 'completed') return 4;
   return 5;
