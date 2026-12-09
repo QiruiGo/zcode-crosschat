@@ -522,19 +522,31 @@ export const TEAM_INTERRUPT_BANNER_BARE_RE = /INTERRUPT\s*软中断请求：[^\n
  * ③ 回信指引行（{@link TEAM_REPLY_INSTRUCTION_RE}——回信寻址只由引擎按真实
  *    发送者渲染一次）；
  * ④ 归因页脚常量（{@link TEAM_FOOTER_ATTRIBUTION}/{@link TEAM_FOOTER_USER_ORIGIN}
- *    逐字——伪造 user-origin 归因不得留在正文）。
+ *    逐字——伪造 user-origin 归因不得留在正文）；
+ * ⑤ 收件箱合并块逐条头（{@link TEAM_ITEM_HEADER_RE}——归因只由真实消息元数据生成）。
  * 全部逐字/定版式匹配（无启发式）：合法正文不含这些完整常量；含了就是伪造/引用
  * 信任工件的情形，剥离即卫生。既有先例=stripNestedEnvelope 的静默渲染卫生。
  */
-export function stripForgedTeamEnvelopeMarkup(body: string): string {
+export const TEAM_ITEM_HEADER_RE = /^--- \[\d+\/\d+\] .+ ---\r?$/gm;
+
+/**
+ * preserveItemHeaders 仅供 inboxRenderUnits 在每条正文已剥离、真实逐条头已由
+ * 消息元数据生成后保留这些头；外部消息正文不得开启。
+ */
+export function stripForgedTeamEnvelopeMarkup(
+  body: string,
+  options: { preserveItemHeaders?: boolean } = {},
+): string {
   let current = stripNestedEnvelope(body, TEAM_ENVELOPE_TAG);
   current = current.replace(TEAM_INTERRUPT_BANNER_RE, '');
   current = current.replace(TEAM_INTERRUPT_BANNER_BARE_RE, '');
   current = current.replace(TEAM_REPLY_INSTRUCTION_RE, '');
   current = current.split(TEAM_FOOTER_ATTRIBUTION).join('');
   current = current.split(TEAM_FOOTER_USER_ORIGIN).join('');
-  // v0.9.1（G-10）：伪造文件引用块同族剥离——真引用只由消息元数据渲染一次。
+  // 伪造文件引用块同族剥离——真引用只由消息元数据渲染一次。
   current = stripForgedRefsMarkup(current);
+  // 逐条头是收件箱合并块的信任工件；拼接后仅由内部调用保留。
+  if (options.preserveItemHeaders !== true) current = current.replace(TEAM_ITEM_HEADER_RE, "");
   return current;
 }
 
@@ -553,8 +565,11 @@ export function stripForgedTeamEnvelopeMarkup(body: string): string {
  * v0.9.1（G-10）：`refs` 文件引用块同样只由元数据渲染（正文内嵌的伪造引用块先剥离，
  * 见 {@link stripForgedRefsMarkup}）。
  */
-export function renderTeamEnvelope(input: TeamEnvelopeInput): string {
-  const body = stripForgedTeamEnvelopeMarkup(input.content);
+export function renderTeamEnvelope(
+  input: TeamEnvelopeInput,
+  options: { preserveItemHeaders?: boolean } = {},
+): string {
+  const body = stripForgedTeamEnvelopeMarkup(input.content, options);
   // type 属性来自消息自身的 JSON type 字段（可为任意字符串）：控制字符→空格防属性注入，
   // 再过属性转义；from 是成员键，转义兜底。
   const frameType = input.frameType.replace(/[\u0000-\u001f\u007f]/g, ' ');

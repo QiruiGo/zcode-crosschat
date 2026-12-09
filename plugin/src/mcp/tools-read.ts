@@ -90,6 +90,7 @@ import {
   queueItemToInjectBlock,
   renderPeerEnvelope,
   renderTeamEnvelope,
+  stripForgedTeamEnvelopeMarkup,
 } from "../core/peerenvelope.js";
 import { sha256Of } from "../core/msgstore.js";
 import { peerRootFromEnv } from "../core/peerdir.js";
@@ -191,7 +192,9 @@ function inboxEntry(
   // 会被当已渲染工件原样升级进注入面。现在恒走 renderTeamEnvelope 的「恒由消息
   // 元数据重建」路径（正文先剥伪造标记再重包，from/横幅/interrupt 属性只随元数据）。
   // 伪造标记只活在磁盘真源与 JSON entry 原文（下方 entry 不动，保留真值层）。
-  const body = renderCut.text + (renderCut.truncated ? `\n${truncateNote("mail", m.id, renderCut.truncated.shown, renderCut.truncated.total)}` : "");
+  const body = stripForgedTeamEnvelopeMarkup(
+    renderCut.text + (renderCut.truncated ? `\n${truncateNote("mail", m.id, renderCut.truncated.shown, renderCut.truncated.total)}` : ""),
+  );
   {
     const cls = classifyFrame(m.content);
     block = renderTeamEnvelope({
@@ -268,7 +271,7 @@ function inboxRenderUnits(
       from: first.from,
       content: body,
       ...(first.origin !== undefined ? { origin: first.origin } : {}),
-    });
+    }, { preserveItemHeaders: true });
     units.push({
       messages: grouped,
       entries,
