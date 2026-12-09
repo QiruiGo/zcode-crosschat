@@ -427,9 +427,8 @@ export function findProviderTransportEvidence(logText: string): { reason: Provid
     if (line === "") continue;
     let reason: ProviderTransportReason | undefined;
     if (/\b502\b|bad gateway/i.test(line)) reason = "provider-http-502";
-    else if (/\btimeout\b|\btimed out\b|ETIMEDOUT/i.test(line)) reason = "provider-timeout";
-    else if (/APICallError[\s\S]*\bconnect/i.test(line)
-      || /\bECONNREFUSED\b|\bfailed to connect\b|\bconnection (?:refused|failed|error)\b/i.test(line)) reason = "provider-connect";
+    else if (/\bETIMEDOUT\b|\btimed out\b|\bTimeoutError\b/i.test(line)) reason = "provider-timeout";
+    else if (/\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND)\b|\bfailed to connect\b|\bconnection (?:refused|reset|failed|error)\b|APICallError.*\bconnect/i.test(line)) reason = "provider-connect";
     if (reason !== undefined) return { reason, evidence: line.slice(0, 200) };
   }
   return undefined;
@@ -3343,7 +3342,8 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               where: "wake-child-exit",
               ...(cfg.spawn !== undefined ? { spawn: cfg.spawn } : {}),
             });
-          } else {
+          } else if (evidence !== undefined) {
+            // 退出码在孤儿化监视面不可观测（null）；只有日志已给出正向失败证据时才找传输根因。
             const transport = findProviderTransportEvidence(logText);
             if (transport !== undefined) {
               await discloseProviderTransportFailure(cfg.stateRoot, {
@@ -5341,6 +5341,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       } catch {
         return; // 日志尚未出现（子进程还没写）→ 继续等
       }
+      const evidence = findWakeFailureEvidence(text);
       if (!rateLimitDisclosed) {
         const rateLimit = findProviderRateLimitEvidence(text);
         if (rateLimit !== undefined) {
@@ -5355,7 +5356,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
             where: retried ? "wake-retry-child" : "wake-child",
             ...(req.spawn !== undefined ? { spawn: req.spawn } : {}),
           }).catch(() => undefined);
-        } else if (!transportDisclosed) {
+        } else if (!transportDisclosed && evidence !== undefined) {
+          // 只在本次唤醒已出现正向失败证据后扫描传输根因；成功收尾的工具参数/结果不参与。
           const transport = findProviderTransportEvidence(text);
           if (transport !== undefined) {
             transportDisclosed = true;
@@ -5371,7 +5373,6 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           }
         }
       }
-      const evidence = findWakeFailureEvidence(text);
       const completionLines = evidence === undefined ? undefined : findWakeCompletionAfterFailure(text);
       if (evidence === undefined) return;
       // sessionNotFound 保持既有立即结算语义；其余失败先挂起，等回合收尾或子退。
