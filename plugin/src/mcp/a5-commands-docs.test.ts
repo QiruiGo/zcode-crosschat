@@ -343,15 +343,15 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 // 的存在本身由本 it 守着，文档 lane 落笔前它不许消失）。
 // ---------------------------------------------------------------------------
 
-describe('A5 版本号一致性（四处版本文件 = 0.10.7；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
-  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.7', () => {
-    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.7');
-    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.7');
-    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.7');
-    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.7"');
+describe('A5 版本号一致性（四处版本文件 = 0.10.8；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
+  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.8', () => {
+    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.8');
+    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.8');
+    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.8');
+    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.8"');
     const lock = JSON.parse(readRel('plugin/package-lock.json')) as { version?: string; packages?: Record<string, { version?: string }> };
-    expect(lock.version).toBe('0.10.7');
-    expect(lock.packages?.['']?.version).toBe('0.10.7');
+    expect(lock.version).toBe('0.10.8');
+    expect(lock.packages?.['']?.version).toBe('0.10.8');
   });
 
   it('v0107-changelog-protocol-releasing-and-public-docs-gates：2026-12-09 条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {
@@ -368,6 +368,29 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.7；README 自 v0.9.
     for (const rel of ['README.md', 'CHANGELOG.md', 'docs/PROTOCOL.md', 'docs/LIMITATIONS.md', 'docs/RELEASING.md', 'plugin/.zcode-plugin/plugin.json']) {
       expect(readRel(rel), `${rel} 应可读`).not.toBe('');
     }
+  });
+
+  it('v0108-changelog-protocol-limitations-and-env-gates：未发布条目完整、§20 在场、11 个高级 env 登记齐全', () => {
+    const changelog = readRel('CHANGELOG.md');
+    const entry = changelog.split(/\r?\n/).find((line) => /^-\s*\*\*v0\.10\.8\*\*/.test(line));
+    expect(entry).toBeDefined();
+    expect(entry).toContain('未发布');
+    for (const keyword of ['v0.10.8-01', 'v0.10.8-02', 'v0.10.8-03', 'v0.10.8-04', 'v0.10.8-05', 'v0.10.8-06', 'v0.10.8-07', 'XC_TURN_UNCLOSED_MINUTES', 'XC_DEAD_RETENTION_DAYS']) {
+      expect(entry).toContain(keyword);
+    }
+    const protocol = readRel('docs/PROTOCOL.md');
+    expect(protocol).toContain('## 20. v0.10.8 增量');
+    expect(protocol).toContain('### 9.1 仅代码读取的高级 env');
+    for (const name of ['XC_ADOPT_BY_PPID', 'XC_CONTEXT_NUDGE', 'XC_CONTINUATION_MS', 'XC_DELIVERY_LEASE_MS', 'XC_FAKE_SUCCESS_MS', 'XC_MESSAGING_SOCKET_PATH', 'XC_PEER_REGISTER_LOCK_WAIT_MS', 'XC_WAKE_RECEIPT_RECHECK_MS', 'XC_WAKE_RECEIPT_RECHECK_ROUNDS', 'XC_TURN_UNCLOSED_MINUTES', 'XC_DEAD_RETENTION_DAYS']) {
+      expect(protocol).toContain('| `' + name + '` |');
+    }
+    const limitations = readRel('docs/LIMITATIONS.md');
+    for (const n of [33, 34, 35, 36, 37, 38]) expect(limitations).toContain(n + '. **');
+    const readme = readRel('README.md');
+    expect(readme).toContain('delivery:"mailbox"');
+    expect(readme).toContain('status:"continuation"');
+    expect(readme).toContain('field:"evidence"');
+    expect(readme).toContain('38 条已知限制');
   });
 
   // README 自 v0.9.10 起不写死版本：安装段资产名/目录名/安装回显全是 `<版本号>` 占位——
