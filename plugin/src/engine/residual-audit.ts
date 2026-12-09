@@ -4,14 +4,15 @@
  * sends mail, wakes a session, or kills a process.
  */
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import { memberTreesFromLedger, sampleZcodeTree, type ProcRow } from '../core/capacity.js';
-import { LockBusyError, withFileLock, withProcessLock } from '../core/lock.js';
+import { LockBusyError } from '../core/lock.js';
 import { logEngineEvent } from '../core/log.js';
 import { logsDir, wakeLogFile } from '../core/paths.js';
 import { listRunningSessionRecords, readSession } from '../core/registry.js';
 import type { SessionRecord } from '../core/types.js';
 import { findWakeTurnCompletion } from './wake.js';
+import { claimWatchdogSweep, WATCHDOG_SWEEP_INTERVAL_MS, withStateLock } from './watchdog-sweep-claim.js';
 import {
   readWatchdogState,
   writeWatchdogState,
@@ -20,9 +21,8 @@ import {
 } from './watchdog-state.js';
 
 export const LINGERING_AFTER_MS = 2 * 60_000;
+export const RESIDUAL_AUDIT_INTERVAL_MS = WATCHDOG_SWEEP_INTERVAL_MS;
 export const TURN_UNCLOSED_MINUTES_DEFAULT = 30;
-const WATCHDOG_STATE_LOCK = 'watchdog-state';
-const WATCHDOG_STATE_WAIT_MS = 2_000;
 
 export function turnUnclosedMinutesFromEnv(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env['XC_TURN_UNCLOSED_MINUTES'];
@@ -160,6 +160,12 @@ async function scanLingering(
     const file = join(logsDir(stateRoot), entry);
     const fallbackTs = Number(matched[2]);
     if (!Number.isFinite(fallbackTs)) continue;
+    // A process younger than two minutes cannot be lingering; do not read its log.
+    try {
+      if (now - (await stat(file)).mtimeMs < LINGERING_AFTER_MS) continue;
+    } catch {
+      continue;
+    }
     const facts = await readLifecycleFacts(file, fallbackTs);
     if (facts === undefined || facts.exited) continue;
     activeKeys.add(entry);
@@ -212,9 +218,9 @@ export interface ResidualAuditResult {
   turnUnclosed: number;
 }
 
-function withStateLock<T>(stateRoot: string, fn: () => Promise<T>): Promise<T> {
-  return withProcessLock(`watchdog-state:${resolve(stateRoot)}`, () =>
-    withFileLock(stateRoot, WATCHDOG_STATE_LOCK, fn, { waitMs: WATCHDOG_STATE_WAIT_MS }));
+/** Claim this state root's next residual sweep; all servers share the timestamp. */
+export function claimResidualAuditSweep(stateRoot: string, now: number = Date.now()): Promise<boolean> {
+  return claimWatchdogSweep(stateRoot, 'residualAuditAt', now);
 }
 
 function reconcile(state: WatchdogState, lingeringKeys: ReadonlySet<string>, turnKeys: ReadonlySet<string>): boolean {

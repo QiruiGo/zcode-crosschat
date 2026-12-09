@@ -13,9 +13,11 @@ import { isValidTeamId, sessionFile, sessionsDir, witnessDir, witnessFile } from
 import { namesBoundToSession, readNames, readSession, readSessionWitness } from './registry.js';
 import { lastTeamRecoveryNotice, readTeam } from './teamstate.js';
 import type { NameBindings, SessionRecord, SessionWitness, TeamState } from './types.js';
+import { claimWatchdogSweep, WATCHDOG_SWEEP_INTERVAL_MS } from '../engine/watchdog-sweep-claim.js';
 
 export const DEAD_RETENTION_DAYS_DEFAULT = 7;
 export const PRUNE_LIMIT_DEFAULT = 100;
+export const REGISTRY_PRUNE_INTERVAL_MS = WATCHDOG_SWEEP_INTERVAL_MS;
 const DAY_MS = 86_400_000;
 
 export interface SessionPruneInput {
@@ -169,6 +171,8 @@ export interface PruneOptions {
   pidAlive?: (pid: number) => boolean;
   waitMs?: number;
   maxPerSweep?: number;
+  /** Test injection: observe discovery listings without changing their semantics. */
+  listFiles?: (directory: string) => Promise<CandidateFile[]>;
 }
 
 export interface PruneResult {
@@ -228,6 +232,10 @@ async function listCandidateFiles(directory: string): Promise<CandidateFile[]> {
   return files.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
 }
 
+export function claimRegistryPruneSweep(stateRoot: string, now: number = Date.now()): Promise<boolean> {
+  return claimWatchdogSweep(stateRoot, 'registryPruneAt', now);
+}
+
 /**
  * Prune at most maxPerSweep files. The registry lock is the cross-process
  * claim: the second server observes absent files and emits no second audit.
@@ -247,7 +255,8 @@ export async function pruneDeadSessionRecords(
   const discoveryContext = await loadPruneContext(stateRoot);
   if (discoveryContext === undefined) return result;
   const sessionCandidates: string[] = [];
-  for (const file of await listCandidateFiles(sessionsDir(stateRoot))) {
+  const listedSessionFiles = await (options.listFiles ?? listCandidateFiles)(sessionsDir(stateRoot));
+  for (const file of listedSessionFiles) {
     // 粗筛：mtime 是四个活动来源之一，仍在保留期内必然不是候选，直接不读内容。
     // 这里只减少发现开销；正确性完全由下方锁内完整重读与五道判据保证。
     if (!mtimeOutsideRetention(file.mtimeMs, now, retentionDays)) continue;
@@ -257,9 +266,9 @@ export async function pruneDeadSessionRecords(
       sessionCandidates.push(file.sessionId);
     }
   }
-  const sessionFiles = new Set((await listCandidateFiles(sessionsDir(stateRoot))).map((file) => file.sessionId));
+  const sessionFiles = new Set(listedSessionFiles.map((file) => file.sessionId));
   const orphanCandidates: string[] = [];
-  for (const file of await listCandidateFiles(witnessDir(stateRoot))) {
+  for (const file of await (options.listFiles ?? listCandidateFiles)(witnessDir(stateRoot))) {
     if (sessionFiles.has(file.sessionId)) continue;
     // 同登记发现循环：mtime 粗筛后再读见证内容；锁内复验仍完整读取并重判。
     if (!mtimeOutsideRetention(file.mtimeMs, now, retentionDays)) continue;
@@ -275,38 +284,47 @@ export async function pruneDeadSessionRecords(
   }
 
   await withRegistryLock(stateRoot, async () => {
-    const context = await loadPruneContext(stateRoot);
-    if (context === undefined) return;
-    for (const sessionId of sessionCandidates) {
-      if (result.sessions + result.witnesses >= maxPerSweep) break;
-      const record = await readSession(stateRoot, sessionId).catch(() => undefined);
-      if (record === undefined) continue;
-      const sessionMtime = await mtime(sessionFile(stateRoot, sessionId));
-      if (!sessionPruneCandidate(sessionInput(sessionId, record, sessionMtime, context, resolved))) continue;
-      if (!(await unlinkIfExists(sessionFile(stateRoot, sessionId)))) continue;
-      result.sessions += 1;
-      if (await unlinkIfExists(witnessFile(stateRoot, sessionId))) result.witnesses += 1;
+    const auditCompletedDeletions = async (): Promise<void> => {
+      if (result.sessions > 0 || result.witnesses > 0) {
+        await logEngineEvent(stateRoot, {
+          event: 'registry-prune', sessions: result.sessions, witnesses: result.witnesses, retentionDays,
+        });
+      }
+    };
+    try {
+      const context = await loadPruneContext(stateRoot);
+      if (context === undefined) return;
+      for (const sessionId of sessionCandidates) {
+        if (result.sessions + result.witnesses >= maxPerSweep) break;
+        const record = await readSession(stateRoot, sessionId).catch(() => undefined);
+        if (record === undefined) continue;
+        const sessionMtime = await mtime(sessionFile(stateRoot, sessionId));
+        if (!sessionPruneCandidate(sessionInput(sessionId, record, sessionMtime, context, resolved))) continue;
+        if (!(await unlinkIfExists(sessionFile(stateRoot, sessionId)))) continue;
+        result.sessions += 1;
+        if (await unlinkIfExists(witnessFile(stateRoot, sessionId))) result.witnesses += 1;
+      }
+      for (const sessionId of orphanCandidates) {
+        if (result.sessions + result.witnesses >= maxPerSweep) break;
+        if (await fileExists(sessionFile(stateRoot, sessionId)) !== false) continue;
+        const witness = await readSessionWitness(stateRoot, sessionId).catch(() => undefined);
+        if (witness === undefined) continue;
+        const witnessMtime = await mtime(witnessFile(stateRoot, sessionId));
+        if (!orphanWitnessPruneCandidate({
+          sessionId, witness, fileMtimeMs: witnessMtime,
+          rosterSessionIds: context.rosterSessionIds,
+          nameBound: context.namedSessionIds.has(sessionId),
+          openTaskAssignees: context.openTaskAssignees,
+          currentSessionId, now, retentionDays,
+        })) continue;
+        if (await unlinkIfExists(witnessFile(stateRoot, sessionId))) result.witnesses += 1;
+      }
+    } catch (error) {
+      // Preserve the original failure, but never lose the count already deleted.
+      await auditCompletedDeletions().catch(() => undefined);
+      throw error;
     }
-    for (const sessionId of orphanCandidates) {
-      if (result.sessions + result.witnesses >= maxPerSweep) break;
-      if (await fileExists(sessionFile(stateRoot, sessionId)) !== false) continue;
-      const witness = await readSessionWitness(stateRoot, sessionId).catch(() => undefined);
-      if (witness === undefined) continue;
-      const witnessMtime = await mtime(witnessFile(stateRoot, sessionId));
-      if (!orphanWitnessPruneCandidate({
-        sessionId, witness, fileMtimeMs: witnessMtime,
-        rosterSessionIds: context.rosterSessionIds,
-        nameBound: context.namedSessionIds.has(sessionId),
-        openTaskAssignees: context.openTaskAssignees,
-        currentSessionId, now, retentionDays,
-      })) continue;
-      if (await unlinkIfExists(witnessFile(stateRoot, sessionId))) result.witnesses += 1;
-    }
-    if (result.sessions > 0 || result.witnesses > 0) {
-      await logEngineEvent(stateRoot, {
-        event: 'registry-prune', sessions: result.sessions, witnesses: result.witnesses, retentionDays,
-      });
-    }
+    await auditCompletedDeletions();
   }, { waitMs: options.waitMs ?? 2_000 });
   return result;
 }

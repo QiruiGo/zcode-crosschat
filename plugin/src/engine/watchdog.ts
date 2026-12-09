@@ -69,8 +69,8 @@ import {
 import { scanPeers, type PeerRecord, type PeerScanResult } from '../core/peerregistry.js';
 import { peerRootFromEnv } from '../core/peerdir.js';
 import { logEngineEvent } from '../core/log.js';
-import { deadRetentionDaysFromEnv, pruneDeadSessionRecords } from '../core/registry-prune.js';
-import { runResidualAuditSweep, type ResidualAuditDeps } from './residual-audit.js';
+import { deadRetentionDaysFromEnv, claimRegistryPruneSweep, pruneDeadSessionRecords } from '../core/registry-prune.js';
+import { claimResidualAuditSweep, runResidualAuditSweep, type ResidualAuditDeps } from './residual-audit.js';
 import { mustProcessMessage, renderMailSummary } from '../core/mail-summary.js';
 // v0.9.3 打回第 2 轮（V093-01 残留①）：重发路径补发 member-dead 事件前的「是否已有」判据，
 // 复用 M1 的 engine.jsonl 尾部窗口读单一实现（不复制一套 tail 读）。
@@ -473,6 +473,9 @@ export interface WatchdogDeps {
   spawn?: WakeRequest['spawn'];
   /** v0.10.8-05 测试注入：残留审计的进程树采样与 pid 探针。 */
   residualAudit?: ResidualAuditDeps;
+  /** v0.10.8 测试注入：记录真正进入巡检/清理器的次数（认领成功后）。 */
+  onResidualAudit?: () => void;
+  onRegistryPrune?: () => void;
 }
 
 /** 一轮扫描的结算（审计/测试用）。 */
@@ -1596,21 +1599,29 @@ export async function sweepMembersOnce(
     }
   }
   try {
-    // v0.10.8-05：只读残留审计。无团队也执行；采样在锁外，锁内只做复验、去重与审计。
+    // v0.10.8-05：只读残留审计。每状态根至多每 5 分钟认领一轮；认领在锁内，
+    // 扫描/采样在锁外，无团队也执行。锁忙或失败不阻断成员扫描。
     try {
-      await runResidualAuditSweep(stateRoot, env, now, deps.residualAudit);
+      if (await claimResidualAuditSweep(stateRoot, now)) {
+        deps.onResidualAudit?.();
+        await runResidualAuditSweep(stateRoot, env, now, deps.residualAudit);
+      }
     } catch {
-      /* 审计失败不阻断成员扫描；下拍再试 */
+      /* 审计失败不阻断成员扫描；下个间隔再试 */
     }
-    // v0.10.8-06：确认已死的登记与见证清理。无团队时也必须执行；清理器在
-    // registry 锁内逐条复验五道判据，失败则整轮放弃（下拍再试）。必须早于
-    // stale-running 清扫，后者会写新鲜 idle 证言，反过来遮蔽本可确认的死亡。
+    // v0.10.8-06：确认已死的登记与见证清理。同样按状态根认领，5 分钟内不重复
+    // 发现/清理；registry 锁内逐条复验五道判据，失败则整轮放弃（下个间隔再试）。
+    // 必须早于 stale-running 清扫，后者会写新鲜 idle 证言，反过来遮蔽本可确认的死亡。
     try {
-      await pruneDeadSessionRecords(stateRoot, {
-        now,
-        retentionDays: deadRetentionDaysFromEnv(env),
-        currentSessionId: env['CLAUDE_SESSION_ID']?.trim() || undefined,
-      });
+      const retentionDays = deadRetentionDaysFromEnv(env);
+      if (retentionDays !== 0 && await claimRegistryPruneSweep(stateRoot, now)) {
+        deps.onRegistryPrune?.();
+        await pruneDeadSessionRecords(stateRoot, {
+          now,
+          retentionDays,
+          currentSessionId: env['CLAUDE_SESSION_ID']?.trim() || undefined,
+        });
+      }
     } catch {
       /* 锁忙/IO：本轮不清理，不阻断成员扫描 */
     }

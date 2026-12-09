@@ -50,13 +50,14 @@ function events(name: string): Array<Record<string, unknown>> {
     .filter((event) => event['event'] === name);
 }
 
-function seedLingering(pid: number, completedAt = now - 3 * MINUTE): void {
+function seedLingering(pid: number, completedAt = now - 3 * MINUTE, lifecycleMtime = now - 10 * MINUTE): void {
   const startedAt = now - 10 * MINUTE;
   const lifecycle = wakeLifecycleFile(root, 'bob', startedAt);
   writeFileSync(lifecycle, [
     JSON.stringify({ ts: startedAt, event: 'wake-child-start', to: 'bob', sid: 'sess-bob', scene: 'dispatch' }),
     JSON.stringify({ ts: startedAt + 100, event: 'wake-child-start-confirmed', pid }),
   ].join('\n') + '\n');
+  utimesSync(lifecycle, new Date(lifecycleMtime), new Date(lifecycleMtime));
   const log = wakeLogFile(root, 'bob', startedAt);
   writeFileSync(log, JSON.stringify({ sessionId: 'sess-bob', projection: { status: 'idle' } }) + '\n');
   utimesSync(log, new Date(completedAt), new Date(completedAt));
@@ -169,14 +170,29 @@ describe('v0.10.8-05 residual audit sweep', () => {
     expect((await readSession(root, 'sess-carol'))?.liveness).toBe('running');
   });
 
-  it('watchdog invokes residual auditing even when no team exists', async () => {
-    await seedTurn('sess-bob', now - 31 * MINUTE);
+  it('lifecycle mtime prefilter skips fresh files and reads the old negative control', async () => {
+    seedLingering(process.pid, now - 3 * MINUTE, now);
+    const deps = { sampleTree: async () => rows(process.pid), pidAlive: () => true };
+    expect(await runResidualAuditSweep(root, {}, now, deps)).toEqual({ lingering: 0, turnUnclosed: 0 });
+    expect(events('wake-child-lingering')).toHaveLength(0);
+    seedLingering(process.pid, now - 3 * MINUTE, now - 10 * MINUTE);
+    expect(await runResidualAuditSweep(root, {}, now, deps)).toEqual({ lingering: 1, turnUnclosed: 0 });
+    expect(events('wake-child-lingering')).toHaveLength(1);
+  });
+
+  it('watchdog invokes residual auditing only on its five-minute tick', async () => {
+    let calls = 0;
     const { sweepMembersOnce } = await import('./watchdog.js');
-    await sweepMembersOnce({
+    const deps = {
       stateRoot: root, workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers') },
       residualAudit: { sampleTree: async () => rows(process.pid), pidAlive: () => true },
-    }, now);
-    expect(events('turn-unclosed')).toHaveLength(1);
+      onResidualAudit: () => { calls += 1; },
+    };
+    expect(await sweepMembersOnce(deps, now)).toMatchObject({ team: false, scannedMembers: 0 });
+    expect(await sweepMembersOnce(deps, now + 60_000)).toMatchObject({ team: false, scannedMembers: 0 });
+    expect(calls).toBe(1);
+    expect(await sweepMembersOnce(deps, now + 5 * MINUTE)).toMatchObject({ team: false, scannedMembers: 0 });
+    expect(calls).toBe(2);
   });
 
   it('audit-only sweep writes no mailbox and does not wake', async () => {

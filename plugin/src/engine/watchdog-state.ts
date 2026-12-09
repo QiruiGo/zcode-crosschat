@@ -97,6 +97,10 @@ export interface WatchdogState {
   lingering?: Record<string, WatchdogResidualRecord>;
   /** v0.10.8-05：`sid|turnStartedAt` → 未闭合回合审计节流。 */
   turns?: Record<string, WatchdogResidualRecord>;
+  /** v0.10.8：残留审计上次认领时刻；缺省立即到期，由跨进程锁内更新。 */
+  residualAuditAt?: number;
+  /** v0.10.8：登记清理上次认领时刻；缺省立即到期，由跨进程锁内更新。 */
+  registryPruneAt?: number;
 }
 
 /** 空状态（无文件/损坏/版本不匹配时）。 */
@@ -128,10 +132,14 @@ export async function readWatchdogState(stateRoot: string): Promise<WatchdogStat
     const nonces = isRecordOf(parsed['nonces']) ? parsed['nonces'] as Record<string, WatchdogNonceRecord> : {};
     const lingering = isRecordOf(parsed['lingering']) ? parsed['lingering'] as Record<string, WatchdogResidualRecord> : undefined;
     const turns = isRecordOf(parsed['turns']) ? parsed['turns'] as Record<string, WatchdogResidualRecord> : undefined;
+    const residualAuditAt = timestampField(parsed['residualAuditAt']);
+    const registryPruneAt = timestampField(parsed['registryPruneAt']);
     return {
       version: WATCHDOG_STATE_VERSION, members, limbo, nonces,
       ...(lingering !== undefined ? { lingering } : {}),
       ...(turns !== undefined ? { turns } : {}),
+      ...(residualAuditAt !== undefined ? { residualAuditAt } : {}),
+      ...(registryPruneAt !== undefined ? { registryPruneAt } : {}),
     };
   } catch {
     return emptyWatchdogState();
@@ -140,6 +148,10 @@ export async function readWatchdogState(stateRoot: string): Promise<WatchdogStat
 
 function isRecordOf(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function timestampField(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 /**

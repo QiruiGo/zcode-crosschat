@@ -247,6 +247,53 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     expect(await readSession(root, 'sess-disabled')).toBeDefined();
   });
 
+  it('lists the sessions directory only once during discovery', async () => {
+    await seed('sess-dead');
+    const directories: string[] = [];
+    const result = await pruneDeadSessionRecords(root, {
+      now: NOW,
+      listFiles: async (directory) => {
+        directories.push(directory);
+        const { readdir, stat } = await import('node:fs/promises');
+        const files: Array<{ sessionId: string; mtimeMs: number }> = [];
+        for (const entry of await readdir(directory)) {
+          if (!entry.endsWith('.json')) continue;
+          files.push({ sessionId: entry.slice(0, -5), mtimeMs: (await stat(join(directory, entry))).mtimeMs });
+        }
+        return files;
+      },
+    });
+    expect(result).toEqual({ sessions: 1, witnesses: 1, retentionDays: 7 });
+    expect(directories.filter((dir) => dir.endsWith('sessions'))).toHaveLength(1);
+    expect(directories.filter((dir) => dir.endsWith('witness'))).toHaveLength(1);
+  });
+
+  it('audits completed deletions before rethrowing a mid-loop unlink error', async () => {
+    await seed('sess-first');
+    await seed('sess-second', {}, false);
+    mkdirSync(witnessFile(root, 'sess-second'), { recursive: true });
+    await expect(pruneDeadSessionRecords(root, { now: NOW })).rejects.toBeDefined();
+    expect(existsSync(sessionFile(root, 'sess-first'))).toBe(false);
+    expect(existsSync(sessionFile(root, 'sess-second'))).toBe(false);
+    const rows = events().filter((event) => event['event'] === 'registry-prune');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ sessions: 2, witnesses: 1, retentionDays: 7 });
+  });
+
+  it('watchdog invokes pruning only on its five-minute tick', async () => {
+    let calls = 0;
+    const { sweepMembersOnce } = await import('../engine/watchdog.js');
+    const deps = {
+      stateRoot: root, workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers') },
+      onRegistryPrune: () => { calls += 1; },
+    };
+    expect(await sweepMembersOnce(deps, NOW)).toMatchObject({ team: false, scannedMembers: 0 });
+    expect(await sweepMembersOnce(deps, NOW + 60_000)).toMatchObject({ team: false, scannedMembers: 0 });
+    expect(calls).toBe(1);
+    expect(await sweepMembersOnce(deps, NOW + 5 * 60_000)).toMatchObject({ team: false, scannedMembers: 0 });
+    expect(calls).toBe(2);
+  });
+
   it('caps deletions at 100 files per tick', async () => {
     for (let i = 0; i < 101; i += 1) await seed(`sess-${i}`, {}, false);
     const result = await pruneDeadSessionRecords(root, { now: NOW });
