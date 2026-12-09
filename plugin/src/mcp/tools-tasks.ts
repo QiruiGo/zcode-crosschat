@@ -102,6 +102,7 @@ export const DispatchShape = {
   // （duplicate_active_task），传 true 才放行并落审计。**只**越过任务板查重这一层，
   // 不越过「未读信封幂等」（那一层不建新单，无需越权）。缺省 absent = 不放行。
   force: z.boolean().optional().describe("同一受领人已有同票活任务时强制建单（默认拒绝；审计留痕 dispatch-force-duplicate）"),
+  delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒（看门狗补醒照常）"),
 } as const;
 export const ClaimShape = { taskId: z.string().min(1).describe("要认领的任务 id") } as const;
 export const ReportShape = {
@@ -132,7 +133,7 @@ export const ReportShape = {
   urgent: z.boolean().optional().describe("插队回单（v0.10.0 R8）：true 时回执消息 urgent 置顶 + 对任务创建者 urgent 唤醒尝试；创建者非 lead 时 lead 邮箱落一份不唤醒的通知。半截（in_progress/blocked）也可用。防风暴：同一成员 10 分钟内最多 5 次（XC_URGENT_REPORT_MAX 可调），超出自动降级为普通回单"),
 } as const;
 
-export type DispatchArgs = { to: string; title: string; prompt: string; acceptance?: string; dependsOn?: string[]; priority?: (typeof TASK_PRIORITIES)[number]; force?: boolean };
+export type DispatchArgs = { to: string; title: string; prompt: string; acceptance?: string; dependsOn?: string[]; priority?: (typeof TASK_PRIORITIES)[number]; force?: boolean; delivery?: "auto" | "mailbox" };
 export type ClaimArgs = { taskId: string };
 export type ReportArgs = {
   taskId: string;
@@ -839,8 +840,15 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // 信箱、重复劳动（今日 17:38/17:44 m8 双路实测，GAP 第十六批）。
           // 邮箱机制保证不丢单（收方下个 prompt 读未读/可 pull），补醒由看门狗侧负责。
           // 收方不忙时本闸不生效——wake 调用、审计、回执三面逐字节不变。
+          // v0.10.8（-01）：显式 mailbox 只抑制本次调用唤醒；不豁免看门狗补醒。
+          const mailboxOnly = args.delivery === "mailbox";
           let sent: WakeReceipt;
-          if (prepared.busy) {
+          if (mailboxOnly) {
+            sent = {
+              delivered: "mailbox",
+              note: "delivery=mailbox：本次只落邮箱，不尝试唤醒；成员空闲且唤醒开启时看门狗仍会补醒",
+            };
+          } else if (prepared.busy) {
             // 无 sid 的忙成员沿用 wake() 助手的同款 note（「没有会话」是比「在途」
             // 更硬的事实，不能因为忙就把这条事实从回执里抹掉）。
             sent = prepared.toSessionId === null
@@ -864,6 +872,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             from: me.agentKey,
             to: toKey,
             delivered: sent.delivered,
+            ...(mailboxOnly ? { delivery: "mailbox" as const } : {}),
             messageId: prepared.messageId,
             // v0.9.7（W3/V096-01）：三态键进审计（与 tools-team 六处回执点同口径）。
             ...(sent.startConfirmed !== undefined ? { startConfirmed: sent.startConfirmed } : {}),
@@ -874,13 +883,14 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // wakeFailureSeen/failureEvidence 四键。
           // v0.10.0（R2）：忙闲闸降级时行内写「成员在途，已落邮箱，回合结束后补醒」+
           // payload 给 deferred{reason:"busy", openTaskIds}（不忙时两键均缺席）。
-          const deferred: DispatchDeferredState | undefined = prepared.busy
+          const deferred: DispatchDeferredState | undefined = !mailboxOnly && prepared.busy
             ? { reason: "busy", openTaskIds: prepared.openTaskIds }
             : undefined;
           return okResult(renderDispatch(prepared.taskId, toKey, sent.delivered, sent, deferred), {
             taskId: prepared.taskId,
             status: prepared.status,
             delivered: sent.delivered,
+            ...(mailboxOnly ? { delivery: "mailbox" as const } : {}),
             ...(deferred !== undefined ? { deferred } : {}),
             ...(prepared.sessionRunning ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
             ...(args.priority !== undefined ? { priority: args.priority } : {}),

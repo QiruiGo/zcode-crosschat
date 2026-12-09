@@ -163,6 +163,7 @@ export const RelayShape = {
     )
     .optional()
     .describe("v0.9.1（G-10）文件引用（队内轴与 peer 轴均可）：每条 = 工作区内一个真实普通文件 + sha256（缺省现算）+ 可选 mime/note；三道硬闸复用 evidence 口径（evidence_path_outside_workspace / evidence_not_a_file / evidence_file_missing），sha256 声明值与现算值不符整单拒绝（evidence_checksum_mismatch）。接收面在信封内渲染「用 Read 打开该路径」提示，内容不内联、不做 base64"),
+  delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒（看门狗补醒照常）；不能与 urgent/steer 同用"),
   withdrawMessageIds: z.array(z.string().min(1)).min(1).optional().describe("撤回（v0.9 G-3，仅队内轴）：要撤回的 messageId 数组——只允许撤回**自己发给该目标且仍未读**的消息（整行删除 + 给收方投一条 withdrawal-notice 通知帧 + engine 事件）；含已读/非本人/不存在/已作废/通知帧（withdrawal-notice 自身不可撤——链式撤回会架空对账契约）件时整单拒绝并逐条报状态。撤回模式下 msg/urgent/interrupt/summary/source*/refs 一律不接受"),
 };
 
@@ -705,7 +706,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         // 通知帧 + engine 事件 + 尽力唤醒（不带 urgent——撤回本身不是插队请求）。
         const withdrawIds = args.withdrawMessageIds;
         if (withdrawIds !== undefined) {
-          const offenders = (["msg", "urgent", "interrupt", "steer", "summary", "sourceTaskId", "sourceAttemptId", "refs"] as const)
+          const offenders = (["msg", "urgent", "interrupt", "steer", "delivery", "summary", "sourceTaskId", "sourceAttemptId", "refs"] as const)
             .filter((k) => args[k] !== undefined);
           if (offenders.length > 0) {
             throw invalidParamsError(
@@ -1254,6 +1255,10 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         let steerOutcome: SteerOutcome | undefined;
         if (out.delivered === "duplicate") {
           delivered = "duplicate";
+        } else if (args.delivery === "mailbox") {
+          // v0.10.8（-01）：本次零唤醒尝试；未读派单/回执仍由看门狗按原谓词补醒。
+          delivered = "mailbox";
+          sentNote = "delivery=mailbox：本次只落邮箱，不尝试唤醒；成员空闲且唤醒开启时看门狗仍会补醒";
         } else if (toolFrameType === "tool_request") {
           // v0.7（C6，§2.2 wake 投递禁令）：tool_request 一律不唤醒投递。实测事实：
           // wake prompt 的正文由调用方 ticket 原样携带（tools-relay.ts wake() 传
@@ -1301,6 +1306,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           from: me.agentKey,
           to: toKey,
           delivered,
+          ...(args.delivery === "mailbox" && out.delivered !== "duplicate" ? { delivery: "mailbox" as const } : {}),
           ...(urgent ? { urgent: true } : {}),
           ...(interruptRequested ? { interruptRequested: true } : {}),
           // v0.9.8（S1）：steer 请求与结果词进审计（三态可枚举对账）。
@@ -1384,6 +1390,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           {
             messageId: out.messageId,
             delivered,
+            ...(args.delivery === "mailbox" && out.delivered !== "duplicate" ? { delivery: "mailbox" as const } : {}),
             ...(sentNote !== undefined && sentNote.trim() !== "" ? { note: sentNote } : {}),
             ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
             ...(wakeReceipt?.wakeTiers !== undefined ? { wakeTiers: wakeReceipt.wakeTiers } : {}),
@@ -1777,6 +1784,7 @@ export async function relayPeerSend(
       receipt,
       via: result.via,
       axis: "peer",
+      ...(args.delivery === "mailbox" ? { delivery: "mailbox" as const } : {}),
       ...(detail !== undefined ? { detail } : {}),
       ...(urgent ? { urgent: true } : {}),
       // v0.9.2（V090-12 C 域）：peer 轴 interrupt 如实回报「无 INTERRUPT 痕迹」。
@@ -1855,6 +1863,12 @@ export async function xcRelay(
     const me = identityStore.require(connectionKey);
     await assertCallerNotRemoved(deps.stateRoot, me);
 
+    if (args.delivery === "mailbox" && (args.urgent === true || args.steer === true)) {
+      throw invalidParamsError(
+        "delivery=mailbox cannot be combined with urgent=true or steer=true; mailbox suppresses this call's wake attempt",
+        { error: "delivery_exclusive_params", offenders: [...(args.urgent === true ? ["urgent"] : []), ...(args.steer === true ? ["steer"] : [])] },
+      );
+    }
     const interruptRequested = args.interrupt === true;
     const urgent = args.urgent === true || interruptRequested;
     const { target, axis } = splitAxisSuffix(args.to);
