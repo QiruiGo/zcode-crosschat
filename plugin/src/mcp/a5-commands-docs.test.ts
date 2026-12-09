@@ -375,7 +375,7 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.8；README 自 v0.9.
     const entry = changelog.split(/\r?\n/).find((line) => /^-\s*\*\*v0\.10\.8\*\*/.test(line));
     expect(entry).toBeDefined();
     expect(entry).toContain('未发布');
-    for (const keyword of ['v0.10.8-01', 'v0.10.8-02', 'v0.10.8-03', 'v0.10.8-04', 'v0.10.8-05', 'v0.10.8-06', 'v0.10.8-07', 'XC_TURN_UNCLOSED_MINUTES', 'XC_DEAD_RETENTION_DAYS']) {
+    for (const keyword of ['v0.10.8-01', 'v0.10.8-02', 'v0.10.8-03', 'v0.10.8-04', 'v0.10.8-05', 'v0.10.8-06', 'v0.10.8-07', 'XC_TURN_UNCLOSED_MINUTES', 'XC_DEAD_RETENTION_DAYS', 'dispatch-deferred-busy', 'continuationCount', '降低每拍文件系统开销']) {
       expect(entry).toContain(keyword);
     }
     const protocol = readRel('docs/PROTOCOL.md');
@@ -391,6 +391,12 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.8；README 自 v0.9.
     expect(readme).toContain('status:"continuation"');
     expect(readme).toContain('field:"evidence"');
     expect(readme).toContain('38 条已知限制');
+    for (const text of ['至多每 5 分钟认领一轮', '认领后进程崩溃', '最近一次回报', '伪造的逐条头行', 'dispatch-deferred-busy', 'continuationCount']) {
+      expect(protocol).toContain(text);
+    }
+    for (const text of ['发现延迟因此最多多 5 分钟', '合法的长回合', '每认领轮最多 100', '原样上抛']) {
+      expect(limitations).toContain(text);
+    }
   });
 
   // README 自 v0.9.10 起不写死版本：安装段资产名/目录名/安装回显全是 `<版本号>` 占位——

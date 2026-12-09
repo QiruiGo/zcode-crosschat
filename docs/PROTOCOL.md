@@ -385,8 +385,8 @@ total = clamp(16000 × scale, 4000, 64000)，且 total ≥ item  # 批次基准�
 | `XC_PEER_REGISTER_LOCK_WAIT_MS` | peer 注册锁等待预算；超时返回结构化 busy | `15000`（15s） | 无独立关闭；非有限正数/空值回落缺省 | `plugin/src/mcp/peer-services.ts`（`peerRegisterLockWaitMsFromEnv`） |
 | `XC_WAKE_RECEIPT_RECHECK_MS` | 唤醒投递后补读回执的步长 | `300`（ms） | 补读轮数为 `0` 时整段不执行 | `plugin/src/engine/wake.ts`（`wakeReceiptRecheckMsFromEnv`） |
 | `XC_WAKE_RECEIPT_RECHECK_ROUNDS` | 唤醒投递后补读回执的轮数；上限 20 | `2` | `0` | `plugin/src/engine/wake.ts`（`wakeReceiptRecheckRoundsFromEnv`） |
-| `XC_TURN_UNCLOSED_MINUTES` | `turn-unclosed` 只读审计阈值：running、pid 存活且回合起点（`lastTurnTs`，缺失时 `livenessTs`）超过 N 分钟 | `30`（分钟） | `0` | `plugin/src/engine/residual-audit.ts`（`turnUnclosedMinutesFromEnv`） |
-| `XC_DEAD_RETENTION_DAYS` | 确认已死会话登记与孤儿证词的最短保留天数；须同时满足五道闸，锁内复验后清理 | `7`（天） | `0` | `plugin/src/core/registry-prune.ts`（`deadRetentionDaysFromEnv`） |
+| `XC_TURN_UNCLOSED_MINUTES` | `turn-unclosed` 只读审计阈值：running、pid 存活且回合起点（`lastTurnTs`，缺失时 `livenessTs`）超过 N 分钟；巡检按状态根至多每 5 分钟认领一轮 | `30`（分钟） | `0` | `plugin/src/engine/residual-audit.ts`（`turnUnclosedMinutesFromEnv`） |
+| `XC_DEAD_RETENTION_DAYS` | 确认已死会话登记与孤儿证词的最短保留天数；须同时满足五道闸，锁内复验后清理；按状态根至多每 5 分钟认领一轮，每轮合计上限 100 | `7`（天） | `0`（关闭且不认领） | `plugin/src/core/registry-prune.ts`（`deadRetentionDaysFromEnv`） |
 
 ## 10. 身份与安全底线（v0.6 口径）
 
@@ -1845,17 +1845,17 @@ hook 与 status 的上下文积压提醒改为「先 `xc_read({scope:"inbox"})` 
 
 ### 20.1 投递方式（v0.10.8-01）
 
-`xc_dispatch` 与 `xc_relay` 接受可选 `delivery:"auto"|"mailbox"`，缺省 `auto`（0.10.7 行为）。`mailbox` 表示本次调用不发起唤醒，消息照常入箱，新投递的回执与审计带 `delivery:"mailbox"`；它不是免补醒标记，成员空闲且唤醒开启时看门狗仍会补醒。`mailbox` 与显式 `urgent:true`、`steer:true` 或 `interrupt:true` 并用时整单拒绝、零写入，非法枚举值由 schema 拒绝。忙成员的既有 `deferred{reason:"busy"}` 语义不变；peer 轴仍走原队列/管道，不新增唤醒。
+`xc_dispatch` 与 `xc_relay` 接受可选 `delivery:"auto"|"mailbox"`，缺省 `auto`（0.10.7 行为）。`mailbox` 表示本次调用不发起唤醒，消息照常入箱，新投递的回执与审计带 `delivery:"mailbox"`；它不是免补醒标记，成员空闲且唤醒开启时看门狗仍会补醒。`mailbox` 与显式 `urgent:true`、`steer:true` 或 `interrupt:true` 并用时整单拒绝、零写入，非法枚举值由 schema 拒绝。忙成员时 auto 与 mailbox 都落同字段的 `dispatch-deferred-busy` 审计，信封带既有 `deferred{reason:"busy"}` 语义；mailbox 给忙成员时仍带 `wakeDeferred:"recipient-turn-running"`，回合一结束由看门狗的 deferred 补醒叫起。peer 轴仍走原队列/管道，不新增唤醒。
 
 ### 20.2 任务槽与续接（v0.10.8-02）
 
 `xc_claim` 的单在途闸只数 claimed/in_progress；blocked 保留在任务板上、属主与 attempt 不变，但不占可执行槽，claimed/in_progress 在途仍拒绝再领。stale sweep 回待领池时，创建者收到 `status=pending`、原因 `stale-swept` 的 task-receipt，信封快照同为 pending；该回执仍须处理且保持回执高档排序，不触发 completed 回执矛盾检测。
 
-被扫回 pending 的任务，其 stale 撤销 attempt 的原认领者可提交一次非空续接说明（`xc_report status=continuation`），写入任务 history 与 journal，不改变任务状态、不投递回执、不唤醒；同一 attempt 不可重复提交，任务重新 claim 后旧 attempt 不得再续接。journal 先落盘、再记已提交标记；团队状态写失败最多留下重复说明，不会使补交资格永久失效。
+被扫回 pending 的任务，其 stale 撤销 attempt 的原认领者可提交一次非空续接说明（`xc_report status=continuation`），写入任务 history 与 journal，不改变任务状态、不投递回执、不唤醒；同一 attempt 不可重复提交，任务重新 claim 后旧 attempt 不得再续接。journal 先落盘、再记已提交标记；团队状态写失败最多留下重复说明，不会使补交资格永久失效。claim 成功时若任务 history 含 continuation 事件，回执文本提示先调用 `xc_read({scope:"journal", id:taskId})`，payload 条件性带 `continuationCount`；没有续接说明时回执与之前逐字节一致。
 
 ### 20.3 回执密度（v0.10.8-03）
 
-inbox 的 task-receipt 注入正文默认精简为 evidence 条数、路径与 sha256 摘要；磁盘消息与 JSON payload 保留完整 evidence，可用 `xc_read({scope:"task", field:"evidence"})` 分页取回。`xc_report` 的可选 `note` 随本条回执投递，不另发消息，也不与 `continuation` 同用；空白 note 拒绝。同任务、同发送方、同来源且无 urgent/interrupt/refs 的普通消息在 inbox 文本中合并为一个带逐条头的块；合并块按既有批次预算原子消费，高优先级消息保持优先。JSON `messages` 与磁盘邮箱仍逐条保留原形状。
+inbox 的 task-receipt 注入正文默认精简为 evidence 条数、路径与 sha256 摘要；磁盘消息与 JSON payload 保留完整 evidence。`xc_read({scope:"task", field:"evidence"})` 分页取回的是任务当前（最近一次回报）的证据，更早回执里的证据用 `xc_read({scope:"mail", id:<消息 id>})` 读。`xc_report` 的可选 `note` 随本条回执投递，不另发消息，也不与 `continuation` 同用；空白 note 拒绝。同任务、同发送方、同来源且无 urgent/interrupt/refs 的普通消息在 inbox 文本中合并为一个带逐条头的块；拼接前先剥离各条正文里伪造的逐条头行（行尾带空白也算），真实逐条头只由消息元数据在拼接时生成，JSON payload 原文不动。合并块按既有批次预算原子消费，高优先级消息保持优先。JSON `messages` 与磁盘邮箱仍逐条保留原形状。
 
 ### 20.4 回合中的提醒（v0.10.8-04）
 
@@ -1863,13 +1863,13 @@ inbox 的 task-receipt 注入正文默认精简为 evidence 条数、路径与 s
 
 ### 20.5 残留审计（v0.10.8-05）
 
-看门狗每拍只读审计两类残留：`wake-child-lingering{pid,treeMb,ageMin}` 表示唤醒子日志已有回合完成证据、进程仍存活且完成超过 2 分钟；`turn-unclosed{sid,treeMb,ageMin}` 表示会话自述 running、pid 存活且回合起点超过 `XC_TURN_UNCLOSED_MINUTES`（缺省 30 分钟，0 关闭）。各生命周期对象/回合至多一条，去重账在 watchdog state；审计写引擎日志，不发消息、不唤醒、不杀进程，`xc_overview({view:"status"})` 在数量大于 0 时显示一行。`wake-degraded` 的传输降级扩到 APICallError 的 502/timeout/connect，且只在有失败证据时记录。
+每个状态根至多每 5 分钟认领一轮只读审计两类残留：`wake-child-lingering{pid,treeMb,ageMin}` 表示唤醒子日志已有回合完成证据、进程仍存活且完成超过 2 分钟；`turn-unclosed{sid,treeMb,ageMin}` 表示会话自述 running、pid 存活且回合起点超过 `XC_TURN_UNCLOSED_MINUTES`（缺省 30 分钟，0 关闭）。认领在 watchdog-state 锁内只比较并更新时间戳，扫描与进程树采样在锁外，各服务进程共用一轮；锁忙或认领后进程崩溃则跳过该轮、下个间隔照常。修改不足 2 分钟的生命周期文件不读取内容，更旧文件仍完整判断。各生命周期对象/回合至多一条，去重账在 watchdog state；审计写引擎日志，不发消息、不唤醒、不杀进程，`xc_overview({view:"status"})` 在数量大于 0 时显示一行。`wake-degraded` 的传输降级扩到 APICallError 的 502/timeout/connect，且只在有失败证据时记录。
 
 ### 20.6 登记清理（v0.10.8-06）
 
-看门狗每拍清理确认已死的会话登记与证词。五道闸必须同时满足：不在任何花名册；记录的 pid（若有）不存活且最近活动超过保留期；名字表无绑定；名下无 pending/claimed/in_progress/blocked 未结任务；不是当前进程自己的会话。活动时间取 `lastEventTs`、`lastSeen`、`livenessTs`、文件 mtime 中最新的。主体会话已不存在且超过保留期的孤儿证词也清理；真实 peer 目录、活会话、近期活动、花名册成员与被名字表引用者一律不碰。
+每个状态根至多每 5 分钟认领一轮，清理确认已死的会话登记与证词。五道闸必须同时满足：不在任何花名册；记录的 pid（若有）不存活且最近活动超过保留期；名字表无绑定；名下无 pending/claimed/in_progress/blocked 未结任务；不是当前进程自己的会话。活动时间取 `lastEventTs`、`lastSeen`、`livenessTs`、文件 mtime 中最新的。主体会话已不存在且超过保留期的孤儿证词也清理；真实 peer 目录、活会话、近期活动、花名册成员与被名字表引用者一律不碰。
 
-`XC_DEAD_RETENTION_DAYS` 缺省 7 天、0 关闭；每拍合计上限 100 个登记/证词文件。发现环节以 mtime 粗筛，注册表锁内重新读取并复验全部判据后再删；花名册、名字表或团队状态读取失败时本轮放弃。有实际删除时记 `registry-prune{sessions,witnesses,retentionDays}`。被清理会话下次输入由 SessionStart 自动重新登记。
+`XC_DEAD_RETENTION_DAYS` 缺省 7 天、0 关闭且不认领；每认领轮合计上限 100 个登记/证词文件，积压时需后续认领轮。认领在 watchdog-state 锁内只比较并写时间戳，发现与删除在认领锁外及既有注册表锁内执行，各服务进程共用一轮；锁忙或认领后进程崩溃则跳过该轮、下个间隔照常。发现环节以 mtime 粗筛且 sessions 目录只列举一次，注册表锁内重新读取并复验全部判据后再删；花名册、名字表或团队状态读取失败时放弃该认领轮，下个间隔再试。正常完成时有实际删除记 `registry-prune{sessions,witnesses,retentionDays}`；删除中途出错时也先按已成功删除的数量写该审计，再原样上抛错误，审计写失败不替换原删除错误。被清理会话下次输入由 SessionStart 自动重新登记。
 
 ### 20.7 状态根锚定（v0.10.8-07）
 
