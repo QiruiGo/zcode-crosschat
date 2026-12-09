@@ -88,21 +88,23 @@ describe("v0.9.8 J3：工具调用边界的插队提示", () => {
     // ② JSON 面：**同一块**上加可选键（原键不动、只追加；块数不因此变化）
     expect(result.content[1]).toEqual({
       type: "text",
-      text: JSON.stringify({ count: 1, envelopes: [], pendingInterrupt: 2 }, null, 2),
+      text: JSON.stringify({ count: 1, envelopes: [], pendingInterrupt: 2, pendingActionable: { total: 2, currentTurn: 0, earlier: 2, interrupt: 2 } }, null, 2),
     });
     const payload = JSON.parse(result.content[1]!.text!) as Record<string, unknown>;
     expect(payload["count"]).toBe(1);
     expect(payload["envelopes"]).toEqual([]);
     expect(payload["pendingInterrupt"]).toBe(2);
+    expect(payload["pendingActionable"]).toEqual({ total: 2, currentTurn: 0, earlier: 2, interrupt: 2 });
   });
 
-  it("无插队 → 一个字节都不加（结果与原对象等价）", async () => {
+  it("v0.10.8：无插队但 urgent 未读 → 追加可行动未读提示，不伪造插队提示", async () => {
     await seedMailbox([msg("n-1"), msg("n-2", { urgent: true })]);
     const original = okResult("没有待投递的跨会话消息。", { count: 0 });
     const result = await appendPendingInterruptNotice(original, deps, "conn-alice");
-    expect(result).toEqual(original);
-    expect(result.content).toHaveLength(2);
+    expect(result.content).toHaveLength(3);
+    expect(result.content[2]!.text).toContain("可行动未读共 1 条");
     expect(JSON.stringify(result)).not.toContain("插队待读");
+    expect(JSON.parse(result.content[1]!.text!)).toMatchObject({ count: 0, pendingActionable: { total: 1 } });
   });
 
   it("错误结果（isError）同样附提示——纠偏不能因为上一步失败就看不见", async () => {

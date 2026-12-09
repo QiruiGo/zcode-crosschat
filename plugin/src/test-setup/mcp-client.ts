@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { composeCore, type PrimaryRegistry, type ToolDeps } from '../mcp/core.js';
+import { decorateToolCallsWithPendingInterruptNotice } from '../mcp/server.js';
 import { registerIdentifyTools } from '../mcp/tools-identify.js';
 import { registerTaskTools } from '../mcp/tools-tasks.js';
 import { registerReadTools } from '../mcp/tools-read.js';
@@ -12,8 +13,12 @@ import { registerReviewTools } from '../mcp/tools-review.js';
 import { payloadOf, type ToolResult } from '../mcp/protocol.js';
 
 /** 真实 McpServer 注册面 + InMemoryTransport；工具调用不直调 handler。 */
-export async function connectToolClient(deps: ToolDeps): Promise<{ client: Client; close(): Promise<void> }> {
+export async function connectToolClient(
+  deps: ToolDeps,
+  options: { decoratePendingNotices?: boolean } = {},
+): Promise<{ client: Client; close(): Promise<void> }> {
   const server = new McpServer({ name: 'xc-v0107-test', version: '0.10.7' });
+  if (options.decoratePendingNotices === true) decorateToolCallsWithPendingInterruptNotice(server, deps);
   const registry: PrimaryRegistry = new Map();
   const core = composeCore(deps);
   registerIdentifyTools(server, deps, core, registry);

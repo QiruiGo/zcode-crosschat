@@ -61,6 +61,30 @@ export function mustProcessMessage(message: TeamMessage): boolean {
     .includes(String(frame['type']));
 }
 
+export interface ActionableUnreadFreshness {
+  total: number;
+  currentTurn: number;
+  earlier: number;
+  interrupt: number;
+}
+
+/** Group already-filtered unread messages around the caller's current turn start. */
+export function groupActionableUnreadByFreshness(
+  messages: readonly TeamMessage[],
+  turnStart: number | undefined,
+  now: number = Date.now(),
+): ActionableUnreadFreshness {
+  const currentTurn = turnStart !== undefined && Number.isFinite(turnStart)
+    ? messages.filter((message) => message.ts > turnStart && message.ts <= now).length
+    : 0;
+  return {
+    total: messages.length,
+    currentTurn,
+    earlier: messages.length - currentTurn,
+    interrupt: messages.filter(isInterruptOrSteer).length,
+  };
+}
+
 function receiptRank(message: TeamMessage): number {
   const frame = frameOf(message);
   const status = frame?.['type'] === 'task-receipt' ? String(frame['status']) : '';

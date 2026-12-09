@@ -30,7 +30,10 @@ import { z } from "zod";
 import { ErrorCode, McpError, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { composeCore, resolveDeps, type PrimaryRegistry, type ToolDeps } from "./core.js";
 import { connectionKeyOf, identityStore } from "./identity.js";
-import { countPendingInterrupts } from "../core/mailbox.js";
+import { classifyFrame, isInterruptOrSteer, readMailboxQuiet } from "../core/mailbox.js";
+import { groupActionableUnreadByFreshness, mustProcessMessage, type ActionableUnreadFreshness } from "../core/mail-summary.js";
+import { isTaskReceiptMessage, isUnreadDispatchMessage, startMemberWatchdog } from "../engine/watchdog.js";
+import { readSession } from "../core/registry.js";
 import type { ToolResult } from "./protocol.js";
 import { registerIdentifyTools } from "./tools-identify.js";
 import { registerTaskTools } from "./tools-tasks.js";
@@ -41,7 +44,6 @@ import { registerTeamTools } from "./tools-team.js";
 import { registerReviewTools } from "./tools-review.js";
 import { registerDoctorTool } from "./doctor-tool.js";
 import { startStaleSweeper } from "./task-edges.js";
-import { startMemberWatchdog } from "../engine/watchdog.js";
 import { startInterruptRecovery, type InterruptRecoveryOptions } from "../engine/interrupt-recovery.js";
 import { stopPeerEndpoint } from "../transport/pipe.js";
 import { GuardedStdioTransport } from "../transport/mcpstdio.js";
@@ -69,7 +71,7 @@ let shuttingDown = false;
 let stopInterruptRecoveryPoller: (() => void) | undefined;
 
 // ---------------------------------------------------------------------------
-// v0.9.8（J3，方案 §二 组J）：工具调用边界的插队提示
+// v0.9.8（J3）起：工具调用边界的未读提醒；v0.10.8（-04）扩展为可行动未读
 // ---------------------------------------------------------------------------
 
 /** J3 提示行（固定文案；N=该调用者邮箱里未读的 interrupt/steer 条数）。 */
@@ -79,7 +81,30 @@ export function pendingInterruptNotice(count: number): string {
     + "本提示每次工具调用都会重复，直到插队全部消费完为止（宿主无回合中注入原语，这是工具间隙的唯一提醒面）。";
 }
 
-/** 工具回调的最小形状（SDK `ToolCallback` 的结构面，避免在本模块依赖 SDK 泛型）。 */
+/** v0.10.8（-04）：可行动未读的一行提醒；插队提示仍完整保留在前缀。 */
+export function pendingActionableNotice(counts: ActionableUnreadFreshness): string {
+  const prefix = counts.interrupt > 0 ? `${pendingInterruptNotice(counts.interrupt)} ` : "";
+  return `${prefix}可行动未读共 ${counts.total} 条（本回合新到 ${counts.currentTurn} / 之前遗留 ${counts.earlier}）`
+    + "——先 xc_read({scope:\"inbox\"}) 消费掉再继续。";
+}
+
+/** Only the four approved categories, reusing the hook/wake predicates. */
+export function isActionableUnreadMessage(message: import("../core/types.js").TeamMessage): boolean {
+  const classified = classifyFrame(message.content);
+  if (classified.kind === "frame" && classified.frameType === "tool_request") return false;
+  if (isInterruptOrSteer(message) || isUnreadDispatchMessage(message)) return true;
+  if (classified.kind === "frame" && classified.frameType === "withdrawal-notice") return true;
+  if (!mustProcessMessage(message)) return false;
+  if (message.urgent === true) return true;
+  if (!isTaskReceiptMessage(message)) return false;
+  try {
+    return (JSON.parse(message.content) as Record<string, unknown>)["status"] === "blocked";
+  } catch {
+    return false;
+  }
+}
+
+/** Tool callback的最小形状（SDK `ToolCallback` 的结构面，避免在本模块依赖 SDK 泛型）。 */
 type ToolCallbackShape = (args: Record<string, unknown>, extra: unknown) => Promise<ToolResult>;
 
 /** MCP 传输的最小结构面；保持与 SDK Transport 结构兼容，但不新增第三方 import。 */
@@ -95,12 +120,11 @@ interface ServerTransport {
 }
 
 /**
- * 给单个工具回调套上「插队待读」提示（J3）。
+ * 给单个工具回调套上「可行动未读」提示（J3 / v0.10.8-04）。
  *
- * 顺序纪律：**先跑原 handler**（工具语义与副作用不变），再算纠错条数、追加提示。
- * 条数取「调用者邮箱里 readAt/discardedAt 都缺席的 interrupt/steer 件」——与 J2 横幅
- * 同一个谓词（core/mailbox.ts countPendingInterrupts）。未注册连接（identityStore
- * 取不到身份）→ 不附：提示面不为难未注册调用方。
+ * 顺序纪律：**先跑原 handler**（工具语义与副作用不变），再按会话 lastTurnTs 分组、追加提示。
+ * 邮箱用 readMailboxQuiet 只读形态；未注册连接（identityStore 取不到身份）→ 不附。
+ * 原 interrupt/steer 文案与 pendingInterrupt 键保留，新范围见 isActionableUnreadMessage。
  */
 export function withPendingInterruptNotice(
   handler: ToolCallbackShape,
@@ -108,32 +132,44 @@ export function withPendingInterruptNotice(
 ): ToolCallbackShape {
   return async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> => {
     const result = await handler(args, extra);
-    return await appendPendingInterruptNotice(result, deps, connectionKeyOf(extra));
+    const connectionKey = connectionKeyOf(extra);
+    let turnStart: number | undefined;
+    try {
+      const me = identityStore.get(connectionKey);
+      if (me !== undefined) turnStart = (await readSession(deps.stateRoot, me.sessionId))?.lastTurnTs;
+    } catch {
+      turnStart = undefined; // 无回合起点时全部归入「之前遗留」
+    }
+    return await appendPendingInterruptNotice(result, deps, connectionKey, turnStart);
   };
 }
 
 /**
- * J3 的落点：给一个已注册工具的返回结果附「插队待读」一行。
+ * J3 的落点：给一个已注册工具的返回结果附「可行动未读」一行。
  *
- * - 文本尾部：**追加**一个 text 块（既有块逐字节不动——与 peer 排空面 content[2]
- *   同一形态，J3 不改变任何工具结果语义）；
- * - JSON 面：给能解析成对象的 text 块加可选键 `pendingInterrupt`（解析不了就只附文本行）；
- * - **无插队不附**：count<=0 时原样返回（零结构变化、零额外 IO 之外的代价）。
+ * - 文本尾部：**追加**一个 text 块（既有块逐字节不动，不改变工具结果语义）；
+ * - JSON 面：保留可选键 pendingInterrupt，并加 pendingActionable{total,currentTurn,earlier,interrupt}；
+ * - **无行动未读不附**：原样返回；读取坏盘/未注册也不附，整个观测路径零写入。
  */
 export async function appendPendingInterruptNotice(
   result: ToolResult,
   deps: ToolDeps,
   connectionKey: string,
+  turnStart?: number,
 ): Promise<ToolResult> {
-  let count = 0;
+  let counts: ActionableUnreadFreshness | undefined;
   try {
     const me = identityStore.get(connectionKey);
-    if (me !== undefined) count = await countPendingInterrupts(deps.stateRoot, me.teamId, me.agentKey);
+    if (me !== undefined) {
+      const mailbox = await readMailboxQuiet(deps.stateRoot, me.teamId, me.agentKey);
+      const unread = mailbox.messages.filter((message) => message.readAt === undefined && message.discardedAt === undefined);
+      const actionable = unread.filter(isActionableUnreadMessage);
+      if (actionable.length > 0) counts = groupActionableUnreadByFreshness(actionable, turnStart);
+    }
   } catch {
-    count = 0; // 读不出邮箱就不附（不谎报「0 条插队」）
+    counts = undefined; // 读不出邮箱就不附（不谎报「0 条」）
   }
-  if (count <= 0) return result;
-  const notice = pendingInterruptNotice(count);
+  if (counts === undefined) return result;
   const content = [...(result.content ?? [])];
   for (let i = 0; i < content.length; i += 1) {
     const block = content[i] as { type?: string; text?: string } | undefined;
@@ -145,9 +181,16 @@ export async function appendPendingInterruptNotice(
       continue;
     }
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
-    content[i] = { type: "text", text: JSON.stringify({ ...(parsed as Record<string, unknown>), pendingInterrupt: count }, null, 2) };
+    content[i] = {
+      type: "text",
+      text: JSON.stringify({
+        ...(parsed as Record<string, unknown>),
+        ...(counts.interrupt > 0 ? { pendingInterrupt: counts.interrupt } : {}),
+        pendingActionable: counts,
+      }, null, 2),
+    };
   }
-  content.push({ type: "text", text: notice });
+  content.push({ type: "text", text: pendingActionableNotice(counts) });
   return { ...result, content };
 }
 
