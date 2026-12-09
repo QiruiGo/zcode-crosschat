@@ -48,6 +48,14 @@ vi.mock("../core/capacity.js", async (importOriginal) => {
       if (capacityProbe.failSampling) throw new Error("probe: capacity sampling failed");
       return actual.sampleCapacity(env, cacheFile, now);
     },
+    sampleCapacityReadOnly: async (
+      env: NodeJS.ProcessEnv,
+      cacheFile: string,
+      now: number,
+    ): Promise<unknown> => {
+      if (capacityProbe.failSampling) throw new Error("probe: capacity sampling failed");
+      return actual.sampleCapacityReadOnly(env, cacheFile, now);
+    },
   };
 });
 

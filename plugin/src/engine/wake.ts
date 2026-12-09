@@ -418,6 +418,23 @@ export function findProviderRateLimitEvidence(logText: string): string | undefin
   return undefined;
 }
 
+export type ProviderTransportReason = "provider-http-502" | "provider-timeout" | "provider-connect";
+
+/** v0.10.8-05：APICallError 的 502/timeout/connect 证据（纯函数）。 */
+export function findProviderTransportEvidence(logText: string): { reason: ProviderTransportReason; evidence: string } | undefined {
+  for (const rawLine of logText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "") continue;
+    let reason: ProviderTransportReason | undefined;
+    if (/\b502\b|bad gateway/i.test(line)) reason = "provider-http-502";
+    else if (/\btimeout\b|\btimed out\b|ETIMEDOUT/i.test(line)) reason = "provider-timeout";
+    else if (/APICallError[\s\S]*\bconnect/i.test(line)
+      || /\bECONNREFUSED\b|\bfailed to connect\b|\bconnection (?:refused|failed|error)\b/i.test(line)) reason = "provider-connect";
+    if (reason !== undefined) return { reason, evidence: line.slice(0, 200) };
+  }
+  return undefined;
+}
+
 /** v0.9.3（A2）：唤醒三级指标事件名（既有 `wake`/`wake-child` 事件**不删**，这三个是汇总/漏斗面）。 */
 export const WAKE_TIER_EVENT_SPAWN_OK = "wake-spawn-ok";
 export const WAKE_TIER_EVENT_CHILD_ALIVE = "wake-child-alive";
@@ -552,9 +569,36 @@ async function discloseProviderRateLimit(
     `[zcode-crosschat 引擎信号] wake-degraded：唤醒 "${input.to}" 疑似被 provider 限流杀死`
       + `（场景 ${input.scene}，${input.where}）：${input.evidence}。`
       + `消息仍在邮箱（pull 兜底不丢），限流消退后可重发；持续限流请调低唤醒频率或检查 provider 额度。`,
-      process.env,
-      input.spawn,
+    process.env,
+    input.spawn,
   );
+}
+
+/** v0.10.8-05：传输类退化只记审计，不发消息、不唤醒、不杀进程。 */
+const transportDisclosedNonces = new Set<string>();
+
+async function discloseProviderTransportFailure(
+  stateRoot: string,
+  input: {
+    nonceToken: string; teamId: string; to: string; sid: string; scene: string;
+    evidence: string; reason: ProviderTransportReason; where: string;
+  },
+): Promise<void> {
+  const digest = wakeNonceDigest(input.nonceToken);
+  if (transportDisclosedNonces.has(digest)) return;
+  memoAddBounded(transportDisclosedNonces, digest, DEGRADED_DISCLOSURE_MEMO_LIMIT);
+  await logEngineEvent(stateRoot, {
+    event: "wake-degraded",
+    reason: input.reason,
+    where: input.where,
+    scene: input.scene,
+    teamId: input.teamId,
+    to: input.to,
+    nonce: digest,
+    sid: input.sid,
+    evidence: input.evidence,
+    note: "唤醒子日志含 APICallError 传输类证据（502/timeout/connect）——只记审计，不发送消息或唤醒",
+  });
 }
 
 // ─────────────────── 投递尝试的盘上证据（v0.9.3 打回第 1 轮 V093-02 / V093-03） ───────────────────
@@ -3299,6 +3343,14 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               where: "wake-child-exit",
               ...(cfg.spawn !== undefined ? { spawn: cfg.spawn } : {}),
             });
+          } else {
+            const transport = findProviderTransportEvidence(logText);
+            if (transport !== undefined) {
+              await discloseProviderTransportFailure(cfg.stateRoot, {
+                nonceToken: cfg.nonce, teamId: cfg.teamId, to: cfg.to, sid: cfg.sid,
+                scene: cfg.scene, where: "wake-child-exit", ...transport,
+              });
+            }
           }
         }
         // v0.9.4（A2）：exit 尾行补「是否确认」——启动确认（XC_START_CONFIRM_MS 窗内
@@ -5234,6 +5286,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   ): void => {
     if (watchWindowMs <= 0 || watchPollMs <= 0) return;
     let rateLimitDisclosed = false;
+    let transportDisclosed = false;
     let pendingFailure = false;
     let pendingEvidence: string | undefined;
     let settled = false;
@@ -5302,6 +5355,20 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
             where: retried ? "wake-retry-child" : "wake-child",
             ...(req.spawn !== undefined ? { spawn: req.spawn } : {}),
           }).catch(() => undefined);
+        } else if (!transportDisclosed) {
+          const transport = findProviderTransportEvidence(text);
+          if (transport !== undefined) {
+            transportDisclosed = true;
+            void discloseProviderTransportFailure(stateRoot, {
+              nonceToken: lease?.nonce ?? token,
+              teamId: req.teamId,
+              to: toKey,
+              sid: lease?.sid ?? req.toSessionId,
+              scene: req.reason,
+              where: retried ? "wake-retry-child" : "wake-child",
+              ...transport,
+            }).catch(() => undefined);
+          }
         }
       }
       const evidence = findWakeFailureEvidence(text);

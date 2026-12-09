@@ -49,6 +49,7 @@ import { identityStore } from "./identity.js";
 import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 // v0.9.3（A2）：唤醒三级指标（判据与取数的单一真源在 engine/wake.ts）。
 import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
+import { readWatchdogState, residualAuditCounts } from "../engine/watchdog-state.js";
 import { readTeam } from "../core/teamstate.js";
 import { headlessTurnMembers, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
 import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
@@ -91,6 +92,7 @@ import {
   MEM_WATERMARK_FALLBACK_WARNING,
   resolveCapacityThresholds,
   sampleCapacity,
+  sampleCapacityReadOnly,
   type CapacitySample,
   type CapacityThresholds,
   type CapacityVerdict,
@@ -165,7 +167,7 @@ function formatBytesShort(n: number): string {
   return `${Math.round(n)}B`;
 }
 
-async function capacityMount(deps: ToolDeps): Promise<CapacityMount | null> {
+async function capacityMount(deps: ToolDeps, readOnly: boolean = false): Promise<CapacityMount | null> {
   let sample: CapacitySample;
   let verdict: CapacityVerdict;
   let gate: WakeGateStatus;
@@ -174,7 +176,9 @@ async function capacityMount(deps: ToolDeps): Promise<CapacityMount | null> {
     // v0.9.3（B1）：分层阈值现读（config.json capacity 段 > env > 内置默认）——判定与
     // 展示同源；闸状态读数同源（engine/wake.ts wakeGateStatus：活跃冷却 + 累积窗）。
     thresholds = resolveCapacityThresholds(deps.stateRoot, deps.env);
-    sample = await sampleCapacity(deps.env, capacityCacheFile(deps.stateRoot), Date.now());
+    sample = readOnly
+      ? await sampleCapacityReadOnly(deps.env, capacityCacheFile(deps.stateRoot), Date.now())
+      : await sampleCapacity(deps.env, capacityCacheFile(deps.stateRoot), Date.now());
     verdict = judgeCapacity(sample, deps.env, thresholds);
     gate = await wakeGateStatus(deps.stateRoot, deps.env, Date.now());
   } catch {
@@ -1218,11 +1222,17 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
     const team = await readTeam(deps.stateRoot, teamId);
     const now = Date.now();
     const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
+    // v0.10.8-05：只读 watchdog 台账中的残留审计计数；不触发采样、不写状态。
+    const residualAudit = residualAuditCounts(await readWatchdogState(deps.stateRoot));
+    const residualLine = residualAudit.lingering + residualAudit.turnUnclosed > 0
+      ? `lingering: wake-child ${residualAudit.lingering} / turn-unclosed ${residualAudit.turnUnclosed}`
+      : "";
 
     if (team === undefined) {
-      return okResult("team: (none) — 尚无团队（xc_identify 建队后本视图才有内容）", {
+      return okResult(residualLine === "" ? "team: (none) — 尚无团队（xc_identify 建队后本视图才有内容）" : `team: (none) — 尚无团队（xc_identify 建队后本视图才有内容）\n${residualLine}`, {
         teamId,
         phase: "none",
+        residualAudit,
         taskCounts: { pending: 0, claimed: 0, in_progress: 0, blocked: 0, completed: 0, failed: 0, cancelled: 0 },
         members: { total: 0, offline: null },
         liveness: { running: 0, idle: 0, dead: 0, byMember: {} },
@@ -1237,8 +1247,9 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       });
     }
 
-    // C3 容量挂载（复用；挂载失败 → UNKNOWN，不写 GREEN）
-    const capacity = await capacityMount(deps);
+    // C3 容量挂载（复用；挂载失败 → UNKNOWN，不写 GREEN）。status 保持零写入：
+    // 缓存缺失时仍可采样，但不落 sample.json。
+    const capacity = await capacityMount(deps, true);
     const capacityPayload = capacity?.payload["capacity"] as Record<string, unknown> | undefined;
     const capacityLevel = capacityLevelOf(
       capacityPayload === undefined ? null : { red: capacityPayload["red"] === true },
@@ -1414,6 +1425,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
         + '）——明细 xc_overview({view:"team"})';
     })();
     if (extraWarnings.length > 0) final.text = `${final.text}\n${extraWarnings.join("\n")}`;
+    if (residualLine !== "") final.text = `${final.text}\n${residualLine}`;
 
     // v0.9.8（组 O C1）：上下文体积提醒行——**只在超阈值且未设 XC_CONTEXT_NUDGE=0 时**
     // 出现一次（status 是拉取式观测，不节流；回合提醒面的 30min 节流属钩子）。
@@ -1436,6 +1448,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       teamId,
       phase: team.phase,
       leadKey: renderInput.leadKey,
+      residualAudit,
       members: { total: team.members.length, offline: offlineCount },
       // v0.9（G-9）：活性块（三视图统一口径；byMember = status 无成员行文本的
       // 成员行等价物，值形状与 team/panel 的 members[].liveness 完全一致）。

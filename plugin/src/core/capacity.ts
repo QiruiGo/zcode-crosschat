@@ -913,6 +913,26 @@ export async function sampleCapacity(env: NodeJS.ProcessEnv, cacheFile: string, 
   return sampleCapacityWithSampler(env, cacheFile, now, () => takeFreshSample(now, stateRootFromCacheFile(cacheFile)));
 }
 
+/**
+ * v0.10.8-05：status 专用只读采样。命中新鲜缓存时只刷新设备水位；缓存缺失时
+ * 明确降级，不启动 CIM 子进程、不写 sample.json。
+ */
+export async function sampleCapacityReadOnly(env: NodeJS.ProcessEnv, cacheFile: string, now: number): Promise<CapacitySample> {
+  const live = readOsWatermark();
+  const totalBytes = Number.isFinite(live.totalBytes) && live.totalBytes > 0 ? live.totalBytes : 0;
+  const freeBytes = Number.isFinite(live.freeBytes) && live.freeBytes >= 0 ? live.freeBytes : 0;
+  const cached = await readSampleCache(cacheFile, now, memSampleMinMsFromEnv(env));
+  if (cached !== null) {
+    const cachedTotal = Number.isFinite(live.totalBytes) && live.totalBytes > 0 ? live.totalBytes : cached.totalBytes;
+    const cachedFree = Number.isFinite(live.freeBytes) && live.freeBytes >= 0 ? live.freeBytes : cached.freeBytes;
+    return { ...cached, totalBytes: cachedTotal, freeBytes: cachedFree, watermark: watermarkOf(cachedTotal, cachedFree) };
+  }
+  return {
+    sampledAt: now, totalBytes, freeBytes, watermark: watermarkOf(totalBytes, freeBytes),
+    steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: 'cim-unavailable',
+  };
+}
+
 /** cacheFile（`<stateRoot>/capacity/sample.json`）→ stateRoot；形状异常返回 undefined（不猜）。 */
 function stateRootFromCacheFile(cacheFile: string): string | undefined {
   const dir = dirname(cacheFile); // <stateRoot>/capacity

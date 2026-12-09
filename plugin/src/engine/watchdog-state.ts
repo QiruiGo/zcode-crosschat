@@ -78,6 +78,12 @@ export interface WatchdogNonceRecord {
   at: number;
 }
 
+/** 一条残留审计的节流记录（键由审计类型各自定义）。 */
+export interface WatchdogResidualRecord {
+  /** 首次审计时刻（epoch ms）。 */
+  at: number;
+}
+
 /** 看门狗状态文件形状。 */
 export interface WatchdogState {
   version: number;
@@ -87,6 +93,10 @@ export interface WatchdogState {
   limbo: Record<string, LimboAlertRecord>;
   /** nonce 摘要 → 在途唤醒子的孤儿化告警记录（A2，只报一次）。 */
   nonces: Record<string, WatchdogNonceRecord>;
+  /** v0.10.8-05：生命周期账文件名 → lingering 审计节流（可选以兼容旧状态）。 */
+  lingering?: Record<string, WatchdogResidualRecord>;
+  /** v0.10.8-05：`sid|turnStartedAt` → 未闭合回合审计节流。 */
+  turns?: Record<string, WatchdogResidualRecord>;
 }
 
 /** 空状态（无文件/损坏/版本不匹配时）。 */
@@ -116,7 +126,13 @@ export async function readWatchdogState(stateRoot: string): Promise<WatchdogStat
     const members = isRecordOf(parsed['members']) ? parsed['members'] as Record<string, WatchdogMemberState> : {};
     const limbo = isRecordOf(parsed['limbo']) ? parsed['limbo'] as Record<string, LimboAlertRecord> : {};
     const nonces = isRecordOf(parsed['nonces']) ? parsed['nonces'] as Record<string, WatchdogNonceRecord> : {};
-    return { version: WATCHDOG_STATE_VERSION, members, limbo, nonces };
+    const lingering = isRecordOf(parsed['lingering']) ? parsed['lingering'] as Record<string, WatchdogResidualRecord> : undefined;
+    const turns = isRecordOf(parsed['turns']) ? parsed['turns'] as Record<string, WatchdogResidualRecord> : undefined;
+    return {
+      version: WATCHDOG_STATE_VERSION, members, limbo, nonces,
+      ...(lingering !== undefined ? { lingering } : {}),
+      ...(turns !== undefined ? { turns } : {}),
+    };
   } catch {
     return emptyWatchdogState();
   }
@@ -190,4 +206,12 @@ export function nonceOrphanAlreadySent(state: WatchdogState, nonceDigest: string
 /** A2：登记一次在途 nonce 孤儿化告警。 */
 export function markNonceOrphanSent(state: WatchdogState, nonceDigest: string, now: number = Date.now()): void {
   state.nonces[nonceDigest] = { at: now };
+}
+
+/** v0.10.8-05：status 只读视图的残留审计计数。 */
+export function residualAuditCounts(state: WatchdogState): { lingering: number; turnUnclosed: number } {
+  return {
+    lingering: Object.keys(state.lingering ?? {}).length,
+    turnUnclosed: Object.keys(state.turns ?? {}).length,
+  };
 }
