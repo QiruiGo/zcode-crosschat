@@ -293,11 +293,18 @@ export async function writePeerBaseRecord(root: string, record: PeerBaseRecord):
  * 刷新基记录的档类与 lastSeen（读-改-写合并，CC `xn()` 语义 @4332192）。
  * 基记录不存在时**不**凭空创建（缺基记录 = 档类未知 = fail-closed hold，
  * §6.2 ③），调用方需要创建时走 writePeerBaseRecord。
+ *
+ * v0.10.8（-07）：patch 增可选 `stateRoot`——按 {@link mergedStateRootAnchor} 的
+ * 首写锚定口径合并（既有锚有效不动；缺失/失效才重钉到本回合解析根）。这是
+ * PromptSubmit/Stop 的**锚重钉面**：锚目录被删后，第一个看到失效锚的钩子经此
+ * 把锚钉到回落发现的结果，后续钩子看到有效锚，`state-root-anchor-stale`
+ * 「每会话至多一条」由此成立（SessionStart 的重钉走 upsertPeerBaseRecord，
+ * 同一口径）。缺省（不带锚字段）→ 不动既有键。
  */
 export async function refreshPeerBaseRecord(
   root: string,
   sessionId: string,
-  patch: { permissionMode?: 'bypass' | 'prompting'; lastSeen: number },
+  patch: { permissionMode?: 'bypass' | 'prompting'; lastSeen: number; stateRoot?: string },
 ): Promise<void> {
   const file = peerBaseFile(root, sessionId);
   let current: PeerBaseRecord | undefined;
@@ -309,9 +316,11 @@ export async function refreshPeerBaseRecord(
     current = undefined;
   }
   if (current === undefined) return;
+  const mergedAnchor = mergedStateRootAnchor(current.stateRoot, patch.stateRoot);
   const next: PeerBaseRecord = {
     ...current,
     ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
+    ...(mergedAnchor !== undefined ? { stateRoot: mergedAnchor } : {}),
     lastSeen: patch.lastSeen,
   };
   await writePeerBaseRecord(root, next);
@@ -397,17 +406,11 @@ export async function upsertPeerBaseRecord(
   const existingSource = existing !== undefined && typeof existing['source'] === 'string'
     ? existing['source']
     : null;
-  // v0.10.8（-07）：锚首写锚定——「启动时钉死」的字面语义。有效锚不覆盖（cd 后重启
-  // 继续用原根，正是 v0.10.7-24 的诉求）；锚失效（目录被删/残缺）才允许重钉到本回合
-  // 解析结果（SessionStart 传来的已是「锚失效回落发现」之后的根）。
+  // v0.10.8（-07）：锚首写锚定（mergedStateRootAnchor 的单一真源口径）。
   const existingAnchor = existing !== undefined && typeof existing['stateRoot'] === 'string'
     ? existing['stateRoot']
     : undefined;
-  const mergedAnchor = patch.stateRoot !== undefined
-    ? existingAnchor !== undefined && isUsableStateRootAnchor(existingAnchor)
-      ? existingAnchor
-      : patch.stateRoot
-    : undefined;
+  const mergedAnchor = mergedStateRootAnchor(existingAnchor, patch.stateRoot);
   const merged: Record<string, unknown> = {
     ...(existing ?? {}), // 白名单外字段原样保留（D6 第 3 条）
     sessionId,
@@ -444,6 +447,25 @@ export async function readPeerBaseRecord(root: string, sessionId: string): Promi
 // ---------------------------------------------------------------------------
 // v0.10.8（-07）：状态根锚——读取与锚定解析（钩子与 MCP 三入口共用）
 // ---------------------------------------------------------------------------
+
+/**
+ * v0.10.8（-07）：锚的**首写锚定合并**（upsertPeerBaseRecord 与
+ * {@link refreshPeerBaseRecord} 共用的单一真源）：
+ * - incoming 缺省（写面不带锚字段）→ 返回 undefined（调用方不落键，既有键原样）；
+ * - 既有锚仍有效（{@link isUsableStateRootAnchor}）→ 保留既有值（不因本回合
+ *   cwd 换了就重钉——「启动时钉死」的字面语义）；
+ * - 既有锚缺失/失效 → 落 incoming（失效重钉：第一个看到失效锚的钩子把锚钉到
+ *   本回合解析出的根，之后其余钩子看到的就是有效锚——`state-root-anchor-stale`
+ *   「每会话至多一条」的保证来源正是这里的重钉，不是进程内节流）。
+ */
+export function mergedStateRootAnchor(
+  existing: string | undefined,
+  incoming: string | undefined,
+): string | undefined {
+  if (incoming === undefined) return undefined;
+  if (existing !== undefined && isUsableStateRootAnchor(existing)) return existing;
+  return incoming;
+}
 
 /**
  * v0.10.8（-07）：**同步**读基记录里的状态根锚（未验证有效性的记录原文）。

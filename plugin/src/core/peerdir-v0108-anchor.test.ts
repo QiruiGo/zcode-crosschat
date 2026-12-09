@@ -197,6 +197,22 @@ describe("v0.10.8-07 L1：upsertPeerBaseRecord 的锚首写锚定", () => {
     expect(record?.stateRoot).toBe(rootA);
     expect(record?.lastSeen).toBe(9);
   });
+
+  it("refreshPeerBaseRecord 带 stateRoot（重钉面）：既有有效锚不覆盖；失效锚重钉", async () => {
+    const peerRoot = tempDir("xc-a8-l1-peers-");
+    const dirA = tempDir("xc-a8-l1-a-");
+    const rootA = makeStateRoot(dirA);
+    const rootB = makeStateRoot(tempDir("xc-a8-l1-b-"));
+    const sid = "sess_v0108_refresh_reanchor";
+    await upsertPeerRecordSeed(peerRoot, sid, rootA);
+    // 有效锚：带新值也不覆盖（首写锚定）
+    await refreshPeerBaseRecord(peerRoot, sid, { lastSeen: 2, stateRoot: rootB });
+    expect((await readPeerBaseRecord(peerRoot, sid))?.stateRoot).toBe(rootA);
+    // 锚失效：带新值 → 重钉
+    rmSync(rootA, { recursive: true, force: true });
+    await refreshPeerBaseRecord(peerRoot, sid, { lastSeen: 3, stateRoot: rootB });
+    expect((await readPeerBaseRecord(peerRoot, sid))?.stateRoot).toBe(rootB);
+  });
 });
 
 /** 直接写一条带锚的基记录（绕过 upsert 的首写语义做种子）。 */

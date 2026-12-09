@@ -11,13 +11,16 @@ import { DEFAULT_TEAM_ID } from '../core/types.js';
 import { SessionTurnBusyError, withSessionTurnLock, withTeamLock } from '../core/lock.js';
 import {
   auditHookFailure,
+  auditStateRootAnchorStale,
   boundNamesForSession,
   collectBoundUnread,
   emitAdditionalContext,
   HOOK_LOCK_WAIT_MS,
   logHookEvent,
   MailboxReadError,
+  peerRootFromEnv,
   readStdinPayload,
+  refreshPeerBaseRecord,
   resolveHookContext,
   summarizeBoundUnread,
 } from './shared.js';
@@ -43,6 +46,23 @@ export async function runStopHook(): Promise<void> {
     note: 'v0.10.4 delivery guard',
   });
   if (ctx.sessionId === undefined) return;
+
+  // v0.10.8（-07）：锚失效时的**重钉面**（与 SessionStart/UserPromptSubmit 同一首写
+  // 锚定口径）——本钩子原本不刷基记录，只有看到失效锚才写这一笔：先落只读审计
+  // state-root-anchor-stale，再把锚重钉到本回合回落发现的结果（refreshPeerBaseRecord
+  // 的合并保证既有有效锚不动）。之后的钩子看到有效锚，一个失效期每会话只有一条。
+  // best-effort：任何失败只审计不阻断（钩子永不失败会话）。
+  if (ctx.stateRootAnchorStale === true) {
+    try {
+      await auditStateRootAnchorStale(ctx);
+      await refreshPeerBaseRecord(peerRootFromEnv(process.env), ctx.sessionId, {
+        lastSeen: Date.now(),
+        stateRoot: ctx.stateRoot,
+      });
+    } catch (error) {
+      await auditHookFailure(ctx.stateRoot, 'stop-anchor-reanchor', error);
+    }
+  }
 
   // Binding is resolved only from this hook payload's session id. No parent lookup.
   // Resolve it before taking the turn lock: an unbound subagent must stay silent,

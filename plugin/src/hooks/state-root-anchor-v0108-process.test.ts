@@ -181,3 +181,107 @@ describe("v0.10.8-07 L3：真实钩子进程链——锚定根跨目录移动保
     expect(existsSync(join(subRoot, "registry", "sessions", `${sid}.json`))).toBe(false);
   });
 });
+
+describe("v0.10.8-07 L3：真实钩子进程链——锚失效重钉（每会话至多一条的保证来源）", () => {
+  /** 造「上层既有根 qRoot + 自有根 main2」的两层布局，返回 [qRoot, main2, p2]。 */
+  function twoRootLayout(caseDir: string): [string, string, string] {
+    const q = join(caseDir, "q");
+    const qRoot = makeStateRoot(q);
+    const p2 = join(q, "proj", "P2");
+    const main2 = makeStateRoot(p2);
+    return [qRoot, main2, p2];
+  }
+
+  it("SessionStart 落锚 → 删锚目录 → PromptSubmit 恰一条 stale 且锚重钉 → Stop 无第二条", async () => {
+    const caseDir = mkdtempSync(join(tmpdir(), "xc-a8-stale-ps-"));
+    dirs.push(caseDir);
+    const peerRoot = join(caseDir, "peers");
+    const sid = "sess_v0108_stale_ps";
+    const startScript = await bundleHook(caseDir, "session-start.ts", "session-start.mjs");
+    const promptScript = await bundleHook(caseDir, "prompt-submit.ts", "prompt-submit.mjs");
+    const stopScript = await bundleHook(caseDir, "stop.ts", "stop.mjs");
+    const [qRoot, main2, p2] = twoRootLayout(caseDir);
+
+    // 首启：锚 = 自有根 main2
+    let outcome = await runHookProcess(
+      startScript,
+      { session_id: sid, cwd: p2, source: "startup", permission_mode: "default" },
+      p2,
+      peerRoot,
+    );
+    expect(outcome.code, `session-start stderr: ${outcome.stderr}`).toBe(0);
+    expect(readJson(join(peerRoot, "base", `${sid}.json`))["stateRoot"]).toBe(main2);
+
+    // 锚目录被删 → 锚失效
+    rmSync(main2, { recursive: true, force: true });
+
+    // PromptSubmit（真进程）：回落向上发现 qRoot，恰一条 stale，锚重钉 qRoot
+    outcome = await runHookProcess(
+      promptScript,
+      { session_id: sid, cwd: p2, prompt: "anchor stale check" },
+      p2,
+      peerRoot,
+    );
+    expect(outcome.code, `prompt-submit stderr: ${outcome.stderr}`).toBe(0);
+    const stale = engineEvents(qRoot).filter((event) => event["event"] === "state-root-anchor-stale");
+    expect(stale).toHaveLength(1);
+    expect(stale[0]!["anchor"]).toBe(main2);
+    expect(stale[0]!["root"]).toBe(qRoot);
+    expect(stale[0]!["sessionId"]).toBe(sid);
+    expect(readJson(join(peerRoot, "base", `${sid}.json`))["stateRoot"]).toBe(qRoot);
+    // 回落走向上发现，不在原位裸拼另起根
+    expect(existsSync(main2)).toBe(false);
+
+    // Stop（真进程）：看到的是有效锚 → 无第二条 stale；钩子事件落在锚根
+    outcome = await runHookProcess(
+      stopScript,
+      { session_id: sid, cwd: p2 },
+      p2,
+      peerRoot,
+    );
+    expect(outcome.code, `stop stderr: ${outcome.stderr}`).toBe(0);
+    expect(engineEvents(qRoot).filter((event) => event["event"] === "state-root-anchor-stale")).toHaveLength(1);
+    expect(engineEvents(qRoot).some((event) => event["event"] === "hook-stop-probe")).toBe(true);
+  });
+
+  it("对照（Stop 先看到）：删锚目录 → Stop 恰一条 stale 且锚重钉 → PromptSubmit 无第二条", async () => {
+    const caseDir = mkdtempSync(join(tmpdir(), "xc-a8-stale-stop-"));
+    dirs.push(caseDir);
+    const peerRoot = join(caseDir, "peers");
+    const sid = "sess_v0108_stale_stop";
+    const startScript = await bundleHook(caseDir, "session-start.ts", "session-start.mjs");
+    const promptScript = await bundleHook(caseDir, "prompt-submit.ts", "prompt-submit.mjs");
+    const stopScript = await bundleHook(caseDir, "stop.ts", "stop.mjs");
+    const [qRoot, main2, p2] = twoRootLayout(caseDir);
+
+    let outcome = await runHookProcess(
+      startScript,
+      { session_id: sid, cwd: p2, source: "startup", permission_mode: "default" },
+      p2,
+      peerRoot,
+    );
+    expect(outcome.code, `session-start stderr: ${outcome.stderr}`).toBe(0);
+    expect(readJson(join(peerRoot, "base", `${sid}.json`))["stateRoot"]).toBe(main2);
+
+    rmSync(main2, { recursive: true, force: true });
+
+    // Stop（真进程）先看到失效锚：恰一条 stale + 重钉
+    outcome = await runHookProcess(stopScript, { session_id: sid, cwd: p2 }, p2, peerRoot);
+    expect(outcome.code, `stop stderr: ${outcome.stderr}`).toBe(0);
+    const stale = engineEvents(qRoot).filter((event) => event["event"] === "state-root-anchor-stale");
+    expect(stale).toHaveLength(1);
+    expect(stale[0]!["anchor"]).toBe(main2);
+    expect(stale[0]!["root"]).toBe(qRoot);
+    expect(readJson(join(peerRoot, "base", `${sid}.json`))["stateRoot"]).toBe(qRoot);
+
+    // PromptSubmit（真进程）：无第二条 stale
+    outcome = await runHookProcess(
+      promptScript,
+      { session_id: sid, cwd: p2, prompt: "after stop reanchor" },
+      p2,
+      peerRoot,
+    );
+    expect(outcome.code, `prompt-submit stderr: ${outcome.stderr}`).toBe(0);
+    expect(engineEvents(qRoot).filter((event) => event["event"] === "state-root-anchor-stale")).toHaveLength(1);
+  });
+});

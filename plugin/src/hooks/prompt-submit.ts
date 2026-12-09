@@ -36,6 +36,7 @@
  */
 import {
   auditHookFailure,
+  auditStateRootAnchorStale,
   boundNamesForSession,
   emitAdditionalContext,
   logHookEvent,
@@ -128,8 +129,19 @@ async function main(): Promise<void> {
     const root = peerRootFromEnv(process.env);
     // 档类刷新：会话中途改权限模式时，自动档判定不吃陈旧快照。
     const mode = readHookPermissionMode(stdin);
-    if (mode !== undefined) {
-      await refreshPeerBaseRecord(root, ctx.sessionId, { permissionMode: mode, lastSeen: Date.now() });
+    // v0.10.8（-07）：锚失效时的**重钉面**——与 SessionStart 同一首写锚定口径带上
+    // 本回合解析根（既有锚有效则合并不动；失效才重钉到回落发现的结果）。第一个
+    // 看到失效锚的钩子先落 state-root-anchor-stale 再重钉，之后的钩子看到有效锚，
+    // 一个失效期每会话只有一条。审计只读，重钉走既有的基记录写入原语。
+    if (ctx.stateRootAnchorStale === true) {
+      await auditStateRootAnchorStale(ctx);
+    }
+    if (mode !== undefined || ctx.stateRootAnchorStale === true) {
+      await refreshPeerBaseRecord(root, ctx.sessionId, {
+        ...(mode !== undefined ? { permissionMode: mode } : {}),
+        lastSeen: Date.now(),
+        stateRoot: ctx.stateRoot,
+      });
     }
     // v0.5（R-12）：记录本轮用户原始提示（盖章链第一步；失败只审计不阻断）。
     // V-4 未确认项：载荷中用户提示文本的键名现有代码未读取过——首项实验落键名审计，取不到不写记录。

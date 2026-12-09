@@ -160,12 +160,37 @@ export function resolveHookContext(event: string, stdin: HookStdin | undefined):
 }
 
 /**
- * v0.10.8（-07）：`state-root-anchor-stale` 的**每会话至多一条**节流（进程内 Set）。
- * 锚失效回落被 SessionStart 的重钉治愈，故跨进程天然收敛为一个失效期一条；本 Set
- * 只挡同一进程内同一会话的复读（测试驱动的多回合钩子）。进程边界不共享——重启后的
- * 第一个钩子若仍看到失效锚（重钉还没发生），会再落一条，如实反映一次回落。
+ * v0.10.8（-07）：`state-root-anchor-stale` 的**同进程复读节流**（进程内 Set）。
+ *
+ * 「每会话至多一条」的保证来源**不是**它——钩子每次调用都是独立进程，Set 留不住。
+ * 真正的保证是**重钉**：第一个看到失效锚的钩子（SessionStart / UserPromptSubmit /
+ * Stop 都会）在落审计后把锚重钉到本回合回落发现的结果（SessionStart 走
+ * upsertPeerBaseRecord、另两个钩子走 refreshPeerBaseRecord，同为
+ * mergedStateRootAnchor 的首写锚定口径），之后的钩子看到的是有效锚，自然不再落
+ * 审计。本 Set 只挡同一进程内同一会话的复读（测试驱动的多回合钩子）。残余边界：
+ * 回落结果本身无效（裸拼且目录未建）时重钉钉不实，失效期持续期间每个钩子进程
+ * 各落一条——与 `state-root-drift` 的持续复读同族，如实反映会话失根。
  */
 const anchorStaleReportedSessions = new Set<string>();
+
+/**
+ * v0.10.8（-07）：锚失效审计——`state-root-anchor-stale{anchor, root, sessionId}`
+ * 落到本回合（回落后的）状态根的 engine.jsonl，**只读审计不写状态**（重钉由调用方
+ * 在既有的基记录写入处做，不在本函数）。三个回合钩子共用：SessionStart 经
+ * {@link auditStateRootResolution} 间接调用，UserPromptSubmit/Stop 直接调用。
+ * 节流口径见 {@link anchorStaleReportedSessions} 的注释。
+ */
+export async function auditStateRootAnchorStale(ctx: HookContext): Promise<void> {
+  if (ctx.stateRootAnchorStale !== true || ctx.sessionId === undefined) return;
+  if (anchorStaleReportedSessions.has(ctx.sessionId)) return;
+  anchorStaleReportedSessions.add(ctx.sessionId);
+  await logEngineEvent(ctx.stateRoot, {
+    event: 'state-root-anchor-stale',
+    ...(ctx.stateRootStaleAnchor !== undefined ? { anchor: ctx.stateRootStaleAnchor } : {}),
+    root: ctx.stateRoot,
+    sessionId: ctx.sessionId,
+  });
+}
 
 /**
  * v0.10.0（C2 / R1 / G-27）：状态根解析的**漂移可观测**——钩子回合边界落审计事件，
@@ -182,8 +207,9 @@ const anchorStaleReportedSessions = new Set<string>();
  *    归并回主根，事件自愈停止。
  *
  * v0.10.8（-07）新增第三条：`state-root-anchor-stale{anchor, root, sessionId}`——
- * 锚记录在场但已失效（目录被删/残缺），本回合回落 G-27 发现。**每会话至多一条**
- * （SessionStart 紧随其后的基记录 upsert 会把锚重钉到回落根，失效期自愈）。
+ * 锚记录在场但已失效（目录被删/残缺），本回合回落 G-27 发现（经
+ * {@link auditStateRootAnchorStale}，节流与「至多一条」的保证来源见其注释：
+ * 第一个看到失效锚的钩子重钉，其余钩子看到有效锚）。
  *
  * 纪律：
  * - 正常路径（裸拼且无漂移）**零新增日志**；锚等值命中也不落 anchored（沿用发现
@@ -195,16 +221,7 @@ const anchorStaleReportedSessions = new Set<string>();
  */
 export async function auditStateRootResolution(ctx: HookContext): Promise<void> {
   try {
-    if (ctx.stateRootAnchorStale === true && ctx.sessionId !== undefined
-      && !anchorStaleReportedSessions.has(ctx.sessionId)) {
-      anchorStaleReportedSessions.add(ctx.sessionId);
-      await logEngineEvent(ctx.stateRoot, {
-        event: 'state-root-anchor-stale',
-        ...(ctx.stateRootStaleAnchor !== undefined ? { anchor: ctx.stateRootStaleAnchor } : {}),
-        root: ctx.stateRoot,
-        sessionId: ctx.sessionId,
-      });
-    }
+    await auditStateRootAnchorStale(ctx);
     const via = ctx.stateRootVia ?? 'bare';
     if (via !== 'bare') {
       await logEngineEvent(ctx.stateRoot, {
@@ -546,11 +563,13 @@ export { readPeerBaseRecord };
 /**
  * v0.3：刷新基记录的档类与 lastSeen（UserPromptSubmit 每次调用）。
  * 会话中途改权限模式时，自动档判定吃的是本回合的档类而不是 SessionStart 快照。
+ * v0.10.8（-07）：patch 增可选 `stateRoot`（锚重钉面，首写锚定合并——见
+ * core/peerdir.ts refreshPeerBaseRecord 注释；本薄封装透传）。
  */
 export async function refreshPeerBaseRecord(
   root: string,
   sessionId: string,
-  patch: { permissionMode?: 'bypass' | 'prompting'; lastSeen: number },
+  patch: { permissionMode?: 'bypass' | 'prompting'; lastSeen: number; stateRoot?: string },
 ): Promise<void> {
   await refreshBase(root, sessionId, patch);
 }
