@@ -10,6 +10,7 @@ import { appendMailbox, createMessage, readMailbox } from "../core/mailbox.js";
 import { engineLogFile } from "../core/paths.js";
 import { writeSession } from "../core/registry.js";
 import { renderTeamEnvelope } from "../core/peerenvelope.js";
+import type { TeamMessage } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
 
 let root: string;
@@ -245,10 +246,10 @@ describe("v0.10.8-03：回执密度", () => {
     const task = makeTask(team, { title: "带引用单", prompt: "p", createdBy: "a" });
     await writeTeam(stateRoot, team);
     const plain = createMessage("b", "a", "普通说明正文", { taskId: task.id });
-    const withRefs = createMessage("b", "a", "带文件引用的说明正文", {
-      taskId: task.id,
+    const withRefs: TeamMessage = {
+      ...createMessage("b", "a", "带文件引用的说明正文", { taskId: task.id }),
       refs: [{ path: "evidence.txt", sha256: "a".repeat(64) }],
-    });
+    };
     await appendMailbox(stateRoot, "default", "a", plain);
     await appendMailbox(stateRoot, "default", "a", withRefs);
 
