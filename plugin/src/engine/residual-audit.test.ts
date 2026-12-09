@@ -181,6 +181,7 @@ describe('v0.10.8-05 residual audit sweep', () => {
   });
 
   it('watchdog invokes residual auditing only on its five-minute tick', async () => {
+    await seedTurn('sess-bob', now - 31 * MINUTE);
     let calls = 0;
     const { sweepMembersOnce } = await import('./watchdog.js');
     const deps = {
@@ -191,8 +192,10 @@ describe('v0.10.8-05 residual audit sweep', () => {
     expect(await sweepMembersOnce(deps, now)).toMatchObject({ team: false, scannedMembers: 0 });
     expect(await sweepMembersOnce(deps, now + 60_000)).toMatchObject({ team: false, scannedMembers: 0 });
     expect(calls).toBe(1);
+    expect(events('turn-unclosed')).toHaveLength(1);
     expect(await sweepMembersOnce(deps, now + 5 * MINUTE)).toMatchObject({ team: false, scannedMembers: 0 });
     expect(calls).toBe(2);
+    expect(events('turn-unclosed')).toHaveLength(1);
   });
 
   it('audit-only sweep writes no mailbox and does not wake', async () => {

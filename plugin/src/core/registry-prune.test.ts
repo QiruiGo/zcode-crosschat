@@ -281,6 +281,7 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
   });
 
   it('watchdog invokes pruning only on its five-minute tick', async () => {
+    await seed('sess-first-tick');
     let calls = 0;
     const { sweepMembersOnce } = await import('../engine/watchdog.js');
     const deps = {
@@ -290,8 +291,11 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     expect(await sweepMembersOnce(deps, NOW)).toMatchObject({ team: false, scannedMembers: 0 });
     expect(await sweepMembersOnce(deps, NOW + 60_000)).toMatchObject({ team: false, scannedMembers: 0 });
     expect(calls).toBe(1);
+    expect(await readSession(root, 'sess-first-tick')).toBeUndefined();
+    await seed('sess-next-tick');
     expect(await sweepMembersOnce(deps, NOW + 5 * 60_000)).toMatchObject({ team: false, scannedMembers: 0 });
     expect(calls).toBe(2);
+    expect(await readSession(root, 'sess-next-tick')).toBeUndefined();
   });
 
   it('caps deletions at 100 files per tick', async () => {
