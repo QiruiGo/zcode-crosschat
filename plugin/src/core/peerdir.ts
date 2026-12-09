@@ -23,10 +23,12 @@
  * @module core/peerdir
  */
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { homedir, hostname, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
+import { isSameAbsolutePath, isUsableStateRootAnchor, resolveStateRootWithDiscovery, type StateRootVia } from './paths.js';
 
 /** Peer 根目录名（挂在插件数据目录下）。 */
 export const PEER_ROOT_DIR_NAME = 'peers';
@@ -257,6 +259,15 @@ export interface PeerBaseRecord {
    * 供跨工作区读取方（红队/运维对账）一并看到。
    */
   pid?: number;
+  /**
+   * v0.10.8（-07，G-27 边界收敛）：本会话的**状态根锚**——SessionStart 首写锚定
+   * （同一 sid 后续 SessionStart 不覆盖，除非锚指向的目录已失效，见
+   * {@link upsertPeerBaseRecord} 的合并口径与 {@link resolveStateRootAnchored} 的
+   * 解析序）。机器全局可见（跨工作区/跨目录），钩子与 MCP 的状态根解析优先用它，
+   * 会话 cd 到别处（或被无头 --resume 以发起方 workspace 拉起）不再漂移出主根。
+   * 缺省 = 存量基记录（升级前会话）：解析行为与 v0.10.7 逐字节一致。
+   */
+  stateRoot?: string;
 }
 
 function isPeerBaseRecord(value: unknown): value is PeerBaseRecord {
@@ -367,6 +378,13 @@ export async function upsertPeerBaseRecord(
     regToken?: string;
     boundName?: string;
     pid?: number;
+    /**
+     * v0.10.8（-07）：本回合解析出的状态根（SessionStart 传入）。合并口径 =
+     * **首写锚定**：既有锚仍有效（{@link isUsableStateRootAnchor}）则保留既有值，
+     * 不因本回合 cwd 换了就重钉；既有锚缺失/失效才落本回合值（失效重钉）。缺省
+     * （其他写面不带锚字段）→ 一律不动既有键。
+     */
+    stateRoot?: string;
   },
 ): Promise<Record<string, unknown>> {
   const existing = await readPeerBaseRecordRaw(root, sessionId);
@@ -379,6 +397,17 @@ export async function upsertPeerBaseRecord(
   const existingSource = existing !== undefined && typeof existing['source'] === 'string'
     ? existing['source']
     : null;
+  // v0.10.8（-07）：锚首写锚定——「启动时钉死」的字面语义。有效锚不覆盖（cd 后重启
+  // 继续用原根，正是 v0.10.7-24 的诉求）；锚失效（目录被删/残缺）才允许重钉到本回合
+  // 解析结果（SessionStart 传来的已是「锚失效回落发现」之后的根）。
+  const existingAnchor = existing !== undefined && typeof existing['stateRoot'] === 'string'
+    ? existing['stateRoot']
+    : undefined;
+  const mergedAnchor = patch.stateRoot !== undefined
+    ? existingAnchor !== undefined && isUsableStateRootAnchor(existingAnchor)
+      ? existingAnchor
+      : patch.stateRoot
+    : undefined;
   const merged: Record<string, unknown> = {
     ...(existing ?? {}), // 白名单外字段原样保留（D6 第 3 条）
     sessionId,
@@ -393,6 +422,7 @@ export async function upsertPeerBaseRecord(
     ...keep('regToken', patch.regToken),
     ...keep('boundName', patch.boundName),
     ...keep('pid', patch.pid),
+    ...(mergedAnchor !== undefined ? { stateRoot: mergedAnchor } : {}),
   };
   // 写入面走既有原子写（tmp+rename）；形状是「已验证旧记录 + 本回合字段」的并集，
   // 结构上满足 PeerBaseRecord（sessionId/cwd/startedAt/lastSeen 恒在场）。
@@ -409,4 +439,77 @@ export async function readPeerBaseRecord(root: string, sessionId: string): Promi
   } catch {
     return undefined;
   }
+}
+
+// ---------------------------------------------------------------------------
+// v0.10.8（-07）：状态根锚——读取与锚定解析（钩子与 MCP 三入口共用）
+// ---------------------------------------------------------------------------
+
+/**
+ * v0.10.8（-07）：**同步**读基记录里的状态根锚（未验证有效性的记录原文）。
+ *
+ * 同步口径的理由：三个消费入口（hooks/shared.ts 的 resolveHookContext、mcp/core.ts
+ * 的 resolveDeps、mcp/identity.ts 的 adoptHookBoundIdentity）都是同步签名——锚查询
+ * 是各入口解析链的第一步，改 async 会波及全部钩子与 server 组装；钩子进程本就
+ * 同步读 stdin（readStdinPayload），MCP server 只在启动时解析一次，一次小文件
+ * readFileSync 的代价可接受。缺失/坏记录/字段非字符串 → undefined（当无锚处理，
+ * 不抛）。
+ */
+export function readPeerStateRootAnchorSync(peerRoot: string, sessionId: string): string | undefined {
+  try {
+    const raw = stripLeadingBom(readFileSync(peerBaseFile(peerRoot, sessionId), 'utf8'));
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
+    const value = (parsed as Record<string, unknown>)['stateRoot'];
+    return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** {@link resolveStateRootAnchored} 的结果（含锚观测，供审计面）。 */
+export interface AnchoredStateRootResult {
+  /** 最终状态根（锚根 / 发现根 / 裸拼）。 */
+  root: string;
+  /** 解析走了哪条路：锚命中且与 cwd 派生根不一致时 `anchored`；其余沿用发现口径。 */
+  via: StateRootVia;
+  /** `resolve()` 归一后的绝对工作区（与发现结果的 workspace 同值）。 */
+  workspace: string;
+  /** true = 锚记录在场但已失效（回落 G-27 发现/裸拼）——调用方据此落锚失效审计。 */
+  anchorStale: boolean;
+  /** 失效锚的记录值（anchorStale 时在场）。 */
+  staleAnchor?: string;
+}
+
+/**
+ * v0.10.8（-07，方案 A）：**锚定状态根解析**——钩子与 MCP 三入口共用的解析序：
+ *
+ * 1. 锚存在且有效（{@link isUsableStateRootAnchor}：目录存在且含 `registry`）→ 用锚。
+ *    锚根与 cwd 派生根**等值**时沿用发现口径的 `via`（零新增噪声：等值锚不该让
+ *    `state-root-resolved` 审计多出一条 anchored）；**不一致**时 `via:'anchored'`
+ *    （可观测：会话被锚拉回了主根）；
+ * 2. 否则按 G-27 向上发现（{@link resolveStateRootWithDiscovery}，含向内归一与裸拼）；
+ * 3. 锚记录在场但失效 → 同样走 2 的结果，另带 `anchorStale:true`（+`staleAnchor`），
+ *    调用方（SessionStart 的漂移审计）落 `state-root-anchor-stale`，每会话至多一条；
+ *    SessionStart 随后的基记录 upsert 会把锚重钉到回落根（首写锚定的失效重钉分支）。
+ *
+ * 缺 sessionId（MCP 进程没有 CLAUDE_SESSION_ID 的降级）或缺 peerRoot → 完全不查锚，
+ * 行为与 v0.10.7 逐字节一致（「没有锚的会话行为不变」）。
+ */
+export function resolveStateRootAnchored(
+  workspace: string,
+  sessionId: string | undefined,
+  peerRoot: string | undefined,
+): AnchoredStateRootResult {
+  const discovery = resolveStateRootWithDiscovery(workspace);
+  if (sessionId === undefined || sessionId.trim() === '' || peerRoot === undefined) {
+    return { ...discovery, anchorStale: false };
+  }
+  const anchor = readPeerStateRootAnchorSync(peerRoot, sessionId);
+  if (anchor === undefined) return { ...discovery, anchorStale: false };
+  if (isUsableStateRootAnchor(anchor)) {
+    if (isSameAbsolutePath(anchor, discovery.root)) return { ...discovery, anchorStale: false };
+    return { root: anchor, via: 'anchored', workspace: discovery.workspace, anchorStale: false };
+  }
+  return { ...discovery, anchorStale: true, staleAnchor: anchor };
 }

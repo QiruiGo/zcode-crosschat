@@ -48,6 +48,7 @@ import {
   peerRootFromEnv as resolvePeerRoot,
   readPeerBaseRecord,
   refreshPeerBaseRecord as refreshBase,
+  resolveStateRootAnchored,
   writePeerBaseRecord as writeBase,
 } from '../core/peerdir.js';
 
@@ -79,6 +80,14 @@ export interface HookContext {
    * `state-root-resolved` 审计——正常路径（裸拼且无漂移）零新增日志。
    */
   stateRootVia?: StateRootVia;
+  /**
+   * v0.10.8（-07）：true = 会话基记录里的状态根锚已失效，本回合回落到 G-27 发现
+   * （锚仍在盘上，SessionStart 随后会重钉）。{@link auditStateRootResolution} 据此
+   * 落 `state-root-anchor-stale`，每会话至多一条。
+   */
+  stateRootAnchorStale?: boolean;
+  /** v0.10.8（-07）：失效锚的记录值（stateRootAnchorStale 时在场，审计用）。 */
+  stateRootStaleAnchor?: string;
   /** Session id from CLAUDE_SESSION_ID env or stdin; undefined when absent. */
   sessionId: string | undefined;
   /** Hook event name (diagnostics only). */
@@ -135,15 +144,28 @@ export function resolveHookContext(event: string, stdin: HookStdin | undefined):
     ? envWorkspace
     : stdin?.str('cwd', 'cwd') ?? workspaceFromEnv(env);
   const sessionId = env['CLAUDE_SESSION_ID']?.trim() || stdin?.str('session_id', 'sessionId');
-  const resolution = resolveStateRootWithDiscovery(workspace);
+  // v0.10.8（-07）：锚优先——会话基记录里有效锚 > G-27 发现 > 裸拼（peer 根按 env
+  // 解析，与基记录写面同源）。三个钩子共用本函数，解析序与 MCP 两个入口一致。
+  const resolution = resolveStateRootAnchored(workspace, sessionId, resolvePeerRoot(env));
   return {
     workspace,
     stateRoot: resolution.root,
     stateRootVia: resolution.via,
+    ...(resolution.anchorStale
+      ? { stateRootAnchorStale: true, ...(resolution.staleAnchor !== undefined ? { stateRootStaleAnchor: resolution.staleAnchor } : {}) }
+      : {}),
     sessionId,
     event,
   };
 }
+
+/**
+ * v0.10.8（-07）：`state-root-anchor-stale` 的**每会话至多一条**节流（进程内 Set）。
+ * 锚失效回落被 SessionStart 的重钉治愈，故跨进程天然收敛为一个失效期一条；本 Set
+ * 只挡同一进程内同一会话的复读（测试驱动的多回合钩子）。进程边界不共享——重启后的
+ * 第一个钩子若仍看到失效锚（重钉还没发生），会再落一条，如实反映一次回落。
+ */
+const anchorStaleReportedSessions = new Set<string>();
 
 /**
  * v0.10.0（C2 / R1 / G-27）：状态根解析的**漂移可观测**——钩子回合边界落审计事件，
@@ -151,15 +173,21 @@ export function resolveHookContext(event: string, stdin: HookStdin | undefined):
  *
  * 两条事件（R1 建议修法 4）：
  * 1. `state-root-resolved{root, via}`：解析结果**不是**裸拼的 `<cwd>/.crosschat`
- *    时落（via = `ancestor` | `inside-root`）——记录本次归并到了哪个主根、怎么归并的；
+ *    时落（via = `ancestor` | `inside-root`；v0.10.8 -07 增 `anchored`——锚命中且
+ *    与 cwd 派生根不一致，会话被锚拉回主根）——记录本次归并到了哪个主根、怎么归并的；
  * 2. `state-root-drift{registered, resolved}`：同一会话解析出的根与它**注册表记录
  *    里的根**（会话记录 cwd 经同一解析规则算出的根）不一致时再落——幻影根/换项目
  *    导致的根漂移由此显式化，而不是静默裂成两个根。漂移**持续期间每次 SessionStart
  *    复读**（只读审计不改记录）；另一端（幻影根）被清除后，记录 cwd 经同一规则
  *    归并回主根，事件自愈停止。
  *
+ * v0.10.8（-07）新增第三条：`state-root-anchor-stale{anchor, root, sessionId}`——
+ * 锚记录在场但已失效（目录被删/残缺），本回合回落 G-27 发现。**每会话至多一条**
+ * （SessionStart 紧随其后的基记录 upsert 会把锚重钉到回落根，失效期自愈）。
+ *
  * 纪律：
- * - 正常路径（裸拼且无漂移）**零新增日志**；
+ * - 正常路径（裸拼且无漂移）**零新增日志**；锚等值命中也不落 anchored（沿用发现
+ *   口径，噪声面与 v0.10.7 一致）；
  * - 只读（不写注册表、不改任何状态）——刷新路径会在记录缺 cwd 时补写本回合
  *   workspace，故漂移审计必须排在会话记录刷新**之前**读旧值（调用方 session-start.ts
  *   已按此排序）；
@@ -167,6 +195,16 @@ export function resolveHookContext(event: string, stdin: HookStdin | undefined):
  */
 export async function auditStateRootResolution(ctx: HookContext): Promise<void> {
   try {
+    if (ctx.stateRootAnchorStale === true && ctx.sessionId !== undefined
+      && !anchorStaleReportedSessions.has(ctx.sessionId)) {
+      anchorStaleReportedSessions.add(ctx.sessionId);
+      await logEngineEvent(ctx.stateRoot, {
+        event: 'state-root-anchor-stale',
+        ...(ctx.stateRootStaleAnchor !== undefined ? { anchor: ctx.stateRootStaleAnchor } : {}),
+        root: ctx.stateRoot,
+        sessionId: ctx.sessionId,
+      });
+    }
     const via = ctx.stateRootVia ?? 'bare';
     if (via !== 'bare') {
       await logEngineEvent(ctx.stateRoot, {
@@ -482,7 +520,9 @@ export function readHookPermissionMode(stdin: HookStdin | undefined): 'bypass' |
 }
 
 /** v0.3：写机器全局 peer 基记录（薄封装，落盘逻辑在 core/peerdir.ts）。
- *  v0.5.3（a6/a8）：记录形状放宽到含锚定令牌 regToken 与队内绑定标记 boundName。 */
+ *  v0.5.3（a6/a8）：记录形状放宽到含锚定令牌 regToken 与队内绑定标记 boundName。
+ *  v0.10.8（-07）：形状同步含状态根锚 stateRoot（生产写面走 upsert 的首写锚定，
+ *  本直写封装仅供测试种子等整记录落盘场景）。 */
 export async function writePeerBaseRecord(
   root: string,
   record: {
@@ -494,6 +534,7 @@ export async function writePeerBaseRecord(
     lastSeen: number;
     regToken?: string;
     boundName?: string;
+    stateRoot?: string;
   },
 ): Promise<void> {
   await writeBase(root, record);

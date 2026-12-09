@@ -54,8 +54,8 @@ import {
   readWakeNonce,
   unbindName,
 } from "../core/registry.js";
-import { peerBaseDir, peerBaseFile, peerRootFromEnv, readPeerBaseRecord, writePeerBaseRecord } from "../core/peerdir.js";
-import { resolveStateRoot, teamFile } from "../core/paths.js";
+import { peerBaseDir, peerBaseFile, peerRootFromEnv, readPeerBaseRecord, resolveStateRootAnchored, writePeerBaseRecord } from "../core/peerdir.js";
+import { teamFile } from "../core/paths.js";
 import { newTeamState, noteTeamReset, readTeam, writeTeam } from "../core/teamstate.js";
 import { logEngineEvent } from "../core/log.js";
 import { DEFAULT_TEAM_ID, memberState } from "../core/types.js";
@@ -261,7 +261,14 @@ export function adoptHookBoundIdentity(
 ): BoundIdentity | undefined {
   try {
     if (!adoptByPpidEnabledFromEnv(env)) return undefined; // v0.9.5（A1）：默认关
-    const stateRoot = resolveStateRoot(workspace);
+    // v0.10.8（-07）：状态根解析接入锚（与钩子/MCP server 入口同序）——会话 id 取
+    // env 的 CLAUDE_SESSION_ID，缺失则不查锚（与 interrupt-recovery 的降级同款）。
+    const adoptSessionId = env['CLAUDE_SESSION_ID']?.trim();
+    const stateRoot = resolveStateRootAnchored(
+      workspace,
+      adoptSessionId !== undefined && adoptSessionId !== '' ? adoptSessionId : undefined,
+      peerRootFromEnv(env),
+    ).root;
     const record = readSessionByHostPidSync(stateRoot, process.ppid);
     if (record === undefined) return undefined; // 护栏 1：零条/多条命中（v0.9.6 起：损坏条目在场同样拒绝）
     if (record.cwd !== workspace) return undefined; // 护栏 1：cwd 不一致（别的会话）

@@ -44,8 +44,22 @@ export const STATE_ROOT_WALK_UP_MAX_LEVELS = 12;
  */
 const STATE_ROOT_MARKERS = ['registry', 'teams', 'logs'] as const;
 
-/** 状态根解析走了哪条路径（C2 漂移审计事件的 `via` 字段）。 */
-export type StateRootVia = 'bare' | 'ancestor' | 'inside-root';
+/** 状态根解析走了哪条路径（C2 漂移审计事件的 `via` 字段）。
+ *
+ * v0.10.8（-07）新增 `anchored`：解析命中了会话基记录里的状态根锚
+ * （`peers/base/<sid>.json` 的 `stateRoot`，{@link resolveStateRootAnchored}），
+ * 且锚根与 cwd 派生根**不一致**（等值时沿用发现口径，零新增噪声）。 */
+export type StateRootVia = 'bare' | 'ancestor' | 'inside-root' | 'anchored';
+
+/**
+ * v0.10.8（-07 / G-27 边界收敛）：状态根锚的**有效性判据**——锚目录存在且含
+ * `registry` 子目录才算可用的锚（比 G-27 的三标记发现更严：teams/logs 单独在场
+ * 说明根残缺，不把会话钉上去）。锚失效 → 回落 G-27 发现/裸拼（fail-open，不失根），
+ * 由调用方落 `state-root-anchor-stale` 审计。
+ */
+export function isUsableStateRootAnchor(root: string): boolean {
+  return existsSync(root) && existsSync(join(root, 'registry'));
+}
 
 /** {@link resolveStateRootWithDiscovery} 的解析结果（含来源，供漂移审计用）。 */
 export interface StateRootResolution {

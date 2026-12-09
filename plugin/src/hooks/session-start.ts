@@ -569,6 +569,11 @@ export async function writeSessionPeerBaseRecord(input: {
   /** A1 的宿主进程 pid 证据（undefined = 保留旧值）。 */
   pid: number | undefined;
   now: number;
+  /**
+   * v0.10.8（-07）：`stateRoot` 兼作本回合的**状态根锚**值——锚已参与 resolveHookContext
+   * 的解析（锚有效时与它同值；失效回落时它是发现结果）。upsert 侧按首写锚定合并：
+   * 既有锚有效不覆盖、失效才重钉（「会话启动时钉死状态根」的落锚点）。
+   */
 }): Promise<void> {
   const write = async (): Promise<void> => {
     await upsertPeerBaseRecord(input.peerRoot, input.sessionId, {
@@ -580,6 +585,7 @@ export async function writeSessionPeerBaseRecord(input: {
       now: input.now,
       ...(input.regToken !== undefined ? { regToken: input.regToken } : {}),
       ...(input.pid !== undefined ? { pid: input.pid } : {}),
+      stateRoot: input.stateRoot,
     });
   };
   for (let attempt = 1; ; attempt += 1) {

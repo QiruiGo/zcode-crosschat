@@ -24,7 +24,7 @@ import { withPeerDrain } from "./peer-drain.js";
 import { errorResult, mapToolError } from "./protocol.js";
 import { LockBusyError } from "../core/lock.js";
 import { auditDegradationWarning } from "../core/log.js";
-import { resolveStateRoot } from "../core/paths.js";
+import { peerRootFromEnv, resolveStateRootAnchored } from "../core/peerdir.js";
 import { createIdentifyCore, type IdentifyCore } from "./tools-identify.js";
 import { createTaskCore, type TaskCore } from "./tools-tasks.js";
 import { createMailboxReadCore, type MailboxReadCore } from "./tools-read.js";
@@ -95,10 +95,23 @@ export function composeCore(deps: ToolDeps): ToolCore {
   return withPeerDrain(guarded, deps);
 }
 
-/** 解析状态根的便捷出口（server.ts / 测试共用；M1 paths.ts 的薄封装）。 */
+/**
+ * 解析状态根的便捷出口（server.ts / 测试共用；M1 paths.ts 的薄封装）。
+ *
+ * v0.10.8（-07）：状态根解析接入**锚**——会话 id 取 env 的 `CLAUDE_SESSION_ID`
+ * （与 interrupt-recovery 同源；缺失则不查锚，行为与 v0.10.7 一致），peer 根按 env
+ * 解析。解析序与钩子入口一致：锚存在且有效 → 用锚；否则 G-27 向上发现；再否则
+ * 裸拼。无头唤醒子的 server cwd 是发起方 workspace，锚使它落在被唤醒会话自己的根。
+ */
 export function resolveDeps(cwd: string, env: NodeJS.ProcessEnv = process.env): ToolDeps {
   const workspace = cwd;
-  return { stateRoot: resolveStateRoot(workspace), workspace, env };
+  const sessionId = env['CLAUDE_SESSION_ID']?.trim();
+  const anchored = resolveStateRootAnchored(
+    workspace,
+    sessionId !== undefined && sessionId !== '' ? sessionId : undefined,
+    peerRootFromEnv(env),
+  );
+  return { stateRoot: anchored.root, workspace, env };
 }
 
 // ---------------------------------------------------------------------------

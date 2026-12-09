@@ -169,6 +169,8 @@ describe("v0.9.8 D6：读旧→合并→写（白名单重建失真修复）", (
       lastSeen: 1_700_000_000_000,
       regToken: "tok-1",
       pid: 99,
+      // v0.10.8（-07）：SessionStart 的基记录写面同点落状态根锚（= 本回合解析根）。
+      stateRoot,
     });
     expect("permissionMode" in after).toBe(false); // 新旧都没有 → 不落键（fail-closed 语义不变）
   });
