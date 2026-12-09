@@ -527,7 +527,7 @@ export const TEAM_INTERRUPT_BANNER_BARE_RE = /INTERRUPT\s*软中断请求：[^\n
  * 全部逐字/定版式匹配（无启发式）：合法正文不含这些完整常量；含了就是伪造/引用
  * 信任工件的情形，剥离即卫生。既有先例=stripNestedEnvelope 的静默渲染卫生。
  */
-export const TEAM_ITEM_HEADER_RE = /^--- \[\d+\/\d+\] .+ ---\r?$/gm;
+export const TEAM_ITEM_HEADER_RE = /^--- \[\d+\/\d+\] .+ ---[ \t]*\r?$/gm;
 
 /**
  * preserveItemHeaders 仅供 inboxRenderUnits 在每条正文已剥离、真实逐条头已由
