@@ -128,7 +128,12 @@ describe("v0.10.8-01：xc_dispatch 投递方式", () => {
     expect(toolPayload(result)).toMatchObject({ delivered: "mailbox", delivery: "mailbox" });
     expect(toolPayload(result)["deferred"]).toEqual({ reason: "busy", openTaskIds: [] });
     expect(attempt).not.toHaveBeenCalled();
-    expect(events().filter((event) => event["event"] === "dispatch-deferred-busy")).toHaveLength(0);
+    expect(events().filter((event) => event["event"] === "dispatch-deferred-busy")).toEqual([
+      expect.objectContaining({
+        teamId: "default", to: "b", taskId: toolPayload(result)["taskId"],
+        openTaskIds: [], sessionRunning: true,
+      }),
+    ]);
   });
 
   it("看门狗补醒照常，且不产生 delivery-lease-expired", async () => {

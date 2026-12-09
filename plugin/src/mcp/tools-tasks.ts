@@ -848,6 +848,17 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // 收方不忙时本闸不生效——wake 调用、审计、回执三面逐字节不变。
           // v0.10.8（-01）：显式 mailbox 只抑制本次调用唤醒；不豁免看门狗补醒。
           const mailboxOnly = args.delivery === "mailbox";
+          if (prepared.busy) {
+            // 审计只由忙闲事实决定，与本次是否尝试唤醒无关。
+            await logEngineEvent(stateRoot, {
+              event: "dispatch-deferred-busy",
+              teamId: me.teamId,
+              to: toKey,
+              taskId: prepared.taskId,
+              openTaskIds: prepared.openTaskIds,
+              sessionRunning: prepared.sessionRunning,
+            });
+          }
           let sent: WakeReceipt;
           if (mailboxOnly) {
             sent = {
@@ -860,14 +871,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             sent = prepared.toSessionId === null
               ? { delivered: "mailbox", note: NO_SESSION_NOTE }
               : { delivered: "mailbox" };
-            await logEngineEvent(stateRoot, {
-              event: "dispatch-deferred-busy",
-              teamId: me.teamId,
-              to: toKey,
-              taskId: prepared.taskId,
-              openTaskIds: prepared.openTaskIds,
-              sessionRunning: prepared.sessionRunning,
-            });
           } else {
             sent = await wake(toKey, prepared.toSessionId, "dispatch", [prepared.messageId], ticketText(args));
           }
