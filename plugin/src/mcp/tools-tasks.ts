@@ -132,6 +132,7 @@ export const ReportShape = {
   // 终态（completed/failed）与中间态（in_progress/blocked）都可带——中间态原本无回执，
   // urgent 时才建（成员半截把重要发现送出去、然后继续干）。防风暴：同一成员 10 分钟内
   // 最多 5 次 urgent（XC_URGENT_REPORT_MAX 可调），超出的自动降级为普通回单并在回执写明。
+  note: z.string().optional().describe("可选说明，随本条回执一起送达；不另发消息，不与 continuation 同用"),
   urgent: z.boolean().optional().describe("插队回单（v0.10.0 R8）：true 时回执消息 urgent 置顶 + 对任务创建者 urgent 唤醒尝试；创建者非 lead 时 lead 邮箱落一份不唤醒的通知。半截（in_progress/blocked）也可用。防风暴：同一成员 10 分钟内最多 5 次（XC_URGENT_REPORT_MAX 可调），超出自动降级为普通回单"),
 } as const;
 
@@ -143,6 +144,7 @@ export type ReportArgs = {
   status: "in_progress" | "completed" | "failed" | "blocked" | "continuation";
   result?: string;
   error?: string;
+  note?: string;
   evidence?: Array<{ path: string; note?: string; sha256?: string | null }>;
   /** v0.10.0（R8）：插队回单开关（可选；缺省/absent = 普通回单，行为与 v0.9.9 逐字节一致）。 */
   urgent?: boolean;
@@ -400,6 +402,7 @@ function receiptText(
   status: string,
   task: TeamState["tasks"][number],
   wakeDeferred?: string,
+  note?: string,
 ): string {
   return JSON.stringify({
     type: "task-receipt",
@@ -410,6 +413,7 @@ function receiptText(
     result: task.result,
     error: status === "blocked" ? task.blockedReason ?? task.error : task.error, // blocked 的阻塞原因真源是 blockedReason
     evidence: task.evidence,
+    ...(note !== undefined ? { note } : {}),
     ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
   });
 }
@@ -1054,12 +1058,14 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
         // 铸造的短令牌，不回显调用方原值，不设闸）。
         assertToolIdWithinLimit(args.taskId, "taskId");
         if (args.status === "continuation") {
-          if (args.urgent !== undefined || (args.evidence?.length ?? 0) > 0) {
-            throw invalidParamsError("status=continuation does not accept urgent or evidence");
+          if (args.urgent !== undefined || args.note !== undefined || (args.evidence?.length ?? 0) > 0) {
+            throw invalidParamsError("status=continuation does not accept urgent, note, or evidence");
           }
           if ((args.result ?? "").trim() === "") {
             throw new ToolError({ error: "continuation_note_required", taskId: args.taskId, message: "continuation requires a non-blank result note" });
           }
+        } else if (args.note !== undefined && args.note.trim() === "") {
+          throw invalidParamsError("note must be non-blank when provided");
         }
         // v0.9.1（G-16）：turn 互斥在 team 锁之外（锁序 turn → team）。证据门是锁外
         // 慢操作（sha256 现算），一并纳入 turn 临界区——「回报」这个写操作从校验到
@@ -1267,10 +1273,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             await writeTeam(stateRoot, team);
 
             // 回执消息落创建者邮箱（§2.9-1）。
-            // v0.10.0（R8）：回执条件从「仅终态」扩为「终态 ∨ 插队回单生效」——中间态
-            // （in_progress/blocked）普通回报仍**无回执、不唤醒**（硬回归不变），但
-            // urgent 生效时半截也要把重要发现送出去：建一条 urgent 回执（排到创建者
-            // 未读最前）+ 一次 urgent 唤醒尝试。用户令的本体。
+            // v0.10.0（R8）：回执条件从「仅终态」扩为「终态 ∨ 插队回单生效 ∨ 附说明」——
+            // 中间态（in_progress/blocked）普通回报仍**无回执、不唤醒**（硬回归不变），但
+            // 附说明时随回执送达，避免成员必须另发一条 relay。
             let receipt: { to: string; messageId: string } | null = null;
             // v0.10.0（R8 补充）：收方回合进行中 → 不发起唤醒（用户追加裁决，优先于
             // R8 原文「唤醒收方」）。判据锁内现读（与回执帧上的待补醒标记同一次
@@ -1287,7 +1292,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // 收件人（创建者）在花名册上的 sessionId——回合进行中判据与唤醒目标同源。
             const toSessionId = team.members.find((m) => m.key === task.createdBy)?.sessionId ?? null;
             const forcedUrgent = urgentHonored || blockedReceipt;
-            if (TERMINAL_TASK_STATUSES.includes(args.status) || forcedUrgent) {
+            if (TERMINAL_TASK_STATUSES.includes(args.status) || forcedUrgent || args.note !== undefined) {
               const to = task.createdBy;
               if (forcedUrgent) {
                 recipientTurnRunning = await recipientTurnInProgress(stateRoot, to, toSessionId, Date.now());
@@ -1311,6 +1316,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                   // 消息字段白名单在 core/types.ts，非本组文件域；content 帧是既有
                   // 机器可读形态，unblock-notice 同款纪律）。
                   recipientTurnRunning ? RECIPIENT_TURN_RUNNING : undefined,
+                  args.note,
                 ),
                 extras,
               );
@@ -1598,7 +1604,7 @@ export function registerTaskTools(
   );
   reg(
     "xc_report",
-    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. status=continuation is only for the original owner of a stale-revoked attempt while its task is pending and before re-claim: result is one non-blank handover note; it changes no task state, produces no receipt or wake, and may be filed once per attempt (not accepted with evidence or urgent). urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a notice and an idle wake attempt), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress: terminal reports, urgent reports, and blocked reports then return top-level wakeDeferred:\"recipient-turn-running\", the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt.",
+    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. note optionally rides the same receipt without sending a second message and cannot be combined with continuation. status=continuation is only for the original owner of a stale-revoked attempt while its task is pending and before re-claim: result is one non-blank handover note; it changes no task state, produces no receipt or wake, and may be filed once per attempt (not accepted with evidence or urgent). urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a notice and an idle wake attempt), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress: terminal reports, urgent reports, and blocked reports then return top-level wakeDeferred:\"recipient-turn-running\", the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt.",
     ReportShape,
     async (args, extra) => taskCore.xc_report(args as unknown as ReportArgs, connectionKeyOf(extra)),
   );

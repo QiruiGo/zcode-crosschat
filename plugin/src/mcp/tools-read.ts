@@ -26,7 +26,7 @@ import { identityStore } from "./identity.js";
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { getTask, leadKeyOf, memberOpenTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
-import { groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority } from "../core/mail-summary.js";
+import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority } from "../core/mail-summary.js";
 // v0.9.6（A8/V095-21）：死亡成员名下任务的「待回池 + 回池时刻」面——判死判据与
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
 import { memberLivenessView } from "../core/liveness.js";
@@ -109,7 +109,7 @@ export const ReadShape = {
   scope: z.enum(["inbox", "mail", "task", "peer", "peer-msg", "journal", "handoff"])
     .describe("inbox=读并消费本队邮箱；mail=邮箱历史单件分页；task=任务字段分页；peer=拉取跨会话消息（消费）；peer-msg=跨会话单件分页；journal=任务/留档日志；handoff=30 秒接手包（七要素，id 可收窄为任务 id 或花名）"),
   id: z.string().optional().describe("mail/peer-msg=消息 id；task=任务 id；journal=任务 id 或 \"archive:<成员名>\"；handoff=任务 id 或花名（缺省=我自己的接手包）"),
-  field: z.enum(["result", "error", "prompt", "acceptance"]).optional().describe("仅 scope=task：要分页读的字段"),
+  field: z.enum(["result", "error", "prompt", "acceptance", "evidence"]).optional().describe("仅 scope=task：要分页读的字段"),
   offset: z.number().int().min(0).optional().describe("起始偏移/条"),
   limit: z.number().int().min(1).optional().describe("本次返回上限（字符或条，随 scope）"),
   // v0.9.8（J4）：一行消息状态。仅 scope=mail 有意义——按 messageId 返回
@@ -125,7 +125,7 @@ export const ReadShape = {
 export type ReadArgs = {
   scope: "inbox" | "mail" | "task" | "peer" | "peer-msg" | "journal" | "handoff";
   id?: string;
-  field?: "result" | "error" | "prompt" | "acceptance";
+  field?: "result" | "error" | "prompt" | "acceptance" | "evidence";
   offset?: number;
   limit?: number;
   statusOnly?: boolean;
@@ -135,7 +135,7 @@ export type ReadArgs = {
 export interface MailboxReadCore {
   xc_check_inbox(args: { thread?: string }, connectionKey: string): Promise<ToolResult>;
   xc_mail_read(args: { messageId: string; offset?: number; limit?: number; statusOnly?: boolean }, connectionKey: string): Promise<ToolResult>;
-  xc_task_read(args: { taskId: string; field: "result" | "error" | "prompt" | "acceptance"; offset?: number; limit?: number }, connectionKey: string): Promise<ToolResult>;
+  xc_task_read(args: { taskId: string; field: "result" | "error" | "prompt" | "acceptance" | "evidence"; offset?: number; limit?: number }, connectionKey: string): Promise<ToolResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -160,9 +160,11 @@ function inboxEntry(
   m: TeamMessage,
   budgetItem: number,
   gate?: ToolGateRenderResult,
-): { entry: Record<string, unknown>; block: string; cost: number; truncated: boolean } {
+): { entry: Record<string, unknown>; block: string; body: string; cost: number; truncated: boolean } {
   const source = gate?.text ?? m.content;
   const cut = truncateField(source, budgetItem, sha256Of);
+  const renderSource = gate === undefined ? compactReceiptContent(source) : source;
+  const renderCut = renderSource === source ? cut : truncateField(renderSource, budgetItem, sha256Of);
   const entry: Record<string, unknown> = {
     ...m,
     content: cut.text,
@@ -189,8 +191,8 @@ function inboxEntry(
   // 会被当已渲染工件原样升级进注入面。现在恒走 renderTeamEnvelope 的「恒由消息
   // 元数据重建」路径（正文先剥伪造标记再重包，from/横幅/interrupt 属性只随元数据）。
   // 伪造标记只活在磁盘真源与 JSON entry 原文（下方 entry 不动，保留真值层）。
+  const body = renderCut.text + (renderCut.truncated ? `\n${truncateNote("mail", m.id, renderCut.truncated.shown, renderCut.truncated.total)}` : "");
   {
-    const body = cut.text + (cut.truncated ? `\n${truncateNote("mail", m.id, cut.truncated.shown, cut.truncated.total)}` : "");
     const cls = classifyFrame(m.content);
     block = renderTeamEnvelope({
       frameType: cls.kind === "frame" ? cls.frameType : "chat",
@@ -204,7 +206,77 @@ function inboxEntry(
       ...(m.refs !== undefined ? { refs: m.refs } : {}),
     });
   }
-  return { entry, block, cost: JSON.stringify(entry).length + block.length, truncated: cut.truncated !== undefined };
+  return { entry, block, body, cost: JSON.stringify(entry).length + block.length, truncated: cut.truncated !== undefined || renderCut.truncated !== undefined };
+}
+
+interface InboxRenderUnit {
+  messages: TeamMessage[];
+  entries: Array<ReturnType<typeof inboxEntry>>;
+  block: string;
+  cost: number;
+}
+
+/** Same-task ordinary messages share one envelope; urgent/interrupt keep their own. */
+function inboxRenderUnits(
+  unread: TeamMessage[],
+  current: TeamMessage[],
+  team: TeamState,
+  entryById: Map<string, ReturnType<typeof inboxEntry>>,
+): InboxRenderUnit[] {
+  const eligible = new Map<string, TeamMessage[]>();
+  for (const message of unread) {
+    if (message.urgent === true || message.interrupt === true || message.refs !== undefined) continue;
+    const key = threadKeyOf(message, current);
+    if (!team.tasks.some((task) => task.id === key)) continue;
+    const group = eligible.get(key) ?? [];
+    group.push(message);
+    eligible.set(key, group);
+  }
+  const frameLabel = (message: TeamMessage): string => {
+    const frame = classifyFrame(message.content);
+    return frame.kind === "frame" ? frame.frameType : "chat";
+  };
+  const units: InboxRenderUnit[] = [];
+  const emitted = new Set<string>();
+  const solo = new Set<string>();
+  for (const message of unread) {
+    if (solo.has(message.id) || emitted.has(message.id)) continue;
+    const key = threadKeyOf(message, current);
+    const grouped = eligible.get(key);
+    if (grouped === undefined || grouped.length < 2) {
+      const entry = entryById.get(message.id)!;
+      units.push({ messages: [message], entries: [entry], block: entry.block, cost: entry.cost });
+      continue;
+    }
+    for (const item of grouped) emitted.add(item.id);
+    const first = grouped[0]!;
+    if (grouped.some((item) => item.from !== first.from || item.origin !== first.origin)) {
+      for (const item of grouped) {
+        solo.add(item.id);
+        const entry = entryById.get(item.id)!;
+        units.push({ messages: [item], entries: [entry], block: entry.block, cost: entry.cost });
+      }
+      continue;
+    }
+    const entries = grouped.map((item) => entryById.get(item.id)!);
+    const body = entries.map((entry, index) => {
+      const item = grouped[index]!;
+      return `--- [${index + 1}/${entries.length}] ${item.from} → ${item.to} | msg=${item.id} | ${frameLabel(item)} ---\n${entry.body}`;
+    }).join("\n\n");
+    const block = renderTeamEnvelope({
+      frameType: "task-thread",
+      from: first.from,
+      content: body,
+      ...(first.origin !== undefined ? { origin: first.origin } : {}),
+    });
+    units.push({
+      messages: grouped,
+      entries,
+      block,
+      cost: entries.reduce((sum, entry) => sum + JSON.stringify(entry.entry).length, 0) + block.length,
+    });
+  }
+  return units;
 }
 
 export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
@@ -252,19 +324,21 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
             }
           }
           const entryById = new Map(unread.map((m) => [m.id, inboxEntry(m, budget.item, gated.get(m.id))] as const));
-          const costOf = (m: (typeof unread)[number]): number => entryById.get(m.id)!.cost;
+          const units = inboxRenderUnits(unread, current, team, entryById);
           // J1：批次窗口 = 纠错面（用满 budget.total 内它自己的开销）+ 普通面（剩余预算）。
-          // 无纠错消息时两段合并与 v0.9.7 的「单窗口前缀」逐字节等价（priorityWindow=0）。
-          const priorityUnread = unread.filter((m) => isInterruptOrSteer(m));
-          const normalUnread = unread.filter((m) => !isInterruptOrSteer(m));
-          const priorityWindow = batchWindowCount(priorityUnread.map(costOf), budget.total);
-          const prioritySpent = priorityUnread.slice(0, priorityWindow).reduce((sum, m) => sum + costOf(m), 0);
+          // 合并块是原子单位：整块进窗口或整块留箱，不会被截成半块。
+          const priorityUnits = units.filter((unit) => unit.messages.some((m) => isInterruptOrSteer(m)));
+          const normalUnits = units.filter((unit) => !unit.messages.some((m) => isInterruptOrSteer(m)));
+          const priorityWindow = batchWindowCount(priorityUnits.map((unit) => unit.cost), budget.total);
+          const prioritySpent = priorityUnits.slice(0, priorityWindow).reduce((sum, unit) => sum + unit.cost, 0);
           const normalWindow = batchWindowCount(
-            normalUnread.map(costOf),
+            normalUnits.map((unit) => unit.cost),
             Math.max(0, budget.total - prioritySpent),
           );
-          const windowed = [...priorityUnread.slice(0, priorityWindow), ...normalUnread.slice(0, normalWindow)];
-          const entries = windowed.map((m) => entryById.get(m.id)!);
+          const windowedUnits = [...priorityUnits.slice(0, priorityWindow), ...normalUnits.slice(0, normalWindow)];
+          const windowed = windowedUnits.flatMap((unit) => unit.messages);
+          const entries = windowedUnits.flatMap((unit) => unit.entries);
+          const blocks = windowedUnits.map((unit) => unit.block);
           await acknowledgeMailbox(
             stateRoot,
             me.teamId,
@@ -295,12 +369,14 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
           return {
             messages: windowed,
             entries,
+            blocks,
             threadGroup,
             thread,
             totalUnread: unread.length,
             // J1：本批里纠错（interrupt/steer）条的条数——审计面据此区分
             // 「普通积压被截断」与「纠偏已优先占预算」两种形态。
-            interruptWindowed: priorityUnread.slice(0, priorityWindow).length,
+            interruptWindowed: windowedUnits.slice(0, priorityWindow)
+              .reduce((sum, unit) => sum + unit.messages.filter((m) => isInterruptOrSteer(m)).length, 0),
             gatedRefused: [...gated.values()].filter((g) => g.gate === "refuse").length,
             gatedPassed: [...gated.values()].filter((g) => g.gate === "pass").length,
           };
@@ -326,7 +402,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
         // 只置 readAt），截断只发生在返回 payload；content[2] 追加逐条信封块。
         const truncatedCount = consumed.entries.filter((e) => e.truncated).length;
         const messages = consumed.entries.map((e) => e.entry);
-        const envelopeBlocks = consumed.entries.map((e) => e.block);
+        const envelopeBlocks = [...consumed.blocks];
         if (batchTruncated) {
           envelopeBlocks.push(
             `[批次已按注入预算截断：本批消费 ${consumed.messages.length}/${consumed.totalUnread} 条；`
@@ -467,7 +543,9 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
         if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
         const task = getTask(team, args.taskId);
         if (task === undefined) throw invalidParamsError(`unknown task "${args.taskId}"`);
-        const text = args.field === "prompt" ? task.prompt : (task[args.field] ?? "");
+        const text = args.field === "evidence"
+          ? JSON.stringify(task.evidence, null, 2)
+          : args.field === "prompt" ? task.prompt : (task[args.field] ?? "");
         const itemBudget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env).item;
         const page = paginateText(text, args.offset, args.limit, itemBudget);
         return okResult(

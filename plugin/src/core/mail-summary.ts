@@ -36,9 +36,9 @@ export interface MailSummary {
   mustProcessCount: number;
 }
 
-function frameOf(message: TeamMessage): Record<string, unknown> | undefined {
+function frameOf(message: TeamMessage | string): Record<string, unknown> | undefined {
   try {
-    const value: unknown = JSON.parse(message.content);
+    const value: unknown = JSON.parse(typeof message === 'string' ? message : message.content);
     return typeof value === 'object' && value !== null && !Array.isArray(value)
       ? value as Record<string, unknown> : undefined;
   } catch {
@@ -182,6 +182,21 @@ export function groupMailByThread(
     const bRank = Math.min(...b.messages.map(messagePriority));
     return aRank - bRank || a.messages[0]!.ts - b.messages[0]!.ts;
   });
+}
+
+/** Compact receipt evidence for inbox injection only; stored payloads stay unchanged. */
+export function compactReceiptContent(content: string): string {
+  const frame = frameOf(content);
+  if (frame?.['type'] !== 'task-receipt' || !Array.isArray(frame['evidence'])) return content;
+  const evidence = frame['evidence'] as unknown[];
+  const evidencePaths = evidence.map((item) => {
+    if (typeof item !== 'object' || item === null) return String(item);
+    const record = item as Record<string, unknown>;
+    const hash = typeof record['sha256'] === 'string' ? record['sha256'] : '';
+    const shortHash = hash.length > 12 ? `${hash.slice(0, 12)}…` : hash;
+    return `${String(record['path'] ?? '?')} (sha256=${shortHash || '?'})`;
+  });
+  return JSON.stringify({ ...frame, evidence: `evidence=${evidence.length}`, evidencePaths });
 }
 
 function excerptOf(message: TeamMessage): string {
