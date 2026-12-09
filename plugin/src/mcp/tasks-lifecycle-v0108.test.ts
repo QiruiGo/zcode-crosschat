@@ -14,7 +14,7 @@
  * 工具层全部走真实 MCP 入口（McpServer + Client + InMemoryTransport）；
  * 清扫由 sweepStaleTasksOnce（server 周期清扫的同一实现路径）驱动。
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -339,6 +339,34 @@ describe("v0.10.8-02：旧 attempt 续接说明（xc_report status=continuation�
     expect(rec.history.filter((e) => e.event === "continuation")).toHaveLength(1);
     expect(readFileSync(join(stateRoot, "tasks", taskId, "journal.md"), "utf8")).toBe(journalAfterFirst);
     expect(events().filter((e) => e["event"] === "task-continuation")).toHaveLength(1);
+  });
+
+  it("journal 写入失败：不记 continuation、不改任务、无审计；排障后重试恰好落一条", async () => {
+    const { taskId, attemptId } = await sweptFixture();
+    const taskDir = join(stateRoot, "tasks", taskId);
+    mkdirSync(join(stateRoot, "tasks"), { recursive: true });
+    writeFileSync(taskDir, "block journal directory", "utf8");
+    as("b");
+    const failed = await callTool(client, "xc_report", {
+      taskId, attemptId, status: "continuation", result: "排障后可重试的说明",
+    });
+    expect(failed.isError).toBe(true);
+    const rec = await taskOf(taskId);
+    expect(rec.status).toBe("pending");
+    expect(rec.assignee).toBeNull();
+    expect(rec.attemptId).toBeNull();
+    expect(rec.history.some((entry) => entry.event === "continuation")).toBe(false);
+    expect(events().filter((event) => event["event"] === "task-continuation")).toHaveLength(0);
+
+    unlinkSync(taskDir);
+    const retried = await callTool(client, "xc_report", {
+      taskId, attemptId, status: "continuation", result: "排障后可重试的说明",
+    });
+    expect(retried.isError, JSON.stringify(toolPayload(retried))).toBeFalsy();
+    const journalText = readFileSync(join(taskDir, "journal.md"), "utf8");
+    expect(journalText.split("续接说明")).toHaveLength(2);
+    expect((await taskOf(taskId)).history.filter((entry) => entry.event === "continuation")).toHaveLength(1);
+    expect(events().filter((event) => event["event"] === "task-continuation")).toHaveLength(1);
   });
 
   it("冒用防护：创建者拿回执里的 attemptId 冒充 → not_attempt_owner；陌生 attemptId → continuation_attempt_unknown", async () => {

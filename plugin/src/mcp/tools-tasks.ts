@@ -1215,12 +1215,12 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                   message: `attempt ${args.attemptId} already filed its continuation note`,
                 });
               }
-              appendTaskHistory(task, "continuation", me.agentKey, args.attemptId);
-              await writeTeam(stateRoot, team);
               const journalPath = taskJournalPath(stateRoot, task.id);
               await mkdir(dirname(journalPath), { recursive: true });
               await appendFile(journalPath,
                 `## 续接说明（attempt ${args.attemptId}，by ${me.agentKey}）\n\n${args.result!.trim()}\n\n`, "utf8");
+              appendTaskHistory(task, "continuation", me.agentKey, args.attemptId);
+              await writeTeam(stateRoot, team);
               return { continuation: true as const, taskId: task.id, status: "continuation" as const, attemptId: args.attemptId };
             }
             // ---- §2.6 硬校验（结构化错误码优先，M1 纯函数兜底复核）----
