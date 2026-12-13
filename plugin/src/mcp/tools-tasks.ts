@@ -37,7 +37,7 @@ import {
   type UrgentReportState,
   type WakeReceiptState,
 } from "./render.js";
-import { withTeamLock, withSessionTurnLock, SessionTurnBusyError } from "../core/lock.js";
+import { withRegistryLock, withTeamLock, withSessionTurnLock, SessionTurnBusyError } from "../core/lock.js";
 import { attemptWake } from "../engine/wake.js";
 import { identityStore } from "./identity.js";
 import { sanitizeKey } from "../core/sanitize.js";
@@ -629,7 +629,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           if (toKey === me.agentKey) throw invalidParamsError("cannot dispatch to yourself");
           const now = Date.now();
 
-          const prepared = await withTeamLock(stateRoot, me.teamId, async () => {
+          // registry → team 是唯一合法锁序；与登记清理共用 registry 锁，
+          // 防止清理复验与新派单并发插入未结任务。
+          const prepared = await withRegistryLock(stateRoot, () => withTeamLock(stateRoot, me.teamId, async () => {
             // 锁内重读重验（§2.7-4）。
             let team = await readTeam(stateRoot, me.teamId);
             let teamResetWarning: string | undefined;
@@ -821,7 +823,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               openTaskIds,
               sessionRunning,
             };
-          });
+          }), { waitMs: 15_000 });
 
           if (prepared.kind === "duplicate") {
             // v0.7.1（规模压-B3）：回执披露去重键与首派方——键不含发送方，命中时调用方
@@ -901,7 +903,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             delivered: sent.delivered,
             ...(mailboxOnly ? { delivery: "mailbox" as const } : {}),
             ...(deferred !== undefined ? { deferred } : {}),
-            ...(prepared.sessionRunning ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
+            ...(prepared.busy ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
             ...(args.priority !== undefined ? { priority: args.priority } : {}),
             ...(prepared.teamResetWarning !== undefined ? { teamResetWarning: prepared.teamResetWarning } : {}),
             ...(sent.wakeLog ? { wakeLog: sent.wakeLog } : {}),
@@ -1196,19 +1198,23 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               });
             }
             if (args.status === "continuation") {
-              const revoked = task.history.find(
+              const revokedIndex = task.history.findIndex(
                 (entry) => entry.event === "revoked-stale" && entry.attemptId === args.attemptId,
               );
+              const revoked = revokedIndex >= 0 ? task.history[revokedIndex] : undefined;
+              // 重新认领后即使再次 stale 回 pending，旧 attempt 的补交窗口也已永久关闭。
+              const reclaimedAfterRevoke = revokedIndex >= 0 && task.history
+                .slice(revokedIndex + 1).some((entry) => entry.event === "claimed");
               if (task.status !== "pending") {
                 throw new ToolError({
                   error: "continuation_not_available", taskId: task.id,
                   message: `continuation is only available for a task swept back to pending; task ${task.id} is ${task.status}`,
                 });
               }
-              if (revoked === undefined) {
+              if (revoked === undefined || reclaimedAfterRevoke) {
                 throw new ToolError({
                   error: "continuation_attempt_unknown", taskId: task.id,
-                  message: `attempt ${args.attemptId} is not a stale-revoked attempt of task ${task.id}`,
+                  message: `attempt ${args.attemptId} is not an eligible stale-revoked attempt of task ${task.id}`,
                 });
               }
               const owned = task.history.some(

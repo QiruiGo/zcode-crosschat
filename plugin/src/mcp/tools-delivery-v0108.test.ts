@@ -52,6 +52,11 @@ afterEach(async () => {
   rmSync(peerRoot, { recursive: true, force: true });
 });
 
+function asLead(): void {
+  identityStore.unbind("__stdio__");
+  identityStore.bind("__stdio__", { sessionKey: "xc:default:a", teamId: "default", name: "a", agentKey: "a", sessionId: "sess_a", role: "peer", boundAt: Date.now() });
+}
+
 function events(): Array<Record<string, unknown>> {
   if (!existsSync(engineLogFile(stateRoot))) return [];
   return readFileSync(engineLogFile(stateRoot), "utf8").split("\n").filter((line) => line.trim() !== "")
@@ -103,6 +108,7 @@ describe("v0.10.8-01：xc_dispatch 投递方式", () => {
     expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Invalid option") });
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(0);
     expect((await readTeam(stateRoot, "default"))!.tasks).toHaveLength(0);
+    expect(events()).toEqual([]);
   });
 
   it("与 N1 冷却叠加：mailbox 零新增唤醒审计、无冷却回执", async () => {
@@ -134,6 +140,27 @@ describe("v0.10.8-01：xc_dispatch 投递方式", () => {
         openTaskIds: [], sessionRunning: true,
       }),
     ]);
+  });
+
+  it("dispatch schema 剥离 urgent/steer/interrupt：mailbox 正常落单，不触发 relay 互斥拒绝", async () => {
+    const result = await callTool(client, "xc_dispatch", { to: "b", title: "schema strip", prompt: "work", delivery: "mailbox", urgent: true, steer: true, interrupt: true });
+    expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
+    expect(toolPayload(result)).toMatchObject({ delivery: "mailbox", delivered: "mailbox" });
+    expect((await readTeam(stateRoot, "default"))!.tasks).toHaveLength(1);
+    const schema = (await client.listTools()).tools.find((tool) => tool.name === "xc_dispatch")!.inputSchema as { properties: Record<string, unknown> };
+    expect(Object.keys(schema.properties)).not.toEqual(expect.arrayContaining(["urgent", "steer", "interrupt"]));
+  });
+
+  it("仅有开放任务但会话 idle：忙回执仍带 wakeDeferred", async () => {
+    const existing = await callTool(client, "xc_dispatch", { to: "b", title: "existing", prompt: "one" });
+    const taskId = toolPayload(existing)["taskId"] as string;
+    identityStore.unbind("__stdio__");
+    identityStore.bind("__stdio__", { sessionKey: "xc:default:b", teamId: "default", name: "b", agentKey: "b", sessionId: "sess_b", role: "worker", boundAt: Date.now() });
+    expect((await callTool(client, "xc_claim", { taskId })).isError).toBeFalsy();
+    await writeSession(stateRoot, { sessionId: "sess_b", cwd: root, startedAt: Date.now() - 60_000, lastSeen: Date.now(), liveness: "idle", livenessTs: Date.now() });
+    asLead();
+    const result = await callTool(client, "xc_dispatch", { to: "b", title: "second", prompt: "two", delivery: "mailbox" });
+    expect(toolPayload(result)).toMatchObject({ deferred: { reason: "busy", openTaskIds: [taskId] }, wakeDeferred: "recipient-turn-running" });
   });
 
   it("看门狗补醒照常，且不产生 delivery-lease-expired", async () => {
@@ -190,6 +217,8 @@ describe("v0.10.8-01：xc_relay 投递方式", () => {
     expect(toolPayload(result)).toMatchObject({ error: "delivery_exclusive_params" });
     expect(String(toolPayload(result)["message"])).toContain("delivery");
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(0);
+    expect((await readTeam(stateRoot, "default"))!.tasks).toHaveLength(0);
+    expect(events()).toEqual([]);
   });
 
   it("非法 delivery：schema 拒绝且零写入", async () => {
@@ -197,6 +226,7 @@ describe("v0.10.8-01：xc_relay 投递方式", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("Invalid option") });
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(0);
+    expect(events()).toEqual([]);
   });
 
   it("mailbox 与 N1 冷却叠加：零新增 wake-skipped", async () => {

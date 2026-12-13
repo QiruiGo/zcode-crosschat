@@ -828,6 +828,30 @@ describe('v0.9.1 G-10：peer 轴 refs 只随文件退化件（pipe 帧白名单�
     }
   }, 20000);
 
+  it('peer mailbox delivery writes matching delivery fields to peer-sent and relay-peer audits', async () => {
+    await seedTeam();
+    bindIdentity();
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    try {
+      const targetSession = 'sess_peer_delivery_audit';
+      setPeerSessionContext({ sessionId: 'sess_a', name: 'alice', pid: process.pid, root: peerRoot });
+      await writePeerRecord(peerRoot, peerRecordFixture(process.pid, 'sess_a', 'alice'));
+      await writePeerRecord(peerRoot, peerRecordFixture(child.pid!, targetSession, 'bob'));
+      await writePeerKeyFile(peerRoot, child.pid!, `\\\\.\\pipe\\xc-v091-test-${child.pid!}`, {
+        peerToken: 'a'.repeat(32), pidDomain: localPidDomain(),
+      });
+      const result = await xcRelay(
+        { stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: 'false' } },
+        core(), { to: 'bob[peer]', msg: 'mailbox audit', delivery: 'mailbox' }, 'conn-a', false,
+      );
+      expect(payloadOf_(result)).toMatchObject({ receipt: 'delivered', via: 'file', delivery: 'mailbox' });
+      const peerEvents = readFileSync(join(peerRoot, 'logs', 'peer.jsonl'), 'utf8').trim().split('\n')
+        .map((line) => JSON.parse(line) as { event: Record<string, unknown> }).map((row) => row.event);
+      expect(peerEvents.find((event) => event['event'] === 'peer-sent')).toMatchObject({ delivery: 'mailbox', receipt: 'delivered', via: 'file' });
+      expect(engineEvents().find((event) => event['event'] === 'relay-peer')).toMatchObject({ delivery: 'mailbox', receipt: 'delivered', via: 'file' });
+    } finally { child.kill(); }
+  }, 20000);
+
   it('管道 MsgFrame 白名单冻结：带 refs 的 msg 帧被整帧拒收（unknown field）——pipe 路径不可能携带引用', async () => {
     // 这是「refs 只在文件退化路径生效」的根因证明：封闭字段集对未知字段整帧拒绝
     // （transport/frames.ts validateFrame；混合版本端点同规）。

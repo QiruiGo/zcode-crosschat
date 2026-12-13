@@ -15,7 +15,7 @@ import { payloadOf, type ToolResult } from '../mcp/protocol.js';
 /** 真实 McpServer 注册面 + InMemoryTransport；工具调用不直调 handler。 */
 export async function connectToolClient(
   deps: ToolDeps,
-  options: { decoratePendingNotices?: boolean } = {},
+  options: { decoratePendingNotices?: boolean; transportSessionId?: string } = {},
 ): Promise<{ client: Client; close(): Promise<void> }> {
   const server = new McpServer({ name: 'xc-v0107-test', version: '0.10.7' });
   if (options.decoratePendingNotices === true) decorateToolCallsWithPendingInterruptNotice(server, deps);
@@ -30,6 +30,7 @@ export async function connectToolClient(
   registerReviewTools(server, deps, core, registry);
   const client = new Client({ name: 'xc-v0107-test-client', version: '0.10.7' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  if (options.transportSessionId !== undefined) serverTransport.sessionId = options.transportSessionId;
   await server.connect(serverTransport);
   await client.connect(clientTransport);
   return {

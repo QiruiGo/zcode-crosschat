@@ -239,7 +239,7 @@ describe("v0.10.8-02：清扫回执 status=pending（有意变更，旧值 faile
     // 其它回执合并为一组；摘要、交接包与发出未读均不按 pending 丢弃。
     const memberPending = createMessage("b", "a", message.content, { taskId: message.taskId, sourceTaskId: message.taskId, sourceTaskStatus: "pending" });
     expect(mustProcessMessage(memberPending)).toBe(true);
-    const failed = createMessage("b", "a", JSON.stringify({ type: "task-receipt", taskId: message.taskId, status: "failed" }));
+    const failed = createMessage("b", "a", JSON.stringify({ type: "task-receipt", taskId: message.taskId, status: "failed" }), { sourceTaskId: message.taskId });
     const groups = groupMailByThread([memberPending, failed], [], team);
     expect(groups).toHaveLength(1);
     expect(groups[0]).toMatchObject({ key: message.taskId, mustProcess: 2 });
@@ -370,6 +370,30 @@ describe("v0.10.8-02：旧 attempt 续接说明（xc_report status=continuation�
     expect(events().filter((event) => event["event"] === "task-continuation")).toHaveLength(1);
   });
 
+  it("journal 已写但 writeTeam 失败：重试最多重复说明且资格不丢失", async () => {
+    const { taskId, attemptId } = await sweptFixture();
+    const teamState = await import("../core/teamstate.js");
+    const originalWrite = teamState.writeTeam;
+    const failure = new Error("injected team write failure");
+    const writeSpy = vi.spyOn(teamState, "writeTeam").mockRejectedValueOnce(failure);
+    as("b");
+    const failed = await callTool(client, "xc_report", { taskId, attemptId, status: "continuation", result: "写团队状态前留下的说明" });
+    expect(failed.isError).toBe(true);
+    expect(toolPayload(failed)["error"]).toBe("internal");
+    expect(readFileSync(join(stateRoot, "tasks", taskId, "journal.md"), "utf8")).toContain("写团队状态前留下的说明");
+    expect((await taskOf(taskId)).history.some((entry) => entry.event === "continuation")).toBe(false);
+    writeSpy.mockRestore();
+    expect(teamState.writeTeam).toBe(originalWrite);
+    const retried = await callTool(client, "xc_report", { taskId, attemptId, status: "continuation", result: "写团队状态前留下的说明" });
+    expect(retried.isError, JSON.stringify(toolPayload(retried))).toBeFalsy();
+    const journal = readFileSync(join(stateRoot, "tasks", taskId, "journal.md"), "utf8");
+    expect(journal.split("写团队状态前留下的说明")).toHaveLength(3);
+    expect((await taskOf(taskId)).history.filter((entry) => entry.event === "continuation")).toHaveLength(1);
+    const third = await callTool(client, "xc_report", { taskId, attemptId, status: "continuation", result: "不允许第三次" });
+    expect(toolPayload(third)).toMatchObject({ error: "continuation_already_filed" });
+    expect(readFileSync(join(stateRoot, "tasks", taskId, "journal.md"), "utf8")).toBe(journal);
+  });
+
   it("冒用防护：创建者拿回执里的 attemptId 冒充 → not_attempt_owner；陌生 attemptId → continuation_attempt_unknown", async () => {
     const { taskId, attemptId } = await sweptFixture();
     // 创建者 a 从清扫回执里读得到 attemptId（帧内字段），但不是该 attempt 的认领人。
@@ -437,6 +461,59 @@ describe("v0.10.8-02：旧 attempt 续接说明（xc_report status=continuation�
     const journal = await callTool(client, "xc_read", { scope: "journal", id: taskId });
     expect(journal.isError).toBeFalsy();
     expect(String(toolPayload(journal)["text"])).toContain("接手指引：先看迁移日志");
+  });
+
+  it("重新认领后再次 stale 回 pending：旧 attempt 不得续接", async () => {
+    const { taskId, attemptId } = await sweptFixture();
+    const team = (await readTeam(stateRoot, "default"))!;
+    const task = team.tasks.find((entry) => entry.id === taskId)!;
+    task.history.push(
+      { ts: Date.now(), event: "claimed", by: "c", attemptId: "attempt-reclaimed" },
+      { ts: Date.now(), event: "revoked-stale", by: "engine", attemptId: "attempt-reclaimed" },
+    );
+    task.status = "pending";
+    task.assignee = null;
+    task.attemptId = null;
+    await writeTeam(stateRoot, team);
+    as("b");
+    const result = await callTool(client, "xc_report", { taskId, attemptId, status: "continuation", result: "旧窗口已关闭" });
+    expect(result.isError).toBe(true);
+    expect(toolPayload(result)).toMatchObject({ error: "continuation_attempt_unknown", taskId });
+    expect(existsSync(join(stateRoot, "tasks", taskId, "journal.md"))).toBe(false);
+  });
+
+  it("真实并发：旧 attempt 续交与重新 claim 线性化，不出现双写", async () => {
+    const { taskId, attemptId } = await sweptFixture();
+    const deps = { stateRoot, workspace: root, env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: "false", XC_MEM_WAKE_GATE: "off" } };
+    const oldConn = await connectToolClient(deps, { transportSessionId: "old-attempt" });
+    const newConn = await connectToolClient(deps, { transportSessionId: "new-claim" });
+    identityStore.bind("old-attempt", { sessionKey: "xc:default:b", teamId: "default", name: "b", agentKey: "b", sessionId: "sess_b", role: "worker", boundAt: Date.now() });
+    identityStore.bind("new-claim", { sessionKey: "xc:default:c", teamId: "default", name: "c", agentKey: "c", sessionId: "sess_c", role: "worker", boundAt: Date.now() });
+    try {
+      const [continuation, reclaim] = await Promise.all([
+        callTool(oldConn.client, "xc_report", { taskId, attemptId, status: "continuation", result: "并发补交" }),
+        callTool(newConn.client, "xc_claim", { taskId }),
+      ]);
+      expect(reclaim.isError).toBeFalsy();
+      const rec = await taskOf(taskId);
+      expect(rec.status).toBe("claimed");
+      expect(rec.assignee).toBe("c");
+      if (continuation.isError) {
+        expect(toolPayload(continuation)).toMatchObject({ error: "not_assignee" });
+        expect(rec.history.filter((entry) => entry.event === "continuation")).toHaveLength(0);
+      } else {
+        expect(rec.history.filter((entry) => entry.event === "continuation" && entry.attemptId === attemptId)).toHaveLength(1);
+        expect(readFileSync(join(stateRoot, "tasks", taskId, "journal.md"), "utf8")).toContain("并发补交");
+      }
+      const late = await callTool(oldConn.client, "xc_report", { taskId, attemptId, status: "continuation", result: "二次补交" });
+      expect(late.isError).toBe(true);
+      expect(toolPayload(late)).toMatchObject({ error: "not_assignee" });
+    } finally {
+      await oldConn.close();
+      await newConn.close();
+      identityStore.unbind("old-attempt");
+      identityStore.unbind("new-claim");
+    }
   });
 
   it("入口闸：在途 attempt 申报 → continuation_not_available；evidence / urgent 组合与空说明 → 拒绝且零写入", async () => {
