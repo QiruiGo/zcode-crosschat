@@ -217,6 +217,8 @@ interface InboxRenderUnit {
   entries: Array<ReturnType<typeof inboxEntry>>;
   block: string;
   cost: number;
+  /** v0.10.8 修复轮（ADV-7）：合并块按批次预算硬切过（信封面截断，消费原子性不变）。 */
+  blockTruncated?: boolean;
 }
 
 /** Same-task ordinary messages share one envelope; urgent/interrupt keep their own. */
@@ -225,6 +227,7 @@ function inboxRenderUnits(
   current: TeamMessage[],
   team: TeamState,
   entryById: Map<string, ReturnType<typeof inboxEntry>>,
+  blockBudgetTotal: number,
 ): InboxRenderUnit[] {
   const eligible = new Map<string, TeamMessage[]>();
   for (const message of unread) {
@@ -242,8 +245,15 @@ function inboxRenderUnits(
   const units: InboxRenderUnit[] = [];
   const emitted = new Set<string>();
   const solo = new Set<string>();
+  const eligibleIds = new Set([...eligible.values()].flat().map((message) => message.id));
   for (const message of unread) {
     if (solo.has(message.id) || emitted.has(message.id)) continue;
+    if (!eligibleIds.has(message.id)) {
+      solo.add(message.id);
+      const entry = entryById.get(message.id)!;
+      units.push({ messages: [message], entries: [entry], block: entry.block, cost: entry.cost });
+      continue;
+    }
     const key = threadKeyOf(message, current);
     const grouped = eligible.get(key);
     if (grouped === undefined || grouped.length < 2) {
@@ -266,17 +276,38 @@ function inboxRenderUnits(
       const item = grouped[index]!;
       return `--- [${index + 1}/${entries.length}] ${item.from} → ${item.to} | msg=${item.id} | ${frameLabel(item)} ---\n${entry.body}`;
     }).join("\n\n");
-    const block = renderTeamEnvelope({
+    let block = renderTeamEnvelope({
       frameType: "task-thread",
       from: first.from,
       content: body,
       ...(first.origin !== undefined ? { origin: first.origin } : {}),
     }, { preserveItemHeaders: true });
+    // ADV-7 修复：合并块是拼接产物，单条路径的 item 截断兜不住它——batchWindowCount
+    // 的「保底第一条」会无条件放行首个 unit，而 envelopeText 原样注入无下游截断，
+    // 超大块会让注入面超过批次预算且随消息数线性增长。对齐 peer 面 placeGroup 的
+    // 保底硬切口径：超批次总预算的合并块硬切到预算内并附全文指针；磁盘真源、JSON
+    // entry 与「整块消费/整块留箱」的原子性均不变。
+    let blockTruncated = false;
+    if (block.length > blockBudgetTotal) {
+      const total = block.length;
+      const noteFor = (shown: number): string =>
+        `[合并信封已按注入预算（${blockBudgetTotal} 字符）截断：显示 ${shown}/${total} 字符`
+        + ` —— 逐条全文见本响应 JSON messages，或用 xc_read({scope:"mail", id:"${first.id}"}) 起始分页读取]`;
+      let shown = Math.max(0, blockBudgetTotal - 1);
+      let note = noteFor(shown);
+      while (shown > 0 && shown + note.length + 1 > blockBudgetTotal) {
+        shown = Math.max(0, blockBudgetTotal - note.length - 1);
+        note = noteFor(shown);
+      }
+      block = `${block.slice(0, shown)}\n${note}`;
+      blockTruncated = true;
+    }
     units.push({
       messages: grouped,
       entries,
       block,
       cost: entries.reduce((sum, entry) => sum + JSON.stringify(entry.entry).length, 0) + block.length,
+      ...(blockTruncated ? { blockTruncated: true } : {}),
     });
   }
   return units;
@@ -327,7 +358,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
             }
           }
           const entryById = new Map(unread.map((m) => [m.id, inboxEntry(m, budget.item, gated.get(m.id))] as const));
-          const units = inboxRenderUnits(unread, current, team, entryById);
+          const units = inboxRenderUnits(unread, current, team, entryById, budget.total);
           // J1：批次窗口 = 纠错面（用满 budget.total 内它自己的开销）+ 普通面（剩余预算）。
           // 合并块是原子单位：整块进窗口或整块留箱，不会被截成半块。
           const priorityUnits = units.filter((unit) => unit.messages.some((m) => isInterruptOrSteer(m)));
@@ -380,6 +411,8 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
             // 「普通积压被截断」与「纠偏已优先占预算」两种形态。
             interruptWindowed: windowedUnits.slice(0, priorityWindow)
               .reduce((sum, unit) => sum + unit.messages.filter((m) => isInterruptOrSteer(m)).length, 0),
+            // ADV-7：本批被块级预算硬切的合并块数（信封面截断；JSON/磁盘不动）。
+            blocksTruncated: windowedUnits.filter((unit) => unit.blockTruncated === true).length,
             gatedRefused: [...gated.values()].filter((g) => g.gate === "refuse").length,
             gatedPassed: [...gated.values()].filter((g) => g.gate === "pass").length,
           };
@@ -403,7 +436,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
 
         // v0.5（R-23 face inbox / R-16 队内信封）：磁盘 JSONL 行全文不动（acknowledgeMailbox
         // 只置 readAt），截断只发生在返回 payload；content[2] 追加逐条信封块。
-        const truncatedCount = consumed.entries.filter((e) => e.truncated).length;
+        const truncatedCount = consumed.entries.filter((e) => e.truncated).length + consumed.blocksTruncated;
         const messages = consumed.entries.map((e) => e.entry);
         const envelopeBlocks = [...consumed.blocks];
         if (batchTruncated) {
@@ -455,6 +488,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
             ...(diagnostics.malformed.length > 0 ? { malformedLines: diagnostics.malformed.length } : {}),
             ...(diagnostics.discarded > 0 ? { staleDiscarded: diagnostics.discarded } : {}),
             ...(batchTruncated ? { batchTruncated: true, batchTotalUnread: consumed.totalUnread, batchBudgetChars: budget.total } : {}),
+            ...(consumed.blocksTruncated > 0 ? { mergedBlockTruncated: consumed.blocksTruncated, mergedBlockBudgetChars: budget.total } : {}),
             ...(consumed.gatedRefused > 0 || consumed.gatedPassed > 0
               ? { toolRequests: { gatedRefused: consumed.gatedRefused, gatedPassed: consumed.gatedPassed } }
               : {}),

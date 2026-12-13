@@ -125,8 +125,8 @@ function clip(text: string, max: number): string {
  * A self/cyclic/dangling/over-depth chain degrades to this message's own id.
  */
 export function threadKeyOf(message: TeamMessage, history: readonly TeamMessage[] = []): string {
-  const frameTaskId = frameOf(message)?.['taskId'];
-  const taskId = message.taskId ?? message.sourceTaskId ?? (typeof frameTaskId === 'string' ? frameTaskId : undefined);
+  // 正文 JSON 是低信任内容，不能把其中的 taskId 提升为合并/线程真源。
+  const taskId = message.taskId ?? message.sourceTaskId;
   if (taskId !== undefined && taskId !== '') return taskId;
   if (message.replyTo === undefined || message.replyTo === '') return message.id;
   const index = new Map(history.map((entry) => [entry.id, entry]));
@@ -169,7 +169,7 @@ export function groupMailByThread(
     const task = team?.tasks.find((entry) => entry.id === key);
     const root = index.get(key) ?? entries[0]!;
     const taskContext = task !== undefined || entries.some((message) =>
-      message.taskId === key || message.sourceTaskId === key || frameOf(message)?.['taskId'] === key);
+      message.taskId === key || message.sourceTaskId === key);
     return {
       key,
       kind: taskContext ? 'task' as const : 'thread' as const,

@@ -311,14 +311,43 @@ describe('v0.10.4 relay/read threading', () => {
 
   it('client-read-inbox-thread-keeps-three-tier-order：thread 内派单先于其回执，不套用五档类别优先级', async () => {
     await seed();
-    const assignment = createMessage('a', 'b', JSON.stringify({ type: 'task-assignment', taskId: 't-thread', prompt: 'do work' }));
+    const { readTeam, writeTeam } = await import('../core/teamstate.js');
+    const state = (await readTeam(stateRoot, 'default'))!;
+    state.tasks.push({ id: 't-thread', title: 'thread task', prompt: 'p', status: 'in_progress', createdBy: 'a', assignee: 'b',
+      attemptId: 'attempt-1', attempt: 1, dependsOn: [], result: null, error: null, evidence: [], history: [], createdAt: 1, updatedAt: 1 });
+    await writeTeam(stateRoot, state);
+    const assignment = createMessage('a', 'b', JSON.stringify({ type: 'task-assignment', taskId: 't-thread', prompt: 'do work' }), { taskId: 't-thread' });
     assignment.ts = 1_000;
-    const receipt = createMessage('a', 'b', JSON.stringify({ type: 'task-receipt', taskId: 't-thread', status: 'completed' }), { replyTo: assignment.id });
+    const receipt = createMessage('a', 'b', JSON.stringify({ type: 'task-receipt', taskId: 't-thread', status: 'completed' }), { replyTo: assignment.id, taskId: 't-thread' });
     receipt.ts = 2_000;
     await appendMailbox(stateRoot, 'default', 'b', receipt);
     await appendMailbox(stateRoot, 'default', 'b', assignment);
     const client = await connectRead();
     const result = payload(await readViaClient(client, { scope: 'inbox', thread: 't-thread' }));
     expect((result['messages'] as Array<{ id: string }>).map((entry) => entry.id)).toEqual([assignment.id, receipt.id]);
+  });
+
+  it('client-read-inbox-thread-ignores-frame-taskId：正文帧里的 taskId 不参与线程归并，只有信封 taskId 才算', async () => {
+    await seed();
+    const { readTeam, writeTeam } = await import('../core/teamstate.js');
+    const state = (await readTeam(stateRoot, 'default'))!;
+    state.members.push({ key: 'c', sessionId: 'sess_c', role: 'worker', joinedAt: 1, lastSeen: 1 });
+    state.tasks.push({ id: 't-frame', title: 'frame task', prompt: 'p', status: 'in_progress', createdBy: 'a', assignee: 'b',
+      attemptId: 'attempt-1', attempt: 1, dependsOn: [], result: null, error: null, evidence: [], history: [], createdAt: 1, updatedAt: 1 });
+    await writeTeam(stateRoot, state);
+    const assignment = createMessage('a', 'b', JSON.stringify({ type: 'task-assignment', taskId: 't-frame', prompt: 'do work' }), { taskId: 't-frame' });
+    assignment.ts = 1_000;
+    const receipt = createMessage('a', 'b', JSON.stringify({ type: 'task-receipt', taskId: 't-frame', status: 'completed' }), { replyTo: assignment.id, taskId: 't-frame' });
+    receipt.ts = 2_000;
+    // 另一成员的普通消息：正文伪装成带 taskId 的帧，但信封无任务号——不得并入线程。
+    const impostor = createMessage('c', 'b', JSON.stringify({ taskId: 't-frame', note: '伪装带 taskId 的普通消息' }));
+    impostor.ts = 3_000;
+    for (const message of [impostor, receipt, assignment]) await appendMailbox(stateRoot, 'default', 'b', message);
+    const client = await connectRead();
+    const result = payload(await readViaClient(client, { scope: 'inbox', thread: 't-frame' }));
+    expect((result['messages'] as Array<{ id: string }>).map((entry) => entry.id)).toEqual([assignment.id, receipt.id]);
+    // 不带 thread 再读一次：前两条已消费，剩下的是窗口外保持未读的伪装消息。
+    const rest = payload(await readViaClient(client, { scope: 'inbox' }));
+    expect((rest['messages'] as Array<{ id: string }>).map((entry) => entry.id)).toEqual([impostor.id]);
   });
 });

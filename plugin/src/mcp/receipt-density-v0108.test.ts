@@ -197,6 +197,65 @@ describe("v0.10.8-03：回执密度", () => {
     expect(messages[0]!["contentTruncated"]).toBeUndefined();
     const envelope = result.envelope;
     expect(JSON.stringify(messages).length + envelope.length).toBeLessThanOrEqual(3500);
+    const left = (await readMailbox(stateRoot, "default", "a")).filter((entry) => entry.readAt === undefined);
+    expect(left.map((message) => message.id).sort()).toEqual([largeReceipt.id, largeNote.id].sort());
+    expect((await readMailbox(stateRoot, "default", "a")).find((message) => message.id === correction.id)?.readAt).toBeDefined();
+    expect((await readMailbox(stateRoot, "default", "a")).find((message) => message.id === smallReceipt.id)?.readAt).toBeDefined();
+  });
+
+  it("超大同任务合并块是批次唯一 unit 时：整块消费但注入面硬切到批次预算内并带全文指针", async () => {
+    await closeClient();
+    env = { ...env, XC_INJECT_ITEM_CHARS: "800", XC_INJECT_TOTAL_CHARS: "4000" };
+    await connect();
+    const team = (await readTeam(stateRoot, "default"))!;
+    const task = makeTask(team, { title: "超大合并块", prompt: "p", createdBy: "a" });
+    await writeTeam(stateRoot, team);
+    const now = Date.now();
+    // 12 条同任务、同发送方、同来源、无 urgent/refs 的普通消息（ADV-7 复刻形态）。
+    const messages = Array.from({ length: 12 }, (_, index) =>
+      createMessage("b", "a", `第 ${index} 条：${"X".repeat(900)}`, { taskId: task.id }));
+    for (const [index, message] of messages.entries()) {
+      await appendMailbox(stateRoot, "default", "a", { ...message, ts: now + index });
+    }
+
+    const result = await inbox();
+    // 原子性不变：整块消费，12 条全部进入本批 JSON 面。
+    expect(result.payload["messages"]).toHaveLength(12);
+    expect(result.payload["unreadCount"]).toBe(0);
+    expect(result.payload["batchTruncated"]).toBeUndefined();
+    // 注入面（信封面）受批次预算硬约束：旧实现下此处约 9713 > 4000。
+    expect(result.envelope.length).toBeLessThanOrEqual(4000);
+    expect(result.envelope).toContain("[1/12]");
+    expect(result.envelope).toContain("合并信封已按注入预算（4000 字符）截断");
+    // payload 披露块级截断；JSON entry 走单条 item 截断 + 指针（既有路径）。
+    expect(result.payload["mergedBlockTruncated"]).toBe(1);
+    expect(result.payload["mergedBlockBudgetChars"]).toBe(4000);
+    for (const entry of result.payload["messages"] as Array<Record<string, unknown>>) {
+      expect(entry["contentTruncated"]).toMatchObject({ shown: 799, total: expect.any(Number) });
+      expect(entry["contentPointer"]).toBe("xc_read");
+    }
+    // 磁盘真源逐条全文不动；复读无未读。
+    const box = await readMailbox(stateRoot, "default", "a");
+    expect(box).toHaveLength(12);
+    for (const [index, message] of box.entries()) {
+      expect(message.content).toBe(`第 ${index} 条：${"X".repeat(900)}`);
+    }
+    expect((await readMailbox(stateRoot, "default", "a")).every((message) => message.readAt !== undefined)).toBe(true);
+  });
+
+  it("同任务同发送方但 origin 不同不合并；urgent 消息独立且优先", async () => {
+    const team = (await readTeam(stateRoot, "default"))!;
+    const task = makeTask(team, { title: "来源边界", prompt: "p", createdBy: "a" });
+    await writeTeam(stateRoot, team);
+    const plain = createMessage("b", "a", "普通来源", { taskId: task.id });
+    const userOrigin = createMessage("b", "a", "用户原话", { taskId: task.id, origin: "user", originSessionId: "sess_a" });
+    const urgent = createMessage("b", "a", "紧急说明", { taskId: task.id, urgent: true });
+    for (const entry of [plain, userOrigin, urgent]) await appendMailbox(stateRoot, "default", "a", entry);
+    const result = await inbox();
+    expect(result.payload["messages"]).toHaveLength(3);
+    expect(result.envelope.match(/<crosschat-team-message /g)).toHaveLength(3);
+    expect(result.envelope).not.toContain("[1/2]");
+    expect((result.payload["messages"] as Array<{ id: string }>)[0]!.id).toBe(urgent.id);
   });
 
   it("普通在途回报附 note 只产生一条回执，不要求另发 relay", async () => {
