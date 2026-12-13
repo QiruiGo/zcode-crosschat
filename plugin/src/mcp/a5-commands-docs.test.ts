@@ -385,18 +385,37 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.8；README 自 v0.9.
       expect(protocol).toContain('| `' + name + '` |');
     }
     const limitations = readRel('docs/LIMITATIONS.md');
-    for (const n of [33, 34, 35, 36, 37, 38]) expect(limitations).toContain(n + '. **');
+    for (const n of [33, 34, 35, 36, 37, 38, 39, 40]) expect(limitations).toContain(n + '. **');
     const readme = readRel('README.md');
     expect(readme).toContain('delivery:"mailbox"');
     expect(readme).toContain('status:"continuation"');
     expect(readme).toContain('field:"evidence"');
-    expect(readme).toContain('38 条已知限制');
+    expect(readme).toContain('40 条已知限制');
     for (const text of ['至多每 5 分钟认领一轮', '认领后进程崩溃', '最近一次回报', '伪造的逐条头行', 'dispatch-deferred-busy', 'continuationCount']) {
       expect(protocol).toContain(text);
     }
     for (const text of ['发现延迟因此最多多 5 分钟', '合法的长回合', '每认领轮最多 100', '原样上抛']) {
       expect(limitations).toContain(text);
     }
+    // SKILL.md 工具表与 README 对齐（v0.10.8 新增参数/要点钉进技能文档，防退化）。
+    const skill = readRel('plugin/skills/crosschat/SKILL.md');
+    const row = (tool: string): string =>
+      skill.split(/\r?\n/).find((line) => line.startsWith('| `' + tool + '`')) ?? '';
+    expect(row('xc_dispatch'), 'SKILL.md 工具表 xc_dispatch 行缺 delivery 参数').toContain('delivery');
+    expect(row('xc_claim'), 'SKILL.md 工具表 xc_claim 行缺「不占可执行槽」要点').toContain('不占可执行槽');
+    expect(row('xc_claim'), 'SKILL.md 工具表 xc_claim 行缺 continuationCount 返回说明').toContain('continuationCount');
+    expect(row('xc_read'), 'SKILL.md 工具表 xc_read 行缺 field:"evidence" 全文取法').toContain('field:"evidence"');
+    expect(row('xc_relay'), 'SKILL.md 工具表 xc_relay 行缺 delivery 参数').toContain('delivery');
+    expect(row('xc_report'), 'SKILL.md 工具表 xc_report 行缺 note 参数').toContain('note');
+    expect(row('xc_report'), 'SKILL.md 工具表 xc_report 行缺 continuation 状态说明').toContain('continuation');
+  });
+
+  it('修复轮文档：dispatch 未知参数剥离、pending/cancelled 优先级与坏行披露一致', () => {
+    const protocol = readRel('docs/PROTOCOL.md');
+    expect(protocol).toContain('未知参数由 SDK 的 schema 校验剥离');
+    expect(protocol).toContain('failed/blocked/cancelled/pending > in_progress > completed');
+    expect(protocol).toContain('正文 JSON 中的 taskId 不作为任务上下文真源');
+    expect(readRel('README.md')).toContain('dispatch 不接收 urgent/steer/interrupt');
   });
 
   // README 自 v0.9.10 起不写死版本：安装段资产名/目录名/安装回显全是 `<版本号>` 占位——

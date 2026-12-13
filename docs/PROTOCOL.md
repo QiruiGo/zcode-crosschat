@@ -1772,7 +1772,7 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 
 - Stop 与 UserPromptSubmit 共用全部绑定邮箱汇总（按消息 id 去重）和 `core/mail-summary.ts` 单一渲染器。须处理 = interrupt/steer、urgent、任何状态回执、派单/团队动作通知、看门狗告警；普通聊天不唤醒。
 - Stop 有未拦截须处理未读时输出单行 `{"decision":"block","reason":"..."}`，不调用 `markSessionIdle`；写入 `guardAt` 并审计 `stop-guard-block{sessionId,messageIds,threadKeys?,guardRecorded}`。邮箱任一 JSONL 行不可解析或形状非法时按整箱读取失败处理：block、不 idle、审计 `guardRecorded:false`，reason 写明坏行数。写失败仍 block、审计 false；第二次 Stop 不再拦同批消息。无未读不输出，普通/已 guard 未读输出 `additionalContext` 后 idle。
-- 摘要优先级为 interrupt/steer > urgent > 回执（failed/blocked > in_progress > completed）> 通知/告警 > 普通聊天；组头与消息行最多 10 行、每行 160 字符、全文 2500 字符。任务上下文优先 taskId，否则沿 replyTo 追根（最多 32 层），坏链降级独立线索。来源索引列完整 sessionId 或「系统（无会话）」「会话不可用」，不呈现任何令牌。
+- 摘要优先级为 interrupt/steer > urgent > 回执（failed/blocked/cancelled/pending > in_progress > completed）> 通知/告警 > 普通聊天；组头与消息行最多 10 行、每行 160 字符、全文 2500 字符。任务上下文优先使用信封元数据 taskId/sourceTaskId，否则沿 replyTo 追根（最多 32 层），坏链降级独立线索；正文 JSON 中的 taskId 不作为任务上下文真源。来源索引列完整 sessionId 或「系统（无会话）」「会话不可用」，不呈现任何令牌。
 - 唤醒判定为 config.json `wake_enabled` > env `XC_WAKE_ENABLED` > 默认；仅主控且前两层都未设时默认 true，来源 `interactive-lead`，且只放行本次须处理消息。引擎供给成员恒 true。`attemptWake` 统一用 `sessionTurnInProgress` 忙闸：进行中只落邮箱并标记结构化 `wakeDeferred:"recipient-turn-running"`，不写 nonce。Stop 钩子宿主时限为 10s，唤醒侧 turn 锁等待上限为 12s；只有等待超时仍拿不到锁才延后。显式 steer 先取锁确认目标确实忙才抢占；若取锁时已空闲，则降级普通唤醒并立即复过忙闸，复检变忙仍落 `wakeDeferred`。Stop 的读邮箱→判定→标 idle 与忙闸取同一会话 turn 锁，取锁后重新读取活性，关闭交接漏醒窗口。
 - blocked 回报不论 urgent 都给任务创建者 urgent 回执并尝试唤醒，不占也不受 `XC_URGENT_REPORT_MAX` 约束；审计 `urgentSource:"blocked"`。三类主控通知（urgent 回执 lead 通知、看门狗告警、唤醒失败/容量告警）空闲时尝试唤醒，忙时只落邮箱。report/告警/notify 唤醒正文首位携带同一摘要要点，行动提示保留，总长 ≤4000。
 - `xc_relay` 可选 `replyTo:string`（仅队内轴）：只校验目标存在于队内邮箱历史，找不到整单拒绝且零写入，不在此处检查环；消息落盘 replyTo。`xc_read({scope:"inbox",thread})` 可选 `thread:string`（taskId 或消息 id）：按同一线索键只取该组未读（含 replyTo 链），保持原排序/审批门/窗口，窗口外不消费，payload `thread{key,matched,returned,group}` 标明组头。
@@ -1845,7 +1845,7 @@ hook 与 status 的上下文积压提醒改为「先 `xc_read({scope:"inbox"})` 
 
 ### 20.1 投递方式（v0.10.8-01）
 
-`xc_dispatch` 与 `xc_relay` 接受可选 `delivery:"auto"|"mailbox"`，缺省 `auto`（0.10.7 行为）。`mailbox` 表示本次调用不发起唤醒，消息照常入箱，新投递的回执与审计带 `delivery:"mailbox"`；它不是免补醒标记，成员空闲且唤醒开启时看门狗仍会补醒。`mailbox` 与显式 `urgent:true`、`steer:true` 或 `interrupt:true` 并用时整单拒绝、零写入，非法枚举值由 schema 拒绝。忙成员时 auto 与 mailbox 都落同字段的 `dispatch-deferred-busy` 审计，信封带既有 `deferred{reason:"busy"}` 语义；mailbox 给忙成员时仍带 `wakeDeferred:"recipient-turn-running"`，回合一结束由看门狗的 deferred 补醒叫起。peer 轴仍走原队列/管道，不新增唤醒。
+`xc_dispatch` 与 `xc_relay` 接受可选 `delivery:"auto"|"mailbox"`，缺省 `auto`（0.10.7 行为）。`mailbox` 表示本次调用不发起唤醒，消息照常入箱，新投递的回执与审计带 `delivery:"mailbox"`；它不是免补醒标记，成员空闲且唤醒开启时看门狗仍会补醒。`mailbox` 与显式 `urgent:true`、`steer:true` 或 `interrupt:true` 并用时整单拒绝、零写入（该互斥闸属于 `xc_relay`；`xc_dispatch` 的 schema 不暴露这三个参数，未知参数由 SDK 的 schema 校验剥离，因而不会触发此拒绝，也不会传递到 handler）。非法枚举值由 schema 拒绝。忙成员时 auto 与 mailbox 都落同字段的 `dispatch-deferred-busy` 审计，信封带既有 `deferred{reason:"busy"}` 语义；mailbox 给忙成员时仍带 `wakeDeferred:"recipient-turn-running"`，回合一结束由看门狗的 deferred 补醒叫起。两面口径须分清：`xc_dispatch` 回执的 `wakeDeferred` 按**忙闲闸**判定（收方有 claimed/in_progress 在途任务或回合正在跑时本次不唤醒，值为 `recipient-turn-running`）；而消息信封上的 `wakeDeferred` 标记只在收方**回合正在跑**时写入，供看门狗在回合结束后补醒。只有「在途任务而回合空闲」的投递，信封不带该标记，由看门狗把该未读派单（task-assignment 帧）作为独立补醒候选兜底。peer 轴仍走原队列/管道，不新增唤醒。
 
 ### 20.2 任务槽与续接（v0.10.8-02）
 
@@ -1855,11 +1855,11 @@ hook 与 status 的上下文积压提醒改为「先 `xc_read({scope:"inbox"})` 
 
 ### 20.3 回执密度（v0.10.8-03）
 
-inbox 的 task-receipt 注入正文默认精简为 evidence 条数、路径与 sha256 摘要；磁盘消息与 JSON payload 保留完整 evidence。`xc_read({scope:"task", field:"evidence"})` 分页取回的是任务当前（最近一次回报）的证据，更早回执里的证据用 `xc_read({scope:"mail", id:<消息 id>})` 读。`xc_report` 的可选 `note` 随本条回执投递，不另发消息，也不与 `continuation` 同用；空白 note 拒绝。同任务、同发送方、同来源且无 urgent/interrupt/refs 的普通消息在 inbox 文本中合并为一个带逐条头的块；拼接前先剥离各条正文里伪造的逐条头行（行尾带空白也算），真实逐条头只由消息元数据在拼接时生成，JSON payload 原文不动。合并块按既有批次预算原子消费，高优先级消息保持优先。JSON `messages` 与磁盘邮箱仍逐条保留原形状。
+inbox 的 task-receipt 注入正文默认精简为 evidence 条数、路径与 sha256 摘要；磁盘消息与 JSON payload 保留完整 evidence。`xc_read({scope:"task", field:"evidence"})` 分页取回的是任务当前（最近一次回报）的证据，更早回执里的证据用 `xc_read({scope:"mail", id:<消息 id>})` 读。`xc_report` 的可选 `note` 随本条回执投递，不另发消息，也不与 `continuation` 同用；空白 note 拒绝。同任务、同发送方、同来源且无 urgent/interrupt/refs 的普通消息在 inbox 文本中合并为一个带逐条头的块；拼接前先剥离各条正文里伪造的逐条头行（行尾带空白也算），真实逐条头只由消息元数据在拼接时生成，JSON payload 原文不动。合并块按既有批次预算原子消费，高优先级消息保持优先；单个合并块自身超过批次总预算时按该预算硬切并附逐条全文指针，消费原子性不变，payload 附 `mergedBlockTruncated` 计数，注入面不随合并条数无上限增长。JSON `messages` 与磁盘邮箱仍逐条保留原形状。
 
 ### 20.4 回合中的提醒（v0.10.8-04）
 
-每次本插件 MCP 工具返回后，若调用者存在可行动未读（插队/纠偏、未读派单、撤令、blocked 回执），结果尾部追加一行提醒，按会话 `lastTurnTs` 分为「本回合新到」与「之前遗留」两组计数，JSON 面附可选 `pendingActionable`。该观测只读、不唤醒、不发消息；`xc_read({scope:"inbox"})` 消费后提醒消失，原 `pendingInterrupt` 语义保持不变。审批门控帧、普通聊天与非 blocked 回执不触发。
+每次本插件 MCP 工具返回后，若调用者存在可行动未读（插队/纠偏、未读派单、撤令、blocked 回执），结果尾部追加一行提醒，按会话 `lastTurnTs` 分为「本回合新到」与「之前遗留」两组计数，JSON 面附可选 `pendingActionable`。该观测只读、不唤醒、不发消息；`xc_read({scope:"inbox"})` 消费后提醒消失，原 `pendingInterrupt` 语义保持不变。审批门控帧、普通聊天（即使信封带 taskId）与非 blocked 回执不触发。邮箱存在坏行时追加坏行数披露（结果里是 JSON 的文本块附可选键 `malformedLines`，与 `xc_read` 响应里的同名键同名同义），提示可能包含无法解析的紧急消息或派单；不与可行动未读的精确计数混为零。整箱读取失败仍不附提醒、不谎报 0 条。
 
 ### 20.5 残留审计（v0.10.8-05）
 
@@ -1869,7 +1869,7 @@ inbox 的 task-receipt 注入正文默认精简为 evidence 条数、路径与 s
 
 每个状态根至多每 5 分钟认领一轮，清理确认已死的会话登记与证词。五道闸必须同时满足：不在任何花名册；记录的 pid（若有）不存活且最近活动超过保留期；名字表无绑定；名下无 pending/claimed/in_progress/blocked 未结任务；不是当前进程自己的会话。活动时间取 `lastEventTs`、`lastSeen`、`livenessTs`、文件 mtime 中最新的。主体会话已不存在且超过保留期的孤儿证词也清理；真实 peer 目录、活会话、近期活动、花名册成员与被名字表引用者一律不碰。
 
-`XC_DEAD_RETENTION_DAYS` 缺省 7 天、0 关闭且不认领；每认领轮合计上限 100 个登记/证词文件，积压时需后续认领轮。认领在 watchdog-state 锁内只比较并写时间戳，发现与删除在认领锁外及既有注册表锁内执行，各服务进程共用一轮；锁忙或认领后进程崩溃则跳过该轮、下个间隔照常。发现环节以 mtime 粗筛且 sessions 目录只列举一次，注册表锁内重新读取并复验全部判据后再删；花名册、名字表或团队状态读取失败时放弃该认领轮，下个间隔再试。正常完成时有实际删除记 `registry-prune{sessions,witnesses,retentionDays}`；删除中途出错时也先按已成功删除的数量写该审计，再原样上抛错误，审计写失败不替换原删除错误。被清理会话下次输入由 SessionStart 自动重新登记。
+`XC_DEAD_RETENTION_DAYS` 缺省 7 天、0 关闭且不认领；每认领轮合计上限 100 个登记/证词文件，积压时需后续认领轮。认领在 watchdog-state 锁内只比较并写时间戳，发现与删除在认领锁外及既有注册表锁内执行，各服务进程共用一轮；锁忙或认领后进程崩溃则跳过该轮、下个间隔照常。发现环节以 mtime 粗筛且 sessions 目录只列举一次，注册表锁内重新读取并复验全部判据后再删；花名册、名字表或团队状态读取失败时放弃该认领轮，下个间隔再试。正常完成时有实际删除记 `registry-prune{sessions,witnesses,retentionDays}`；删除中途出错时也先按已成功删除的数量写该审计，再原样上抛错误，审计写失败不替换原删除错误。看门狗调用点对该错误按「本轮不清理，不阻断成员扫描」处理，不另记审计；持续删不掉的文件会使后续各轮都在它那里中止，其后的候选要等它可删后才清理（见 LIMITATIONS）。被清理会话下次输入由 SessionStart 自动重新登记。
 
 ### 20.7 状态根锚定（v0.10.8-07）
 

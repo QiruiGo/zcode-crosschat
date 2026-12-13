@@ -171,7 +171,7 @@ ZC plugins list
 | 工具 | 作用 |
 |---|---|
 | `xc_identify(name, sessionId, …)` | 注册/重绑/改名/接管（队内 + 跨会话两轴合一；`sessionId` 取钩子注入值；`takeover:true` 显式接管崩溃成员；peer 轴附 `kind`/`modeClass`/`contextChars`；可选 `duty` = 一句话职能声明，≤120 字符，落 `team.json` 成员行、改名/接管不丢，`xc_overview` 与 handoff 花名册可见） |
-| `xc_dispatch(to, title, prompt, {acceptance, dependsOn, priority, delivery})` | 派发可检验任务；`priority`（high/normal/low）只影响取单顺序；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒（看门狗补醒照常），不能与 urgent/steer/interrupt 同用；同一张票重复派发幂等（见下） |
+| `xc_dispatch(to, title, prompt, {acceptance, dependsOn, priority, delivery})` | 派发可检验任务；`priority`（high/normal/low）只影响取单顺序；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒（看门狗补醒照常）；dispatch 不接收 urgent/steer/interrupt，这些未知参数会被 schema 剥离，不触发互斥拒绝（互斥拒绝适用于 xc_relay）；同一张票重复派发幂等（见下） |
 | `xc_claim(taskId)` | 原子认领 pending 任务，返回一次性 attemptId 凭证；blocked 不占可执行槽，但已有 claimed/in_progress 在途仍不能双线；history 有续接说明时提示先读 journal，payload 条件性带 `continuationCount` |
 | `xc_report(taskId, attemptId, status, {result, error, evidence, note, urgent})` | 回报 in_progress / completed（证据=工作区内普通文件 + 现算 sha256 + 可选摘要）/ failed / blocked（原因必填）/ continuation（stale 撤销 attempt 的原认领者补交一次非空续接说明，只写任务日志、零回执零唤醒）；`note` 随本条回执投递、不另发消息，不与 continuation 同用；`urgent:true` = 插队回单（重要发现半截就报：回执 urgent 置顶 + 对创建者一次 urgent 唤醒尝试，收方回合进行中则只落邮箱、不打断、回合一结束补醒；同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）；blocked 恒 urgent 回执且不占该额度 |
 | `xc_read(scope, {id, field, offset, limit, thread})` | 统一分页读：inbox / mail / task / peer / peer-msg / journal / **handoff**；inbox 可选 `thread`（taskId 或消息 id）只消费该线索未读，窗口外保持未读；回执 evidence 在 inbox 默认精简为条数/路径/sha256 摘要，任务当前（最近一次回报）的全文用 `xc_read({scope:"task", field:"evidence"})` 取，更早回执用 `scope=mail` 加消息 id 读 |
@@ -210,7 +210,7 @@ ZC plugins list
 
 ## 已知限制与威胁模型
 
-38 条已知限制（平台缺口、威胁模型边界与「不修行为」的如实声明；第 33–38 条覆盖 mailbox、blocked/续接、回执合并、工具边界提醒、只读审计/登记清理与状态根锚）与 v0.6 口径威胁模型见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)（v0.9.4 B3 自 README 搬家：README 正文 ≤220 行预算，内容零丢失、逐条可比对）。
+40 条已知限制（平台缺口、威胁模型边界与「不修行为」的如实声明；第 33–40 条覆盖 mailbox、blocked/续接、回执合并、工具边界提醒、只读审计/登记清理与状态根锚，以及 evidence 分页切分与唤醒降级审计判定两条已知边界）与 v0.6 口径威胁模型见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)（v0.9.4 B3 自 README 搬家：README 正文 ≤220 行预算，内容零丢失、逐条可比对）。
 
 ## 版本记录
 
