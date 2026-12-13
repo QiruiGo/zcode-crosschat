@@ -94,8 +94,9 @@ import {
 import { readTeam, writeTeam } from '../core/teamstate.js';
 import { LockBusyError, withRegistryLock, withRegistryThenTeamLocks } from '../core/lock.js';
 import { DEFAULT_TEAM_ID, memberState, type NameBindings } from '../core/types.js';
-import { upsertPeerBaseRecord } from '../core/peerdir.js';
+import { readPeerStateRootAnchorSync, upsertPeerBaseRecord } from '../core/peerdir.js';
 import { logEngineEvent } from '../core/log.js';
+import { isUsableStateRootAnchor } from '../core/paths.js';
 
 /**
  * v0.9.4（A1）：本会话的**宿主进程 pid**（写进会话记录/基记录的 pid 证据）。
@@ -568,6 +569,8 @@ export async function writeSessionPeerBaseRecord(input: {
   regToken: string | undefined;
   /** A1 的宿主进程 pid 证据（undefined = 保留旧值）。 */
   pid: number | undefined;
+  /** v0.10.8 修复轮：解析时观察到失效锚；与重钉在同一 registry 锁内披露。 */
+  anchorStale?: boolean;
   now: number;
   /**
    * v0.10.8（-07）：`stateRoot` 兼作本回合的**状态根锚**值——锚已参与 resolveHookContext
@@ -576,6 +579,9 @@ export async function writeSessionPeerBaseRecord(input: {
    */
 }): Promise<void> {
   const write = async (): Promise<void> => {
+    const priorAnchor = readPeerStateRootAnchorSync(input.peerRoot, input.sessionId);
+    const shouldAuditStale = input.anchorStale === true
+      && (priorAnchor === undefined || !isUsableStateRootAnchor(priorAnchor));
     await upsertPeerBaseRecord(input.peerRoot, input.sessionId, {
       cwd: input.workspace,
       ...(input.permissionMode !== undefined ? { permissionMode: input.permissionMode } : {}),
@@ -587,6 +593,14 @@ export async function writeSessionPeerBaseRecord(input: {
       ...(input.pid !== undefined ? { pid: input.pid } : {}),
       stateRoot: input.stateRoot,
     });
+    if (shouldAuditStale) {
+      await logEngineEvent(input.stateRoot, {
+        event: 'state-root-anchor-stale',
+        ...(priorAnchor !== undefined ? { anchor: priorAnchor } : {}),
+        root: input.stateRoot,
+        sessionId: input.sessionId,
+      });
+    }
   };
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -617,7 +631,7 @@ export async function runSessionStartHook(): Promise<void> {
   // 之前**读：刷新路径（refreshSessionLastSeen）会在记录缺 cwd 时把它补成本回合
   // workspace，之后再读就再也观察不到「上一回合注册在哪个根」这个事实。审计本身
   // 只读、尽力而为（shared.ts auditStateRootResolution 的纪律见其注释）。
-  await auditStateRootResolution(ctx);
+  await auditStateRootResolution(ctx, { skipAnchorStale: true });
 
   // v0.9.4（A1）：宿主进程 pid（钩子父进程；钩子自身短命不能当会话进程证据）。
   const pid = hookSessionPid();
@@ -661,6 +675,7 @@ export async function runSessionStartHook(): Promise<void> {
       regToken: baseToken,
       pid,
       now: Date.now(),
+      anchorStale: ctx.stateRootAnchorStale,
     });
   } catch (error) {
     await auditHookFailure(ctx.stateRoot, 'session-start-peer-base', error);

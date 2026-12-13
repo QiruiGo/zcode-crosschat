@@ -30,7 +30,8 @@
  * @module hooks/shared
  */
 import { readFileSync } from 'node:fs';
-import { isSameAbsolutePath, resolveStateRootWithDiscovery, workspaceFromEnv, type StateRootVia } from '../core/paths.js';
+import { isSameAbsolutePath, isUsableStateRootAnchor, resolveStateRootWithDiscovery, workspaceFromEnv, type StateRootVia } from '../core/paths.js';
+import { readPeerStateRootAnchorSync } from '../core/peerdir.js';
 import { readNames, namesBoundToSession, readSession, refreshSessionLastSeen } from '../core/registry.js';
 import { readMailboxStrict, readUnreadMailbox, urgentFirst, markMailboxConsumed } from '../core/mailbox.js';
 import { scanPeers } from '../core/peerregistry.js';
@@ -180,16 +181,26 @@ const anchorStaleReportedSessions = new Set<string>();
  * {@link auditStateRootResolution} 间接调用，UserPromptSubmit/Stop 直接调用。
  * 节流口径见 {@link anchorStaleReportedSessions} 的注释。
  */
-export async function auditStateRootAnchorStale(ctx: HookContext): Promise<void> {
+export async function auditStateRootAnchorStale(
+  ctx: HookContext,
+  repin?: () => Promise<void>,
+): Promise<void> {
   if (ctx.stateRootAnchorStale !== true || ctx.sessionId === undefined) return;
   if (anchorStaleReportedSessions.has(ctx.sessionId)) return;
-  anchorStaleReportedSessions.add(ctx.sessionId);
-  await logEngineEvent(ctx.stateRoot, {
-    event: 'state-root-anchor-stale',
-    ...(ctx.stateRootStaleAnchor !== undefined ? { anchor: ctx.stateRootStaleAnchor } : {}),
-    root: ctx.stateRoot,
-    sessionId: ctx.sessionId,
-  });
+  // 与重钉共用 registry 锁；第二个进程在锁内复读时已看到有效锚，不再重复披露。
+  await withRegistryLock(ctx.stateRoot, async () => {
+    const peerRoot = resolvePeerRoot(process.env);
+    const anchor = readPeerStateRootAnchorSync(peerRoot, ctx.sessionId!);
+    if (anchor !== undefined && isUsableStateRootAnchor(anchor)) return;
+    anchorStaleReportedSessions.add(ctx.sessionId!);
+    await logEngineEvent(ctx.stateRoot, {
+      event: 'state-root-anchor-stale',
+      ...(anchor !== undefined ? { anchor } : {}),
+      root: ctx.stateRoot,
+      sessionId: ctx.sessionId!,
+    });
+    if (repin !== undefined) await repin();
+  }, { waitMs: 2_000 });
 }
 
 /**
@@ -219,9 +230,9 @@ export async function auditStateRootAnchorStale(ctx: HookContext): Promise<void>
  *   已按此排序）；
  * - 尽力而为：任何 IO/解析失败只吞掉（观测面增强不许把钩子拖失败）。
  */
-export async function auditStateRootResolution(ctx: HookContext): Promise<void> {
+export async function auditStateRootResolution(ctx: HookContext, options: { skipAnchorStale?: boolean } = {}): Promise<void> {
   try {
-    await auditStateRootAnchorStale(ctx);
+    if (options.skipAnchorStale !== true) await auditStateRootAnchorStale(ctx);
     const via = ctx.stateRootVia ?? 'bare';
     if (via !== 'bare') {
       await logEngineEvent(ctx.stateRoot, {

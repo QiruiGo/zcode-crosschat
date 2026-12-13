@@ -244,6 +244,26 @@ describe("v0.10.8-07 L3：真实钩子进程链——锚失效重钉（每会话
     expect(engineEvents(qRoot).some((event) => event["event"] === "hook-stop-probe")).toBe(true);
   });
 
+  it("PromptSubmit 与 Stop 真实并发：stale 恰一条且锚一致", async () => {
+    const caseDir = mkdtempSync(join(tmpdir(), "xc-a8-stale-concurrent-"));
+    dirs.push(caseDir);
+    const peerRoot = join(caseDir, "peers");
+    const sid = "sess_v0108_stale_concurrent";
+    const startScript = await bundleHook(caseDir, "session-start.ts", "session-start.mjs");
+    const promptScript = await bundleHook(caseDir, "prompt-submit.ts", "prompt-submit.mjs");
+    const stopScript = await bundleHook(caseDir, "stop.ts", "stop.mjs");
+    const [qRoot, main2, p2] = twoRootLayout(caseDir);
+    expect((await runHookProcess(startScript, { session_id: sid, cwd: p2, source: "startup" }, p2, peerRoot)).code).toBe(0);
+    rmSync(main2, { recursive: true, force: true });
+    const outcomes = await Promise.all([
+      runHookProcess(promptScript, { session_id: sid, cwd: p2, prompt: "concurrent" }, p2, peerRoot),
+      runHookProcess(stopScript, { session_id: sid, cwd: p2 }, p2, peerRoot),
+    ]);
+    expect(outcomes.map((entry) => entry.code)).toEqual([0, 0]);
+    expect(engineEvents(qRoot).filter((event) => event["event"] === "state-root-anchor-stale")).toHaveLength(1);
+    expect(readJson(join(peerRoot, "base", `${sid}.json`))["stateRoot"]).toBe(qRoot);
+  });
+
   it("对照（Stop 先看到）：删锚目录 → Stop 恰一条 stale 且锚重钉 → PromptSubmit 无第二条", async () => {
     const caseDir = mkdtempSync(join(tmpdir(), "xc-a8-stale-stop-"));
     dirs.push(caseDir);

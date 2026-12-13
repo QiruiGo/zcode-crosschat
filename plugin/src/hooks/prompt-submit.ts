@@ -134,13 +134,17 @@ async function main(): Promise<void> {
     // 看到失效锚的钩子先落 state-root-anchor-stale 再重钉，之后的钩子看到有效锚，
     // 一个失效期每会话只有一条。审计只读，重钉走既有的基记录写入原语。
     if (ctx.stateRootAnchorStale === true) {
-      await auditStateRootAnchorStale(ctx);
-    }
-    if (mode !== undefined || ctx.stateRootAnchorStale === true) {
+      await auditStateRootAnchorStale(ctx, async () => {
+        await refreshPeerBaseRecord(root, ctx.sessionId!, {
+          ...(mode !== undefined ? { permissionMode: mode } : {}),
+          lastSeen: Date.now(),
+          stateRoot: ctx.stateRoot,
+        });
+      });
+    } else if (mode !== undefined) {
       await refreshPeerBaseRecord(root, ctx.sessionId, {
-        ...(mode !== undefined ? { permissionMode: mode } : {}),
+        permissionMode: mode,
         lastSeen: Date.now(),
-        stateRoot: ctx.stateRoot,
       });
     }
     // v0.5（R-12）：记录本轮用户原始提示（盖章链第一步；失败只审计不阻断）。

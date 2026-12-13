@@ -54,10 +54,11 @@ export async function runStopHook(): Promise<void> {
   // best-effort：任何失败只审计不阻断（钩子永不失败会话）。
   if (ctx.stateRootAnchorStale === true) {
     try {
-      await auditStateRootAnchorStale(ctx);
-      await refreshPeerBaseRecord(peerRootFromEnv(process.env), ctx.sessionId, {
-        lastSeen: Date.now(),
-        stateRoot: ctx.stateRoot,
+      await auditStateRootAnchorStale(ctx, async () => {
+        await refreshPeerBaseRecord(peerRootFromEnv(process.env), ctx.sessionId!, {
+          lastSeen: Date.now(),
+          stateRoot: ctx.stateRoot,
+        });
       });
     } catch (error) {
       await auditHookFailure(ctx.stateRoot, 'stop-anchor-reanchor', error);
