@@ -1,15 +1,16 @@
 /** v0.10.8-05: residual audit predicates, watchdog integration and deduplication. */
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { logEngineEvent } from '../core/log.js';
 import { engineLogFile, wakeLifecycleFile, wakeLogFile } from '../core/paths.js';
 import { listRunningSessionRecords, readSession, writeSession } from '../core/registry.js';
 import type { ProcRow } from '../core/capacity.js';
 import type { SessionRecord } from '../core/types.js';
-import { emptyWatchdogState, readWatchdogState, writeWatchdogState } from './watchdog-state.js';
+import * as registryModule from '../core/registry.js';
+import { readWatchdogState } from './watchdog-state.js';
 import {
   LINGERING_AFTER_MS,
   TURN_UNCLOSED_MINUTES_DEFAULT,
@@ -207,11 +208,70 @@ describe('v0.10.8-05 residual audit sweep', () => {
     expect(events('wake-child')).toHaveLength(0);
   });
 
-  it('state shape remains backward compatible when residual fields are absent', () => {
-    const state = emptyWatchdogState();
+  it('large running registry is read concurrently instead of serially blocking the tick', async () => {
+    await Promise.all(Array.from({ length: 200 }, (_, index) => seedTurn(`sess-scale-${index}`, now)));
+    const originalRead = registryModule.readSession;
+    let active = 0;
+    let maxActive = 0;
+    const readSpy = vi.spyOn(registryModule, 'readSession').mockImplementation(async (...args) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try { return await originalRead(...args); } finally { active -= 1; }
+    });
+    try {
+      expect(await runResidualAuditSweep(root, { XC_TURN_UNCLOSED_MINUTES: '30' }, now, { sampleTree: async () => null, pidAlive: () => true }))
+        .toEqual({ lingering: 0, turnUnclosed: 0 });
+      expect(maxActive).toBeGreaterThan(1);
+    } finally { readSpy.mockRestore(); }
+  });
+
+  it('dedupe ledger not persisted suppresses the event and reports exactly once after recovery', async () => {
+    await seedTurn('sess-bob', now - 31 * MINUTE);
+    const deps = { sampleTree: async () => rows(process.pid), pidAlive: () => true };
+    // 真实磁盘故障：普通文件占位 capacity 目录名，writeWatchdogState 内部 mkdir 失败
+    // 被吞（best-effort 永不抛）——这正是 F6 的生产形态，不经任何模块 mock。
+    writeFileSync(join(root, 'capacity'), 'blocked by regular file', 'utf8');
+    expect(await runResidualAuditSweep(root, {}, now, deps)).toEqual({ lingering: 0, turnUnclosed: 0 });
+    expect(events('turn-unclosed')).toHaveLength(0);
+    // 第二轮仍处故障：不重复报告（旧实现每轮都会落一条事件）。
+    expect(await runResidualAuditSweep(root, {}, now + 1, deps)).toEqual({ lingering: 0, turnUnclosed: 0 });
+    expect(events('turn-unclosed')).toHaveLength(0);
+    unlinkSync(join(root, 'capacity'));
+    expect(await runResidualAuditSweep(root, {}, now + 2, deps)).toEqual({ lingering: 0, turnUnclosed: 1 });
+    expect(await runResidualAuditSweep(root, {}, now + 3, deps)).toEqual({ lingering: 0, turnUnclosed: 0 });
+    expect(events('turn-unclosed')).toHaveLength(1);
+    expect(Object.keys((await readWatchdogState(root)).turns!)).toHaveLength(1);
+  });
+
+  it('fresh multi-megabyte wake log is not read as completion evidence', async () => {
+    seedLingering(process.pid, now - 3 * MINUTE, now - 10 * MINUTE);
+    const log = wakeLogFile(root, 'bob', now - 10 * MINUTE);
+    writeFileSync(log, `${'x'.repeat(4 * 1024 * 1024)}\n`);
+    utimesSync(log, new Date(now), new Date(now));
+    expect(await runResidualAuditSweep(root, {}, now, { sampleTree: async () => rows(process.pid), pidAlive: () => true }))
+      .toEqual({ lingering: 0, turnUnclosed: 0 });
+    expect(events('wake-child-lingering')).toHaveLength(0);
+  });
+
+  it('multi-megabyte wake log with completion evidence before the tail window still records lingering', async () => {
+    // 完成行在文件头部，其后被 >256KB 的后续输出顶出尾窗；mtime 与进程年龄均超阈值。
+    seedLingering(process.pid, now - 3 * MINUTE, now - 10 * MINUTE);
+    const log = wakeLogFile(root, 'bob', now - 10 * MINUTE);
+    const completionLine = JSON.stringify({ sessionId: 'sess-bob', projection: { status: 'idle' } });
+    writeFileSync(log, `${completionLine}\n${'x'.repeat(4 * 1024 * 1024)}\n`);
+    utimesSync(log, new Date(now - 3 * MINUTE), new Date(now - 3 * MINUTE));
+    expect(await runResidualAuditSweep(root, {}, now, { sampleTree: async () => rows(process.pid), pidAlive: () => true }))
+      .toEqual({ lingering: 1, turnUnclosed: 0 });
+    expect(events('wake-child-lingering')).toHaveLength(1);
+    expect(events('wake-child-lingering')[0]).toMatchObject({ pid: process.pid, to: 'bob', sid: 'sess-bob' });
+  });
+
+  it('state shape remains backward compatible when residual fields are absent', async () => {
     mkdirSync(join(root, 'capacity'), { recursive: true });
     writeFileSync(join(root, 'capacity', 'watchdog-state.json'), JSON.stringify({ version: 1, members: {}, limbo: {}, nonces: {} }));
-    expect(state.lingering).toBeUndefined();
-    expect(state.turns).toBeUndefined();
+    const loaded = await readWatchdogState(root);
+    expect(loaded.lingering).toBeUndefined();
+    expect(loaded.turns).toBeUndefined();
+    expect(loaded.members).toEqual({});
   });
 });

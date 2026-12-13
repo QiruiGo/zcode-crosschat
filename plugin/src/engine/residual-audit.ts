@@ -3,13 +3,13 @@
  * unclosed turns. Events are deduplicated in watchdog-state; this module never
  * sends mail, wakes a session, or kills a process.
  */
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { memberTreesFromLedger, sampleZcodeTree, type ProcRow } from '../core/capacity.js';
 import { LockBusyError } from '../core/lock.js';
 import { logEngineEvent } from '../core/log.js';
-import { logsDir, wakeLogFile } from '../core/paths.js';
-import { listRunningSessionRecords, readSession } from '../core/registry.js';
+import { logsDir, sessionsDir, wakeLogFile } from '../core/paths.js';
+import { readSession } from '../core/registry.js';
 import type { SessionRecord } from '../core/types.js';
 import { findWakeTurnCompletion } from './wake.js';
 import { claimWatchdogSweep, WATCHDOG_SWEEP_INTERVAL_MS, withStateLock } from './watchdog-sweep-claim.js';
@@ -23,6 +23,8 @@ import {
 export const LINGERING_AFTER_MS = 2 * 60_000;
 export const RESIDUAL_AUDIT_INTERVAL_MS = WATCHDOG_SWEEP_INTERVAL_MS;
 export const TURN_UNCLOSED_MINUTES_DEFAULT = 30;
+/** Wake logs are completion evidence only; never load an unbounded fresh log. */
+const WAKE_COMPLETION_READ_MAX_BYTES = 256 * 1024;
 
 export function turnUnclosedMinutesFromEnv(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env['XC_TURN_UNCLOSED_MINUTES'];
@@ -131,13 +133,33 @@ async function readLifecycleFacts(file: string, fallbackTs: number): Promise<Lif
 
 async function completionMtime(wakeLog: string, now: number, pidAlive: (pid: number) => boolean, pid: number): Promise<number | undefined> {
   if (!pidAlive(pid)) return undefined;
+  let handle;
   try {
-    const text = await readFile(wakeLog, 'utf8');
-    if (findWakeTurnCompletion(text) === undefined) return undefined;
-    const info = await stat(wakeLog);
-    return info.mtimeMs <= now ? info.mtimeMs : undefined;
+    handle = await open(wakeLog, 'r');
+    const info = await handle.stat();
+    // Completion evidence older than the threshold is required before reading content.
+    if (info.mtimeMs > now || now - info.mtimeMs <= LINGERING_AFTER_MS) return undefined;
+    const start = Math.max(0, info.size - WAKE_COMPLETION_READ_MAX_BYTES);
+    const length = info.size - start;
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, start);
+    const lines = buffer.toString('utf8').split(/\r?\n/);
+    if (start > 0) lines.shift();
+    let completion = findWakeTurnCompletion(lines.join('\n'));
+    if (completion === undefined && start > 0) {
+      // 尾窗未命中且文件大于窗口：完成证据可能被后续输出顶出尾窗。此时 mtime 已
+      // 严格早于 2 分钟（上方门控，非热文件），回退读整个文件再找一次——否则大
+      // 日志的完成证据漏读会让 wake-child-lingering 漏记（契约 K5.2）。
+      const whole = Buffer.alloc(info.size);
+      await handle.read(whole, 0, info.size, 0);
+      completion = findWakeTurnCompletion(whole.toString('utf8'));
+    }
+    if (completion === undefined) return undefined;
+    return info.mtimeMs;
   } catch {
     return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 }
 
@@ -195,8 +217,27 @@ async function scanTurns(
   const candidates: TurnCandidate[] = [];
   const activeKeys = new Set<string>();
   if (thresholdMinutes === 0) return { candidates, activeKeys };
-  for (const record of await listRunningSessionRecords(stateRoot)) {
-    if (record.pid === undefined || !pidAlive(record.pid)) continue;
+  // 1000 条登记若逐条 await 会串行阻塞看门狗数秒；并发读取后仍串行做轻量判据。
+  const records = await readdir(sessionsDir(stateRoot)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [] as string[];
+    throw error;
+  });
+  const jsonRecords = records.filter((entry) => entry.endsWith('.json'));
+  const loaded: Array<{ sessionId: string; record: SessionRecord | undefined }> = [];
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= jsonRecords.length) return;
+      const entry = jsonRecords[index]!;
+      const sessionId = entry.slice(0, -'.json'.length);
+      loaded[index] = { sessionId, record: await readSession(stateRoot, sessionId).catch(() => undefined) };
+    }
+  };
+  // 有界并发：避免 1000 个 readFile 同时打开触发文件描述符上限。
+  await Promise.all(Array.from({ length: Math.min(32, jsonRecords.length) }, worker));
+  for (const { sessionId, record } of loaded) {
+    if (record === undefined || record.liveness !== 'running' || record.pid === undefined || !pidAlive(record.pid)) continue;
     const startedAt = turnStartedAt(record);
     if (startedAt === undefined) continue;
     const key = `${record.sessionId}|${startedAt}`;
@@ -313,6 +354,12 @@ export async function runResidualAuditSweep(
           if (state.lingering?.[candidate.key] !== undefined) continue;
           if (!(await lingeringStillValid(candidate, now, pidAlive))) continue;
           (state.lingering ??= {})[candidate.key] = { at: now } satisfies WatchdogResidualRecord;
+          // 去重账写是 best-effort（writeWatchdogState 内部吞错、永不抛）：仅调整写入
+          // 顺序挡不住「账未落盘而事件已出」的每轮重报。必须重读盘上状态确认键已
+          // 持久化，确认成功才披露事件；未确认则本轮跳过（不计数），下轮重试。
+          await writeWatchdogState(stateRoot, state);
+          const persistedLingering = await readWatchdogState(stateRoot);
+          if (persistedLingering.lingering?.[candidate.key]?.at !== now) continue;
           await logEngineEvent(stateRoot, {
             event: 'wake-child-lingering', pid: candidate.pid, treeMb: treeMb.get(candidate.pid) ?? null,
             ageMin: Math.max(0, Math.floor((now - candidate.startedAt) / 60_000)),
@@ -326,6 +373,10 @@ export async function runResidualAuditSweep(
           if (!turnUnclosedCandidate(record, now, turnUnclosedMinutesFromEnv(env), pidAlive(record?.pid ?? 0))) continue;
           if (record!.pid !== candidate.pid || turnStartedAt(record!) !== candidate.startedAt) continue;
           (state.turns ??= {})[candidate.key] = { at: now } satisfies WatchdogResidualRecord;
+          // 同 lingering：持久化确认成功才披露，去重状态未落盘时不重复报告。
+          await writeWatchdogState(stateRoot, state);
+          const persistedTurns = await readWatchdogState(stateRoot);
+          if (persistedTurns.turns?.[candidate.key]?.at !== now) continue;
           await logEngineEvent(stateRoot, {
             event: 'turn-unclosed', sid: candidate.sessionId, treeMb: treeMb.get(candidate.pid) ?? null,
             ageMin: Math.max(0, Math.floor((now - candidate.startedAt) / 60_000)),
@@ -333,7 +384,9 @@ export async function runResidualAuditSweep(
           result.turnUnclosed += 1;
         }
       }
-      await writeWatchdogState(stateRoot, state);
+      if (reconcile(state, lingeringScan.activeKeys, turnScan.activeKeys)) {
+        await writeWatchdogState(stateRoot, state);
+      }
     });
   } catch (error) {
     if (error instanceof LockBusyError) return { lingering: 0, turnUnclosed: 0 };
