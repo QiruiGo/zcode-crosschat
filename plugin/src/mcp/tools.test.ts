@@ -562,6 +562,62 @@ describe("tools v0.5: xc_status isLead/history + 任务字段观测面截断（R
     const unknownTask = await small.xc_task_read({ taskId: "t9", field: "result" }, "conn-a");
     expect(payloadOf(unknownTask)).toMatchObject({ error: "invalid_params" });
   });
+
+  it("field=error 的超页长中文：缺省读返回开头一页带游标，逐页取回与原文逐字一致，形状与 result 同构", async () => {
+    await hookRegister("conn-a", "a", "sess-a");
+    await hookRegister("conn-b", "b", "sess-b");
+    const env = { XC_MESSAGING_DIR: join(workDir, "peers-root"), XC_INJECT_ITEM_CHARS: "1000" };
+    const small = coreWith(env);
+
+    // 失败回报的 error 是超过单页上限的中文长文本（5 + 23×230 = 5295 字符，含中文标点）
+    const errorText = "失败原因：" + "依赖解析在离线环境无法完成，回退目录也不存在，".repeat(230);
+
+    const dispatched = await small.xc_dispatch({ to: "b", title: "失败任务", prompt: "P" }, "conn-a");
+    expect(dispatched.isError).toBeUndefined();
+    const taskId = (payloadOf(dispatched)["taskId"]) as string;
+    const inboxRes = await small.xc_check_inbox({}, "conn-b");
+    expect(inboxRes.isError).toBeUndefined();
+    const claimRes = await small.xc_claim({ taskId }, "conn-b");
+    expect(claimRes.isError).toBeUndefined();
+    const claim = payloadOf(claimRes) as { attemptId: string };
+    // 协议状态机：claimed → in_progress → failed（TASK_TRANSITIONS 合法边）
+    const progRes = await small.xc_report(
+      { taskId, attemptId: claim.attemptId, status: "in_progress" },
+      "conn-b",
+    );
+    expect(progRes.isError).toBeUndefined();
+    const reportRes = await small.xc_report(
+      { taskId, attemptId: claim.attemptId, status: "failed", error: errorText },
+      "conn-b",
+    );
+    expect(reportRes.isError).toBeUndefined();
+
+    // 缺省读：返回开头一页，带 total/offset/hasMore 游标，text 是原文开头那段
+    const first = payloadOf(await small.xc_task_read({ taskId, field: "error" }, "conn-a")) as {
+      taskId: string; field: string; total: number; offset: number; text: string; hasMore: boolean;
+    };
+    expect(first.total).toBe(errorText.length);
+    expect(first.offset).toBe(0);
+    expect(first.hasMore).toBe(true);
+    expect(first.text).toBe(errorText.slice(0, first.text.length));
+
+    // 按返回游标逐页取回，拼接后与原文逐字相等
+    let offset = 0;
+    let joined = "";
+    for (let guard = 0; guard < 100; guard += 1) {
+      const page = payloadOf(await small.xc_task_read({ taskId, field: "error", offset }, "conn-a")) as {
+        text: string; offset: number; hasMore: boolean;
+      };
+      joined += page.text;
+      if (!page.hasMore) break;
+      offset = page.offset + page.text.length;
+    }
+    expect(joined).toBe(errorText);
+
+    // 形状同构：field=error 与 field=result 的返回体键集一致
+    const resultPage = payloadOf(await small.xc_task_read({ taskId, field: "result" }, "conn-a")) as Record<string, unknown>;
+    expect(Object.keys(resultPage).sort()).toEqual(Object.keys(first).sort());
+  });
 });
 
 // v0.5.1（BND-1 回归）：xc_status.teamId 路径穿越。红队原始复现
