@@ -420,7 +420,7 @@ export function findProviderRateLimitEvidence(logText: string): string | undefin
 
 export type ProviderTransportReason = "provider-http-502" | "provider-timeout" | "provider-connect";
 
-/** v0.10.8-05：APICallError 的 502/timeout/connect 证据（纯函数）。 */
+/** v0.10.8-05：APICallError 的 502/timeout/connect 证据（纯函数）；timeout 兼容宿主客户端（undici）的 `Timeout Error` 措辞、同名错误与 `UND_ERR_*TIMEOUT` 错误码，连接超时归 provider-timeout。 */
 export function findProviderTransportEvidence(logText: string): { reason: ProviderTransportReason; evidence: string } | undefined {
   for (const rawLine of logText.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -428,7 +428,7 @@ export function findProviderTransportEvidence(logText: string): { reason: Provid
     if (!/APICallError/i.test(line)) continue;
     let reason: ProviderTransportReason | undefined;
     if (/\b502\b|bad gateway/i.test(line)) reason = "provider-http-502";
-    else if (/\bETIMEDOUT\b|\btimed out\b|\bTimeoutError\b/i.test(line)) reason = "provider-timeout";
+    else if (/\bETIMEDOUT\b|\btimed out\b|\b\w*Timeout ?Error\b|\bUND_ERR_\w*TIMEOUT\b/i.test(line)) reason = "provider-timeout";
     else if (/\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND)\b|\bfailed to connect\b|\bconnection (?:refused|reset|failed|error)\b|APICallError.*\bconnect/i.test(line)) reason = "provider-connect";
     if (reason !== undefined) return { reason, evidence: line.slice(0, 200) };
   }

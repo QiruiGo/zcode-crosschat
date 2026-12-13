@@ -14,7 +14,7 @@ const dirs: string[] = [];
 let root: string;
 const SUCCESS_WITH_TRAP_WORDS = `${JSON.stringify({
   sessionId: 'sess-bob',
-  response: 'tool arguments {"timeout":60000}; status 502; connect completed',
+  response: 'tool arguments {"timeout":60000}; status 502; connect completed; wrapped Timeout Error and Headers Timeout Error; undici UND_ERR_CONNECT_TIMEOUT',
   usage: { total_tokens: 42 },
 })}\n`;
 
@@ -114,6 +114,26 @@ describe('v0.10.8-05 provider transport degradation', () => {
     ['Error: APICallError: connect ECONNREFUSED\n', 'provider-connect'],
   ])('classifies %s', (text, reason) => {
     expect(findProviderTransportEvidence(text)).toMatchObject({ reason, evidence: expect.any(String) });
+  });
+
+  it.each([
+    ['APICallError [AI_APICallError]: Cannot connect to API: Headers Timeout Error\n', 'provider-timeout'],
+    ['APICallError [AI_APICallError]: Cannot connect to API: Connect Timeout Error (attempted address: 192.0.2.1:44444, timeout: 10000ms)\n', 'provider-timeout'],
+    ['APICallError [AI_APICallError]: request failed: HeadersTimeoutError\n', 'provider-timeout'],
+    ['APICallError [AI_APICallError]: request failed: BodyTimeoutError\n', 'provider-timeout'],
+    ['APICallError [AI_APICallError]: request failed: ConnectTimeoutError\n', 'provider-timeout'],
+    ['APICallError [AI_APICallError]: connect failed (UND_ERR_HEADERS_TIMEOUT)\n', 'provider-timeout'],
+    ['APICallError [AI_APICallError]: connect failed (UND_ERR_BODY_TIMEOUT)\n', 'provider-timeout'],
+    ['APICallError [AI_APICallError]: connect failed (UND_ERR_CONNECT_TIMEOUT)\n', 'provider-timeout'],
+  ])('classifies undici timeout wording, error names and codes as provider-timeout: %s', (text, reason) => {
+    expect(findProviderTransportEvidence(text)).toMatchObject({ reason, evidence: expect.any(String) });
+  });
+
+  it.each([
+    ['APICallError [AI_APICallError]: Cannot connect to API: connect ECONNREFUSED 127.0.0.1:8392\n', 'provider-connect'],
+    ['APICallError [AI_APICallError]: f3 stub forced 502\n', 'provider-http-502'],
+  ])('real host regression keeps classification: %s', (text, reason) => {
+    expect(findProviderTransportEvidence(text)).toMatchObject({ reason });
   });
 
   it('independent 502 line is not classified as provider transport failure', () => {
