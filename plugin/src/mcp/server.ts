@@ -32,7 +32,7 @@ import { composeCore, resolveDeps, type PrimaryRegistry, type ToolDeps } from ".
 import { connectionKeyOf, identityStore } from "./identity.js";
 import { classifyFrame, isInterruptOrSteer, readMailboxQuiet } from "../core/mailbox.js";
 import { groupActionableUnreadByFreshness, mustProcessMessage, type ActionableUnreadFreshness } from "../core/mail-summary.js";
-import { isTaskReceiptMessage, isUnreadDispatchMessage, startMemberWatchdog } from "../engine/watchdog.js";
+import { isTaskAssignmentFrame, isTaskReceiptMessage, startMemberWatchdog } from "../engine/watchdog.js";
 import { readSession } from "../core/registry.js";
 import type { ToolResult } from "./protocol.js";
 import { registerIdentifyTools } from "./tools-identify.js";
@@ -88,11 +88,12 @@ export function pendingActionableNotice(counts: ActionableUnreadFreshness): stri
     + "——先 xc_read({scope:\"inbox\"}) 消费掉再继续。";
 }
 
-/** Only the four approved categories, reusing the hook/wake predicates. */
+/** Only the four approved categories; dispatch uses the strict assignment-frame predicate
+ *  (v0.10.8: plain chat with an engine-attached taskId must not nag), the rest reuse hook/wake predicates. */
 export function isActionableUnreadMessage(message: import("../core/types.js").TeamMessage): boolean {
   const classified = classifyFrame(message.content);
   if (classified.kind === "frame" && classified.frameType === "tool_request") return false;
-  if (isInterruptOrSteer(message) || isUnreadDispatchMessage(message)) return true;
+  if (isInterruptOrSteer(message) || isTaskAssignmentFrame(message)) return true;
   if (classified.kind === "frame" && classified.frameType === "withdrawal-notice") return true;
   if (!mustProcessMessage(message)) return false;
   if (message.urgent === true) return true;
@@ -158,10 +159,12 @@ export async function appendPendingInterruptNotice(
   turnStart?: number,
 ): Promise<ToolResult> {
   let counts: ActionableUnreadFreshness | undefined;
+  let malformedCount = 0;
   try {
     const me = identityStore.get(connectionKey);
     if (me !== undefined) {
       const mailbox = await readMailboxQuiet(deps.stateRoot, me.teamId, me.agentKey);
+      malformedCount = mailbox.malformed.length;
       const unread = mailbox.messages.filter((message) => message.readAt === undefined && message.discardedAt === undefined);
       const actionable = unread.filter(isActionableUnreadMessage);
       if (actionable.length > 0) counts = groupActionableUnreadByFreshness(actionable, turnStart);
@@ -169,28 +172,38 @@ export async function appendPendingInterruptNotice(
   } catch {
     counts = undefined; // 读不出邮箱就不附（不谎报「0 条」）
   }
-  if (counts === undefined) return result;
+  if (counts === undefined && malformedCount === 0) return result;
+  const malformedNotice = malformedCount > 0
+    ? `邮箱有 ${malformedCount} 条坏行，可能包含无法解析的紧急消息或派单；请人工核对邮箱文件。`
+    : "";
   const content = [...(result.content ?? [])];
-  for (let i = 0; i < content.length; i += 1) {
-    const block = content[i] as { type?: string; text?: string } | undefined;
-    if (block === undefined || block.type !== "text" || typeof block.text !== "string") continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(block.text);
-    } catch {
-      continue;
+  // 坏行披露的 JSON 面与可行动提醒解耦：只要坏行数大于 0，结果里是 JSON 的文本块都
+  // 附可选键 malformedLines（与 xc_read 响应里的同名键同名同义，PROTOCOL §20.4）——
+  // 有没有可行动未读两种场景口径一致；零可行动未读时不写 pendingActionable。
+  if (counts !== undefined || malformedCount > 0) {
+    for (let i = 0; i < content.length; i += 1) {
+      const block = content[i] as { type?: string; text?: string } | undefined;
+      if (block === undefined || block.type !== "text" || typeof block.text !== "string") continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(block.text);
+      } catch {
+        continue;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+      content[i] = {
+        type: "text",
+        text: JSON.stringify({
+          ...(parsed as Record<string, unknown>),
+          ...(counts !== undefined && counts.interrupt > 0 ? { pendingInterrupt: counts.interrupt } : {}),
+          ...(counts !== undefined ? { pendingActionable: counts } : {}),
+          ...(malformedCount > 0 ? { malformedLines: malformedCount } : {}),
+        }, null, 2),
+      };
     }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
-    content[i] = {
-      type: "text",
-      text: JSON.stringify({
-        ...(parsed as Record<string, unknown>),
-        ...(counts.interrupt > 0 ? { pendingInterrupt: counts.interrupt } : {}),
-        pendingActionable: counts,
-      }, null, 2),
-    };
   }
-  content.push({ type: "text", text: pendingActionableNotice(counts) });
+  if (counts !== undefined) content.push({ type: "text", text: `${pendingActionableNotice(counts)}${malformedNotice}` });
+  else content.push({ type: "text", text: malformedNotice });
   return { ...result, content };
 }
 

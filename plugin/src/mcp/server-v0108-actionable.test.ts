@@ -1,17 +1,16 @@
 /** v0.10.8-04：工具边界的可行动未读提醒，真实 MCP 入口与只读/噪音对抗。 */
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { connectToolClient, callTool } from "../test-setup/mcp-client.js";
-import { appendPendingInterruptNotice, pendingInterruptNotice } from "./server.js";
+import { connectToolClient, callTool, toolPayload } from "../test-setup/mcp-client.js";
+import { pendingInterruptNotice } from "./server.js";
 import { identityStore } from "./identity.js";
 import { newTeamState, writeTeam } from "../core/teamstate.js";
 import { appendMailbox, createMessage } from "../core/mailbox.js";
-import { engineLogFile, inboxFile } from "../core/paths.js";
-import { writeSession } from "../core/registry.js";
-import { okResult } from "./protocol.js";
+import { engineLogFile, inboxFile, sessionsDir } from "../core/paths.js";
+import { readSession, writeSession } from "../core/registry.js";
 import type { TeamMessage } from "../core/types.js";
 
 let root: string;
@@ -57,6 +56,10 @@ function message(id: string, content: string, ts: number, extra: Partial<TeamMes
   return { ...createMessage("b", "a", content, extra), id, ts };
 }
 
+function dispatchMessage(id: string, text: string, ts: number, taskId: string): TeamMessage {
+  return message(id, JSON.stringify({ type: "task-assignment", taskId, title: text, prompt: text }), ts, { taskId });
+}
+
 async function seed(messages: TeamMessage[]): Promise<void> {
   for (const entry of messages) await appendMailbox(stateRoot, "default", "a", entry);
 }
@@ -76,11 +79,17 @@ function actionablePayload(result: Awaited<ReturnType<typeof callTool>>): Record
   return undefined;
 }
 
+async function callWithSession(lastTurnTs: number | undefined): Promise<Awaited<ReturnType<typeof callTool>>> {
+  const record = (await readSession(stateRoot, "sess_a"))!;
+  await writeSession(stateRoot, { ...record, lastTurnTs });
+  return callTool(client, "xc_overview", { view: "team" });
+}
+
 describe("v0.10.8-04：真实 MCP 入口", () => {
   it("回合中途新到派单：下一次工具调用尾部一行提醒，按回合起点分组", async () => {
     await seed([
       message("old", "urgent old", turnStart - 1_000, { urgent: true }),
-      message("new", "new dispatch", turnStart + 1_000, { taskId: "t-new" }),
+      dispatchMessage("new", "new dispatch", turnStart + 1_000, "t-new"),
     ]);
     const result = await callTool(client, "xc_dispatch", { to: "b", title: "next", prompt: "work" });
     expect(result.isError).toBeFalsy();
@@ -92,7 +101,7 @@ describe("v0.10.8-04：真实 MCP 入口", () => {
   });
 
   it("读完邮箱后提醒消失，后续工具结果不残留", async () => {
-    await seed([message("new", "new dispatch", turnStart + 1_000, { taskId: "t-new" })]);
+    await seed([dispatchMessage("new", "new dispatch", turnStart + 1_000, "t-new")]);
     expect(lastText(await callTool(client, "xc_dispatch", { to: "b", title: "before", prompt: "work" }))).toContain("可行动未读");
     expect((await callTool(client, "xc_read", { scope: "inbox" })).isError).toBeFalsy();
     const result = await callTool(client, "xc_dispatch", { to: "b", title: "after", prompt: "work" });
@@ -119,9 +128,10 @@ describe("v0.10.8-04：范围、兼容与只读对抗", () => {
       message("blocked", JSON.stringify({ type: "task-receipt", status: "blocked", taskId: "t-b" }), turnStart + 2),
       message("progress", JSON.stringify({ type: "task-receipt", status: "in_progress", taskId: "t-p" }), turnStart + 3),
     ]);
-    const result = await appendPendingInterruptNotice(okResult("ok", { ok: true }), { stateRoot, workspace: root, env: {} }, "__stdio__", turnStart);
+    const result = await callTool(client, "xc_overview", { view: "team" });
+    expect(result.isError).toBeFalsy();
     expect(lastText(result)).toContain("可行动未读共 2 条");
-    expect(JSON.parse(result.content[1]!.text!)["pendingActionable"]).toMatchObject({ total: 2, currentTurn: 2, earlier: 0 });
+    expect(actionablePayload(result)).toMatchObject({ total: 2, currentTurn: 2, earlier: 0 });
   });
 
   it("interrupt/steer 保留原提示前缀与 pendingInterrupt，只追加一个可行动块", async () => {
@@ -129,27 +139,75 @@ describe("v0.10.8-04：范围、兼容与只读对抗", () => {
       message("int", "interrupt", turnStart + 1, { interrupt: true }),
       message("steer", "steer", turnStart - 1, { steer: true } as Partial<TeamMessage>),
     ]);
-    const result = await appendPendingInterruptNotice(okResult("ok", { ok: true }), { stateRoot, workspace: root, env: {} }, "__stdio__", turnStart);
+    const result = await callTool(client, "xc_overview", { view: "team" });
     expect(result.content).toHaveLength(3);
     expect(lastText(result).startsWith(pendingInterruptNotice(2))).toBe(true);
     expect(lastText(result)).toContain("可行动未读共 2 条");
     expect(lastText(result)).not.toContain("\n");
-    expect(JSON.parse(result.content[1]!.text!)).toMatchObject({ pendingInterrupt: 2, pendingActionable: { total: 2, interrupt: 2 } });
+    expect(toolPayload(result)).toMatchObject({ pendingInterrupt: 2, pendingActionable: { total: 2, interrupt: 2 } });
   });
 
   it("大量消息仍只追加一行，分组计数不丢失", async () => {
-    await seed(Array.from({ length: 100 }, (_, index) => message(`m-${index}`, "dispatch", turnStart + (index % 2), { taskId: `t-${index}` })));
-    const result = await appendPendingInterruptNotice(okResult("ok", { ok: true }), { stateRoot, workspace: root, env: {} }, "__stdio__", turnStart);
+    await seed(Array.from({ length: 100 }, (_, index) => dispatchMessage(`m-${index}`, "dispatch", turnStart + (index % 2), `t-${index}`)));
+    const result = await callTool(client, "xc_overview", { view: "team" });
     expect(result.content).toHaveLength(3);
     expect(lastText(result)).not.toContain("\n");
-    expect(JSON.parse(result.content[1]!.text!)["pendingActionable"]).toMatchObject({ total: 100, currentTurn: 50, earlier: 50 });
+    expect(actionablePayload(result)).toMatchObject({ total: 100, currentTurn: 50, earlier: 50 });
   });
 
   it("提示读取是只读观测：邮箱、团队与审计字节均不变", async () => {
-    await seed([message("new", "dispatch", turnStart + 1, { taskId: "t-new" })]);
+    await seed([dispatchMessage("new", "dispatch", turnStart + 1, "t-new")]);
     const files = [inboxFile(stateRoot, "default", "a"), join(stateRoot, "teams", "default", "team.json"), engineLogFile(stateRoot)];
     const before = files.map((file) => existsSync(file) ? readFileSync(file) : undefined);
-    await appendPendingInterruptNotice(okResult("ok", { ok: true }), { stateRoot, workspace: root, env: {} }, "__stdio__", turnStart);
-    expect(files.map((file) => existsSync(file) ? readFileSync(file) : undefined)).toEqual(before);
+    const result = await callTool(client, "xc_overview", { view: "team" });
+    expect(actionablePayload(result)).toMatchObject({ total: 1 });
+    expect(readFileSync(inboxFile(stateRoot, "default", "a"))).toEqual(before[0]);
+    expect(readFileSync(join(stateRoot, "teams", "default", "team.json"))).toEqual(before[1]);
+    // 引擎日志：旧内容按 Buffer 逐字节前缀比较（旧内容含多字节字符时，把 Buffer 的
+    // length 当 utf8 字符串下标 slice 会多切掉新增部分的头部），新增部分单独检查。
+    const afterLog = existsSync(engineLogFile(stateRoot)) ? readFileSync(engineLogFile(stateRoot)) : undefined;
+    const prevLog = before[2];
+    const appended = (() => {
+      if (afterLog === undefined) return Buffer.alloc(0);
+      if (prevLog === undefined) return afterLog;
+      expect(afterLog.subarray(0, prevLog.length).equals(prevLog)).toBe(true);
+      return afterLog.subarray(prevLog.length);
+    })();
+    const appendedText = appended.toString("utf8");
+    expect(appendedText).not.toContain('"event":"message"');
+    expect(appendedText).not.toContain('"event":"wake');
+  });
+
+  it("带 taskId 的普通聊天不触发提醒（含引擎附加 taskId 场景）", async () => {
+    await seed([message("chat-task", "普通聊天", turnStart + 1, { taskId: "t-chat" })]);
+    const result = await callTool(client, "xc_overview", { view: "team" });
+    expect(JSON.stringify(result)).not.toContain("可行动未读");
+    expect(actionablePayload(result)).toBeUndefined();
+  });
+
+  it("lastTurnTs 缺失时全部归之前遗留；等于起点不算新到；压缩后新起点重置分组", async () => {
+    await seed([message("old", "old", turnStart - 1, { urgent: true }), message("equal", "equal", turnStart, { urgent: true })]);
+    expect(actionablePayload(await callWithSession(undefined))).toEqual({ total: 2, currentTurn: 0, earlier: 2, interrupt: 0 });
+    expect(actionablePayload(await callWithSession(turnStart))).toEqual({ total: 2, currentTurn: 0, earlier: 2, interrupt: 0 });
+    const compacted = turnStart + 10_000;
+    await seed([message("new", "new", compacted + 1, { urgent: true })]);
+    expect(actionablePayload(await callWithSession(compacted))).toEqual({ total: 3, currentTurn: 1, earlier: 2, interrupt: 0 });
+  });
+
+  it("坏行单独披露；与可行动未读同箱时同时给出准确计数和坏行数", async () => {
+    mkdirSync(sessionsDir(stateRoot), { recursive: true });
+    writeFileSync(inboxFile(stateRoot, "default", "a"), '{broken urgent line\n');
+    const onlyBad = await callTool(client, "xc_overview", { view: "team" });
+    expect(lastText(onlyBad)).toContain("邮箱有 1 条坏行");
+    expect(actionablePayload(onlyBad)).toBeUndefined();
+    // 纯坏行场景的 JSON 面与混合场景口径一致：附 malformedLines、不写 pendingActionable。
+    expect(toolPayload(onlyBad)).toMatchObject({ malformedLines: 1 });
+    expect(toolPayload(onlyBad)["pendingActionable"]).toBeUndefined();
+    expect((await callTool(client, "xc_overview", { view: "status" })).isError).toBeFalsy();
+    await seed([message("urgent", "urgent", turnStart + 1, { urgent: true })]);
+    const mixed = await callTool(client, "xc_overview", { view: "team" });
+    expect(lastText(mixed)).toContain("可行动未读共 1 条");
+    expect(lastText(mixed)).toContain("邮箱有 1 条坏行");
+    expect(toolPayload(mixed)).toMatchObject({ pendingActionable: { total: 1 }, malformedLines: 1 });
   });
 });

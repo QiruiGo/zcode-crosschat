@@ -906,6 +906,21 @@ export function isUnreadDispatchMessage(message: { content: string; taskId?: str
 }
 
 /**
+ * 回合内提醒（v0.10.8-04）的**严格**派单判据：正文 JSON 对象且 `type==='task-assignment'`
+ * 才算——引擎附加的 taskId 不能把普通聊天升级为派单。看门狗补醒不用它（补醒维持上面
+ * 「带 taskId 且不是回执」的宽口径，unblock-notice 等也靠宽口径获得兜底）。
+ */
+export function isTaskAssignmentFrame(message: { content: string }): boolean {
+  try {
+    const parsed = JSON.parse(message.content) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
+    return (parsed as Record<string, unknown>)['type'] === 'task-assignment';
+  } catch {
+    return false; // 普通聊天/派单票面等自由文本：不是 assignment 帧
+  }
+}
+
+/**
  * v0.9.3 打回第 1 轮（V093-04）：**近期存活证据**（纯函数）——台账无历史时判别「这是刚发生
  * 的死亡」还是「启动期存量死记录」。
  *
