@@ -116,6 +116,12 @@ describe('v0.10.8-05 provider transport degradation', () => {
     expect(findProviderTransportEvidence(text)).toMatchObject({ reason, evidence: expect.any(String) });
   });
 
+  it('independent 502 line is not classified as provider transport failure', () => {
+    expect(findProviderTransportEvidence('proxy upstream returned 502 Bad Gateway\n')).toBeUndefined();
+    expect(findProviderTransportEvidence('Error: APICallError: HTTP 502 Bad Gateway\n'))
+      .toMatchObject({ reason: 'provider-http-502' });
+  });
+
   it('normal completion and unrelated errors are not transport degradation', () => {
     expect(findProviderTransportEvidence('{"response":"ok","usage":{"total_tokens":1}}')).toBeUndefined();
     expect(findProviderTransportEvidence('Error: invalid argument')).toBeUndefined();

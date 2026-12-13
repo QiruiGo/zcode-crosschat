@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { connectToolClient, callTool, toolPayload } from '../test-setup/mcp-client.js';
+import { identityStore } from '../mcp/identity.js';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireFileLock } from './lock.js';
-import { registryLockNames, sessionFile, witnessFile } from './paths.js';
+import { registryLockNames, namesFile, sessionFile, witnessFile } from './paths.js';
 import { bindName, readSession, readSessionWitness, writeSession, writeSessionWitness } from './registry.js';
-import { newTeamState, writeTeam } from './teamstate.js';
+import { newTeamState, readTeam, writeTeam } from './teamstate.js';
 import type { SessionRecord, Task } from './types.js';
 import {
   DEAD_RETENTION_DAYS_DEFAULT,
@@ -27,12 +29,23 @@ const GHOST_PID = 0x7fffffe0;
 const pluginRoot = fileURLToPath(new URL('../../', import.meta.url));
 const dirs: string[] = [];
 let root: string;
+const originalRetention = process.env['XC_DEAD_RETENTION_DAYS'];
+const originalSessionId = process.env['CLAUDE_SESSION_ID'];
 
 beforeEach(() => {
+  process.env['XC_DEAD_RETENTION_DAYS'] = '7';
+  process.env['CLAUDE_SESSION_ID'] = 'sess-test-host';
   root = mkdtempSync(join(tmpdir(), 'xc-registry-prune-'));
   dirs.push(root);
   mkdirSync(join(root, 'registry', 'sessions'), { recursive: true });
   mkdirSync(join(root, 'registry', 'witness'), { recursive: true });
+});
+
+afterEach(() => {
+  if (originalRetention === undefined) delete process.env['XC_DEAD_RETENTION_DAYS'];
+  else process.env['XC_DEAD_RETENTION_DAYS'] = originalRetention;
+  if (originalSessionId === undefined) delete process.env['CLAUDE_SESSION_ID'];
+  else process.env['CLAUDE_SESSION_ID'] = originalSessionId;
 });
 
 afterAll(() => {
@@ -236,6 +249,68 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     expect(await readSession(root, 'sess-race')).toBeDefined();
   });
 
+  it.each(['roster', 'name', 'task', 'names-corrupt', 'team-corrupt'] as const)('queue-window race revalidates %s before deleting', async (change) => {
+    await seed('sess-lock-race', { boundName: 'worker' });
+    await seedTeam([{ key: 'lead', sessionId: 'sess-lead' }]);
+    const lock = await acquireFileLock(root, registryLockNames(root).file);
+    let settled = false;
+    const pending = pruneDeadSessionRecords(root, { now: NOW, waitMs: 5_000 }).finally(() => { settled = true; });
+    try {
+      await waitUntil(() => !settled);
+      if (change === 'roster') {
+        const team = (await import('./teamstate.js')).newTeamState({ teamId: 'default', founderKey: 'lead', now: NOW });
+        team.members.push({ key: 'worker', sessionId: 'sess-lock-race', role: 'worker', joinedAt: NOW, lastSeen: NOW });
+        await writeTeam(root, team);
+      } else if (change === 'name') {
+        await bindName(root, 'worker', { sessionId: 'sess-lock-race', role: 'worker', registeredAt: NOW });
+      } else if (change === 'task') {
+        const team = (await readTeam(root, 'default'))!;
+        team.tasks.push(task('worker', 'pending'));
+        await writeTeam(root, team);
+      } else if (change === 'names-corrupt') {
+        mkdirSync(join(root, 'registry'), { recursive: true });
+        writeFileSync(namesFile(root), '{broken');
+      } else {
+        writeFileSync(join(root, 'teams', 'default', 'team.json'), '{broken');
+      }
+    } finally {
+      await lock.release();
+    }
+    expect(await pending).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await readSession(root, 'sess-lock-race')).toBeDefined();
+  });
+
+  it('dispatch cannot insert a task while registry prune holds the shared lock', async () => {
+    await seed('sess-prune-dispatch');
+    await seedTeam([
+      { key: 'lead', sessionId: 'sess-lead' },
+      { key: 'worker', sessionId: 'sess-prune-dispatch' },
+    ]);
+    const lock = await acquireFileLock(root, registryLockNames(root).file);
+    const connection = await connectToolClient({ stateRoot: root, workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers'), XC_WAKE_ENABLED: 'false' } });
+    identityStore.bind('__stdio__', { sessionKey: 'xc:default:lead', teamId: 'default', name: 'lead', agentKey: 'lead', sessionId: 'sess-lead', role: 'peer', boundAt: Date.now() });
+    let settled = false;
+    const dispatch = callTool(connection.client, 'xc_dispatch', { to: 'worker', title: 'locked', prompt: 'must wait' })
+      .finally(() => { settled = true; });
+    let result: Awaited<ReturnType<typeof callTool>> | undefined;
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(settled).toBe(false);
+      expect((await readTeam(root, 'default'))!.tasks).toHaveLength(0);
+    } finally {
+      await lock.release();
+      result = await dispatch;
+      await connection.close();
+      identityStore.unbind('__stdio__');
+    }
+    expect(result.isError).toBeFalsy();
+    expect((await readTeam(root, 'default'))!.tasks).toHaveLength(1);
+    expect(toolPayload(result)['taskId']).toBeDefined();
+    // 清理复验看到新未结任务，必须保留已关联会话。
+    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await readSession(root, 'sess-prune-dispatch')).toBeDefined();
+  });
+
   it('watchdog tick invokes pruning even without a team; env 0 disables it', async () => {
     await seed('sess-watchdog');
     const { sweepMembersOnce } = await import('../engine/watchdog.js');
@@ -280,6 +355,25 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     expect(rows[0]).toMatchObject({ sessions: 2, witnesses: 1, retentionDays: 7 });
   });
 
+  it('rethrows the identical unlink error and audit failure never replaces it', async () => {
+    await seed('sess-error-first');
+    await seed('sess-error-second', {}, false);
+    mkdirSync(witnessFile(root, 'sess-error-second'), { recursive: true });
+    mkdirSync(join(root, 'logs', 'engine.jsonl'), { recursive: true });
+    const sentinel = Object.assign(new Error('injected unlink failure'), { code: 'EPERM' });
+    let caught: unknown;
+    try {
+      await pruneDeadSessionRecords(root, { now: NOW, unlinkFile: async (file) => {
+        if (file === witnessFile(root, 'sess-error-second')) throw sentinel;
+        const { unlink } = await import('node:fs/promises');
+        await unlink(file);
+      } });
+    } catch (error) { caught = error; }
+    expect(caught).toBe(sentinel);
+    expect(existsSync(sessionFile(root, 'sess-error-first'))).toBe(false);
+    expect(existsSync(sessionFile(root, 'sess-error-second'))).toBe(false);
+  });
+
   it('watchdog invokes pruning only on its five-minute tick', async () => {
     await seed('sess-first-tick');
     let calls = 0;
@@ -306,6 +400,16 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     expect(PRUNE_LIMIT_DEFAULT).toBe(100);
   });
 
+  it('caps the combined session and witness deletion count at exactly 100', async () => {
+    for (let i = 0; i < 99; i += 1) await seed(`sess-cap-${i}`, {}, false);
+    await seed('sess-cap-last');
+    const result = await pruneDeadSessionRecords(root, { now: NOW });
+    expect(result.sessions + result.witnesses).toBe(100);
+    expect(result.sessions).toBe(100);
+    expect(result.witnesses).toBe(0);
+    expect(await readSessionWitness(root, 'sess-cap-last')).toBeDefined();
+  });
+
   it('two real service processes delete and audit only once', async () => {
     await seed('sess-concurrent');
     const bundle = join(root, 'prune-worker.mjs');
@@ -316,7 +420,8 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     const run = (): Promise<void> => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['--input-type=module', '-e',
         `import { pruneDeadSessionRecords } from ${JSON.stringify(new URL(`file://${bundle.replaceAll('\\', '/')}`).href)}; await pruneDeadSessionRecords(process.argv[1], { now: ${NOW} });`,
-        root], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+        root], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true,
+          env: { ...process.env, XC_DEAD_RETENTION_DAYS: '7', CLAUDE_SESSION_ID: 'sess-child-isolated' } });
       let stderr = '';
       child.stderr.on('data', (chunk) => { stderr += String(chunk); });
       child.once('error', reject);

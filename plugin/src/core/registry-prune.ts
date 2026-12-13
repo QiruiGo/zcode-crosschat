@@ -171,6 +171,8 @@ export interface PruneOptions {
   pidAlive?: (pid: number) => boolean;
   waitMs?: number;
   maxPerSweep?: number;
+  /** Test injection: preserve the exact filesystem error object. */
+  unlinkFile?: (file: string) => Promise<void>;
   /** Test injection: observe discovery listings without changing their semantics. */
   listFiles?: (directory: string) => Promise<CandidateFile[]>;
 }
@@ -204,9 +206,9 @@ async function fileExists(file: string): Promise<boolean | undefined> {
   }
 }
 
-async function unlinkIfExists(file: string): Promise<boolean> {
+async function unlinkIfExists(file: string, unlinkFile: (file: string) => Promise<void> = unlink): Promise<boolean> {
   try {
-    await unlink(file);
+    await unlinkFile(file);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
@@ -300,9 +302,12 @@ export async function pruneDeadSessionRecords(
         if (record === undefined) continue;
         const sessionMtime = await mtime(sessionFile(stateRoot, sessionId));
         if (!sessionPruneCandidate(sessionInput(sessionId, record, sessionMtime, context, resolved))) continue;
-        if (!(await unlinkIfExists(sessionFile(stateRoot, sessionId)))) continue;
+        // 派单新增任务与登记删除共用 registry 锁（锁序 registry → team），
+        // 因此复验后到实际 unlink 之间不会插入新派单；仍保守地限制本次见证删除。
+        if (!(await unlinkIfExists(sessionFile(stateRoot, sessionId), options.unlinkFile))) continue;
         result.sessions += 1;
-        if (await unlinkIfExists(witnessFile(stateRoot, sessionId))) result.witnesses += 1;
+        if (result.sessions + result.witnesses < maxPerSweep
+          && await unlinkIfExists(witnessFile(stateRoot, sessionId), options.unlinkFile)) result.witnesses += 1;
       }
       for (const sessionId of orphanCandidates) {
         if (result.sessions + result.witnesses >= maxPerSweep) break;
@@ -317,7 +322,7 @@ export async function pruneDeadSessionRecords(
           openTaskAssignees: context.openTaskAssignees,
           currentSessionId, now, retentionDays,
         })) continue;
-        if (await unlinkIfExists(witnessFile(stateRoot, sessionId))) result.witnesses += 1;
+        if (await unlinkIfExists(witnessFile(stateRoot, sessionId), options.unlinkFile)) result.witnesses += 1;
       }
     } catch (error) {
       // Preserve the original failure, but never lose the count already deleted.

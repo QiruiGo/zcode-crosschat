@@ -425,6 +425,7 @@ export function findProviderTransportEvidence(logText: string): { reason: Provid
   for (const rawLine of logText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (line === "") continue;
+    if (!/APICallError/i.test(line)) continue;
     let reason: ProviderTransportReason | undefined;
     if (/\b502\b|bad gateway/i.test(line)) reason = "provider-http-502";
     else if (/\bETIMEDOUT\b|\btimed out\b|\bTimeoutError\b/i.test(line)) reason = "provider-timeout";
