@@ -61,7 +61,7 @@
     export APPDATA="$smoke_root/appdata" LOCALAPPDATA="$smoke_root/localappdata"
     zcode plugins marketplace add "<解包目录>" &&
       zcode plugins install zcode-crosschat@dev-zcode-crosschat &&
-      zcode plugins validate &&
+      zcode plugins validate "<解包目录>" &&
       zcode plugins list
   )
   status=$?
