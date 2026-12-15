@@ -370,11 +370,11 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.8；README 自 v0.9.
     }
   });
 
-  it('v0108-changelog-protocol-limitations-and-env-gates：未发布条目完整、§20 在场、11 个高级 env 登记齐全', () => {
+  it('v0108-changelog-protocol-limitations-and-env-gates：2026-12-15 条目完整、§20 在场、11 个高级 env 登记齐全', () => {
     const changelog = readRel('CHANGELOG.md');
     const entry = changelog.split(/\r?\n/).find((line) => /^-\s*\*\*v0\.10\.8\*\*/.test(line));
     expect(entry).toBeDefined();
-    expect(entry).toContain('未发布');
+    expect(entry).toContain('2026-12-15');
     for (const keyword of ['v0.10.8-01', 'v0.10.8-02', 'v0.10.8-03', 'v0.10.8-04', 'v0.10.8-05', 'v0.10.8-06', 'v0.10.8-07', 'XC_TURN_UNCLOSED_MINUTES', 'XC_DEAD_RETENTION_DAYS', 'dispatch-deferred-busy', 'continuationCount', '降低每拍文件系统开销']) {
       expect(entry).toContain(keyword);
     }
