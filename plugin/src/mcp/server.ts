@@ -28,8 +28,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ErrorCode, McpError, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
-import { composeCore, resolveDeps, type PrimaryRegistry, type ToolDeps } from "./core.js";
+import { composeCore, resolveDeps, type PrimaryRegistry, type ResolvedDeps, type ToolDeps } from "./core.js";
 import { connectionKeyOf, identityStore } from "./identity.js";
+import { logEngineEvent } from "../core/log.js";
 import { classifyFrame, isInterruptOrSteer, readMailboxQuiet } from "../core/mailbox.js";
 import { groupActionableUnreadByFreshness, mustProcessMessage, type ActionableUnreadFreshness } from "../core/mail-summary.js";
 import { isTaskAssignmentFrame, isTaskReceiptMessage, startMemberWatchdog } from "../engine/watchdog.js";
@@ -69,6 +70,9 @@ export const DOCTOR_ACTION_SHAPE = {
 } as const;
 
 let shuttingDown = false;
+// v0.10.9（-03）：状态根来源审计的每进程闸——main() 可能被测试在同一进程多次调用，
+// 生产每进程只解析一次也只该留一条；先置位再写，写失败（尽力而为）也不重试。
+let stateRootAuditEmitted = false;
 // v0.10.6（中断后恢复空闲）：宿主取消标记轮询器句柄——shutdown 时停止（启动是
 // async 的，句柄就绪前退出也无妨：定时器 unref，进程退出即随之消亡）。
 let stopInterruptRecoveryPoller: (() => void) | undefined;
@@ -259,7 +263,22 @@ export interface MainOptions {
 }
 
 export async function main(options: MainOptions = {}): Promise<void> {
-  const deps: ToolDeps = resolveDeps(process.cwd(), process.env);
+  const deps: ResolvedDeps = resolveDeps(process.cwd(), process.env);
+  // v0.10.9（-03）：MCP 入口的状态根来源审计——解析结果不是裸拼（stateRootVia !==
+  // 'bare'）时往解析出的根落一条 `state-root-resolved{via, root, source:'mcp'}`，
+  // 用户排查「这个会话为什么用了那个根」时 MCP 侧不再是空白。口径与钩子侧同名审计
+  // （hooks/shared.ts auditStateRootResolution）对齐但有别：多 `source:'mcp'` 标入口、
+  // 不带 sessionId（MCP 进程没有会话 id）；'bare' 不写（零噪声口径一致）；每进程至多
+  // 一条（闸先置位，写失败也不重试——logEngineEvent 本身永不抛，失败不影响启动）。
+  if (deps.stateRootVia !== 'bare' && !stateRootAuditEmitted) {
+    stateRootAuditEmitted = true;
+    await logEngineEvent(deps.stateRoot, {
+      event: 'state-root-resolved',
+      via: deps.stateRootVia,
+      root: deps.stateRoot,
+      source: 'mcp',
+    });
+  }
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
   // v0.9.8（J3）：先给注册面套上「插队待读」提示，再让家族注册器注册——
   // 之后注册的 10 个工具每次调用返回都会带上那一行（无插队时不附）。

@@ -25,6 +25,7 @@ import { errorResult, mapToolError } from "./protocol.js";
 import { LockBusyError } from "../core/lock.js";
 import { auditDegradationWarning } from "../core/log.js";
 import { peerRootFromEnv, resolveStateRootAnchored } from "../core/peerdir.js";
+import type { StateRootVia } from "../core/paths.js";
 import { createIdentifyCore, type IdentifyCore } from "./tools-identify.js";
 import { createTaskCore, type TaskCore } from "./tools-tasks.js";
 import { createMailboxReadCore, type MailboxReadCore } from "./tools-read.js";
@@ -102,8 +103,17 @@ export function composeCore(deps: ToolDeps): ToolCore {
  * （与 interrupt-recovery 同源；缺失则不查锚，行为与 v0.10.7 一致），peer 根按 env
  * 解析。解析序与钩子入口一致：锚存在且有效 → 用锚；否则 G-27 向上发现；再否则
  * 裸拼。无头唤醒子的 server cwd 是发起方 workspace，锚使它落在被唤醒会话自己的根。
+ *
+ * v0.10.9（-03）：返回值带上解析口径 `stateRootVia`（anchored.via）——本函数仍然
+ * 零写盘；MCP 侧的 `state-root-resolved` 审计由 server.ts 的 main() 落，不在解析里。
  */
-export function resolveDeps(cwd: string, env: NodeJS.ProcessEnv = process.env): ToolDeps {
+/** {@link resolveDeps} 的返回形状：ToolDeps + 状态根解析口径（v0.10.9-03 的 MCP 审计面）。 */
+export interface ResolvedDeps extends ToolDeps {
+  /** 状态根怎么解析来的（G-27 发现/锚的同一口径；'bare' = 裸拼 <workspace>/.crosschat）。 */
+  stateRootVia: StateRootVia;
+}
+
+export function resolveDeps(cwd: string, env: NodeJS.ProcessEnv = process.env): ResolvedDeps {
   const workspace = cwd;
   const sessionId = env['CLAUDE_SESSION_ID']?.trim();
   const anchored = resolveStateRootAnchored(
@@ -111,7 +121,7 @@ export function resolveDeps(cwd: string, env: NodeJS.ProcessEnv = process.env): 
     sessionId !== undefined && sessionId !== '' ? sessionId : undefined,
     peerRootFromEnv(env),
   );
-  return { stateRoot: anchored.root, workspace, env };
+  return { stateRoot: anchored.root, stateRootVia: anchored.via, workspace, env };
 }
 
 // ---------------------------------------------------------------------------
