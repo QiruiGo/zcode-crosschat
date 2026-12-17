@@ -1,6 +1,6 @@
 /** v0.10.8-06: confirmed-dead session/witness pruning, with negative controls. */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -176,10 +176,10 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
   it('deletes session and witness once and emits count-only audit', async () => {
     await seed('sess-dead');
     const first = await pruneDeadSessionRecords(root, { now: NOW });
-    expect(first).toEqual({ sessions: 1, witnesses: 1, retentionDays: 7 });
+    expect(first).toEqual({ sessions: 1, witnesses: 1, failures: [], retentionDays: 7 });
     expect(await readSession(root, 'sess-dead')).toBeUndefined();
     expect(await readSessionWitness(root, 'sess-dead')).toBeUndefined();
-    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, failures: [], retentionDays: 7 });
     const rows = events().filter((event) => event['event'] === 'registry-prune');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ sessions: 1, witnesses: 1, retentionDays: 7 });
@@ -198,7 +198,7 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     ], [task('worker', 'blocked')]);
     await bindName(root, 'named', { sessionId: 'sess-named', role: 'worker', registeredAt: OLD });
     const result = await pruneDeadSessionRecords(root, { now: NOW, currentSessionId: 'sess-current' });
-    expect(result).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(result).toEqual({ sessions: 0, witnesses: 0, failures: [], retentionDays: 7 });
     for (const sid of ['sess-roster', 'sess-named', 'sess-current', 'sess-live', 'sess-task']) {
       expect(await readSession(root, sid), sid).toBeDefined();
       expect(await readSessionWitness(root, sid), sid).toBeDefined();
@@ -208,14 +208,14 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
   it.each(['pending', 'claimed', 'in_progress', 'blocked'] as const)('open %s assignment resolved through boundName prevents pruning', async (status) => {
     await seed('sess-task', { boundName: 'worker' });
     await seedTeam([{ key: 'lead', sessionId: 'sess-lead' }], [task('worker', status)]);
-    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, failures: [], retentionDays: 7 });
     expect(await readSession(root, 'sess-task')).toBeDefined();
   });
 
   it.each(['completed', 'failed', 'cancelled'] as const)('terminal %s assignment does not prevent pruning', async (status) => {
     await seed('sess-task', { boundName: 'worker' });
     await seedTeam([{ key: 'lead', sessionId: 'sess-lead' }], [task('worker', status)]);
-    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 1, witnesses: 1, retentionDays: 7 });
+    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 1, witnesses: 1, failures: [], retentionDays: 7 });
   });
 
   it('removes only stale orphan witnesses and keeps corrupt session files fail-closed', async () => {
@@ -225,7 +225,7 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     writeFileSync(sessionFile(root, 'sess-corrupt'), '{broken');
     await writeSessionWitness(root, 'sess-corrupt', 'idle', OLD);
     const result = await pruneDeadSessionRecords(root, { now: NOW });
-    expect(result).toEqual({ sessions: 0, witnesses: 1, retentionDays: 7 });
+    expect(result).toEqual({ sessions: 0, witnesses: 1, failures: [], retentionDays: 7 });
     expect(await readSessionWitness(root, 'sess-orphan')).toBeUndefined();
     expect(await readSessionWitness(root, 'sess-fresh-orphan')).toBeDefined();
     expect(await readSessionWitness(root, 'sess-corrupt')).toBeDefined();
@@ -245,7 +245,7 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     } finally {
       await lock.release();
     }
-    expect(await pending).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await pending).toEqual({ sessions: 0, witnesses: 0, failures: [], retentionDays: 7 });
     expect(await readSession(root, 'sess-race')).toBeDefined();
   });
 
@@ -276,7 +276,7 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     } finally {
       await lock.release();
     }
-    expect(await pending).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await pending).toEqual({ sessions: 0, witnesses: 0, failures: [], retentionDays: 7 });
     expect(await readSession(root, 'sess-lock-race')).toBeDefined();
   });
 
@@ -307,7 +307,7 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     expect((await readTeam(root, 'default'))!.tasks).toHaveLength(1);
     expect(toolPayload(result)['taskId']).toBeDefined();
     // 清理复验看到新未结任务，必须保留已关联会话。
-    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, retentionDays: 7 });
+    expect(await pruneDeadSessionRecords(root, { now: NOW })).toEqual({ sessions: 0, witnesses: 0, failures: [], retentionDays: 7 });
     expect(await readSession(root, 'sess-prune-dispatch')).toBeDefined();
   });
 
@@ -338,38 +338,48 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
         return files;
       },
     });
-    expect(result).toEqual({ sessions: 1, witnesses: 1, retentionDays: 7 });
+    expect(result).toEqual({ sessions: 1, witnesses: 1, failures: [], retentionDays: 7 });
     expect(directories.filter((dir) => dir.endsWith('sessions'))).toHaveLength(1);
     expect(directories.filter((dir) => dir.endsWith('witness'))).toHaveLength(1);
   });
 
-  it('audits completed deletions before rethrowing a mid-loop unlink error', async () => {
+  it('records a mid-loop witness unlink failure instead of rethrowing, keeping completed counts', async () => {
     await seed('sess-first');
     await seed('sess-second', {}, false);
     mkdirSync(witnessFile(root, 'sess-second'), { recursive: true });
-    await expect(pruneDeadSessionRecords(root, { now: NOW })).rejects.toBeDefined();
+    const result = await pruneDeadSessionRecords(root, { now: NOW });
+    expect(result).toEqual({
+      sessions: 2, witnesses: 1,
+      failures: [{ sessionId: 'sess-second', kind: 'witness', code: expect.any(String) }],
+      retentionDays: 7,
+    });
     expect(existsSync(sessionFile(root, 'sess-first'))).toBe(false);
     expect(existsSync(sessionFile(root, 'sess-second'))).toBe(false);
-    const rows = events().filter((event) => event['event'] === 'registry-prune');
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ sessions: 2, witnesses: 1, retentionDays: 7 });
+    const rows = events();
+    const pruneRows = rows.filter((event) => event['event'] === 'registry-prune');
+    expect(pruneRows).toHaveLength(1);
+    expect(pruneRows[0]).toMatchObject({ sessions: 2, witnesses: 1, retentionDays: 7 });
+    const errorRows = rows.filter((event) => event['event'] === 'registry-prune-errors');
+    expect(errorRows).toHaveLength(1);
+    expect(errorRows[0]).toMatchObject({ failed: 1, errors: [{ file: 'registry/witness/sess-second.json' }] });
   });
 
-  it('rethrows the identical unlink error and audit failure never replaces it', async () => {
+  it('records the identical witness unlink failure; an unwritable audit log never replaces the result', async () => {
     await seed('sess-error-first');
     await seed('sess-error-second', {}, false);
     mkdirSync(witnessFile(root, 'sess-error-second'), { recursive: true });
     mkdirSync(join(root, 'logs', 'engine.jsonl'), { recursive: true });
     const sentinel = Object.assign(new Error('injected unlink failure'), { code: 'EPERM' });
-    let caught: unknown;
-    try {
-      await pruneDeadSessionRecords(root, { now: NOW, unlinkFile: async (file) => {
-        if (file === witnessFile(root, 'sess-error-second')) throw sentinel;
-        const { unlink } = await import('node:fs/promises');
-        await unlink(file);
-      } });
-    } catch (error) { caught = error; }
-    expect(caught).toBe(sentinel);
+    const result = await pruneDeadSessionRecords(root, { now: NOW, unlinkFile: async (file) => {
+      if (file === witnessFile(root, 'sess-error-second')) throw sentinel;
+      const { unlink } = await import('node:fs/promises');
+      await unlink(file);
+    } });
+    expect(result).toEqual({
+      sessions: 2, witnesses: 1,
+      failures: [{ sessionId: 'sess-error-second', kind: 'witness', code: 'EPERM' }],
+      retentionDays: 7,
+    });
     expect(existsSync(sessionFile(root, 'sess-error-first'))).toBe(false);
     expect(existsSync(sessionFile(root, 'sess-error-second'))).toBe(false);
   });
@@ -430,6 +440,117 @@ describe('v0.10.8-06 locked prune and watchdog integration', () => {
     await Promise.all([run(), run()]);
     expect(events().filter((event) => event['event'] === 'registry-prune')).toHaveLength(1);
   }, 20_000);
+});
+
+describe('v0.10.9-01 per-file unlink fault tolerance', () => {
+  const eperm = (): Error & { code: string } => Object.assign(new Error('injected unlink failure'), { code: 'EPERM' });
+
+  it('keeps sweeping past a failed session unlink, records it, and retries that file next sweep', async () => {
+    await seed('sess-mid-a');
+    await seed('sess-mid-b');
+    await seed('sess-mid-c');
+    const first = await pruneDeadSessionRecords(root, { now: NOW, unlinkFile: async (file) => {
+      if (file === sessionFile(root, 'sess-mid-b')) throw eperm();
+      const { unlink } = await import('node:fs/promises');
+      await unlink(file);
+    } });
+    expect(first).toEqual({
+      sessions: 2, witnesses: 2,
+      failures: [{ sessionId: 'sess-mid-b', kind: 'session', code: 'EPERM' }],
+      retentionDays: 7,
+    });
+    expect(existsSync(sessionFile(root, 'sess-mid-a'))).toBe(false);
+    expect(existsSync(sessionFile(root, 'sess-mid-c'))).toBe(false);
+    expect(existsSync(sessionFile(root, 'sess-mid-b'))).toBe(true);
+    const pruneRows = events().filter((event) => event['event'] === 'registry-prune');
+    expect(pruneRows).toHaveLength(1);
+    expect(pruneRows[0]).toMatchObject({ sessions: 2, witnesses: 2, retentionDays: 7 });
+    const errorRows = events().filter((event) => event['event'] === 'registry-prune-errors');
+    expect(errorRows).toHaveLength(1);
+    expect(errorRows[0]).toMatchObject({
+      failed: 1, retentionDays: 7,
+      errors: [{ file: 'registry/sessions/sess-mid-b.json', code: 'EPERM' }],
+    });
+    // 下一轮 unlink 恢复正常：失败的文件仍被尝试并删掉。
+    const second = await pruneDeadSessionRecords(root, { now: NOW });
+    expect(second).toEqual({ sessions: 1, witnesses: 1, failures: [], retentionDays: 7 });
+    expect(existsSync(sessionFile(root, 'sess-mid-b'))).toBe(false);
+    expect(existsSync(witnessFile(root, 'sess-mid-b'))).toBe(false);
+  });
+
+  it('keeps the same-name witness when the session unlink fails (session-first hard order)', async () => {
+    await seed('sess-order');
+    const result = await pruneDeadSessionRecords(root, { now: NOW, unlinkFile: async (file) => {
+      if (file === sessionFile(root, 'sess-order')) throw eperm();
+      const { unlink } = await import('node:fs/promises');
+      await unlink(file);
+    } });
+    expect(result).toEqual({
+      sessions: 0, witnesses: 0,
+      failures: [{ sessionId: 'sess-order', kind: 'session', code: 'EPERM' }],
+      retentionDays: 7,
+    });
+    expect(await readSession(root, 'sess-order')).toBeDefined();
+    expect(await readSessionWitness(root, 'sess-order')).toBeDefined();
+  });
+
+  it('audits a failure even when nothing was deleted (zero-deletion round)', async () => {
+    await seed('sess-zero-delete');
+    const result = await pruneDeadSessionRecords(root, { now: NOW, unlinkFile: async () => { throw eperm(); } });
+    expect(result).toEqual({
+      sessions: 0, witnesses: 0,
+      failures: [{ sessionId: 'sess-zero-delete', kind: 'session', code: 'EPERM' }],
+      retentionDays: 7,
+    });
+    const rows = events();
+    expect(rows.filter((event) => event['event'] === 'registry-prune')).toHaveLength(0);
+    const errorRows = rows.filter((event) => event['event'] === 'registry-prune-errors');
+    expect(errorRows).toHaveLength(1);
+    expect(errorRows[0]).toMatchObject({
+      failed: 1, retentionDays: 7,
+      errors: [{ file: 'registry/sessions/sess-zero-delete.json', code: 'EPERM' }],
+    });
+  });
+
+  it('reports the true failure count, caps the errors sample at five, and failures never consume quota', async () => {
+    for (let i = 0; i < 6; i += 1) await seed(`sess-many-${i}`);
+    // maxPerSweep=3 而 6 个候选全部失败：失败项不占额度，6 个都被尝试。
+    const result = await pruneDeadSessionRecords(root, { now: NOW, maxPerSweep: 3, unlinkFile: async () => { throw eperm(); } });
+    expect(result).toEqual({
+      sessions: 0, witnesses: 0,
+      failures: [0, 1, 2, 3, 4, 5].map((i) => ({ sessionId: `sess-many-${i}`, kind: 'session', code: 'EPERM' })),
+      retentionDays: 7,
+    });
+    const errorRows = events().filter((event) => event['event'] === 'registry-prune-errors');
+    expect(errorRows).toHaveLength(1);
+    expect(errorRows[0]).toMatchObject({ failed: 6, retentionDays: 7 });
+    expect(errorRows[0]!['errors']).toHaveLength(5);
+  });
+
+  it('rethrows discovery-phase errors as the identical object (nothing outside unlink is swallowed)', async () => {
+    await seed('sess-discovery');
+    const sentinel = new Error('sentinel discovery failure');
+    let caught: unknown;
+    try {
+      await pruneDeadSessionRecords(root, { now: NOW, listFiles: async () => { throw sentinel; } });
+    } catch (error) { caught = error; }
+    expect(caught).toBe(sentinel);
+    expect(events().filter((event) => event['event'] === 'registry-prune-errors')).toHaveLength(0);
+  });
+
+  it('rethrows discovery-phase errors as the identical object even when the audit log is unwritable', async () => {
+    await seed('sess-discovery-audit');
+    // 审计日志被目录占位（写不进去）：审计面不得以任何方式替换或吞掉原错误。
+    mkdirSync(join(root, 'logs', 'engine.jsonl'), { recursive: true });
+    const sentinel = new Error('sentinel discovery failure with unwritable audit log');
+    let caught: unknown;
+    try {
+      await pruneDeadSessionRecords(root, { now: NOW, listFiles: async () => { throw sentinel; } });
+    } catch (error) { caught = error; }
+    expect(caught).toBe(sentinel);
+    // 引擎日志目录除占位目录外没有多出任何文件（审计写失败没留半成品，也没盖掉原错误）。
+    expect(readdirSync(join(root, 'logs'))).toEqual(['engine.jsonl']);
+  });
 });
 
 describe('v0.10.8-06 env parsing', () => {

@@ -6,7 +6,7 @@
  * holding the registry lock. Roster/name/task reads fail closed.
  */
 import { readdir, stat, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { pidAlive as processPidAlive, withRegistryLock } from './lock.js';
 import { logEngineEvent } from './log.js';
 import { isValidTeamId, sessionFile, sessionsDir, witnessDir, witnessFile } from './paths.js';
@@ -180,6 +180,8 @@ export interface PruneOptions {
 export interface PruneResult {
   sessions: number;
   witnesses: number;
+  /** v0.10.9-01：本轮 ENOENT 之外的删除失败清单（逐项容错，不再中断整轮）。 */
+  failures: Array<{ sessionId: string; kind: 'session' | 'witness'; code: string | undefined }>;
   retentionDays: number;
 }
 
@@ -206,13 +208,24 @@ async function fileExists(file: string): Promise<boolean | undefined> {
   }
 }
 
-async function unlinkIfExists(file: string, unlinkFile: (file: string) => Promise<void> = unlink): Promise<boolean> {
+/**
+ * v0.10.9-01：单文件删除的三态结局。ENOENT 仍是「本来就没有」（absent）；
+ * 其余错误不再上抛中断整轮，折成 failed（code 取法与 lock-open-conflict 审计
+ * 一致：直接读 errno 的 `.code`，缺省即 undefined）。
+ */
+type UnlinkOutcome =
+  | { status: 'deleted' }
+  | { status: 'absent' }
+  | { status: 'failed'; code: string | undefined };
+
+async function unlinkIfExists(file: string, unlinkFile: (file: string) => Promise<void> = unlink): Promise<UnlinkOutcome> {
   try {
     await unlinkFile(file);
-    return true;
+    return { status: 'deleted' };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { status: 'absent' };
+    return { status: 'failed', code };
   }
 }
 
@@ -247,7 +260,7 @@ export async function pruneDeadSessionRecords(
   options: PruneOptions = {},
 ): Promise<PruneResult> {
   const retentionDays = options.retentionDays ?? deadRetentionDaysFromEnv();
-  const result: PruneResult = { sessions: 0, witnesses: 0, retentionDays };
+  const result: PruneResult = { sessions: 0, witnesses: 0, failures: [], retentionDays };
   if (retentionDays === 0) return result;
   const now = options.now ?? Date.now();
   const maxPerSweep = options.maxPerSweep ?? PRUNE_LIMIT_DEFAULT;
@@ -293,6 +306,23 @@ export async function pruneDeadSessionRecords(
         });
       }
     };
+    // v0.10.9-01：有失败即写一条（零删除也写——否则失败轮毫无痕迹）；failed 是真实
+    // 失败数，errors 是最多 5 条样本，file 用相对状态根的正斜杠路径（不落绝对路径）。
+    // 无需额外限流：5 分钟认领窗口已保证每个状态根至多 5 分钟一条。
+    const auditPruneErrors = async (): Promise<void> => {
+      if (result.failures.length === 0) return;
+      await logEngineEvent(stateRoot, {
+        event: 'registry-prune-errors',
+        failed: result.failures.length,
+        errors: result.failures.slice(0, 5).map((failure) => ({
+          file: relative(stateRoot, failure.kind === 'session'
+            ? sessionFile(stateRoot, failure.sessionId)
+            : witnessFile(stateRoot, failure.sessionId)).split('\\').join('/'),
+          code: failure.code,
+        })),
+        retentionDays,
+      });
+    };
     try {
       const context = await loadPruneContext(stateRoot);
       if (context === undefined) return;
@@ -304,10 +334,19 @@ export async function pruneDeadSessionRecords(
         if (!sessionPruneCandidate(sessionInput(sessionId, record, sessionMtime, context, resolved))) continue;
         // 派单新增任务与登记删除共用 registry 锁（锁序 registry → team），
         // 因此复验后到实际 unlink 之间不会插入新派单；仍保守地限制本次见证删除。
-        if (!(await unlinkIfExists(sessionFile(stateRoot, sessionId), options.unlinkFile))) continue;
+        // v0.10.9-01：单文件删除失败不再中断整轮——记入 failures 继续下一个；
+        // 失败不占每轮额度（额度只数真删掉的），登记未删则同名见证这一轮不碰。
+        const sessionOutcome = await unlinkIfExists(sessionFile(stateRoot, sessionId), options.unlinkFile);
+        if (sessionOutcome.status === 'failed') {
+          result.failures.push({ sessionId, kind: 'session', code: sessionOutcome.code });
+          continue;
+        }
+        if (sessionOutcome.status === 'absent') continue;
         result.sessions += 1;
-        if (result.sessions + result.witnesses < maxPerSweep
-          && await unlinkIfExists(witnessFile(stateRoot, sessionId), options.unlinkFile)) result.witnesses += 1;
+        if (result.sessions + result.witnesses >= maxPerSweep) continue;
+        const witnessOutcome = await unlinkIfExists(witnessFile(stateRoot, sessionId), options.unlinkFile);
+        if (witnessOutcome.status === 'deleted') result.witnesses += 1;
+        else if (witnessOutcome.status === 'failed') result.failures.push({ sessionId, kind: 'witness', code: witnessOutcome.code });
       }
       for (const sessionId of orphanCandidates) {
         if (result.sessions + result.witnesses >= maxPerSweep) break;
@@ -322,14 +361,18 @@ export async function pruneDeadSessionRecords(
           openTaskAssignees: context.openTaskAssignees,
           currentSessionId, now, retentionDays,
         })) continue;
-        if (await unlinkIfExists(witnessFile(stateRoot, sessionId), options.unlinkFile)) result.witnesses += 1;
+        const outcome = await unlinkIfExists(witnessFile(stateRoot, sessionId), options.unlinkFile);
+        if (outcome.status === 'deleted') result.witnesses += 1;
+        else if (outcome.status === 'failed') result.failures.push({ sessionId, kind: 'witness', code: outcome.code });
       }
     } catch (error) {
       // Preserve the original failure, but never lose the count already deleted.
       await auditCompletedDeletions().catch(() => undefined);
+      await auditPruneErrors().catch(() => undefined);
       throw error;
     }
     await auditCompletedDeletions();
+    await auditPruneErrors();
   }, { waitMs: options.waitMs ?? 2_000 });
   return result;
 }

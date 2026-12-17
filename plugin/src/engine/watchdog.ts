@@ -1625,11 +1625,15 @@ export async function sweepMembersOnce(
       /* 审计失败不阻断成员扫描；下个间隔再试 */
     }
     // v0.10.8-06：确认已死的登记与见证清理。同样按状态根认领，5 分钟内不重复
-    // 发现/清理；registry 锁内逐条复验五道判据，失败则整轮放弃（下个间隔再试）。
+    // 发现/清理；registry 锁内逐条复验五道判据，整轮失败（发现/拿锁）则本轮放弃。
     // 必须早于 stale-running 清扫，后者会写新鲜 idle 证言，反过来遮蔽本可确认的死亡。
+    // v0.10.9-01：整轮失败不再空吞——锁忙（常态）仍静默跳过，其余错误落
+    // registry-prune-failed{stage, code, error} 留痕；写完仍不上抛，不阻断成员扫描。
+    let pruneStage: 'claim' | 'prune' = 'claim';
     try {
       const retentionDays = deadRetentionDaysFromEnv(env);
       if (retentionDays !== 0 && await claimRegistryPruneSweep(stateRoot, now)) {
+        pruneStage = 'prune';
         deps.onRegistryPrune?.();
         await pruneDeadSessionRecords(stateRoot, {
           now,
@@ -1637,8 +1641,21 @@ export async function sweepMembersOnce(
           currentSessionId: env['CLAUDE_SESSION_ID']?.trim() || undefined,
         });
       }
-    } catch {
-      /* 锁忙/IO：本轮不清理，不阻断成员扫描 */
+    } catch (error) {
+      if (!(error instanceof LockBusyError)) {
+        const message = error instanceof Error ? error.message : String(error);
+        try {
+          await logEngineEvent(stateRoot, {
+            event: 'registry-prune-failed',
+            stage: pruneStage,
+            code: (error as NodeJS.ErrnoException).code,
+            error: message.slice(0, 200),
+          });
+        } catch {
+          /* 审计写失败不得盖掉原错误、不得冒出本调用块：内层兜住 */
+        }
+      }
+      /* 锁忙：本轮不清理，不阻断成员扫描 */
     }
     // v0.10.2（活性残留修复③）：注册表 stale 清扫——放在团队读取之前（无团队时也
     // 要扫：僵尸残留恰恰多见于「从未入队/已解散」的会话，早退会漏掉整个清扫面）。
