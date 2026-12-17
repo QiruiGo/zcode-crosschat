@@ -251,6 +251,133 @@ export function claimRegistryPruneSweep(stateRoot: string, now: number = Date.no
   return claimWatchdogSweep(stateRoot, 'registryPruneAt', now);
 }
 
+/** v0.10.9-02：发现阶段的产物——候选（含样本要的 mtime）+ 见证目录实际列到的文件号集。 */
+interface PruneDiscovery {
+  sessionCandidates: CandidateFile[];
+  orphanCandidates: CandidateFile[];
+  /** witness 目录里列到的全部文件号（不论新旧）：预览用来数「同名见证实际存在」。 */
+  witnessFilesPresent: Set<string>;
+}
+
+/**
+ * v0.10.9-02：把 pruneDeadSessionRecords 锁外的发现阶段抽成内部函数——清理与只读
+ * 预览（previewDeadSessionRecords）调用**同一段代码**，判据不会分叉。纯读：列目录、
+ * 读登记/见证/名册/团队，不持锁、不写盘。
+ */
+async function discoverPruneCandidates(
+  stateRoot: string,
+  resolved: PruneOptions & { now: number; retentionDays: number },
+): Promise<PruneDiscovery | undefined> {
+  const discoveryContext = await loadPruneContext(stateRoot);
+  if (discoveryContext === undefined) return undefined;
+  const sessionCandidates: CandidateFile[] = [];
+  const listedSessionFiles = await (resolved.listFiles ?? listCandidateFiles)(sessionsDir(stateRoot));
+  for (const file of listedSessionFiles) {
+    // 粗筛：mtime 是四个活动来源之一，仍在保留期内必然不是候选，直接不读内容。
+    // 这里只减少发现开销；正确性完全由清理侧锁内完整重读与五道判据保证。
+    if (!mtimeOutsideRetention(file.mtimeMs, resolved.now, resolved.retentionDays)) continue;
+    const record = await readSession(stateRoot, file.sessionId).catch(() => undefined);
+    if (record === undefined) continue;
+    if (sessionPruneCandidate(sessionInput(file.sessionId, record, file.mtimeMs, discoveryContext, resolved))) {
+      sessionCandidates.push(file);
+    }
+  }
+  const sessionFiles = new Set(listedSessionFiles.map((file) => file.sessionId));
+  const orphanCandidates: CandidateFile[] = [];
+  const witnessFilesPresent = new Set<string>();
+  for (const file of await (resolved.listFiles ?? listCandidateFiles)(witnessDir(stateRoot))) {
+    witnessFilesPresent.add(file.sessionId);
+    if (sessionFiles.has(file.sessionId)) continue;
+    // 同登记发现循环：mtime 粗筛后再读见证内容；锁内复验仍完整读取并重判。
+    if (!mtimeOutsideRetention(file.mtimeMs, resolved.now, resolved.retentionDays)) continue;
+    const witness = await readSessionWitness(stateRoot, file.sessionId).catch(() => undefined);
+    if (witness === undefined) continue;
+    if (orphanWitnessPruneCandidate({
+      sessionId: file.sessionId, witness, fileMtimeMs: file.mtimeMs,
+      rosterSessionIds: discoveryContext.rosterSessionIds,
+      nameBound: discoveryContext.namedSessionIds.has(file.sessionId),
+      openTaskAssignees: discoveryContext.openTaskAssignees,
+      currentSessionId: resolved.currentSessionId, now: resolved.now, retentionDays: resolved.retentionDays,
+    })) orphanCandidates.push(file);
+  }
+  return { sessionCandidates, orphanCandidates, witnessFilesPresent };
+}
+
+/** v0.10.9-02：只读预览的样本条目——fileMtimeMs 是登记/见证文件的修改时间（活动来源之一，不是「最后活动时间」）。 */
+export interface PrunePreviewSample {
+  sessionId: string;
+  kind: 'session' | 'witness';
+  fileMtimeMs: number;
+}
+
+/** v0.10.9-02：previewDeadSessionRecords 的返回（发现阶段口径，不持锁）。 */
+export interface PrunePreview {
+  enabled: boolean;
+  retentionDays: number;
+  /** 全部可清理登记数——不受每轮 maxPerSweep 额度限制。 */
+  sessions: number;
+  /** 可清理登记的同名见证中实际存在的个数 + 孤儿见证数。 */
+  witnesses: number;
+  maxPerSweep: number;
+  /** 至多 20 条，按清理的处理顺序：登记候选在前、孤儿见证在后，各按会话号排序。 */
+  samples: PrunePreviewSample[];
+  /**
+   * 取数或判定不可用时的说明（absent = 正常预览）。两种情况会设：
+   * 发现上下文读不了（fail closed，计数全零但**不是**「没有陈旧登记」）；
+   * 工具面状态根不可用（enabled:false）。正常预览与「已关闭」都不设这个键。
+   */
+  note?: string;
+}
+
+/**
+ * v0.10.9-02：按与清理完全相同的判据**只读预览**可清理量。不持锁、不写盘、不认领
+ * （不写 registryPruneAt）、不写审计；实际删除前清理会在锁内逐条复验，数字可能有小出入。
+ * 已关闭（retentionDays === 0）时不列目录，直接返回 enabled:false 与全零计数。
+ */
+export async function previewDeadSessionRecords(
+  stateRoot: string,
+  options: PruneOptions = {},
+): Promise<PrunePreview> {
+  const retentionDays = options.retentionDays ?? deadRetentionDaysFromEnv();
+  const maxPerSweep = options.maxPerSweep ?? PRUNE_LIMIT_DEFAULT;
+  if (retentionDays === 0) {
+    return { enabled: false, retentionDays: 0, sessions: 0, witnesses: 0, maxPerSweep, samples: [] };
+  }
+  const now = options.now ?? Date.now();
+  const currentSessionId = options.currentSessionId ?? (process.env['CLAUDE_SESSION_ID']?.trim() || undefined);
+  const resolved: PruneOptions & { now: number; retentionDays: number } = { ...options, now, retentionDays, currentSessionId };
+  const discovery = await discoverPruneCandidates(stateRoot, resolved);
+  if (discovery === undefined) {
+    // 发现上下文读不了（names/team 损坏等）→ 清理 fail closed 一字不删。预览同口径
+    // 报零，但必须说清「判不了」而非「没有陈旧登记」，否则读的人会误解为零可清理。
+    return {
+      enabled: true,
+      retentionDays,
+      sessions: 0,
+      witnesses: 0,
+      maxPerSweep,
+      samples: [],
+      note: 'prune context unreadable (names or team state corrupt); eligibility cannot be judged, '
+        + 'and the next sweep would delete nothing until it is fixed',
+    };
+  }
+  const sessionCandidates = discovery.sessionCandidates;
+  const orphanCandidates = discovery.orphanCandidates;
+  const witnesses = sessionCandidates.filter((file) => discovery.witnessFilesPresent.has(file.sessionId)).length
+    + orphanCandidates.length;
+  return {
+    enabled: true,
+    retentionDays,
+    sessions: sessionCandidates.length,
+    witnesses,
+    maxPerSweep,
+    samples: [
+      ...sessionCandidates.map((file) => ({ sessionId: file.sessionId, kind: 'session' as const, fileMtimeMs: file.mtimeMs })),
+      ...orphanCandidates.map((file) => ({ sessionId: file.sessionId, kind: 'witness' as const, fileMtimeMs: file.mtimeMs })),
+    ].slice(0, 20),
+  };
+}
+
 /**
  * Prune at most maxPerSweep files. The registry lock is the cross-process
  * claim: the second server observes absent files and emits no second audit.
@@ -267,36 +394,11 @@ export async function pruneDeadSessionRecords(
   const currentSessionId = options.currentSessionId ?? (process.env['CLAUDE_SESSION_ID']?.trim() || undefined);
   const resolved: PruneOptions & { now: number; retentionDays: number } = { ...options, now, retentionDays, currentSessionId };
 
-  const discoveryContext = await loadPruneContext(stateRoot);
-  if (discoveryContext === undefined) return result;
-  const sessionCandidates: string[] = [];
-  const listedSessionFiles = await (options.listFiles ?? listCandidateFiles)(sessionsDir(stateRoot));
-  for (const file of listedSessionFiles) {
-    // 粗筛：mtime 是四个活动来源之一，仍在保留期内必然不是候选，直接不读内容。
-    // 这里只减少发现开销；正确性完全由下方锁内完整重读与五道判据保证。
-    if (!mtimeOutsideRetention(file.mtimeMs, now, retentionDays)) continue;
-    const record = await readSession(stateRoot, file.sessionId).catch(() => undefined);
-    if (record === undefined) continue;
-    if (sessionPruneCandidate(sessionInput(file.sessionId, record, file.mtimeMs, discoveryContext, resolved))) {
-      sessionCandidates.push(file.sessionId);
-    }
-  }
-  const sessionFiles = new Set(listedSessionFiles.map((file) => file.sessionId));
-  const orphanCandidates: string[] = [];
-  for (const file of await (options.listFiles ?? listCandidateFiles)(witnessDir(stateRoot))) {
-    if (sessionFiles.has(file.sessionId)) continue;
-    // 同登记发现循环：mtime 粗筛后再读见证内容；锁内复验仍完整读取并重判。
-    if (!mtimeOutsideRetention(file.mtimeMs, now, retentionDays)) continue;
-    const witness = await readSessionWitness(stateRoot, file.sessionId).catch(() => undefined);
-    if (witness === undefined) continue;
-    if (orphanWitnessPruneCandidate({
-      sessionId: file.sessionId, witness, fileMtimeMs: file.mtimeMs,
-      rosterSessionIds: discoveryContext.rosterSessionIds,
-      nameBound: discoveryContext.namedSessionIds.has(file.sessionId),
-      openTaskAssignees: discoveryContext.openTaskAssignees,
-      currentSessionId, now, retentionDays,
-    })) orphanCandidates.push(file.sessionId);
-  }
+  // v0.10.9-02：发现阶段与只读预览共用同一段代码（discoverPruneCandidates）。
+  const discovery = await discoverPruneCandidates(stateRoot, resolved);
+  if (discovery === undefined) return result;
+  const sessionCandidates = discovery.sessionCandidates.map((file) => file.sessionId);
+  const orphanCandidates = discovery.orphanCandidates.map((file) => file.sessionId);
 
   await withRegistryLock(stateRoot, async () => {
     const auditCompletedDeletions = async (): Promise<void> => {

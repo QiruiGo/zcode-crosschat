@@ -1,8 +1,9 @@
 /** v0.10.8-06: confirmed-dead session/witness pruning, with negative controls. */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { connectToolClient, callTool, toolPayload } from '../test-setup/mcp-client.js';
@@ -18,6 +19,7 @@ import {
   PRUNE_LIMIT_DEFAULT,
   deadRetentionDaysFromEnv,
   orphanWitnessPruneCandidate,
+  previewDeadSessionRecords,
   pruneDeadSessionRecords,
   sessionPruneCandidate,
 } from './registry-prune.js';
@@ -550,6 +552,168 @@ describe('v0.10.9-01 per-file unlink fault tolerance', () => {
     expect(caught).toBe(sentinel);
     // 引擎日志目录除占位目录外没有多出任何文件（审计写失败没留半成品，也没盖掉原错误）。
     expect(readdirSync(join(root, 'logs'))).toEqual(['engine.jsonl']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v0.10.9-02：只读清理预览（与清理共用同一段发现阶段代码；不持锁、不写盘、不认领、
+// 不写审计）。用例逐条对应验收：预览=实际删除、零写盘、不持锁、已关闭、样本上限。
+// ---------------------------------------------------------------------------
+
+describe('v0.10.9-02 read-only prune preview', () => {
+  /** 根下全部文件与目录的快照：相对路径（正斜杠）→ sha256（目录记 DIR 哨兵）。 */
+  function treeSnapshot(dir: string, base: string = dir): Map<string, string> {
+    const snap = new Map<string, string>();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const abs = join(dir, entry.name);
+      const rel = relative(base, abs).split('\\').join('/');
+      if (entry.isDirectory()) {
+        snap.set(`${rel}/`, 'DIR');
+        for (const [key, value] of treeSnapshot(abs, base)) snap.set(key, value);
+      } else {
+        snap.set(rel, createHash('sha256').update(readFileSync(abs)).digest('hex'));
+      }
+    }
+    return snap;
+  }
+
+  it('preview equals the next real sweep: same counts, protected and ineligible entries uncounted', async () => {
+    // 有鉴别力的夹具：已死登记（带/不带同名见证）、孤儿见证、新鲜孤儿见证（不该清）、
+    // 活 pid / 名字绑定 / 未结任务的登记（受保护）、内容损坏的登记文件（保守保留）。
+    await seed('sess-dead-with-witness');
+    await seed('sess-dead-bare', {}, false);
+    await writeSessionWitness(root, 'sess-orphan', 'idle', OLD);
+    utimesSync(witnessFile(root, 'sess-orphan'), new Date(OLD), new Date(OLD));
+    await writeSessionWitness(root, 'sess-fresh-orphan', 'idle', NOW);
+    await seed('sess-live', { pid: process.pid });
+    await seed('sess-named');
+    await seed('sess-task', { boundName: 'worker' });
+    writeFileSync(sessionFile(root, 'sess-corrupt'), '{broken');
+    await writeSessionWitness(root, 'sess-corrupt', 'idle', OLD);
+    await seedTeam([
+      { key: 'lead', sessionId: 'sess-lead' },
+      { key: 'worker', sessionId: 'sess-other' },
+    ], [task('worker', 'blocked')]);
+    await bindName(root, 'named', { sessionId: 'sess-named', role: 'worker', registeredAt: OLD });
+
+    const preview = await previewDeadSessionRecords(root, { now: NOW });
+    expect(preview.enabled).toBe(true);
+    expect(preview.retentionDays).toBe(7);
+    expect(preview.maxPerSweep).toBe(PRUNE_LIMIT_DEFAULT);
+    expect(preview.sessions).toBe(2);
+    expect(preview.witnesses).toBe(2); // 1 个同名见证 + 1 个孤儿见证
+    // 样本按清理处理顺序：登记候选在前（会话号排序）、孤儿见证在后。
+    expect(preview.samples.map((s) => `${s.kind}:${s.sessionId}`)).toEqual([
+      'session:sess-dead-bare',
+      'session:sess-dead-with-witness',
+      'witness:sess-orphan',
+    ]);
+    for (const sample of preview.samples) expect(sample.fileMtimeMs).toBe(OLD);
+
+    const pruned = await pruneDeadSessionRecords(root, { now: NOW });
+    expect(pruned.sessions).toBe(preview.sessions);
+    expect(pruned.witnesses).toBe(preview.witnesses);
+    for (const sid of ['sess-live', 'sess-named', 'sess-task']) {
+      expect(await readSession(root, sid), sid).toBeDefined();
+    }
+    // 内容损坏的登记文件保守保留（readSession 解析失败返回 undefined，按文件在盘断言）。
+    expect(existsSync(sessionFile(root, 'sess-corrupt'))).toBe(true);
+    expect(await readSessionWitness(root, 'sess-fresh-orphan')).toBeDefined();
+    expect(await readSessionWitness(root, 'sess-corrupt')).toBeDefined();
+  });
+
+  it('writes nothing: identical tree snapshot, no engine events, no sweep claim, no lock files', async () => {
+    await seed('sess-preview-zero');
+    await writeSessionWitness(root, 'sess-preview-orphan', 'idle', OLD);
+    utimesSync(witnessFile(root, 'sess-preview-orphan'), new Date(OLD), new Date(OLD));
+    const before = treeSnapshot(root);
+    const preview = await previewDeadSessionRecords(root, { now: NOW });
+    expect(preview.sessions).toBe(1);
+    expect(preview.witnesses).toBe(2);
+    expect(treeSnapshot(root)).toEqual(before);
+    expect(events()).toHaveLength(0);
+    // 未认领：watchdog 状态文件（capacity/watchdog-state.json）根本不该出现。
+    expect(existsSync(join(root, 'capacity'))).toBe(false);
+    expect(existsSync(join(root, 'logs'))).toBe(false);
+    expect(existsSync(join(root, 'locks'))).toBe(false);
+  });
+
+  it('returns immediately while the registry lock is held elsewhere (no lock acquisition)', async () => {
+    await seed('sess-preview-lock');
+    const lock = await acquireFileLock(root, registryLockNames(root).file);
+    try {
+      const startedAt = Date.now();
+      const preview = await previewDeadSessionRecords(root, { now: NOW });
+      expect(preview.sessions).toBe(1);
+      // 若预览尝试持锁，会按清理缺省等 2s 后 busy——远超这个上界。
+      expect(Date.now() - startedAt).toBeLessThan(1_500);
+    } finally {
+      await lock.release();
+    }
+  });
+
+  it('retentionDays 0 disables the preview without listing any directory', async () => {
+    await seed('sess-preview-off');
+    let listings = 0;
+    const preview = await previewDeadSessionRecords(root, {
+      retentionDays: 0,
+      listFiles: async () => {
+        listings += 1;
+        return [];
+      },
+    });
+    expect(preview).toEqual({
+      enabled: false, retentionDays: 0, sessions: 0, witnesses: 0,
+      maxPerSweep: PRUNE_LIMIT_DEFAULT, samples: [],
+    });
+    expect(listings).toBe(0);
+  });
+
+  it('caps samples at 20 while counting all 25 eligible sessions (fixture below the sweep quota)', async () => {
+    for (let i = 0; i < 25; i += 1) await seed(`sess-cap-${String(i).padStart(2, '0')}`, {}, false);
+    const preview = await previewDeadSessionRecords(root, { now: NOW });
+    expect(preview.sessions).toBe(25);
+    expect(preview.witnesses).toBe(0);
+    expect(preview.samples).toHaveLength(20);
+    expect(preview.samples.every((s) => s.kind === 'session')).toBe(true);
+    const ids = preview.samples.map((s) => s.sessionId);
+    expect(ids).toEqual([...ids].sort((a, b) => a.localeCompare(b)));
+    expect(ids[0]).toBe('sess-cap-00');
+    expect(ids[19]).toBe('sess-cap-19');
+  });
+
+  it('orders samples sessions-first: 15 sessions + 15 orphan witnesses → 15 session + 5 witness samples', async () => {
+    for (let i = 0; i < 15; i += 1) {
+      await seed(`sess-mix-${String(i).padStart(2, '0')}`, {}, false);
+      await writeSessionWitness(root, `orph-mix-${String(i).padStart(2, '0')}`, 'idle', OLD);
+      utimesSync(witnessFile(root, `orph-mix-${String(i).padStart(2, '0')}`), new Date(OLD), new Date(OLD));
+    }
+    const preview = await previewDeadSessionRecords(root, { now: NOW });
+    expect(preview.sessions).toBe(15);
+    expect(preview.witnesses).toBe(15);
+    expect(preview.samples).toHaveLength(20);
+    expect(preview.samples.filter((s) => s.kind === 'session')).toHaveLength(15);
+    const witnessSamples = preview.samples.filter((s) => s.kind === 'witness');
+    expect(witnessSamples.map((s) => s.sessionId)).toEqual([
+      'orph-mix-00', 'orph-mix-01', 'orph-mix-02', 'orph-mix-03', 'orph-mix-04',
+    ]);
+  });
+
+  it('fail-closed discovery context (corrupt names) previews zero deletions like the sweep', async () => {
+    await seed('sess-preview-failclosed');
+    mkdirSync(join(root, 'registry'), { recursive: true });
+    writeFileSync(namesFile(root), '{broken');
+    const preview = await previewDeadSessionRecords(root, { now: NOW });
+    // 判不了 ≠ 没有可清理：note 必须在场，且同时说清「判不了」与「下一轮不会删」。
+    expect(preview.enabled).toBe(true);
+    expect(preview.retentionDays).toBe(7);
+    expect(preview.sessions).toBe(0);
+    expect(preview.witnesses).toBe(0);
+    expect(preview.samples).toEqual([]);
+    expect(preview.note).toContain('unreadable');
+    expect(preview.note).toContain('delete nothing');
+    expect(await pruneDeadSessionRecords(root, { now: NOW }))
+      .toEqual({ sessions: 0, witnesses: 0, failures: [], retentionDays: 7 });
   });
 });
 

@@ -269,9 +269,69 @@ export function teamRepairToolResult(repair: DoctorTeamRepair): {
   };
 }
 
+// ---------------------------------------------------------------------------
+// v0.10.9-02：清理只读预览。登记清理器此前只有删除路径，没有任何只读入口能看到
+// 「按当前判据有多少登记与见证可清理」；本 action 复用清理的发现阶段代码给出预览
+// （core/registry-prune.ts previewDeadSessionRecords），不持锁、不写盘、不认领、
+// 不写审计——与缺省体检同样是只读面。
+// ---------------------------------------------------------------------------
+
+/** 预览载荷 = core PrunePreview（note 键统一由核心类型出：fail closed / 状态根不可用）。 */
+export type DoctorPrunePreview = import("../core/registry-prune.js").PrunePreview;
+
+/** 执行 prune-preview（动态 import 与 runTeamRepair 同风格，不新增静态依赖边）。 */
+export async function runPrunePreview(stateRoot: string): Promise<DoctorPrunePreview> {
+  const { previewDeadSessionRecords } = await import("../core/registry-prune.js");
+  return await previewDeadSessionRecords(stateRoot);
+}
+
+/** prune-preview 的人可读文本（同一函数供注册面与分发面共用，防两处漂移）。 */
+export function renderPrunePreviewText(preview: DoctorPrunePreview): string {
+  if (preview.note !== undefined && !preview.enabled) {
+    return `dead-record prune preview unavailable: ${preview.note}.`;
+  }
+  if (!preview.enabled) {
+    return "dead-record prune is disabled (XC_DEAD_RETENTION_DAYS=0); nothing will be deleted.";
+  }
+  const days = `${preview.retentionDays} day${preview.retentionDays === 1 ? "" : "s"}`;
+  const lines = [
+    `dead-record prune preview (read-only discovery pass; the registry lock is not held):`,
+    `retention: ${days} (XC_DEAD_RETENTION_DAYS)`,
+    `prunable session registrations: ${preview.sessions} (total eligible, not capped per sweep)`,
+    `witness files to delete: ${preview.witnesses} (same-name witnesses of prunable sessions + orphan witnesses)`,
+    `per sweep at most ${preview.maxPerSweep} files are deleted`,
+  ];
+  if (preview.note !== undefined) {
+    // 通用处理：有 note 就输出（如 fail closed——计数全零但原因是判不了，不是没有陈旧登记）。
+    lines.push(`note: ${preview.note}`);
+  }
+  for (const sample of preview.samples) {
+    // 人可读面给 ISO 时刻；JSON 载荷里保持 fileMtimeMs 毫秒数不变。
+    lines.push(`- ${sample.kind} ${sample.sessionId} (file mtime ${new Date(sample.fileMtimeMs).toISOString()})`);
+  }
+  lines.push(
+    "note: counts come from the lock-free discovery pass; the real sweep revalidates each candidate " +
+      "under the registry lock, so actual deletions may differ slightly.",
+  );
+  return lines.join("\n");
+}
+
+/** prune-preview 的 ToolResult（人可读文本 + JSON 载体，与体检面同形制）。 */
+export function prunePreviewToolResult(preview: DoctorPrunePreview): {
+  content: Array<{ type: "text"; text: string }>;
+} {
+  return {
+    content: [
+      { type: "text" as const, text: renderPrunePreviewText(preview) },
+      { type: "text" as const, text: JSON.stringify(preview) },
+    ],
+  };
+}
+
 /**
- * v0.8.1（29 红队 M01 修复）：xc_doctor 的 action 入参形状（仅 repair-team 一个写面；
- * 缺省 = 纯只读体检）。形状由入口模块 server.ts 构建传入——本模块不 import zod 运行时
+ * v0.8.1（29 红队 M01 修复）：xc_doctor 的 action 入参形状（repair-team 是唯一写面；
+ * 缺省 = 纯只读体检）。v0.10.9-02 加只读 action prune-preview（清理预览，零写盘）。
+ * 形状由入口模块 server.ts 构建传入——本模块不 import zod 运行时
  * （见文件头：会翻转 bundle 初始化次序使 server 起不来）。
  */
 export type DoctorActionShape = z.ZodRawShape;
@@ -290,9 +350,9 @@ export function registerDoctorTool(server: McpServer, input: {
   const shape = input.actionShape ?? {};
   server.tool(
     "xc_doctor",
-    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules). Does not require registration. The default call writes nothing; the optional action \"repair-team\" is the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
+    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules). Does not require registration. The default call writes nothing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
     shape,
-    async (args: { action?: "repair-team" }) => {
+    async (args: { action?: "repair-team" | "prune-preview" }) => {
       if (args.action === "repair-team") {
         if (input.stateRoot === undefined) {
           return teamRepairToolResult({
@@ -304,6 +364,18 @@ export function registerDoctorTool(server: McpServer, input: {
           });
         }
         return teamRepairToolResult(await runTeamRepair(input.stateRoot));
+      }
+      if (args.action === "prune-preview") {
+        // 与 repair-team 一样绕开缺省体检的容量采样，保证本 action 零写盘。
+        if (input.stateRoot === undefined) {
+          const { PRUNE_LIMIT_DEFAULT } = await import("../core/registry-prune.js");
+          return prunePreviewToolResult({
+            enabled: false, retentionDays: 0, sessions: 0, witnesses: 0,
+            maxPerSweep: PRUNE_LIMIT_DEFAULT, samples: [],
+            note: "state root unavailable",
+          });
+        }
+        return prunePreviewToolResult(await runPrunePreview(input.stateRoot));
       }
       const capacity = input.stateRoot !== undefined
         ? await sampleDoctorCapacity({
