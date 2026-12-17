@@ -37,7 +37,7 @@ description: 跨独立 zcode 会话的团队协作协议：队长（lead）拆�
 | `xc_overview` | `view?`(team/peers/panel/timeline/status), `history?`, `offset?`, `limit?` | 全景观测：任务板 / peer 清单 / 面板（成员+任务+容量水位+停滞+入站策略）/ 时间线（engine.jsonl 尾部事件，`limit` 缺省 20、上限 100）/ 紧凑状态（一眼瞭望，替代状态栏） |
 | `xc_team` | `action*`(init/transfer/release/member-add/member-stop/idle/cancel/unblock/checkpoint/compact), `note?`, `duty?`(member-add), `compact?`(member-add), `force?`(compact), 其余按 action | 指挥族合一；idle 上报空闲（`action:"idle"`）；checkpoint 写一份交接检查点（服务端直接落盘，`note`=写进检查点第 7 章的一句话）；`member-add` 可用 `duty?` 一并声明该成员的职能（一句话，≤120 字符；与 `xc_identify` 的 `duty` 同一字段，重供给时可重声明）、`compact?` 声明是否允许主控压缩其上下文（缺省允许，`false` 即退出）；compact（v0.10.1，仅 lead）压缩一个空闲引擎成员的上下文（返回前后 token 数；无新检查点默认先唤醒它去落检查点、不压，`force:true` 才强压；成功后你的邮箱会收到不唤醒的通知，下一回合先读检查点再继续） |
 | `xc_review` | `action?`(list/accept/discard/**approve/deny**), `axis?`(team/peer/**approval**/all), `ids?`, `ttlMs?`, `note?` | 两轴入站审阅 + v0.7 C7 转办审批：`axis:"approval"` 列待批 tool_request；`approve`/`deny` 带 `id:<requestId>` 写审批文件（**approve 仅现任 lead**，且请求方/执行方不能自批；deny 任意成员可代拒） |
-| `xc_doctor` | — | 只读体检：版本/运行时/zcode 路径探测线索（免注册） |
+| `xc_doctor` | `action?`(repair-team/prune-preview) | 只读体检：版本/运行时/zcode 路径探测线索（免注册）；`action:"prune-preview"` = 死登记清理的只读预览（按当前保留判据会删多少登记/见证；不持锁、不写盘）；`repair-team` 是唯一的写面 |
 
 ## 3. lead 协议（你是队长）
 

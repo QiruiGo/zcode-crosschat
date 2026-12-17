@@ -404,6 +404,7 @@ total = clamp(16000 × scale, 4000, 64000)，且 total ≥ item  # 批次基准�
   - 改名：队内轴被「板面不干净」守卫阻止（开放任务引用/指定受领的 pending/**未读**件，判据见下）→ **两轴都不改**，显式 `team_rename_blocked`（payload `renamed:{peer:false,team:false}`，挡路明细 `openTaskIds`/`designatedPendingIds`/`mailboxCount`/`terminalTaskRefs`）；peer 轴改名失败（`name_taken`）→ 队内轴改名回滚到原键，同样不给「队内新名 + peer 旧名」的半个改名。
   - **v0.8.1（M01 修复，P1）：改名两轴前置校验**——队内轴花名换绑落地**之前**先问两件事：① 新花名已是队内花名册另一位成员 → `team_rename_blocked`（reason: held by another member on the team roster）；② 新花名在 peer 轴被另一个**活**会话占着（只读扫描，死记录不挡——死名可 reclaim）→ `peer_axis_failed`（`peer.name_taken`，`teamAxis.registered:false`）。两种都在任何状态变更之前拒、零副作用：v0.8.0 及以前二者都会先把队内轴写成重复成员键（team.json 与 .bak 双重复员键双双中毒、全队 team-axis 工具 internal、回滚自己也读不了损坏文件——红队 M01）。
 - **v0.8.1（M01 修复）：中毒 team.json 的工具面自愈**——万一份 team.json 已被写成重复成员键（旧版本痕迹/外部损坏），免注册的 `xc_doctor({action:"repair-team"})` 做确定性修复：names.json 权威索引指向的成员行保留、改名残留行丢弃（无权威绑定时兜底保留先到行并披露 `fallbackKeys`），残损字节保全为 `team.json.corrupt`，真源与 .bak 一并重写，审计 `team-state-repaired`；非重复键缺陷不猜不修（`reason:"unrepairable"` + defect，交还原人工恢复路径）。缺省调用（无 action）仍是纯只读体检、一个字节都不写。
+- **v0.10.9（-02）：`xc_doctor` 增只读 action `prune-preview`（死登记清理的只读预览）**——入参 `{action:"prune-preview"}`（无其他参数），按与看门狗清理完全相同的判据返回会删多少：`enabled`/`retentionDays`/`sessions`/`witnesses`/`maxPerSweep`/`samples`（至多 20 条 `{sessionId, kind, fileMtimeMs}`，`fileMtimeMs` 是文件修改时间，不是「最后活动时间」）；`sessions`/`witnesses` 是**全部**可清理数，不受每轮 100 额度截断。预览是发现阶段口径：不持锁、零写盘、不认领清扫窗口，实际删除前清理在注册表锁内逐条复验，数字可能有小出入；名册或团队状态读不了时计数为零并带 `note`（是「判不了」，不是「没有陈旧登记」）。何时用：升级到带自动清理的版本前后想知道按当前保留判据会删多少。`repair-team` 仍是 `xc_doctor` 唯一的写面。
 - **改名守卫的判据**（v0.8.1 C6-BUG-6 修正）：只挡**非终态**引用——名下开放任务（assignee/createdBy）、指定受领（`to`）的 pending 任务、邮箱**未读**件。completed/cancelled/failed 是历史审计痕迹（assignee/createdBy 永驻），不挡改名（v0.8.0 及以前「做完手上的活再改名」永远做不到：终态记录无工具可移除，有任务历史的成员永远无法改名——红队 lane-b6）；已读邮件历史同理（换名后只是旧箱留痕，没有功能路径再读它）。改名成功回执披露保留的终态引用数 `terminalTaskRefs`。
 - **改名连续性**（v0.8.1 C2-B3 修复）：改名成功时检查点目录随花名搬迁（`checkpoints/<旧名>/` → `checkpoints/<新名>/`，含 `.nudge`；best-effort——搬失败只在回执披露旧路径，不阻断改名）——默认 self 接手包的「最近检查点」不再因换名静默变 null。另：self 接手包三要素（任务/未读/检查点）全空、而花名册有**不在场**成员持有这三类状态时，接手包给一条置顶 continuity 建议（指向 `xc_read({scope:"handoff", id:<该成员名>"})` 成员视角）——「新花名 identify 接手」的落地点不再是一张静默白纸。
 - **takeover 的失败无副作用**（v0.8.1 C6-BUG-1 修复）：`takeover:true` 的 sessionId 校验（锚定存在性 → `session_not_anchored`；sid 未被别的花名绑定 → `session_already_bound`）前置到**任何状态变更之前**——v0.8.0 及以前先撤销在途 attempt、任务回池、摘 names 绑定才报错，调用方不能把失败当「无副作用」重试（红队 lane-b1-repro）。
@@ -1696,11 +1697,13 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 
 `resolveStateRoot` 不再裸拼 `<cwd>/.crosschat`：改为 `resolveStateRootWithDiscovery`——从起点目录**向上 ≤12 层**找既存根（判据 = 该目录含 `.crosschat` 且其下有 `registry`/`teams`/`logs` 之一），命中最近祖先即用它；起点本身在 `.crosschat` 内时向内归一（绝不产生嵌套根）；向上找不到才裸拼（起点目录不存在时同样直接裸拼，保持既有测试口径）。全插件唯一构造点，MCP/hooks/peer 面同一规则。
 
-**engine 事件 `state-root-resolved`**（键集冻结；仅解析结果**不是**裸拼时落，`via` 取值域 `ancestor`/`inside-root`，`sessionId` 仅钩子面可得时在场）：
+**engine 事件 `state-root-resolved`**（钩子侧键集不变：`ts, event, via, root, sessionId`；仅解析结果**不是**裸拼时落，`via` 取值域 `ancestor`/`inside-root`〔`anchored` 由 v0.10.8 状态根锚定新增，见 §20.7〕，`sessionId` 仅钩子面可得时在场）：
 
 ```json
 {"event":"state-root-resolved","via":"ancestor","root":"D:/work/proj/.crosschat","sessionId":"sess-1"}
 ```
+
+**MCP 侧同名审计（v0.10.9-03）**：MCP 服务进程（宿主按 `mcpServers.crosschat` 拉起的 `dist/mcp/server.mjs`）启动时，状态根解析结果**不是**裸拼（`via` 为 `ancestor`/`inside-root`/`anchored` 之一，与钩子侧同一口径）也往解析出的根写一条 `state-root-resolved`——键集恰为 `ts, event, via, root, source`，`source` 恒 `"mcp"`（标明这条审计来自 MCP 服务进程）、**不带** `sessionId`（MCP 进程没有会话 id）；每个服务进程至多一条；裸拼（`via` 为 `bare`）不写，与钩子侧「正常路径零新增日志」同一零噪声口径。审计是尽力而为的观测面：写失败只进进程内降级台账，不影响服务启动；解析函数本身仍零写盘（解析口径字段由 `resolveDeps` 带出，审计在服务进程启动路径落）。钩子侧该事件的键集与频率不变。
 
 **engine 事件 `state-root-drift`**（键集冻结；同一会话解析出的根与其注册表记录 cwd 经同一规则算出的根不一致时落——幻影根/换项目导致的根漂移由此显式化；只读审计不改记录，漂移持续期间每次 SessionStart 复读，幻影根被清除后自愈停止）：
 
@@ -1865,11 +1868,17 @@ inbox 的 task-receipt 注入正文默认精简为 evidence 条数、路径与 s
 
 每个状态根至多每 5 分钟认领一轮只读审计两类残留：`wake-child-lingering{pid,treeMb,ageMin}` 表示唤醒子日志已有回合完成证据、进程仍存活且完成超过 2 分钟；`turn-unclosed{sid,treeMb,ageMin}` 表示会话自述 running、pid 存活且回合起点超过 `XC_TURN_UNCLOSED_MINUTES`（缺省 30 分钟，0 关闭）。认领在 watchdog-state 锁内只比较并更新时间戳，扫描与进程树采样在锁外，各服务进程共用一轮；锁忙或认领后进程崩溃则跳过该轮、下个间隔照常。修改不足 2 分钟的生命周期文件不读取内容，更旧文件仍完整判断。各生命周期对象/回合至多一条，去重账在 watchdog state；审计写引擎日志，不发消息、不唤醒、不杀进程，`xc_overview({view:"status"})` 在数量大于 0 时显示一行。`wake-degraded` 的传输降级扩到 APICallError 的 502/timeout/connect，且只在有失败证据时记录。
 
-### 20.6 登记清理（v0.10.8-06）
+### 20.6 登记清理（v0.10.8-06；v0.10.9 增补逐项容错、失败审计与只读预览）
 
 每个状态根至多每 5 分钟认领一轮，清理确认已死的会话登记与证词。五道闸必须同时满足：不在任何花名册；记录的 pid（若有）不存活且最近活动超过保留期；名字表无绑定；名下无 pending/claimed/in_progress/blocked 未结任务；不是当前进程自己的会话。活动时间取 `lastEventTs`、`lastSeen`、`livenessTs`、文件 mtime 中最新的。主体会话已不存在且超过保留期的孤儿证词也清理；真实 peer 目录、活会话、近期活动、花名册成员与被名字表引用者一律不碰。
 
-`XC_DEAD_RETENTION_DAYS` 缺省 7 天、0 关闭且不认领；每认领轮合计上限 100 个登记/证词文件，积压时需后续认领轮。认领在 watchdog-state 锁内只比较并写时间戳，发现与删除在认领锁外及既有注册表锁内执行，各服务进程共用一轮；锁忙或认领后进程崩溃则跳过该轮、下个间隔照常。发现环节以 mtime 粗筛且 sessions 目录只列举一次，注册表锁内重新读取并复验全部判据后再删；花名册、名字表或团队状态读取失败时放弃该认领轮，下个间隔再试。正常完成时有实际删除记 `registry-prune{sessions,witnesses,retentionDays}`；删除中途出错时也先按已成功删除的数量写该审计，再原样上抛错误，审计写失败不替换原删除错误。看门狗调用点对该错误按「本轮不清理，不阻断成员扫描」处理，不另记审计；持续删不掉的文件会使后续各轮都在它那里中止，其后的候选要等它可删后才清理（见 LIMITATIONS）。被清理会话下次输入由 SessionStart 自动重新登记。
+`XC_DEAD_RETENTION_DAYS` 缺省 7 天、0 关闭且不认领；每认领轮合计上限 100 个登记/证词文件，额度只数真正删掉的文件，积压时需后续认领轮。认领在 watchdog-state 锁内只比较并写时间戳，发现与删除在认领锁外及既有注册表锁内执行，各服务进程共用一轮；锁忙或认领后进程崩溃则跳过该轮、下个间隔照常。发现环节以 mtime 粗筛且 sessions 目录只列举一次，注册表锁内重新读取并复验全部判据后再删；花名册、名字表或团队状态读取失败时放弃该认领轮，下个间隔再试。删除顺序固定为先登记、后同名见证——登记没删掉时，同名见证这一轮不碰。有实际删除时照旧记 `registry-prune{sessions,witnesses,retentionDays}`（清理中途因意外出错的轮次也先按已成功删除的数量写该审计，审计写失败不替换原错误）。被清理会话下次输入由 SessionStart 自动重新登记。
+
+**逐项容错与失败审计（v0.10.9-01）**：单个文件删除出错（「文件本来就不存在」不算）不再中断整轮——记下哪个会话、哪种文件（登记/见证）、错误码，然后继续下一个候选；这一轮删不掉的文件下一轮照常再试，失败项不占每轮额度。一轮里只要有失败就写一条审计 `registry-prune-errors{failed, errors, retentionDays}`：`failed` 是本轮真实失败数（不是样本数），`errors` 至多 5 条 `{file, code}` 样本（`file` 是相对状态根的正斜杠路径，`code` 是文件系统错误码、错误没有该属性时此键不出场），零删除的轮次也写。它在注册表锁内、整轮结束时写，受 5 分钟认领窗口约束，每个状态根至多 5 分钟一条；常规 `registry-prune` 审计照旧独立书写，两者互不影响。
+
+**整轮失败留痕（v0.10.9-01）**：清理函数仍会原样上抛两类错误——发现阶段的目录读失败、拿锁失败（同一个错误对象，不包装不吞）；「单个文件删不掉」不再属于上抛之列。看门狗调用点不再空吞：锁忙（别的进程正在清理，属常态）照旧静默跳过，本轮不清理、不写任何审计；其余错误写一条审计 `registry-prune-failed{stage, code, error}`（`error` 截断到 200 字符），写完仍不上抛，绝不阻断看门狗后续的成员扫描。频率按 `stage` 分口径：`stage:"prune"`（清理阶段出错，含发现、拿锁后的执行）发生在认领之后，受 5 分钟认领窗口约束，每个状态根至多 5 分钟一条；`stage:"claim"`（认领阶段出错：保留天数解析、5 分钟认领）发生在认领之前，没有 5 分钟窗口约束，每轮看门狗扫描至多一条（与 `watchdog-sweep-failed` 同口径）。
+
+**清理只读预览（v0.10.9-02）**：`xc_doctor({action:"prune-preview"})` 按与清理完全相同的判据预览可清理量——清理与预览共用同一段发现阶段代码，判据不会分叉。入参无其他参数；缺省调用（无 action）仍是纯只读体检，未知 action 值仍被入参校验拒绝。返回 `enabled`（`XC_DEAD_RETENTION_DAYS=0` 关闭时为 false，此路径不列目录）、`retentionDays`、`sessions`/`witnesses`（**全部**可清理数，不受每轮 100 额度截断）、`maxPerSweep`（每轮删除上限，缺省 100）、`samples`（至多 20 条 `{sessionId, kind, fileMtimeMs}`，按清理的处理顺序：登记候选在前、孤儿见证在后，各按会话号排序；`fileMtimeMs` 是登记/见证文件的修改时间——判据活动来源之一，不是「最后活动时间」）。预览是发现阶段口径：不持锁、零写盘、不认领清扫窗口、不写审计；实际删除前清理会在注册表锁内逐条复验，数字可能有小出入。发现上下文读不了（名册或团队状态损坏等 fail-closed 场景）时预览**判不了**：计数全零并带 `note` 说明，不是「没有陈旧登记」；状态根不可用时 `enabled:false` + 全零 + `note`。升级到带自动清理的版本前后想知道会删多少时用它。
 
 ### 20.7 状态根锚定（v0.10.8-07）
 
