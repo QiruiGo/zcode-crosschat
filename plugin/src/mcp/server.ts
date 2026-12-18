@@ -302,7 +302,9 @@ export async function main(options: MainOptions = {}): Promise<void> {
     stateRoot: deps.stateRoot,
     actionShape: DOCTOR_ACTION_SHAPE,
   });
-  // doctor 的 handler 也登记进分发面（alias 层接管 CallTool 后的唯一通路）。
+  // doctor 的 handler 也登记进分发面：tools/call 的应答走注册面回调（doctor-tool.ts
+  // 的 server.tool 注册）；分发面保留与注册面同一 handler 形状，供 dispatchPrimary
+  // 这类分发辅助使用，目前没有生产接线（alias 覆盖层 v0.7.0 已整体删除）。
   // v0.8.1（29 红队 M01 修复）：分发面与注册面同一 handler 形状——缺省只读体检，
   // `action:"repair-team"` 走 core 的自愈（中毒 team.json 时唯一还能应答的工具）。
   // v0.10.9-02：`action:"prune-preview"` = 清理只读预览（与注册面同一 handler 形状）。
@@ -332,7 +334,9 @@ export async function main(options: MainOptions = {}): Promise<void> {
   // 22 个旧名调用经 dispatcher 得标准 `Tool <name> not found`（InvalidParams）；
   // `xc_relay({forwardOf})` 的显式错误由 relay 轴守卫 assertNoForwardOf 承担
   // （tools-relay.ts 主路径调用，防 zod object 默认 strip 静默丢参）。
-  // doctor 的 handler 已登记进分发面（registry），CallTool 直达。
+  // doctor 的 handler 虽登记进分发面（registry），但 tools/call 的应答由注册面回调
+  // 承担（doctor-tool.ts 的 server.tool 注册）；分发面登记仅供 dispatchPrimary 这类
+  // 分发辅助使用，目前没有生产接线。
 
   // v0.5.1（CONC-2 修复）：带大帧守卫的 stdio 传输——≥10MiB 帧 JSON-RPC 拒收且
   // server 继续服务（transport/mcpstdio.ts）。
