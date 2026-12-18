@@ -79,7 +79,7 @@ import { sanitizeKey } from "../core/sanitize.js";
 import { DEFAULT_TEAM_ID, memberState } from "../core/types.js";
 import type { TeamMessage, TeamState } from "../core/types.js";
 import { appendMailbox, classifyFrame, createMessage, deleteMailboxMessages, readMailbox } from "../core/mailbox.js";
-import { getTask, memberOpenTasks, readTeam, leadKeyOf } from "../core/teamstate.js";
+import { getTask, readTeam, leadKeyOf, soleOpenTaskWithAttempt } from "../core/teamstate.js";
 import { appendHeldMessage, readInboundPolicy } from "../core/policy.js";
 import { localPidDomain, peerInboxFile, peerKeyFile, peerRootFromEnv, readPeerBaseRecord } from "../core/peerdir.js";
 import { checkLinkContainment } from "../core/paths.js";
@@ -1095,7 +1095,9 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             src.sourceAttemptId = sourceAttemptId;
             src.sourceTaskStatus = task.status;
           } else {
-            const myOpen = memberOpenTasks(team.tasks, me.agentKey)[0];
+            // v0.10.10（补认暂停任务）：发送者名下开放任务恰一张且带尝试才取——
+            // 多任务不再猜绑数组第一张，来信不带来源字段（soleOpenTaskWithAttempt）。
+            const myOpen = soleOpenTaskWithAttempt(team.tasks, me.agentKey);
             if (myOpen?.attemptId != null) {
               src.sourceTaskId = myOpen.id;
               src.sourceAttemptId = myOpen.attemptId;
@@ -1103,9 +1105,10 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             }
           }
 
-          // 收件人开放 attempt 快照（§2.4）。
+          // 收件人开放 attempt 快照（§2.4）；v0.10.10：同样只在恰一张带尝试的
+          // 开放任务时绑定，多任务收件人按成员投递（无 taskId/attemptId）。
           const rec: RelayExtras = {};
-          const owned = memberOpenTasks(team.tasks, toKey)[0];
+          const owned = soleOpenTaskWithAttempt(team.tasks, toKey);
           if (owned?.attemptId != null) {
             rec.taskId = owned.id;
             rec.attemptId = owned.attemptId;

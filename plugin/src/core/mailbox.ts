@@ -34,7 +34,7 @@ import { open, readFile, readdir } from 'node:fs/promises';
 import { appendJsonl, scanJsonl, rewriteJsonl, type MalformedLine, type ParsedJsonlEntry } from './jsonl.js';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
 import { sanitizeKey } from './sanitize.js';
-import { isRecord, isTeamMessage, normalizeMessage, TERMINAL_TASK_STATUSES, type TeamMessage, type TeamState } from './types.js';
+import { isRecord, isTeamMessage, normalizeMessage, OPEN_TASK_STATUSES, TERMINAL_TASK_STATUSES, type TeamMessage, type TeamState } from './types.js';
 import { logEngineEvent } from './log.js';
 import { withFileLock, withProcessLock } from './lock.js';
 import { engineLogFile, inboxDir, inboxFile, teamLockNames } from './paths.js';
@@ -264,6 +264,12 @@ export async function countPendingInterrupts(
  * still that task's current attempt held by the same sender in a compatible
  * status; and its delivery attempt (if any) is still the recipient's open
  * attempt. Anything else is stale -> discarded on disk, never delivered.
+ *
+ * v0.10.10（补认暂停任务）：收件侧「开放」与 OPEN_TASK_STATUSES 对齐——
+ * blocked（暂停等裁决）与 claimed/in_progress 同为开放态，绑到本次尝试的
+ * 来信在暂停期间照常送达，不再读箱即打 discardedAt。终态（完成/失败/取消）
+ * 不在开放集、撤销回池清 attemptId、换代换 attemptId，三条既有失效边界
+ * 由下方判据天然保留，不受本变更影响。
  */
 export function isCurrentMail(team: TeamState, message: TeamMessage): boolean {
   if (message.discardedAt !== undefined) return false;
@@ -289,7 +295,7 @@ export function isCurrentMail(team: TeamState, message: TeamMessage): boolean {
   return team.tasks.some((task) => task.id === message.taskId
     && task.attemptId === message.attemptId
     && task.assignee === message.to
-    && (task.status === 'claimed' || task.status === 'in_progress'));
+    && OPEN_TASK_STATUSES.includes(task.status));
 }
 
 /**

@@ -126,6 +126,16 @@ describe('isCurrentMail (1:1 port of dsh mailbox.js:6-17)', () => {
     expect(isCurrentMail(team, bound)).toBe(false);
   });
 
+  it('delivery attempt binding: a blocked task on the same attempt stays current (v0.10.10 暂停期间照常送达)', () => {
+    const team = teamWithTask();
+    const task = team.tasks[0]!;
+    const attempt1 = beginTaskAttempt(task, 'b');
+    const bound: TeamMessage = createMessage('a', 'b', 'do it', { taskId: task.id, attemptId: attempt1 });
+    // v0.10.10：收件侧「开放」与 OPEN_TASK_STATUSES 对齐——暂停等裁决不使来信失效。
+    task.status = 'blocked';
+    expect(isCurrentMail(team, bound)).toBe(true);
+  });
+
   it('attempt token expiry: a message bound to a revoked attempt is stale (attempt 令牌过期)', () => {
     const team = teamWithTask();
     const task = team.tasks[0]!;

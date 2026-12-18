@@ -566,6 +566,18 @@ export function memberExecutingTasks(tasks: readonly Task[], assignee: string): 
   );
 }
 
+/**
+ * v0.10.10（补认暂停任务）：自动快照的唯一取单规则——名下开放任务**总数恰为一**
+ * 且那张带非空尝试号才取，否则返回 undefined（来信按成员投递，不猜绑）。
+ * 旧实现取 memberOpenTasks(...)[0]，多任务成员的来信被静默绑到数组第一张；
+ * xc_relay 的收件快照与发件自动快照、xc_dispatch 的发件快照三处统一改调本函数。
+ * 显式 sourceTaskId/sourceAttemptId 分支不经此（调用方显式指定的规则不变）。
+ */
+export function soleOpenTaskWithAttempt(tasks: readonly Task[], assignee: string): Task | undefined {
+  const open = memberOpenTasks(tasks, assignee);
+  return open.length === 1 && open[0]!.attemptId != null ? open[0] : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // v0.9.8（D2/V097-07）：**未认领单的回池判据**（assignee 空时按 to 匹配）。
 //

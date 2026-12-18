@@ -53,11 +53,11 @@ import {
   leadKeyOf,
   makeTask,
   memberExecutingTasks,
-  memberOpenTasks,
   newTeamState,
   noteTeamReset,
   readTeam,
   reportTransitionError,
+  soleOpenTaskWithAttempt,
   taskTicketFingerprint,
   unsatisfiedDependencies,
   writeTeam,
@@ -671,7 +671,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // team.json 2 单 / inbox 2 行）；同发送方换一条在途任务重派也会漏判。
             const existing = await readMailbox(stateRoot, me.teamId, toKey);
             // 发送方当前开放 attempt 快照（source 字段透传；**不参与**去重键——见上）。
-            const myOpen = memberOpenTasks(team.tasks, me.agentKey)[0];
+            // v0.10.10（补认暂停任务）：名下开放任务恰一张且带尝试才取——多任务
+            // 发件人的派单信封不再猜绑数组第一张（soleOpenTaskWithAttempt）。
+            const myOpen = soleOpenTaskWithAttempt(team.tasks, me.agentKey);
             const dup = existing.find(
               (m) =>
                 m.to === toKey &&

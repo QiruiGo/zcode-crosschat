@@ -52,10 +52,11 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.7（N4/N6）：status 折叠与提醒文案增量（净 +14 行），xc_overview 两处描述行号 1486→1500 / 1490→1504，内容断言不变。
  *  v0.10.7（联调 S3/S6）：dead 汇总移到末尾（净 +3 行）与 dispatch 冷却字段透传（净 +3 行），xc_report 描述 1519→1522，xc_overview 两处描述 1500→1503 / 1504→1507，内容断言不变。
  *  v0.10.8（-05）：status 残留审计与只读容量采样增量，xc_overview 两处描述 1503→1516 / 1507→1520，内容断言不变。
- *  v0.10.8（修复轮）：续接资格与派单共享锁增量（净 +6 行），xc_report 工具描述 1612→1618，内容断言不变。 */
+ *  v0.10.8（修复轮）：续接资格与派单共享锁增量（净 +6 行），xc_report 工具描述 1612→1618，内容断言不变。
+ *  v0.10.10（补认暂停任务）：xc_dispatch 发件快照处净 +2 行（soleOpenTaskWithAttempt 注记），xc_report 工具描述 1618→1620，内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 136, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1618, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1620, what: "xc_report 工具描述" },
   { file: "plugin/src/mcp/tools-team.ts", line: 2978, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 931, what: "xc_identify duty 参数 describe" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1516, what: "xc_overview 描述 duty/headlessTurn（两处）" },
@@ -163,7 +164,7 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
       ["plugin/src/mcp/tools-tasks.ts", 136, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1618, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1620, 1],
       ["plugin/src/mcp/tools-team.ts", 2978, 1],
       ["plugin/src/mcp/tools-identify.ts", 931, 1],
       ["plugin/src/mcp/tools-overview.ts", 1516, 2],
