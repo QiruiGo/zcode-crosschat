@@ -44,6 +44,8 @@ export const TERMINAL_TASK_STATUSES: readonly TaskStatus[] = [
  * v0.6（C2）：blocked 在内——暂停的任务仍占用成员的单开槽位（不可他领：status 非
  * pending，claim 天然拒绝），unblock 复位后不破坏单开不变量；成员 stop / 接管
  * （T1 #5）经 revokeAttempt 把 blocked 任务一并回池。
+ * v0.10.10：isCurrentMail 的收件侧来信现行性判据也用本常量——往里增删状态会
+ * 连带改变绑任务来信的现行性口径，不止影响单开槽位与撤销域。
  */
 export const OPEN_TASK_STATUSES: readonly TaskStatus[] = ['claimed', 'in_progress', 'blocked'];
 

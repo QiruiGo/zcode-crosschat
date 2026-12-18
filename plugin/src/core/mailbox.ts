@@ -3,8 +3,9 @@
  *
  * Ports from dsh-agent-teams-0.1.29/lib/mailbox.js (file line numbers cited
  * in each function; all read this session):
- * - isCurrentMail: mailbox.js:6-17, 1:1 (attemptId is the message's
- *   capability token; after a reassignment old mail self-invalidates)
+ * - isCurrentMail: ported from mailbox.js:6-17 (attemptId is the message's
+ *   capability token; after a reassignment old mail self-invalidates);
+ *   v0.10.10 起收件侧状态集补认 blocked，与上游不再 1:1（见 isCurrentMail 注）
  * - readCurrentMailboxLocked: mailbox.js:29-40, 1:1 (tolerant read with
  *   onMalformed, stale mail discarded on disk)
  * - mailboxContent/mailboxBody/mailboxPrompt: mailbox.js:19-27/49-51 (the
@@ -259,7 +260,8 @@ export async function countPendingInterrupts(
 }
 
 /**
- * Freshness adjudication, 1:1 port of mailbox.js:6-17.
+ * Freshness adjudication, ported from mailbox.js:6-17; v0.10.10 起收件侧
+ * 状态集补认 blocked（见下方注），与上游不再一一对应。
  * A message is current when: not discarded; its source attempt (if any) is
  * still that task's current attempt held by the same sender in a compatible
  * status; and its delivery attempt (if any) is still the recipient's open

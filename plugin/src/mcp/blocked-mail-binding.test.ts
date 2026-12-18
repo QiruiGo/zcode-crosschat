@@ -231,7 +231,7 @@ describe("v0.10.10-01：暂停任务来信补认与自动绑定唯一性", () =>
     });
   });
 
-  describe("B 现行性七情形", () => {
+  describe("B 现行性情形（含 failed 终态钉桩）", () => {
     it.each([
       ["已认领", undefined],
       ["进行中", "in_progress"],
@@ -248,6 +248,7 @@ describe("v0.10.10-01：暂停任务来信补认与自动绑定唯一性", () =>
       expect(row!.taskId).toBe(t1);
       expect(row!.attemptId).toBe(attempt);
       expect(row!.discardedAt).toBeUndefined();
+      expect(row!.readAt).toBeDefined();
     });
 
     it("B 失效：任务完成后绑该尝试的来信被判陈旧并落 discardedAt（既有行为钉桩）", async () => {
@@ -256,6 +257,29 @@ describe("v0.10.10-01：暂停任务来信补认与自动绑定唯一性", () =>
       const attempt = await claimAs("b", t1, "blocked", "等裁决");
       await relayAsA(GUIDANCE);
       await completeAfterUnblockAs("b", t1, attempt, "evidence-b-completed.txt");
+
+      const payload = await inboxAsB();
+      expect(JSON.stringify(payload["messages"])).not.toContain(GUIDANCE);
+      expect(payload["staleDiscarded"]).toBe(1);
+      const row = await rawRowOfB(GUIDANCE);
+      expect(row).toBeDefined();
+      expect(row!.discardedAt).toBeDefined();
+    });
+
+    it("B 失效：任务报 failed 后绑该尝试的来信被判陈旧并落 discardedAt（既有行为钉桩）", async () => {
+      const t1 = await dispatchAs("a", "b", "T1");
+      await inboxAsB();
+      const attempt = await claimAs("b", t1, "blocked", "等裁决");
+      await relayAsA(GUIDANCE);
+      // blocked → failed 无迁移边：照「完成」那条先自解（直改任务板）再报 failed。
+      const team = (await readTeam(stateRoot, "default"))!;
+      team.tasks.find((t) => t.id === t1)!.status = "in_progress";
+      await writeTeam(stateRoot, team);
+      as("b");
+      const report = await callTool(client, "xc_report", {
+        taskId: t1, attemptId: attempt, status: "failed", error: "外部依赖不可用，无法继续",
+      });
+      expect(report.isError, JSON.stringify(toolPayload(report))).toBeFalsy();
 
       const payload = await inboxAsB();
       expect(JSON.stringify(payload["messages"])).not.toContain(GUIDANCE);
@@ -352,7 +376,7 @@ describe("v0.10.10-01：暂停任务来信补认与自动绑定唯一性", () =>
     )("C $board 的$kind来信：送达且绑定符合唯一开放规则", async ({ board, second, kind, args }) => {
       const mark = `C-${board}-${kind}：${GUIDANCE}`;
       const t1 = await dispatchAs("a", "b", `T1 ${board}`);
-      await claimAs("b", t1, "blocked", "等裁决");
+      const attempt1 = await claimAs("b", t1, "blocked", "等裁决");
       if (second !== "none") {
         const t2 = await dispatchAs("a", "b", `T2 ${board}`);
         await claimAs("b", t2, second === "claimed" ? undefined : "in_progress");
@@ -365,6 +389,7 @@ describe("v0.10.10-01：暂停任务来信补认与自动绑定唯一性", () =>
       expect(hit, `${board} 的${kind}来信应送达；实际 payload=${JSON.stringify(payload["messages"])}`).toBeDefined();
       if (board === "仅暂停") {
         expect(hit!["taskId"]).toBe(t1);
+        expect(hit!["attemptId"]).toBe(attempt1);
       } else {
         expect(hit!["taskId"]).toBeUndefined();
         expect(hit!["attemptId"]).toBeUndefined();
@@ -538,6 +563,8 @@ describe("v0.10.10-01：暂停任务来信补认与自动绑定唯一性", () =>
       expect(JSON.stringify(toolPayload(threadRead)["messages"]), "按任务号读线索看不到无绑定来信").not.toContain(GUIDANCE);
       const row = await rawRowOfB(GUIDANCE);
       expect(row).toBeDefined();
+      expect(row!.taskId, "前提：这条来信确实无任务绑定").toBeUndefined();
+      expect(row!.attemptId).toBeUndefined();
       expect(row!.readAt, "窗口外保持未读").toBeUndefined();
 
       const payload = await inboxAsB();
@@ -563,6 +590,68 @@ describe("v0.10.10-01：暂停任务来信补认与自动绑定唯一性", () =>
       const notice = raw.find((m) => m.content.includes("withdrawal-notice"));
       expect(notice, "收件箱出现 withdrawal-notice").toBeDefined();
       expect(notice!.content).toContain(messageId);
+    });
+
+    it("D8 两张开放任务只有一张带尝试号（直改 T2 attemptId=null）：来信不绑任务、照常送达", async () => {
+      const t1 = await dispatchAs("a", "b", "T1 暂停单");
+      await claimAs("b", t1, "blocked", "等裁决");
+      const t2 = await dispatchAs("a", "b", "T2 执行单");
+      await claimAs("b", t2, "in_progress");
+      expect(t2).not.toBe(t1);
+      // 工具路径造不出「开放但无尝试号」：直改任务板清空 T2 的尝试号，
+      // 钉 soleOpenTaskWithAttempt 的「开放总数恰一」条件——不是「带尝试的恰一张」。
+      const team = (await readTeam(stateRoot, "default"))!;
+      team.tasks.find((t) => t.id === t2)!.attemptId = null;
+      await writeTeam(stateRoot, team);
+
+      await relayAsA(GUIDANCE);
+      const payload = await inboxAsB();
+      const hit = findDelivered(payload, GUIDANCE);
+      expect(hit, `应照常送达且不绑任务；实际 payload=${JSON.stringify(payload["messages"])}`).toBeDefined();
+      expect(hit!["taskId"]).toBeUndefined();
+      expect(hit!["attemptId"]).toBeUndefined();
+      const row = await rawRowOfB(GUIDANCE);
+      expect(row).toBeDefined();
+      expect(row!.taskId).toBeUndefined();
+      expect(row!.attemptId).toBeUndefined();
+      expect(row!.readAt).toBeDefined();
+      expect(row!.discardedAt).toBeUndefined();
+    });
+
+    it("D9 数组第一张是健康任务（进行中在前、暂停在后）：来信无绑定，收件任务完成后仍送达", async () => {
+      const t1 = await dispatchAs("a", "b", "T1 执行单");
+      const t2 = await dispatchAs("a", "b", "T2 暂停单");
+      const attempt1 = await claimAs("b", t1, "in_progress");
+      expect(t2).not.toBe(t1);
+      // 认领闸使工具可达的两张开放任务布局只有「暂停在前」；「健康在前」只能
+      // 直改任务板构造（属主 b、带新尝试号的暂停单排在数组第二）。
+      const team = (await readTeam(stateRoot, "default"))!;
+      const t2task = team.tasks.find((t) => t.id === t2)!;
+      t2task.status = "blocked";
+      t2task.assignee = "b";
+      t2task.attemptId = randomUUID();
+      await writeTeam(stateRoot, team);
+      await inboxAsB(); // 消费两张派发信封，使后续未读只可能是本次来信
+
+      await relayAsA(GUIDANCE); // 来信不读，先报完成 T1 再读箱
+      as("b");
+      const report = await callTool(client, "xc_report", {
+        taskId: t1, attemptId: attempt1, status: "completed", result: "已完成",
+        evidence: [{ path: writeEvidence("evidence-d9.txt") }],
+      });
+      expect(report.isError, JSON.stringify(toolPayload(report))).toBeFalsy();
+
+      const payload = await inboxAsB();
+      const hit = findDelivered(payload, GUIDANCE);
+      expect(hit, `第一张健康时不得猜绑，完成后仍应送达；实际 payload=${JSON.stringify(payload["messages"])}`).toBeDefined();
+      expect(hit!["taskId"]).toBeUndefined();
+      expect(hit!["attemptId"]).toBeUndefined();
+      const row = await rawRowOfB(GUIDANCE);
+      expect(row).toBeDefined();
+      expect(row!.taskId).toBeUndefined();
+      expect(row!.attemptId).toBeUndefined();
+      expect(row!.readAt).toBeDefined();
+      expect(row!.discardedAt).toBeUndefined();
     });
   });
 });
