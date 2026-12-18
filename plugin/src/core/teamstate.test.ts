@@ -15,6 +15,7 @@ import {
   memberOpenTasks,
   newTeamState,
   nextTaskId,
+  orderedExecutingTasks,
   priorityRank,
   provisionStaleAfterMs,
   provisionTimeoutError,
@@ -371,15 +372,62 @@ describe('v0.6 C2 blocked：解除（xc_team unblock 的 core 半边）', () => 
     expect(unblockTask(task, Date.now())).toBe('task_not_blocked');
   });
 
-  it('preBlockedStatus 缺失（手工编辑/宽容丢弃）兜底回 pending（防御边）', () => {
+  it('preBlockedStatus 缺失（手工编辑/宽容丢弃）→ restore_target_invalid，任务未被修改（回池分支交工具层）', () => {
     const team = setup();
     const task = makeTask(team, { title: 't', prompt: 'p', createdBy: 'a' });
     const attempt = beginTaskAttempt(task, 'b');
     applyReport(task, { status: 'blocked', attemptId: attempt, error: 'x' }, 'b');
     delete (task as { preBlockedStatus?: string }).preBlockedStatus;
-    expect(unblockTask(task, Date.now())).toBeUndefined();
-    expect(task.status).toBe('pending');
-    expect(task.history.at(-1)?.event).toBe('unblocked->pending');
+    const before = JSON.stringify(task);
+    expect(unblockTask(task, Date.now(), { by: 'lead' })).toBe('restore_target_invalid');
+    expect(JSON.stringify(task)).toBe(before); // 防御分支不做半恢复：字段原样交工具层回池
+  });
+
+  it('preBlockedStatus 非法（cancelled）→ 同样 restore_target_invalid 且未修改', () => {
+    const team = setup();
+    const task = makeTask(team, { title: 't', prompt: 'p', createdBy: 'a' });
+    const attempt = beginTaskAttempt(task, 'b');
+    applyReport(task, { status: 'blocked', attemptId: attempt, error: 'x' }, 'b');
+    (task as { preBlockedStatus?: string }).preBlockedStatus = 'cancelled';
+    const before = JSON.stringify(task);
+    expect(unblockTask(task, Date.now(), { by: 'lead' })).toBe('restore_target_invalid');
+    expect(JSON.stringify(task)).toBe(before);
+  });
+
+  it('v0.10.10 queue:true → 目标态落 claimed（排队默认），history 记 unblocked->claimed', () => {
+    const team = setup();
+    const task = makeTask(team, { title: 't', prompt: 'p', createdBy: 'a' });
+    const attempt = beginTaskAttempt(task, 'b');
+    applyReport(task, { status: 'in_progress', attemptId: attempt }, 'b');
+    applyReport(task, { status: 'blocked', attemptId: attempt, error: 'x' }, 'b');
+    expect(task.preBlockedStatus).toBe('in_progress');
+    expect(unblockTask(task, 1_800_000_100_000, { by: 'lead', queue: true })).toBeUndefined();
+    expect(task.status).toBe('claimed'); // 排队：回到已认领、未开工
+    expect(task.attemptId).toBe(attempt); // 暂停而非作废
+    expect(task.preBlockedStatus).toBeUndefined();
+    expect(task.history.at(-1)).toMatchObject({ event: 'unblocked->claimed', by: 'lead' });
+  });
+
+  it('v0.10.10 orderedExecutingTasks：进行中在前；已认领按进入已认领的时间升序；同刻按任务号', () => {
+    const team = setup();
+    const t1 = makeTask(team, { title: 't1', prompt: 'p', createdBy: 'a' });
+    const t2 = makeTask(team, { title: 't2', prompt: 'p', createdBy: 'a' });
+    const t3 = makeTask(team, { title: 't3', prompt: 'p', createdBy: 'a' });
+    const t4 = makeTask(team, { title: 't4', prompt: 'p', createdBy: 'a' });
+    const base = 1_800_000_000_000;
+    // t2 先认领（100），t1 后经解除进入已认领（200）——顺序 t2 在前。
+    beginTaskAttempt(t2, 'b', base + 100);
+    beginTaskAttempt(t1, 'b', base + 150);
+    applyReport(t1, { status: 'blocked', attemptId: t1.attemptId!, error: 'x' }, 'b', base + 160);
+    unblockTask(t1, base + 200, { by: 'lead' }); // unblocked->claimed @200
+    // t3/t4 同刻进入已认领（同 ts）——按任务号排（t3 < t4）。
+    beginTaskAttempt(t3, 'b', base + 300);
+    beginTaskAttempt(t4, 'b', base + 300);
+    // t2 进行中——进行中组恒在最前（组内保持数组顺序）。
+    applyReport(t2, { status: 'in_progress', attemptId: t2.attemptId! }, 'b', base + 400);
+    // 已认领组按进入时刻升序：t1（unblocked->claimed @200）→ t3/t4（同刻 @300，按号）。
+    expect(orderedExecutingTasks(team.tasks, 'b').map((t) => t.id)).toEqual([t2.id, t1.id, t3.id, t4.id]);
+    expect(orderedExecutingTasks(team.tasks, 'c')).toEqual([]);
   });
 
   it('认领者自解 report(in_progress)：status 复位、markers 清理、history 追加 unblocked-self', () => {

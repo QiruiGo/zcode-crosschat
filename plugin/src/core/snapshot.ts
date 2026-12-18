@@ -33,7 +33,7 @@ import { snapshotFile } from "./paths.js";
 import { readMailbox, isCurrentMail } from "./mailbox.js";
 import { logEngineEvent } from "./log.js";
 import { resolveWakeGate } from "./config.js";
-import { memberOpenTasks, readTeam, unsatisfiedDependencies } from "./teamstate.js";
+import { orderedExecutingTasks, readTeam, unsatisfiedDependencies } from "./teamstate.js";
 import { DEFAULT_TEAM_ID, type TeamState } from "./types.js";
 // v0.5（R-23）：观测面截断接线（仍只 import core/*——budget/msgstore 均为 M1 契约基座）。
 import { contextCharsFromEnv, receiverInjectBudget, truncateField } from "./budget.js";
@@ -189,7 +189,10 @@ export async function buildSnapshot(
   const members = team.members.map((m) => {
     // W2 可选字段宽容读取（§6.5：m.state ?? "ready"、m.identity ?? "self"）。
     const record = m as { state?: string; identity?: string };
-    const open = memberOpenTasks(team.tasks, m.key)[0];
+    // v0.10.10（恢复排队与直接唤醒）：单槽指针改取执行单（claimed/in_progress）的
+    // 确定顺序首位（orderedExecutingTasks）——名下只有暂停任务时如实为 null，不再
+    // 猜绑数组第一张开放任务；查板（tools-overview）写快照的成员行同此规则。
+    const open = orderedExecutingTasks(team.tasks, m.key)[0];
     return {
       key: m.key,
       sessionId: m.sessionId,

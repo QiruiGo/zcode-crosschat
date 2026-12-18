@@ -53,14 +53,15 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.7（联调 S3/S6）：dead 汇总移到末尾（净 +3 行）与 dispatch 冷却字段透传（净 +3 行），xc_report 描述 1519→1522，xc_overview 两处描述 1500→1503 / 1504→1507，内容断言不变。
  *  v0.10.8（-05）：status 残留审计与只读容量采样增量，xc_overview 两处描述 1503→1516 / 1507→1520，内容断言不变。
  *  v0.10.8（修复轮）：续接资格与派单共享锁增量（净 +6 行），xc_report 工具描述 1612→1618，内容断言不变。
- *  v0.10.10（补认暂停任务）：xc_dispatch 发件快照处净 +2 行（soleOpenTaskWithAttempt 注记），xc_report 工具描述 1618→1620，内容断言不变。 */
+ *  v0.10.10（补认暂停任务）：xc_dispatch 发件快照处净 +2 行（soleOpenTaskWithAttempt 注记），xc_report 工具描述 1618→1620，内容断言不变。
+ *  v0.10.10（恢复排队与直接唤醒）：回报回执带剩余执行任务、解除排队与唤醒门增量，行号漂移——xc_report urgent 参数 describe 136→137、xc_report 工具描述 1620→1640、xc_team 描述 2978→3061、xc_overview 两处描述 1516→1520 / 1520→1524，内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 136, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1620, what: "xc_report 工具描述" },
-  { file: "plugin/src/mcp/tools-team.ts", line: 2978, what: "xc_team 描述 duty" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 137, what: "xc_report urgent 参数 describe" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1640, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-team.ts", line: 3061, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 931, what: "xc_identify duty 参数 describe" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1516, what: "xc_overview 描述 duty/headlessTurn（两处）" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1520, what: "xc_overview status 视图描述" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1520, what: "xc_overview 描述 duty/headlessTurn（两处）" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1524, what: "xc_overview status 视图描述" },
 ];
 
 function readRepo(rel: string): string {
@@ -163,12 +164,12 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
   it("这 6 处合共 7 个版本标签（1516 行有两处：duty 与 headlessTurn）", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
-      ["plugin/src/mcp/tools-tasks.ts", 136, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1620, 1],
-      ["plugin/src/mcp/tools-team.ts", 2978, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 137, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1640, 1],
+      ["plugin/src/mcp/tools-team.ts", 3061, 1],
       ["plugin/src/mcp/tools-identify.ts", 931, 1],
-      ["plugin/src/mcp/tools-overview.ts", 1516, 2],
-      ["plugin/src/mcp/tools-overview.ts", 1520, 1],
+      ["plugin/src/mcp/tools-overview.ts", 1520, 2],
+      ["plugin/src/mcp/tools-overview.ts", 1524, 1],
     ];
     for (const [file, line, count] of expected) {
       const text = readRepo(file).split("\n")[line - 1]!;

@@ -1108,6 +1108,15 @@ export interface WakePromptInput {
    */
   taskId?: string;
   /**
+   * v0.10.10（恢复排队与直接唤醒）：本批回执携带任务的**当前行动**——`claim`（任务
+   * pending 可领：行动行保留「任务票 … 直接 xc_claim」原文）或 `resume`（任务已恢复
+   * 或排队、属主就是被唤醒成员：行动行改指路 xc_overview 任务板取 attemptId 后
+   * xc_report(in_progress) 继续，**不要 xc_claim**——认领非待领任务必被拒）。缺省 =
+   * 旧行为（带任务号时「任务票 … 直接 xc_claim」）。attemptWake 按任务现状分流
+   * （wakeTaskActionOf）；看门狗补醒与重唤醒走同一 buildWakePrompt，自动同款分流。
+   */
+  taskAction?: "claim" | "resume";
+  /**
    * v0.9.5（A1/V094-02）：**ppid 采纳档**（XC_ADOPT_BY_PPID=1 时 attemptWake 传 true）。
    * true = 身份行/守则规则 1 按「钩子已自动绑定，不要再调 xc_identify」口径（v0.9.4 A6）；
    * false/缺省（默认档）= 身份行/守则规则 1 按「wakeToken 调一次 xc_identify 自证」口径
@@ -1142,7 +1151,7 @@ const MEMBER_RULES_V2_TAIL = [
   "   b. xc_claim(taskId) 拿 attemptId → xc_report(in_progress) → 执行；",
   "   c. 预计超过 10 分钟的任务每 ≤10 分钟 xc_report(in_progress)（心跳，附一句进展）；",
   "   d. 完成：xc_report(completed, result=结果摘要, evidence=[文件路径+至少一条])；",
-  "      失败：xc_report(failed, error=原因)。回执发出后回到 a 取下一单。",
+  "      失败：xc_report(failed, error=原因)。名下还有别的执行任务时（回执会列出剩余执行任务），先做排在最前的那张，attemptId 从 xc_overview 任务板取。回执发出后回到 a 取下一单。",
   "3) 没有可做的活：向 lead 发 xc_team({action:\"idle\"})（summary 必填；刚完成的单附 completedTaskId/completedStatus），",
   "   然后立即结束回合。不要空转轮询。（例外：首次供给的欢迎回合无单直接结束回合、不发 idle 通知",
   "   ——就绪由 roster state 表达。）",
@@ -1280,8 +1289,15 @@ export function buildWakePrompt(input: WakePromptInput, maxChars: number = WAKE_
   // v0.9.4（A6）：行动行按「正文是否内嵌 + 是否带任务票」分流——任务票场景直接
   // xc_claim(taskId)（一次到位的核心判据）；消息正文场景不 xc_read 直接按正文处理；
   // 摘要/通知场景（post-provision 未读清单、idle/cancel/unblock…）才需要 xc_read 查收。
+  // v0.10.10（恢复排队与直接唤醒）：带任务票再按任务现状细分——taskAction=claim
+  // （或缺省，含任务不在板上无法分流的旧形态）沿用「直接 xc_claim」原文；
+  // taskAction=resume（任务已恢复或排队、属主就是被唤醒成员）改指路任务板取
+  // attemptId 后 xc_report(in_progress) 继续——认领自己已持有的任务必得
+  // task_not_pending，被拒就放弃的守则会把恢复当场卡死。
   const action = input.taskId !== undefined && input.taskId !== ""
-    ? `任务票 taskId=${input.taskId}：正文已内嵌——不要 xc_read，直接 xc_claim("${input.taskId}") 拿 attempt 开工。`
+    ? input.taskAction === "resume"
+      ? `任务 ${input.taskId} 已恢复或排队（你已持有它）：不要 xc_claim；先用 xc_overview 任务板取它当前的 attemptId，核对属主是你，再 xc_report(in_progress) 继续。`
+      : `任务票 taskId=${input.taskId}：正文已内嵌——不要 xc_read，直接 xc_claim("${input.taskId}") 拿 attempt 开工。`
     : input.scene !== undefined && wakePromptEmbedsMessageBody(input.scene)
       ? `正文已内嵌——不要 xc_read({scope:"inbox"})，直接按正文处理。`
       : `调用 xc_read({scope:"inbox"}) 读取回执对应的消息。`;
@@ -3221,6 +3237,35 @@ async function resolveReceiptTaskId(
 }
 
 /**
+ * v0.10.10（恢复排队与直接唤醒）：按任务**当前状态**给行动行分流（唤醒提示不再
+ * 一律「直接 xc_claim」——恢复/排队的任务成员已持有，claim 必被拒）：
+ * - pending 且（无受领指定 ∨ 受领人就是被唤醒成员）→ `claim`；
+ * - claimed / in_progress 且属主就是被唤醒成员 → `resume`；
+ * - 其余在板状态（暂停、指派给别人、终态）→ **不传任务号也不传 taskAction**——
+ *   行动行回落「正文已内嵌 / 调用 xc_read」，对暂停或他人的任务下认领指令必得
+ *   task_not_pending（对暂停任务也不例外：绑到它的普通来信会经看门狗宽口径补醒）；
+ * - 板上找不到（含 team 读不到）→ 只带任务号不分流：保留派单票先于建单落箱等
+ *   瞬态的既有行动行（wake-v094-a6 钉着「任务不在板上仍给 claim 指引」）。
+ * 首次唤醒与重唤醒（sessionNotFound 重试）共用；看门狗补醒走同一 attemptWake 入口。
+ */
+function wakeTaskActionOf(
+  team: TeamState | undefined,
+  taskId: string | undefined,
+  recipientKey: string,
+): { taskId: string; taskAction?: "claim" | "resume" } | undefined {
+  if (taskId === undefined) return undefined;
+  const task = team?.tasks.find((t) => t.id === taskId);
+  if (task === undefined) return { taskId };
+  if (task.status === 'pending' && (task.to === undefined || task.to === recipientKey)) {
+    return { taskId, taskAction: 'claim' };
+  }
+  if ((task.status === 'claimed' || task.status === 'in_progress') && task.assignee === recipientKey) {
+    return { taskId, taskAction: 'resume' };
+  }
+  return undefined;
+}
+
+/**
  * v0.10.2（评审 F3）：唤醒子退出观测的 idle 翻转**有界重试**参数。翻转抛错
  * （registry 锁忙等满 waitMs / IO）时短退避重试——唤醒目标必在花名册上（豁免
  * stale 清扫）、无 pid 记录判亡链不可达，一次即弃可能留下永久 running 残留。
@@ -4650,6 +4695,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // 正文 + taskId/journal 指针；C2 短指令）；R1 → 队友名单行进 identity 段后。
   const adoptByPpid = adoptByPpidEnabledFromEnv(req.env);
   const receiptTaskId = await resolveReceiptTaskId(stateRoot, req.teamId, toKey, ids);
+  // v0.10.10：拿到唯一任务号后按任务现状分流行动行（wakeTeam = attemptWake 入口读的
+  // 任务板；读失败时 wakeTeam undefined → 只带任务号不分流）。
+  const receiptTaskAction = wakeTaskActionOf(wakeTeam, receiptTaskId, toKey);
   let wakeSummary: string | undefined;
   if (['report', 'watchdog-alert', 'lead-notice'].includes(req.reason)) {
     const history = await readMailbox(stateRoot, req.teamId, toKey).catch(() => []);
@@ -4683,7 +4731,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     includeMemberRules: includeRulesForScene(req.reason),
     scene: req.reason,
     adoptByPpidEnabled: adoptByPpid,
-    ...(receiptTaskId !== undefined ? { taskId: receiptTaskId } : {}),
+    ...(receiptTaskAction !== undefined
+      ? { taskId: receiptTaskAction.taskId, ...(receiptTaskAction.taskAction !== undefined ? { taskAction: receiptTaskAction.taskAction } : {}) }
+      : {}),
     ...(req.urgent === true ? { urgent: true } : {}),
     // v0.9.8（R1）：队友名单（除自己外的队内成员键）——首次/重唤醒都带。
     ...(wakeRoster.length > 0 ? { roster: wakeRoster } : {}),
@@ -5107,6 +5157,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // v0.9.5（A1）：重试 prompt 的身份行同样按 ppid 采纳档分流。
     // v0.9.8（S1/R1）：steer 重试轮同样带 steer 信封（aborted 沿用首轮终止实况）与队友名单。
     const retryReceiptTaskId = await resolveReceiptTaskId(stateRoot, req.teamId, toKey, retryIds);
+    // v0.10.10：重试轮次同样按任务现状分流（同 wakeTeam；幂等：同一批消息，任务号不变）。
+    const retryTaskAction = wakeTaskActionOf(wakeTeam, retryReceiptTaskId, toKey);
     const retrySteerEnvelope = req.steer !== undefined
       ? buildSteerEnvelope({
           body: req.ticket,
@@ -5129,7 +5181,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       includeMemberRules: includeRulesForScene(req.reason),
       scene: req.reason,
       adoptByPpidEnabled: adoptByPpid,
-      ...(retryReceiptTaskId !== undefined ? { taskId: retryReceiptTaskId } : {}),
+      ...(retryTaskAction !== undefined
+        ? { taskId: retryTaskAction.taskId, ...(retryTaskAction.taskAction !== undefined ? { taskAction: retryTaskAction.taskAction } : {}) }
+        : {}),
       ...(req.urgent === true ? { urgent: true } : {}),
       ...(wakeRoster.length > 0 ? { roster: wakeRoster } : {}),
     });

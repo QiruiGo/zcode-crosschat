@@ -25,7 +25,7 @@ import { renderInbox } from "./render.js";
 import { identityStore } from "./identity.js";
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
-import { getTask, leadKeyOf, memberOpenTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
+import { getTask, leadKeyOf, memberOpenTasks, orderedExecutingTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
 import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority } from "../core/mail-summary.js";
 // v0.9.6（A8/V095-21）：死亡成员名下任务的「待回池 + 回池时刻」面——判死判据与
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
@@ -1250,9 +1250,11 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
 
   // 7. 建议下一步的数据面：视角内任务按 C5 停滞阈值算旗标 + 我的在途任务（单在途规则提示）
   const stalled = stalledTasks(selected, now, stallThresholdMs(deps.env, staleThresholdMsFromEnv(deps.env)).ms);
+  // v0.10.10（恢复排队与直接唤醒）：单槽指针改取执行单（claimed/in_progress）的确定
+  // 顺序首位——名下只有暂停任务时如实为 null（member 视角照旧 null）。
   const myOpenTaskId = filter.kind === "member"
     ? null
-    : (memberOpenTasks(team.tasks, me.agentKey)[0]?.id ?? null);
+    : (orderedExecutingTasks(team.tasks, me.agentKey)[0]?.id ?? null);
 
   // v0.8.1（29 红队 C2-B3 修复）：**连续性指针**——默认 self 包三要素全空
   // （无我的任务/无未读/无检查点）而花名册里有成员的会话已不在场、却持有这三类
@@ -1301,6 +1303,11 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     checkpoint,
     stalled,
     myOpenTaskId,
+    // v0.10.10：self 视角的执行顺序（orderedExecutingTasks 任务号序）——执行单 ≥2 时
+    // handoff 建议里出一行「执行顺序：先做 <首>，再做 <次>」。
+    ...(filter.kind === "self"
+      ? { executionOrder: orderedExecutingTasks(team.tasks, me.agentKey).map((t) => t.id) }
+      : {}),
     ...(roster !== undefined ? { roster } : {}),
     ...(continuityHint !== undefined ? { continuityHint } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),

@@ -54,6 +54,7 @@ import {
   makeTask,
   memberExecutingTasks,
   newTeamState,
+  orderedExecutingTasks,
   noteTeamReset,
   readTeam,
   reportTransitionError,
@@ -1284,6 +1285,13 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               evidence: evidence.length > 0 ? evidence : undefined,
             }, me.agentKey, Date.now());
             await writeTeam(stateRoot, team);
+            // v0.10.10（恢复排队与直接唤醒）：终态/暂停回报后，成员名下可能还有别的
+            // 执行单（恢复排队的默认形态）——回执带按确定顺序排好的剩余执行任务，
+            // 让成员知道先做哪张；没有剩余时不出键（attemptId 从 xc_overview 任务板取）。
+            const remainingExecutingTasks
+              = (args.status === "completed" || args.status === "failed" || args.status === "blocked")
+                ? orderedExecutingTasks(team.tasks, me.agentKey).map((t) => t.id)
+                : undefined;
 
             // 回执消息落创建者邮箱（§2.9-1）。
             // v0.10.0（R8）：回执条件从「仅终态」扩为「终态 ∨ 插队回单生效 ∨ 附说明」——
@@ -1372,6 +1380,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               leadMessageId,
               leadSessionId,
               forcedUrgent,
+              ...(remainingExecutingTasks !== undefined && remainingExecutingTasks.length > 0
+                ? { remainingExecutingTasks }
+                : {}),
               toSessionId: receipt
                 ? (team.members.find((m) => m.key === receipt.to)?.sessionId ?? null)
                 : null,
@@ -1500,24 +1511,33 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 ...(out.recipientTurnRunning ? { deferredReason: RECIPIENT_TURN_RUNNING } : {}),
               }
             : undefined;
-          return okResult(renderReport(out.taskId, out.status, out.receipt?.to ?? null, wakeBack, wakeReceipt, urgentState), {
-            taskId: out.taskId,
-            status: out.status,
-            reportedAt: out.reportedAt,
-            wakeBack,
-            ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
-            ...(urgentHonored ? { urgent: true } : {}),
-            ...(urgentDowngradedReason !== undefined
-              ? { urgentDowngraded: true, urgentDowngradedReason }
-              : {}),
-            ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
-            ...(wakeReceipt?.wakeTiers !== undefined ? { wakeTiers: wakeReceipt.wakeTiers } : {}),
-            ...(wakeReceipt?.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
-            ...(wakeReceipt?.failureEvidence !== undefined ? { failureEvidence: wakeReceipt.failureEvidence } : {}),
-            ...(evidence.length > 0
-              ? { evidenceSha256: evidence.map((e) => ({ path: e.path, sha256: e.sha256 })) }
-              : {}),
-          });
+          // v0.10.10：终态/暂停回报且名下还有执行任务时，行尾追加接续指引（与守则
+          // 第 2-d 条同款）；没有剩余执行任务时人可读行逐字不变。
+          const remainingSentence = out.remainingExecutingTasks !== undefined
+            ? `名下还有执行任务：${out.remainingExecutingTasks.join(", ")}（先做排在最前的那张，attemptId 从 xc_overview 任务板取）`
+            : "";
+          return okResult(
+            `${renderReport(out.taskId, out.status, out.receipt?.to ?? null, wakeBack, wakeReceipt, urgentState)}${remainingSentence !== "" ? ` ${remainingSentence}` : ""}`,
+            {
+              taskId: out.taskId,
+              status: out.status,
+              reportedAt: out.reportedAt,
+              wakeBack,
+              ...(out.remainingExecutingTasks !== undefined ? { remainingExecutingTasks: out.remainingExecutingTasks } : {}),
+              ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+              ...(urgentHonored ? { urgent: true } : {}),
+              ...(urgentDowngradedReason !== undefined
+                ? { urgentDowngraded: true, urgentDowngradedReason }
+                : {}),
+              ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
+              ...(wakeReceipt?.wakeTiers !== undefined ? { wakeTiers: wakeReceipt.wakeTiers } : {}),
+              ...(wakeReceipt?.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
+              ...(wakeReceipt?.failureEvidence !== undefined ? { failureEvidence: wakeReceipt.failureEvidence } : {}),
+              ...(evidence.length > 0
+                ? { evidenceSha256: evidence.map((e) => ({ path: e.path, sha256: e.sha256 })) }
+                : {}),
+            },
+          );
         });
       });
     },

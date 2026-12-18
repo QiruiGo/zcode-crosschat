@@ -51,7 +51,7 @@ import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
 import { readWatchdogState, residualAuditCounts } from "../engine/watchdog-state.js";
 import { readTeam } from "../core/teamstate.js";
-import { headlessTurnMembers, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
+import { headlessTurnMembers, orderedExecutingTasks, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
 import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
 import { receiverInjectBudget, contextCharsFromEnv, batchWindowCount, truncateField } from "../core/budget.js";
@@ -497,6 +497,10 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
             sessionId: m.sessionId,
             role: m.role,
             lastSeen: m.lastSeen,
+            // v0.10.10（恢复排队与直接唤醒）：查板写快照的成员行补 openTaskId——与
+            // core/snapshot.ts 的 buildSnapshot 共用 orderedExecutingTasks 首位这一
+            // 取值规则（两个写入者同序；没有执行任务时为 null）。
+            openTaskId: orderedExecutingTasks(team?.tasks ?? [], m.key)[0]?.id ?? null,
           })),
           // v0.6（C2）：板面按 sortTasksForBoard（priority → createdAt，stable）排序呈现。
           tasks: sortTasksForBoard(team?.tasks ?? []).map((t) => {

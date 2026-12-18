@@ -155,8 +155,13 @@ function blockedTask(overrides: Partial<Task> = {}): Task {
 }
 
 describe("v0.9.6 O3：unblock 回执措辞如实化（无 delivered via）", () => {
-  it("【O3 锚点】unblock 回执不含 'delivered via'；skipped 态写「已入箱（未尝试唤醒…）」", async () => {
+  it("【O3 锚点·v0.10.10 改写】成员空闲 → attemptWake 真被调用，delivered 取实际值；回执不再写「成员有开放任务」", async () => {
     await bindLead();
+    // 成员空闲：会话记录在册（boundName=w1 使 engine 免开关层放行 → 替身真跑 spawn）。
+    await writeSession(stateRoot, {
+      sessionId: "sess_w1", cwd: workDir, startedAt: Date.now() - 60_000, lastSeen: Date.now() - 60_000,
+      boundName: "w1", liveness: "idle", livenessTs: Date.now() - 60_000,
+    });
     await writeTeam(stateRoot, teamWith([
       { key: "ldr1", sessionId: "sess_ldr1", role: "worker", joinedAt: 1, lastSeen: 1, state: "ready" },
       { key: "w1", sessionId: "sess_w1", role: "worker", joinedAt: 1, lastSeen: 1, identity: "engine", state: "ready" },
@@ -167,15 +172,22 @@ describe("v0.9.6 O3：unblock 回执措辞如实化（无 delivered via）", () 
     const line = humanLine(res);
     // 旧措辞禁现（"delivered via mailbox/skipped" 把入箱/跳过读成已投递）
     expect(line).not.toContain("delivered via");
-    // 解除后的任务回 claimed（认领者有开放任务）→ 未尝试唤醒；通知已入箱——如实写
-    expect(line).toContain("已入箱");
-    expect(line).toContain("未尝试唤醒");
+    // v0.10.10：直接唤醒门去掉「开放任务数为 0」（恢复的任务本身就是开放任务，旧门恒
+    // skipped）——成员空闲即真唤醒；「成员有开放任务」这个旧 skip 原因不再出现。
+    expect(line).not.toContain("成员有开放任务");
+    const { attemptWake } = await import("../engine/wake.js");
+    expect(vi.mocked(attemptWake)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(attemptWake)!.mock.calls[0]![0]!.reason).toBe("unblock");
     const payload = payloadOf(res) as Record<string, unknown>;
-    expect(payload["delivered"]).toBe("skipped");
+    // delivered 取替身的实际返回（spawn 注入 onHelperSpawned → wake + startConfirmed）。
+    expect(payload["delivered"]).toBe("wake");
+    expect(payload["startConfirmed"]).toBe(true);
     expect(payload["status"]).toBe("claimed");
+    expect(payload["queuedBehind"]).toBeUndefined(); // 无其他执行单：不排队
+    expect(payload["wakeSkipped"]).toBeUndefined();
   });
 
-  it("back=pending（无认领者通知）→ skipped 措辞不谎称「已入箱」", async () => {
+  it("【v0.10.10 改写】preBlockedStatus=pending → 防御分支回池：repooled=true，回执写回待领池、不写已入箱", async () => {
     await bindLead();
     await writeTeam(stateRoot, teamWith([
       { key: "ldr1", sessionId: "sess_ldr1", role: "worker", joinedAt: 1, lastSeen: 1, state: "ready" },
@@ -186,8 +198,19 @@ describe("v0.9.6 O3：unblock 回执措辞如实化（无 delivered via）", () 
     expect(res.isError).toBeFalsy();
     const line = humanLine(res);
     expect(line).not.toContain("delivered via");
-    expect(line).toContain("无通知可投");
+    // 回池文案（A.3 模板原文）；不得再谎称「已入箱」。
+    expect(line).toContain("returned to the pending pool");
     expect(line).not.toContain("已入箱");
+    const payload = payloadOf(res) as Record<string, unknown>;
+    expect(payload["repooled"]).toBe(true);
+    expect(payload["status"]).toBe("pending");
+    expect(payload["delivered"]).toBe("skipped");
+    expect(payload["wakeSkipped"]).toBe("repooled");
+    // 回池字段口径：属主、尝试号、指定受领一并清干净。
+    const team = await readTeam(stateRoot, "default");
+    const task = team!.tasks.find((t) => t.id === "20261122-t1")!;
+    expect(task).toMatchObject({ status: "pending", assignee: null, attemptId: null });
+    expect(task.to).toBeUndefined();
   });
 
   it("mailbox/wake 两态措辞与其余路径逐字一致（renderDeliveryOutcome 对拍）", async () => {

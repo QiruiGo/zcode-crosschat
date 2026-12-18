@@ -567,6 +567,29 @@ export function memberExecutingTasks(tasks: readonly Task[], assignee: string): 
 }
 
 /**
+ * v0.10.10（恢复排队与直接唤醒）：成员执行单的**确定顺序**——进行中在前（组内保持
+ * 数组顺序），已认领按「最近一次进入已认领的历史事件」（claimed（beginTaskAttempt
+ * 记）与 unblocked->claimed）时间升序，同刻按任务号全序化保证稳定。恢复排队的
+ * queuedBehind、单槽视角（快照 openTaskId / 接手包 myOpenTaskId / 单在途任务规则）
+ * 与 xc_report 的 remainingExecutingTasks 回执共用本序；纯函数，不改传入数组。
+ */
+export function orderedExecutingTasks(tasks: readonly Task[], assignee: string): Task[] {
+  const executing = memberExecutingTasks(tasks, assignee);
+  const claimedEnterTs = (task: Task): number => {
+    for (let i = task.history.length - 1; i >= 0; i -= 1) {
+      const entry = task.history[i]!;
+      if (entry.event === 'claimed' || entry.event === 'unblocked->claimed') return entry.ts;
+    }
+    return 0; // 无进入记录（手工编辑）：排最前（时间归零）
+  };
+  const claimed = executing
+    .filter((task) => task.status === 'claimed')
+    .sort((a, b) => claimedEnterTs(a) - claimedEnterTs(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const running = executing.filter((task) => task.status === 'in_progress');
+  return [...running, ...claimed];
+}
+
+/**
  * v0.10.10（补认暂停任务）：自动快照的唯一取单规则——名下开放任务**总数恰为一**
  * 且那张带非空尝试号才取，否则返回 undefined（来信按成员投递，不猜绑）。
  * 旧实现取 memberOpenTasks(...)[0]，多任务成员的来信被静默绑到数组第一张；
@@ -998,20 +1021,26 @@ export function applyReportBlocked(task: Task, reason: string, now: number): voi
 
 /**
  * 解除 blocked（xc_team unblock 的 core 半边；回投 unblock-notice + wake 在工具层）。
- * 复位目标 = preBlockedStatus；缺失（手工编辑/宽容读取丢弃）时兜底回 pending
- * （TASK_TRANSITIONS.blocked 的防御边）。
+ * 复位目标 = preBlockedStatus；v0.10.10（恢复排队与直接唤醒）：目标只认 claimed /
+ * in_progress——缺失或非法（手工编辑/宽容读取丢弃后的任意值）不再兜底回 pending，
+ * 返回 'restore_target_invalid' 交由工具层走回池分支（revokeAttempt 清属主/尝试号/
+ * 受领指定），防「状态回 pending 但字段留着」的半恢复形态。
  *
- * @returns 错误消息，undefined = 已解除。非 blocked 任务 → 'task_not_blocked'。
+ * v0.10.10 `queue`：true 时目标态取 claimed（成员名下已有别的执行单时的排队默认，
+ * 回执与通知由工具层带 queuedBehind），历史事件记 unblocked->claimed。
+ *
+ * @returns 错误消息，undefined = 已解除。非 blocked 任务 → 'task_not_blocked'；
+ *   preBlockedStatus ∉ {claimed, in_progress} → 'restore_target_invalid'（任务未修改）。
  */
 export function unblockTask(
   task: Task,
   now: number,
-  options: { by?: string } = {},
+  options: { by?: string; queue?: boolean } = {},
 ): string | undefined {
   if (task.status !== 'blocked') return 'task_not_blocked';
-  const back = task.preBlockedStatus ?? 'pending';
-  const err = transitionError('blocked', back);
-  if (err) return err;
+  const recorded = task.preBlockedStatus;
+  if (recorded !== 'claimed' && recorded !== 'in_progress') return 'restore_target_invalid';
+  const back = options.queue === true ? 'claimed' : recorded;
   task.status = back;
   task.updatedAt = now;
   clearBlockedMarkers(task);

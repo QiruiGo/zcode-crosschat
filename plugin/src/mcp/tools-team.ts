@@ -44,7 +44,7 @@ import { logEngineEvent } from "../core/log.js";
 import { appendMailbox, createMessage, readMailbox, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
 import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
-import { getTask, leadKeyOf, memberOpenTasks, newTeamState, readTeam, repoolUnclaimedTasksLocked, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
+import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, readTeam, repoolUnclaimedTasksLocked, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
 import { taskJournalPath, writeArchive } from "../core/archive.js";
 // v0.8.0（A1，DESIGN-V0.8.md §3）：checkpoint 服务端落盘 + 容量水位推导（与 handoff/status 共用同一助手）。
 // v0.9.8（组 O D7/V097-21）：未读裁决统一到 core/checkpoint.ts 单一真源
@@ -2243,7 +2243,37 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
         });
       }
       const back = task.preBlockedStatus ?? "pending";
-      const err = unblockTask(task, now, { by: me.agentKey });
+      // v0.10.10（恢复排队与直接唤醒）：成员名下已有别的执行单（claimed/in_progress）
+      // 时，恢复默认**排队**——目标态落 claimed（未开工），回执与通知带 queuedBehind
+      //（orderedExecutingTasks 的确定顺序，本任务除外）；成员可显式 xc_report(in_progress)
+      // 并行推进。冲不冲突由主控与成员判断，插件不做冲突检测。
+      let queuedBehind: string[] | undefined;
+      if (
+        task.assignee !== null
+        && (back === "claimed" || back === "in_progress")
+        && orderedExecutingTasks(team.tasks, task.assignee).some((t) => t.id !== task.id)
+      ) {
+        queuedBehind = orderedExecutingTasks(team.tasks, task.assignee)
+          .filter((t) => t.id !== task.id)
+          .map((t) => t.id);
+      }
+      const err = unblockTask(task, now, { by: me.agentKey, ...(queuedBehind !== undefined ? { queue: true } : {}) });
+      if (err === "restore_target_invalid") {
+        // 防御分支：恢复目标缺失或非法（手工编辑/宽容读取丢弃）——按回池的字段口径清
+        // 干净（属主、尝试号、指定受领），不再留「状态 pending 而字段还在」的半恢复形态。
+        revokeAttempt(task, { by: me.agentKey, now, event: "unblocked-repool" });
+        clearBlockedMarkers(task);
+        await writeTeam(deps.stateRoot, team);
+        return {
+          taskId: task.id,
+          status: task.status,
+          unblockedBy: me.agentKey,
+          assignee: null,
+          messageId: undefined,
+          toSessionId: null,
+          repooled: true as const,
+        };
+      }
       if (err !== undefined) {
         throw new ToolError({
           error: err,
@@ -2253,7 +2283,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
         });
       }
       await writeTeam(deps.stateRoot, team);
-      // unblock-notice 帧回投认领者（复用既有帧型；认领者缺席（防御边回 pending）时不投）。
+      // unblock-notice 帧回投认领者（复用既有帧型；排队时正文多一个 queuedBehind）。
       const assignee = task.assignee;
       let messageId: string | undefined;
       if (assignee !== null && back !== "pending") {
@@ -2262,6 +2292,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
           teamId: me.teamId,
           taskId: task.id,
           unblockedBy: me.agentKey,
+          ...(queuedBehind !== undefined ? { queuedBehind } : {}),
           ...(args.unblockNote !== undefined ? { unblockNote: args.unblockNote } : {}),
         }), { taskId: task.id, deliveryClaimedAt: now });
         await appendMailbox(deps.stateRoot, me.teamId, assignee, notice);
@@ -2273,37 +2304,65 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
         unblockedBy: me.agentKey,
         assignee,
         messageId,
-        toSessionId: assignee !== null ? (team.members.find((m) => m.key === assignee)?.sessionId ?? null) : null,
+        // 空串会话号按无会话号处理（唤醒门 no-session-id；与看门狗的空串判 null 同口径）。
+        toSessionId: assignee !== null
+          ? ((memberRow) => (memberRow !== undefined && memberRow.sessionId !== "" ? memberRow.sessionId : null))(team.members.find((m) => m.key === assignee))
+          : null,
+        ...(queuedBehind !== undefined ? { queuedBehind } : {}),
       };
     });
 
-    // 锁外尽力唤醒认领者（无开放任务/供给中/removed → 只入箱）。
-    // v0.9.6（V095-14）：wake 态回执带启动确认/三级指标/失败第三态结构化键。
+    // 锁外尽力唤醒认领者。v0.10.10（恢复排队与直接唤醒）：直接唤醒门去掉「开放任务数
+    // 为 0」（恢复的任务本身就是开放任务，旧门恒 skipped）——按固定次序判真实原因：
+    // 回池/无通知 → no-notice/repooled；无会话号 → no-session-id；供给中/已失效 →
+    // member-state；成员回合进行中 → turn-running（通知留箱，看门狗按既有宽口径补醒）；
+    // 都不命中才 attemptWake。v0.9.6（V095-14）：wake 态回执带启动确认/三级指标/失败
+    // 第三态结构化键。
     let delivered: "wake" | "mailbox" | "skipped" = "skipped";
+    let wakeSkipped: "no-notice" | "repooled" | "no-session-id" | "member-state" | "turn-running" | undefined;
     let wakeStartConfirmed: boolean | undefined;
     let wakeTiers: { spawnOk: "ok"; childAlive: "ok" | "no"; consumed: "pending" } | undefined;
     let wakeFailureSeen: boolean | undefined;
     let failureEvidence: string | undefined;
-    if (prepared.assignee !== null && prepared.messageId !== undefined && prepared.toSessionId !== null) {
+    if (prepared.repooled === true) {
+      wakeSkipped = "repooled";
+    } else if (prepared.assignee === null || prepared.messageId === undefined) {
+      wakeSkipped = "no-notice";
+    } else if (prepared.toSessionId === null) {
+      wakeSkipped = "no-session-id";
+    } else {
       const team = await readTeam(deps.stateRoot, me.teamId);
       const memberRecord = team?.members.find((m) => m.key === prepared.assignee);
-      if (memberOpenTasks(team?.tasks ?? [], prepared.assignee).length === 0 && !blocksWake(memberState(memberRecord!))) {
-        const sent = await attemptWake({
-          stateRoot: deps.stateRoot,
-          teamId: me.teamId,
-          toAgentKey: prepared.assignee,
-          toSessionId: prepared.toSessionId,
-          workspace: deps.workspace,
-          reason: "unblock",
-          receiptIds: [prepared.messageId],
-          ticket: `收到 CrossChat 解除通知：task ${prepared.taskId} 已解除阻塞（by ${me.agentKey}）${args.unblockNote !== undefined ? `——${args.unblockNote}` : ""}`,
-          env: deps.env,
-        });
-        delivered = sent.delivered;
-        wakeStartConfirmed = sent.startConfirmed;
-        wakeTiers = sent.wakeTiers;
-        wakeFailureSeen = sent.wakeFailureSeen;
-        failureEvidence = sent.failureEvidence;
+      if (blocksWake(memberState(memberRecord!))) {
+        wakeSkipped = "member-state";
+      } else {
+        // 与派单忙闲闸第二项同源（liveness.sessionTurnInProgress：running 自述 ∧ 时刻可信）。
+        let record;
+        try {
+          record = await readSession(deps.stateRoot, prepared.toSessionId);
+        } catch {
+          record = undefined; // 记录缺失/损坏按空闲处理（与派单忙闸同口径，不猜进程状态）
+        }
+        if (sessionTurnInProgress(record, Date.now())) {
+          wakeSkipped = "turn-running";
+        } else {
+          const sent = await attemptWake({
+            stateRoot: deps.stateRoot,
+            teamId: me.teamId,
+            toAgentKey: prepared.assignee,
+            toSessionId: prepared.toSessionId,
+            workspace: deps.workspace,
+            reason: "unblock",
+            receiptIds: [prepared.messageId],
+            ticket: `收到 CrossChat 解除通知：task ${prepared.taskId} 已解除阻塞（by ${me.agentKey}）${args.unblockNote !== undefined ? `——${args.unblockNote}` : ""}`,
+            env: deps.env,
+          });
+          delivered = sent.delivered;
+          wakeStartConfirmed = sent.startConfirmed;
+          wakeTiers = sent.wakeTiers;
+          wakeFailureSeen = sent.wakeFailureSeen;
+          failureEvidence = sent.failureEvidence;
+        }
       }
     }
     await logEngineEvent(deps.stateRoot, {
@@ -2315,24 +2374,48 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
       delivered,
       ...(wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
     });
-    // v0.9.6（O3/B2）：回执措辞如实化——旧文案 `notice delivered via ${delivered}` 把
-    // mailbox 读成「已送达」、skipped 读成「已投递」，与其余路径（renderDeliveryOutcome：
-    // wake=已发起非送达确认；mailbox=仅落邮箱未唤醒）口径分裂。按实际发生的事分流：
-    // wake → 启动两态措辞；mailbox → 仅落邮箱；skipped 分两子态——通知已入箱但未尝试
-    // 唤醒（成员有开放任务/状态门控命中）vs 无通知可投（back=pending：任务回池，无认领
-    // 者通知可投）——两种情况都不许被读成「已投递」。
+    // v0.10.10：解除提交后、返回之前锁外刷一次快照（观测面 best-effort）——恢复排队
+    // 改变了单槽指针（openTaskId），快照不再等下一次查板才更新。
+    await refreshSnapshotBestEffort(deps.stateRoot, me.teamId);
+    // v0.9.6（O3/B2）+ v0.10.10：回执措辞按实际发生的事分流——wake → 启动两态措辞；
+    // mailbox → 仅落邮箱；skipped 按四种真实原因（no-notice/repooled/no-session-id/
+    // member-state/turn-running）如实写，不许被读成「已投递」。
     const unblockNoticeText = delivered === "skipped"
-      ? prepared.messageId !== undefined
-        ? "已入箱（未尝试唤醒：成员有开放任务或状态门控命中；pull 兜底）"
-        : "无通知可投（任务回 pending 池，无认领者通知）；未尝试唤醒"
+      ? wakeSkipped === "repooled" || wakeSkipped === "no-notice"
+        ? "无通知可投（任务回待领池，没有认领者通知）；未尝试唤醒"
+        : wakeSkipped === "no-session-id"
+          ? "已入箱（未尝试唤醒：成员没有会话号；pull 兜底）"
+          : wakeSkipped === "member-state"
+            ? "已入箱（未尝试唤醒：成员供给中或已失效）"
+            : "已入箱（未尝试唤醒：成员回合进行中，回合结束后由看门狗补醒）"
       : renderDeliveryOutcome(delivered, wakeStartConfirmed);
+    if (prepared.repooled === true) {
+      return okResult(
+        `Task ${prepared.taskId} had no valid restore target and was returned to the pending pool (assignee, attempt and recipient reservation cleared); no notice, no wake.`,
+        {
+          taskId: prepared.taskId,
+          status: prepared.status,
+          unblockedBy: me.agentKey,
+          delivered,
+          repooled: true,
+          wakeSkipped,
+          ...(wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
+          ...(args.unblockNote !== undefined ? { unblockNote: args.unblockNote } : {}),
+        },
+      );
+    }
+    const actionText = prepared.queuedBehind !== undefined
+      ? `Task ${prepared.taskId} unblocked and queued behind ${prepared.queuedBehind.join(", ")} (status=claimed, not started; the member may xc_report(in_progress) to run it in parallel)`
+      : `Task ${prepared.taskId} unblocked (status=${prepared.status})`;
     return okResult(
-      `Task ${prepared.taskId} unblocked (status=${prepared.status}); notice ${unblockNoticeText}.`,
+      `${actionText}; notice ${unblockNoticeText}.`,
       {
         taskId: prepared.taskId,
         status: prepared.status,
         unblockedBy: me.agentKey,
         delivered,
+        ...(wakeSkipped !== undefined ? { wakeSkipped } : {}),
+        ...(prepared.queuedBehind !== undefined ? { queuedBehind: prepared.queuedBehind } : {}),
         ...(wakeStartConfirmed !== undefined ? { startConfirmed: wakeStartConfirmed } : {}),
         ...(wakeTiers !== undefined ? { wakeTiers } : {}),
         ...(wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),

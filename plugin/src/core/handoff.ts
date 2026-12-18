@@ -29,7 +29,7 @@
  */
 import type { MemberRole, MemberState, Task, TaskPriority, TaskStatus, TeamMessage, TeamState } from './types.js';
 import { OPEN_TASK_STATUSES } from './types.js';
-import { memberOpenTasks } from './teamstate.js';
+import { memberOpenTasks, orderedExecutingTasks } from './teamstate.js';
 import { urgentFirst } from './mailbox.js';
 import { lastProgressTs, stallSuggestion, type StallFlag } from './stall.js';
 import { COMPRESS_ADVICE_LINE } from './capacity.js';
@@ -174,6 +174,13 @@ export interface HandoffInput {
   /** 我的在途任务 id（task 视角的单在途规则提示用；self 视角可为 null）。 */
   myOpenTaskId: string | null;
   /**
+   * v0.10.10（恢复排队与直接唤醒）：self 视角的**执行顺序**（orderedExecutingTasks
+   * 的任务号序；input-only）。工具层注入且执行单 ≥2 时，建议里出一行「执行顺序：
+   * 先做 <首>，再做 <次>（attemptId 从 xc_overview 任务板取）」。absent = 调用方
+   * 未提供（旧形状兼容），不出该行——直接驱动 assembleHandoff 的既有用例不受影响。
+   */
+  executionOrder?: readonly string[];
+  /**
    * v0.9.8（组 O R2）：可寻址队友名单（工具层解析后注入；self 由本模块剔除——
    * 自己的队内键已在身份行 `agent:` 给出）。absent = 调用方未提供（旧形状兼容），
    * 此时第 1 章不出寻址行、payload 无 `roster` 键。
@@ -276,14 +283,21 @@ export function handoffIdCandidates(team: TeamState): { taskIds: string[]; membe
  * - self：我的开放任务（OPEN_TASK_STATUSES ∧ assignee=me）；
  * - task：**仅该任务一条**（不限 assignee、不限状态——终态任务也出，供复盘）；
  * - member：该成员的开放任务（OPEN_TASK_STATUSES ∧ assignee=该名）。
+ *
+ * v0.10.10（恢复排队与直接唤醒）：self / member 两视角的排列改为「进行中、已认领
+ * （按 orderedExecutingTasks 的确定顺序）、暂停」——恢复排队后成员名下可能有多张
+ * 执行单，列表首位即建议先做的那张（单在途任务规则与执行顺序行同序取数）。
  */
 export function selectHandoffTasks(filter: HandoffFilter, team: TeamState, me: string): Task[] {
-  if (filter.kind === 'self') return memberOpenTasks(team.tasks, me);
   if (filter.kind === 'task') {
     const task = team.tasks.find((t) => t.id === filter.id);
     return task === undefined ? [] : [task];
   }
-  return memberOpenTasks(team.tasks, sanitizeKey(filter.id));
+  const assignee = filter.kind === 'self' ? me : sanitizeKey(filter.id);
+  const open = memberOpenTasks(team.tasks, assignee);
+  const executing = orderedExecutingTasks(team.tasks, assignee);
+  const blocked = open.filter((t) => t.status === 'blocked');
+  return [...executing, ...blocked];
 }
 
 /**
@@ -363,12 +377,20 @@ function buildHandoffSuggestions(input: HandoffInput): string[] {
   if (input.filter.kind === 'self') {
     if (input.capacity?.level === 'RED') items.push(COMPRESS_ADVICE_LINE);
     const claimable = firstClaimable(input.pool, me);
-    if (input.tasks.length > 0) {
+    // v0.10.10（恢复排队与直接唤醒）：单在途任务规则取执行单（claimed/in_progress）
+    // 里排在前面的那张（selectHandoffTasks 已按执行顺序排列）；名下只有暂停任务时
+    // 按「无在途任务」处理——用现有「无在途任务且有待领」模板。
+    const front = input.tasks.find((t) => t.status === 'claimed' || t.status === 'in_progress');
+    if (front !== undefined) {
       if (claimable !== null) {
-        items.push(`单在途任务规则：先 xc_report 收尾当前任务（${input.tasks[0]!.taskId}）再认领 ${claimable}`);
+        items.push(`单在途任务规则：先 xc_report 收尾当前任务（${front.taskId}）再认领 ${claimable}`);
       }
     } else if (claimable !== null) {
       items.push(`无在途任务且有待领 → 可认领 ${claimable}（pending 且依赖已满足）`);
+    }
+    // v0.10.10：执行单 ≥2 时给一行确定的先后（attemptId 不内嵌——任务板才是真源）。
+    if (input.executionOrder !== undefined && input.executionOrder.length >= 2) {
+      items.push(`执行顺序：先做 ${input.executionOrder[0]}，再做 ${input.executionOrder[1]}（attemptId 从 xc_overview 任务板取）`);
     }
   }
   if (input.filter.kind === 'member' && input.tasks.length > 0) {
@@ -377,11 +399,13 @@ function buildHandoffSuggestions(input: HandoffInput): string[] {
     // 「（暂无：按 journal 指针继续）」）。第三人称——读者不一定是该成员，不得给出
     // 「你替别人 xc_report」这种走不通的指令（C9-B5 纪律）；可认领项按**该成员**
     // 视角算（受领指定给他的池项对他才是可达的）。
+    // v0.10.10：点名的当前任务取执行单里排在前面的那张（与 self 视角同序）。
     const memberKey = sanitizeKey(input.filter.id);
     const claimableForMember = firstClaimable(input.pool, memberKey);
-    if (claimableForMember !== null) {
+    const memberFront = input.tasks.find((t) => t.status === 'claimed' || t.status === 'in_progress');
+    if (claimableForMember !== null && memberFront !== undefined) {
       items.push(
-        `单在途任务规则：${memberKey} 需先 xc_report 收尾当前任务（${input.tasks[0]!.taskId}）再认领 ${claimableForMember}`,
+        `单在途任务规则：${memberKey} 需先 xc_report 收尾当前任务（${memberFront.taskId}）再认领 ${claimableForMember}`,
       );
     }
   }
