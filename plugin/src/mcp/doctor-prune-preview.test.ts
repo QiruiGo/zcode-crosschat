@@ -7,16 +7,21 @@
  * 已关闭（XC_DEAD_RETENTION_DAYS=0）、工具入口零写盘（缺省体检先落定容量缓存，
  * 再对状态根做相对路径 + sha256 快照对拍）。容量采样全部经 capacitySampler 缝
  * 注入，不真起 CIM/PowerShell 子进程。
+ *
+ * 审查后修订（F3）：另有一条经真实 main()（InMemoryTransport + 注入
+ * interruptRecovery，cwd 钉到 TEMP 临时工作区）的全链路用例——见文末 describe。
+ * main() 无法注入 capacitySampler，故预置新鲜容量缓存让缺省体检面命中缓存，
+ * 同样不真起子进程。
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { DOCTOR_ACTION_SHAPE } from "./server.js";
+import { DOCTOR_ACTION_SHAPE, main } from "./server.js";
 import { registerDoctorTool, type CapacitySamplerFn } from "./doctor-tool.js";
 import { capacityCacheFile, type CapacitySample } from "../core/capacity.js";
 import { namesFile, sessionFile, witnessFile } from "../core/paths.js";
@@ -329,4 +334,77 @@ describe("v0.10.9-02 xc_doctor action=prune-preview（真 MCP 协议面）", () 
       await handle.close();
     }
   });
+});
+
+// 审查后修订（F3）：上面的用例只经注册面（registerDoctorTool 的 server.tool 回调）。
+// 这里补一条经真实 main() 的全链路用例——SDK 的 tools/call 由 server.tool 注册的
+// 回调应答（分发面 registry + dispatchPrimary 无生产接线，见 server.ts 注释与
+// legacy-removal.test.ts 的历史说明），因此本用例钉的是生产实际走的那条路：
+// main() 组装（resolveDeps 状态根解析 + decorateToolCallsWithPendingInterruptNotice
+// 包装 + 注册面 handler）下的 prune-preview 行为。
+describe("v0.10.9 审查后修订（F3）：经真实 main() 的 xc_doctor prune-preview", () => {
+  it("main-entry-prune-preview：真实 main() 下载荷如实（1 登记 + 2 见证）；未知 action 被拒；缺省仍是体检面", async () => {
+    const caseDir = mkdtempSync(join(tmpdir(), "xc-doctor-main-"));
+    dirs.push(caseDir);
+    const ws = join(caseDir, "ws");
+    const stateRoot = join(ws, ".crosschat");
+    mkdirSync(stateRoot, { recursive: true }); // seedDead/seedOrphanWitness 自建 sessions/witness 子目录
+    await seedDead(stateRoot, "sess-main-dead");
+    await seedOrphanWitness(stateRoot, "sess-main-orphan");
+    // main() 无法注入 capacitySampler：预置新鲜容量缓存，缺省 {} 体检面命中缓存
+    // （只做 os.freemem 交叉复核，零子进程）；prune-preview 本身不采样容量。
+    mkdirSync(dirname(capacityCacheFile(stateRoot)), { recursive: true });
+    writeFileSync(capacityCacheFile(stateRoot), `${JSON.stringify(greenSample(Date.now()), null, 2)}\n`);
+    const peers = join(caseDir, "peers");
+    mkdirSync(peers, { recursive: true });
+
+    // 照 state-root-via-v0109.test.ts 的隔离写法：cwd 钉到临时工作区、peer 根钉到
+    // 临时目录、看门狗关闭、注入 interruptRecovery，退出与 stdin 监听器用后还原。
+    const priorCwd = process.cwd();
+    const priorEnv = { ...process.env };
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(ws);
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+    const stdinEndBefore = process.stdin.listenerCount("end");
+    const stdinCloseBefore = process.stdin.listenerCount("close");
+    process.env["XC_MESSAGING_DIR"] = peers;
+    process.env["XC_WATCHDOG_MS"] = "0";
+    const connection = new Client({ name: "doctor-main-preview", version: "0.10.9" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await main({ transport: serverTransport, interruptRecovery: { loadSqlite: async () => undefined, stderr: () => {} } });
+      await connection.connect(clientTransport);
+
+      const result = (await connection.callTool({
+        name: "xc_doctor", arguments: { action: "prune-preview" },
+      })) as unknown as ToolCallResult;
+      expect(result.isError).toBeFalsy();
+      expect(result.content).toHaveLength(2);
+      const payload = JSON.parse(result.content[1]!.text) as Record<string, unknown>;
+      expect(payload["enabled"]).toBe(true);
+      expect(payload["sessions"]).toBe(1);
+      expect(payload["witnesses"]).toBe(2);
+
+      // 未知 action 仍被入参校验拒绝。
+      const bad = await connection.callTool({
+        name: "xc_doctor", arguments: { action: "nope" },
+      }).catch((e: unknown) => e);
+      expect(bad instanceof Error || (bad as ToolCallResult | undefined)?.isError === true).toBe(true);
+
+      // 缺省调用仍是纯只读体检面（不是 prune-preview）。
+      const plain = (await connection.callTool({ name: "xc_doctor", arguments: {} })) as unknown as ToolCallResult;
+      expect(plain.isError).toBeFalsy();
+      expect(plain.content[0]!.text).toContain("zcode-crosschat ");
+      expect(plain.content[0]!.text).not.toContain("dead-record prune preview");
+      const plainPayload = JSON.parse(plain.content[1]!.text) as { plugin: { name: string } };
+      expect(plainPayload.plugin.name).toBe("zcode-crosschat");
+    } finally {
+      await connection.close();
+      await serverTransport.close();
+      exitSpy.mockRestore();
+      cwdSpy.mockRestore();
+      process.env = priorEnv;
+      for (const listener of process.stdin.listeners("end").slice(stdinEndBefore)) process.stdin.removeListener("end", listener as () => void);
+      for (const listener of process.stdin.listeners("close").slice(stdinCloseBefore)) process.stdin.removeListener("close", listener as () => void);
+    }
+  }, 30_000);
 });

@@ -348,8 +348,9 @@ export async function previewDeadSessionRecords(
   const resolved: PruneOptions & { now: number; retentionDays: number } = { ...options, now, retentionDays, currentSessionId };
   const discovery = await discoverPruneCandidates(stateRoot, resolved);
   if (discovery === undefined) {
-    // 发现上下文读不了（names/team 损坏等）→ 清理 fail closed 一字不删。预览同口径
-    // 报零，但必须说清「判不了」而非「没有陈旧登记」，否则读的人会误解为零可清理。
+    // 发现上下文读不了（readNames 抛错、teams 目录读失败、team.json 读失败、恢复
+    // 通知期等——不止「损坏」）→ 清理 fail closed 一字不删。预览同口径报零，但必须
+    // 说清「判不了」而非「没有陈旧登记」，否则读的人会误解为零可清理。
     return {
       enabled: true,
       retentionDays,
@@ -357,7 +358,7 @@ export async function previewDeadSessionRecords(
       witnesses: 0,
       maxPerSweep,
       samples: [],
-      note: 'prune context unreadable (names or team state corrupt); eligibility cannot be judged, '
+      note: 'prune context unreadable (names or team state could not be read); eligibility cannot be judged, '
         + 'and the next sweep would delete nothing until it is fixed',
     };
   }
