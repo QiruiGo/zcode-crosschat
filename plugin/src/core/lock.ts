@@ -623,11 +623,13 @@ export function withTeamLock<T>(
     const startedAt = Date.now();
     return withProcessLock(parsed.processKey, () => {
       const remainingMs = options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (Date.now() - startedAt));
-      if (options.waitMs !== undefined && options.waitMs > 0 && remainingMs === 0) {
-        throw new LockBusyError(parsed.file, `team lock budget exhausted: ${parsed.file}`);
-      }
       return withFileLock(parsed.stateRoot, parsed.file, run, { ...options, ...(remainingMs === undefined ? {} : { waitMs: remainingMs }) });
-    }, options);
+    }, options).catch((error: unknown) => {
+      if (error instanceof LockBusyError && error.lock === parsed.processKey) {
+        throw new LockBusyError(parsed.file, error.message);
+      }
+      throw error;
+    });
   }
   if (typeof fnOrOptions !== 'function') {
     throw new TypeError('withTeamLock: missing runner function');
@@ -638,11 +640,13 @@ export function withTeamLock<T>(
   const startedAt = Date.now();
   return withProcessLock(names.processKey, () => {
     const remainingMs = options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (Date.now() - startedAt));
-    if (options.waitMs !== undefined && options.waitMs > 0 && remainingMs === 0) {
-      throw new LockBusyError(names.file, `team lock budget exhausted: ${names.file}`);
-    }
     return withFileLock(keyOrStateRoot, names.file, run, { ...options, ...(remainingMs === undefined ? {} : { waitMs: remainingMs }) });
-  }, options);
+  }, options).catch((error: unknown) => {
+    if (error instanceof LockBusyError && error.lock === names.processKey) {
+      throw new LockBusyError(names.file, error.message);
+    }
+    throw error;
+  });
 }
 
 /**

@@ -38,6 +38,24 @@ let root: string;
 let stateRoot: string;
 const NOW = 5_000_000;
 const savedEnv: Array<[string, string | undefined]> = [];
+const realSetTimeout = globalThis.setTimeout.bind(globalThis) as unknown as typeof setTimeout;
+const realYield = (): Promise<void> => new Promise((resolve) => realSetTimeout(resolve, 0));
+
+/** 与同仓压缩用例同款：真事件循环让路 + 假时钟推进到落定。 */
+async function driveToSettle<T>(promise: Promise<T>): Promise<T> {
+  const settled = promise.then(() => true, () => true);
+  for (let i = 0; i < 600; i += 1) {
+    if (await Promise.race([settled, Promise.resolve(false)])) break;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await realYield();
+  }
+  return promise;
+}
+
+async function waitForAppendGate(): Promise<void> {
+  for (let i = 0; i < 500 && !appendGate.entered; i += 1) await realYield();
+  expect(appendGate.entered).toBe(true);
+}
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'xc-v01010-sweep-isolation-'));
@@ -92,17 +110,17 @@ async function events(): Promise<Array<Record<string, unknown>>> {
 
 describe('v0.10.10-03：后台回执隔离', () => {
   it('B1 首张过期回执失败不吞掉后续请求方，落 mailbox-notice-append-failed 审计', async () => {
-    await createToolRequest(stateRoot, ledger('expired-bee', 'bee'));
     await createToolRequest(stateRoot, ledger('expired-aye', 'aye'));
-    await mkdir(inboxFile(stateRoot, 'default', 'bee'), { recursive: true });
+    await createToolRequest(stateRoot, ledger('expired-bee', 'bee'));
+    await mkdir(inboxFile(stateRoot, 'default', 'aye'), { recursive: true });
     const out = await sweepToolRequestsOnce(deps(), NOW);
     expect(out.expired).toBe(2);
-    const ayeMail = await readMailbox(stateRoot, 'default', 'aye');
-    expect(ayeMail).toHaveLength(1);
-    expect(JSON.parse(ayeMail[0]!.content)).toMatchObject({ type: 'tool_result', status: 'refused', reason: 'request expired' });
+    const beeMail = await readMailbox(stateRoot, 'default', 'bee');
+    expect(beeMail).toHaveLength(1);
+    expect(JSON.parse(beeMail[0]!.content)).toMatchObject({ type: 'tool_result', status: 'refused', reason: 'request expired' });
     const failures = (await events()).filter((event) => event['event'] === 'mailbox-notice-append-failed');
     expect(failures).toHaveLength(1);
-    expect(failures[0]).toMatchObject({ teamId: 'default', to: 'bee', kind: 'tool-expired' });
+    expect(failures[0]).toMatchObject({ teamId: 'default', to: 'aye', kind: 'tool-expired' });
     expect(typeof failures[0]!['error']).toBe('string');
   }, 10_000);
 
@@ -114,21 +132,16 @@ describe('v0.10.10-03：后台回执隔离', () => {
     let entered!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     const ready = new Promise<void>((resolve) => { entered = resolve; });
-    const started = Date.now();
-    const sweeping = sweepToolRequestsOnce(deps(), NOW);
+    vi.useFakeTimers();
+    let sweeping: ReturnType<typeof sweepToolRequestsOnce> | undefined;
     let holder: Promise<void> | undefined;
     try {
-      const deadline = Date.now() + 5_000;
-      while (!appendGate.entered) {
-        if (Date.now() > deadline) throw new Error('sweep did not reach mailbox append');
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      sweeping = sweepToolRequestsOnce(deps(), NOW);
+      await waitForAppendGate();
       holder = withTeamLock(stateRoot, 'default', async () => { entered(); await held; });
       await ready;
       appendGate.proceed?.();
-      const out = await sweeping;
-      const elapsed = Date.now() - started;
-      expect(elapsed).toBeLessThan(18_000);
+      const out = await driveToSettle(sweeping);
       expect(out.expired).toBe(1);
       const failures = (await events()).filter((event) => event['event'] === 'mailbox-notice-append-failed');
       expect(failures).toHaveLength(1);
@@ -137,8 +150,12 @@ describe('v0.10.10-03：后台回执隔离', () => {
     } finally {
       appendGate.proceed?.();
       release();
-      await sweeping;
-      await holder;
+      try {
+        if (sweeping !== undefined) await driveToSettle(sweeping);
+        await holder;
+      } finally {
+        vi.useRealTimers();
+      }
     }
   }, 25_000);
 });

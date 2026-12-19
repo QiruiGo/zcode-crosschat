@@ -51,7 +51,7 @@ import { writeSession } from "../core/registry.js";
 import { readTeam, writeTeam } from "../core/teamstate.js";
 import { checkpointFile, engineLogFile, lockFile, teamLockNames } from "../core/paths.js";
 import { checkpointStamp } from "../core/checkpoint.js";
-import { sessionTurnLockName } from "../core/lock.js";
+import { LockBusyError, sessionTurnLockName } from "../core/lock.js";
 import { appendMailbox, createMessage, readMailbox } from "../core/mailbox.js";
 import { readJsonl } from "../core/jsonl.js";
 import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome } from "../engine/compact.js";
@@ -588,6 +588,24 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     expect(payload["error"]).toBeUndefined();
     expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
     expect(payload["catchUpWake"]).toBeUndefined();
+  });
+
+  it.each([
+    ["team-test-lock", "团队锁 team-test-lock 被占用"],
+    ["registry-test-lock", "锁 registry-test-lock 被占用"],
+  ])("8d（审查后修订）. 补醒锁忙 %s → warnings 写明具体锁，人可读行明确补醒没发出去", async (lock, expected) => {
+    await seedCheckpoint("m1");
+    vi.mocked(compactMemberSession).mockImplementation(async () => {
+      await appendMailbox(stateRoot, "default", "m1", createMessage("ldr1", "m1", "压缩期间到达的急件"));
+      return { preCompactTokenCount: 100, postCompactTokenCount: 50, durationMs: 1 };
+    });
+    vi.mocked(attemptWake).mockRejectedValueOnce(new LockBusyError(lock));
+    const { result, payload } = await compact("m1");
+    expect(result.isError).toBeFalsy();
+    expect(payload["warnings"]).toEqual([expect.stringContaining(expected)]);
+    expect(payload["catchUpWake"]).toMatchObject({ delivered: "mailbox" });
+    expect(String(result.content[0]?.text)).toContain("补醒没发出去");
+    expect(String(result.content[0]?.text)).toContain(expected);
   });
 
   it("9. force 成功路径（检查点超龄）→ 协议被调、说明带 force 前缀、审计记 force:true、邮箱收通知且 attemptWake 不被调（F23）", async () => {

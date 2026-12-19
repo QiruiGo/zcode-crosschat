@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   LockBusyError,
   acquireFileLock,
@@ -20,6 +20,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'xc-lock-'));
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -243,6 +244,38 @@ describe('withTeamLock / withRegistryThenTeamLocks (fixed registry -> team order
     expect(seen).toContain('b');
     // Both file locks were released afterwards.
     expect(existsSync(lockFile(dir, names.file))).toBe(false);
+  });
+
+  it('withTeamLock runs once when a tiny budget elapses before the file-lock attempt', async () => {
+    const names = teamLockNames(dir, 'default');
+    const base = Date.now();
+    let ticks = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => base + (ticks += 2));
+    let ran = false;
+    await expect(withTeamLock(dir, 'default', async () => { ran = true; }, { waitMs: 1 })).resolves.toBeUndefined();
+    expect(ran).toBe(true);
+    expect(existsSync(lockFile(dir, names.file))).toBe(false);
+  });
+
+  it('withTeamLock reports the lock filename when the in-process queue times out', async () => {
+    const names = teamLockNames(dir, 'default');
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const ready = new Promise<void>((resolve) => { entered = resolve; });
+    const holding = withTeamLock(dir, 'default', async () => { entered(); await held; });
+    await ready;
+    try {
+      const error = await withTeamLock(dir, 'default', async () => undefined, { waitMs: 0 })
+        .then(() => undefined, (value: unknown) => value as LockBusyError);
+      expect(error).toBeInstanceOf(LockBusyError);
+      expect(error!.lock).toBe(names.file);
+      expect(error!.toStructured()).toEqual({ error: 'busy', lock: names.file });
+      expect(JSON.stringify(error!.toStructured())).not.toContain(dir);
+    } finally {
+      release();
+      await holding;
+    }
   });
 
   it('withRegistryThenTeamLocks runs fn once and releases both locks', async () => {

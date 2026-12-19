@@ -202,15 +202,18 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  gate.release?.();
-  gate.armed = false;
-  gate.target = null;
-  gate.entered = false;
-  gate.release = null;
-  for (const handle of children.splice(0)) await closeStdinAndWait(handle);
-  for (const [key, value] of savedEnv.splice(0)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+  try {
+    gate.release?.();
+    gate.armed = false;
+    gate.target = null;
+    gate.entered = false;
+    gate.release = null;
+    for (const handle of children.splice(0)) await closeStdinAndWait(handle);
+  } finally {
+    for (const [key, value] of savedEnv.splice(0)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 

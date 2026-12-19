@@ -1,5 +1,5 @@
 /** v0.10.10-03：邮箱写入调用点防复发钉桩（按文件、形态、函数、次数登记）。 */
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -114,6 +114,34 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
     const sort = (rows: CallerRule[]) => rows.sort((a, b) => `${a.file}|${a.form}|${a.fn}`.localeCompare(`${b.file}|${b.form}|${b.fn}`));
     expect(sort(observed)).toEqual(sort(CALLERS.map((row) => ({ ...row }))));
     expect(observed.reduce((sum, row) => sum + row.count, 0)).toBe(34);
+    const malformedReferences: string[] = [];
+    for (const path of sourceFiles(SRC)) {
+      const rel = relative(SRC, path).replaceAll('\\', '/');
+      if (rel === 'core/mailbox.ts') continue;
+      const text = readFileSync(path, 'utf8');
+      const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+      const visit = (node: ts.Node): void => {
+        if (ts.isIdentifier(node) && (node.text === 'appendMailbox' || node.text === 'appendMailboxLocked')) {
+          let parent: ts.Node | undefined = node.parent;
+          let inImport = false;
+          let conditionalDispatch = false;
+          while (parent !== undefined) {
+            if (ts.isImportDeclaration(parent)) { inImport = true; break; }
+            if (ts.isConditionalExpression(parent) && ts.isParenthesizedExpression(parent.parent)
+              && ts.isCallExpression(parent.parent.parent) && parent.parent.parent.expression === parent.parent) {
+              conditionalDispatch = true;
+            }
+            parent = parent.parent;
+          }
+          if (!inImport && !conditionalDispatch && !/^\s*\(/.test(text.slice(node.end))) {
+            malformedReferences.push(`${rel}: ${text.slice(node.getStart(source), node.end + 1)}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+    expect(malformedReferences).toEqual([]);
   });
 
   it('审批门按调用方声明的 teamLockHeld 选择锁内或自动形态', () => {
@@ -134,7 +162,10 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
 
   it('除 mailbox 实现外不得把整文件写或追加原语用在邮箱主文件；隔离区三处单独登记', () => {
     const violations: string[] = [];
-    const forbidden = new Set(['appendJsonl', 'rewriteJsonl', 'writeFileAtomic', 'appendFile', 'writeFile']);
+    const forbidden = new Set([
+      'appendJsonl', 'rewriteJsonl', 'writeFileAtomic', 'appendFile', 'writeFile',
+      'writeFileSync', 'appendFileSync', 'createWriteStream',
+    ]);
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');
       if (rel === 'core/mailbox.ts') continue;
@@ -171,6 +202,6 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
       const text = readFileSync(join(SRC, rel), 'utf8');
       expect(text.match(/\bappendHeldMessage\s*\(/g) ?? []).toHaveLength(count);
     }
-    expect(existsSync(join(SRC, 'core', 'policy.ts'))).toBe(true);
+    expect(readFileSync(join(SRC, 'core', 'policy.ts'), 'utf8')).toMatch(/export async function appendHeldMessage\s*\(/);
   });
 });

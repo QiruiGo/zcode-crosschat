@@ -1007,8 +1007,8 @@ export async function sweepStaleTasksOnce(deps: ToolDeps, now: number = Date.now
 /**
  * v0.7 C6/C7（DESIGN-V0.7 §2.5/§2.6/§3.3，M3）：转办台账节拍——过期标记 + 回投 +
  * 终态清理。与 {@link sweepStaleTasksOnce} 同一个 setInterval 节拍（无新定时器），
- * 锁外 best-effort（台账/邮箱追加的原子性由 JSONL O_APPEND + 原子 rename 承担；
- * 失败不影响任务清扫，下轮重算）：
+ * 锁内过期、锁外回投：台账过期迁移在团队锁内；回投与主控收尾在锁外自动取团队锁，
+ * 带等待预算并逐条隔离失败（不影响任务清扫，下轮重算）：
  *
  * 1. **过期**（§2.6 R5）：pending/approved 且 now ≥ expiresAt 的台账标 expired，
  *    回投请求方 `tool_result{status:"refused", reason:"request expired"}`（A 不在线
@@ -1039,9 +1039,9 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
       const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
       const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
       try {
-        // 任何追加失败都落审计并降级（错误原文进 error 字段）。
         await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
       } catch (error) {
+        // 任何追加失败都落审计并降级（错误原文进 error 字段）。
         await logEngineEvent(stateRoot, {
           event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
           to: ledger.from, kind: 'tool-expired', error: String(error instanceof Error ? error.message : error),
@@ -1104,9 +1104,9 @@ async function closeLeadApprovalRequest(stateRoot: string, ledger: ToolRequestLe
   const closeFrame = buildApprovalResult(ledger.requestId, decision, "engine", now);
   const closeMsg = createMessage("engine", leadKey, JSON.stringify(closeFrame), { deliveryClaimedAt: now });
   try {
-    // 任何追加失败都落审计并降级（错误原文进 error 字段）。
     await appendMailbox(stateRoot, DEFAULT_TEAM_ID, leadKey, closeMsg, { waitMs: LOCK_WAIT_MS });
   } catch (error) {
+    // 任何追加失败都落审计并降级（错误原文进 error 字段）。
     await logEngineEvent(stateRoot, {
       event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
       to: leadKey, kind: 'approval-expired', error: String(error instanceof Error ? error.message : error),

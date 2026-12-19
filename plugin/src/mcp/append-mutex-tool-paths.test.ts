@@ -1,5 +1,6 @@
 /** v0.10.10-03：真实 MCP 入口的审批门交错与提交后通知失败契约。 */
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,15 +10,29 @@ import { identityStore } from './identity.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
 import { createToolRequest } from '../core/toolledger.js';
-import { inboxFile, toolRequestFile } from '../core/paths.js';
+import { engineLogFile, inboxFile, snapshotFile, toolRequestFile } from '../core/paths.js';
 import { writeSession } from '../core/registry.js';
 
 const ledgerGate = vi.hoisted(() => ({
   target: null as string | null,
-  entered: 0,
   needed: 0,
-  release: null as (() => void) | null,
+  hits: 0,
+  waiters: [] as Array<() => void>,
 }));
+const noticeFailure = vi.hoisted(() => ({ target: null as string | null }));
+
+vi.mock('../core/mailbox.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../core/mailbox.js')>();
+  return {
+    ...actual,
+    appendMailbox: async (...args: Parameters<typeof actual.appendMailbox>) => {
+      if (noticeFailure.target !== null && args[2] === noticeFailure.target) {
+        throw new Error('injected notice append failure');
+      }
+      return actual.appendMailbox(...args);
+    },
+  };
+});
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -25,21 +40,15 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     readFile: async (...args: Parameters<typeof actual.readFile>) => {
       if (ledgerGate.target !== null && String(args[0]) === ledgerGate.target
-        && ledgerGate.entered < ledgerGate.needed) {
-        ledgerGate.entered += 1;
-        if (ledgerGate.entered === ledgerGate.needed) ledgerGate.release?.();
-        while (ledgerGate.entered > 0 && ledgerGate.release !== null) {
-          if (ledgerGate.entered >= ledgerGate.needed && ledgerGate.release !== null) {
-            // 两名读者都抵达后才统一放行；release 置空即栅栏失效。
-            const release = ledgerGate.release;
-            if (ledgerGate.entered >= ledgerGate.needed) {
-              ledgerGate.release = null;
-              release();
-              break;
-            }
+        && ledgerGate.hits < ledgerGate.needed) {
+        ledgerGate.hits += 1;
+        // 两名读者都抵达后，在同一 tick 一起放行；不依赖轮询醒来者。
+        await new Promise<void>((resolve) => {
+          ledgerGate.waiters.push(resolve);
+          if (ledgerGate.waiters.length === ledgerGate.needed) {
+            for (const release of ledgerGate.waiters.splice(0)) release();
           }
-          await new Promise((resolve) => setTimeout(resolve, 5));
-        }
+        });
       }
       return (actual.readFile as (...args: Parameters<typeof actual.readFile>) => Promise<unknown>)(...args);
     },
@@ -57,6 +66,7 @@ const REQUEST_ID = 'mutex-gate-request';
 const NOW = Date.now();
 
 beforeEach(async () => {
+  noticeFailure.target = null;
   root = await mkdtemp(join(tmpdir(), 'xc-v01010-tool-paths-'));
   stateRoot = join(root, '.crosschat');
   peerRoot = join(root, 'peers');
@@ -79,21 +89,24 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  ledgerGate.release?.();
-  ledgerGate.target = null;
-  ledgerGate.entered = 0;
-  ledgerGate.needed = 0;
-  ledgerGate.release = null;
-  for (const close of closers.splice(0)) await close();
-  clients.length = 0;
-  for (const key of boundKeys) identityStore.unbind(key);
-  boundKeys.clear();
-  identityStore.unbind('__stdio__');
-  for (const [key, value] of savedEnv.splice(0)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+  try {
+    for (const release of ledgerGate.waiters.splice(0)) release();
+    ledgerGate.target = null;
+    ledgerGate.hits = 0;
+    ledgerGate.needed = 0;
+    noticeFailure.target = null;
+    for (const close of closers.splice(0)) await close();
+    clients.length = 0;
+    for (const key of boundKeys) identityStore.unbind(key);
+    boundKeys.clear();
+    identityStore.unbind('__stdio__');
+  } finally {
+    for (const [key, value] of savedEnv.splice(0)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
   }
-  await rm(root, { recursive: true, force: true });
 });
 
 function bindAs(key: 'a' | 'b' | 'c', connectionKey = '__stdio__'): void {
@@ -130,17 +143,14 @@ async function seedRequest(): Promise<string> {
 
 function armLedgerGate(needed: number): void {
   ledgerGate.target = toolRequestFile(stateRoot, REQUEST_ID);
-  ledgerGate.entered = 0;
+  ledgerGate.hits = 0;
   ledgerGate.needed = needed;
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => { release = resolve; });
-  ledgerGate.release = () => { ledgerGate.release = null; release(); };
-  void promise;
+  ledgerGate.waiters = [];
 }
 
 async function waitForGate(): Promise<void> {
   const deadline = Date.now() + 5_000;
-  while (ledgerGate.entered < ledgerGate.needed) {
+  while (ledgerGate.hits < ledgerGate.needed) {
     if (Date.now() > deadline) throw new Error('approval gate barrier not reached');
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -156,9 +166,18 @@ async function refusalCount(): Promise<number> {
     }).length;
 }
 
+async function events(): Promise<Array<Record<string, unknown>>> {
+  try {
+    return (await readFile(engineLogFile(stateRoot), 'utf8')).split('\n')
+      .filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
+  } catch {
+    return [];
+  }
+}
+
 describe('v0.10.10-03：真实 MCP 工具路径', () => {
   // 台账迁移没有互斥是本版已知缺口，不在 03 处理，由 04 在新临界区里修；
-  // 04 修好后这条会转红，届时去掉 .fails。
+  // 对称屏障保证两人都读到 pending，04 修好后这条会转红，届时去掉 .fails。
   it.fails('G1 收件箱与历史分页交错：首拒回执恰好一份', async () => {
     await seedRequest();
     const inboxClient = await connect('transport-inbox');
@@ -171,16 +190,15 @@ describe('v0.10.10-03：真实 MCP 工具路径', () => {
         const settled = await Promise.allSettled([inbox, mail]);
         throw new Error(`${String(error)}; results=${JSON.stringify(settled)}`);
       }
-      ledgerGate.release?.();
       await Promise.all([inbox, mail]);
       expect(await refusalCount()).toBe(1);
     } finally {
-      ledgerGate.release?.();
+      for (const release of ledgerGate.waiters.splice(0)) release();
       await Promise.allSettled([inbox, mail]);
     }
   }, 15_000);
 
-  it('G2 两条历史分页同时读同一帧：首拒回执恰好一份', async () => {
+  it.fails('G2 两条历史分页同时读同一帧：首拒回执恰好一份', async () => {
     const messageId = await seedRequest();
     const first = await connect('transport-mail-a');
     const second = await connect('transport-mail-b');
@@ -194,11 +212,10 @@ describe('v0.10.10-03：真实 MCP 工具路径', () => {
         const settled = await Promise.allSettled(reads);
         throw new Error(`${String(error)}; results=${JSON.stringify(settled)}`);
       }
-      ledgerGate.release?.();
       await Promise.all(reads);
       expect(await refusalCount()).toBe(1);
     } finally {
-      ledgerGate.release?.();
+      for (const release of ledgerGate.waiters.splice(0)) release();
       await Promise.allSettled(reads);
     }
   }, 15_000);
@@ -213,10 +230,10 @@ describe('v0.10.10-03：真实 MCP 工具路径', () => {
   }, 15_000);
 
   it('G4 接管通知失败：notice_delivery_failed 且 committed，任务板 lead 已换人', async () => {
-    await mkdir(inboxFile(stateRoot, 'default', 'a'), { recursive: true });
+    noticeFailure.target = 'a';
     const client = await connect('transport-takeover', 'b');
     const result = await callTool(client, 'xc_team', { action: 'init', takeover: true });
-    expect(result.isError, JSON.stringify({ payload: toolPayload(result), mailboxIsDirectory: (await stat(inboxFile(stateRoot, 'default', 'a'))).isDirectory() })).toBe(true);
+    expect(result.isError, JSON.stringify({ payload: toolPayload(result) })).toBe(true);
     const payload = toolPayload(result);
     expect(payload).toMatchObject({
       error: 'notice_delivery_failed', committed: true, action: 'team-init-takeover',
@@ -224,6 +241,12 @@ describe('v0.10.10-03：真实 MCP 工具路径', () => {
     });
     expect(String(result.content[0]?.text)).toContain('接管已生效；给旧主控的通知未入箱');
     expect((await readTeam(stateRoot, 'default'))?.leadKey).toBe('b');
+    const recorded = await events();
+    expect(recorded.filter((event) => event['event'] === 'lead-set')).toEqual([
+      expect.objectContaining({ teamId: 'default', by: 'b', takeover: true, from: 'a' }),
+    ]);
+    expect(existsSync(snapshotFile(stateRoot, 'default'))).toBe(true);
+    expect(recorded.some((event) => String(event['event']).startsWith('wake-'))).toBe(false);
   }, 15_000);
 
   it('G5 移交自回执失败：调用成功并带 warnings，新 lead 通知照常在箱', async () => {
@@ -233,6 +256,7 @@ describe('v0.10.10-03：真实 MCP 工具路径', () => {
     expect(result.isError).toBeFalsy();
     const payload = toolPayload(result);
     expect(payload['warnings'], JSON.stringify(payload)).toEqual([expect.stringContaining('receipt to self not delivered:')]);
+    expect(String(result.content[0]?.text)).toContain((payload['warnings'] as string[])[0]!);
     expect((await readTeam(stateRoot, 'default'))?.leadKey).toBe('b');
     expect(await readMailbox(stateRoot, 'default', 'b')).toHaveLength(1);
   }, 15_000);

@@ -236,6 +236,66 @@ describe("V093-04：看门狗告知两段式（常量与台账形状）", () => 
       append.mockRestore();
     }
   });
+
+  it("pending 重发遇锁忙：本轮不记尝试次数，下一轮锁释放后仍能补发", async () => {
+    await seedTeam();
+    await seedPeerRecord("sess_a", process.pid, Date.now());
+    const now = Date.now();
+    await seedDeadPeer("sess_b", now);
+    await writeWatchdogState(root, {
+      version: 1,
+      members: {
+        "a|sess_a": { state: "alive", at: now, liveness: "live" },
+        "b|sess_b": {
+          state: "dead", at: now - 5 * 60_000, liveness: "pid-dead",
+          evidence: "process-dead", notify: "pending",
+        },
+      },
+      limbo: {}, nonces: {},
+    });
+    const append = vi.spyOn(mailboxModule, "appendMailbox").mockRejectedValueOnce(new LockBusyError("team-test-lock"));
+    try {
+      await sweepMembersOnce(deps());
+      const busy = (await readWatchdogState(root)).members["b|sess_b"]!;
+      expect(busy.notify).toBe("pending");
+      expect(busy.notifyAttempts).toBeUndefined();
+      expect(eventsOf("watchdog-notify-resent")[0]!["delivered"]).toBe(false);
+    } finally {
+      append.mockRestore();
+    }
+    await sweepMembersOnce(deps());
+    const retried = (await readWatchdogState(root)).members["b|sess_b"]!;
+    expect(retried.notify).toBe("sent");
+    expect(retried.notifyAttempts).toBe(1);
+  });
+
+  it("pending 重发耗尽时按实际原因写 notification-channel-failed", async () => {
+    await seedTeam();
+    await seedPeerRecord("sess_a", process.pid, Date.now());
+    const now = Date.now();
+    await seedDeadPeer("sess_b", now);
+    await writeWatchdogState(root, {
+      version: 1,
+      members: {
+        "a|sess_a": { state: "alive", at: now, liveness: "live" },
+        "b|sess_b": {
+          state: "dead", at: now - 5 * 60_000, liveness: "pid-dead",
+          evidence: "process-dead", notify: "pending", notifyAttempts: WATCHDOG_NOTIFY_MAX_ATTEMPTS - 1,
+        },
+      },
+      limbo: {}, nonces: {},
+    });
+    const append = vi.spyOn(mailboxModule, "appendMailbox").mockRejectedValueOnce(new Error("channel-down"));
+    try {
+      await sweepMembersOnce(deps());
+    } finally {
+      append.mockRestore();
+    }
+    const failed = (await readWatchdogState(root)).members["b|sess_b"]!;
+    expect(failed.notify).toBe("failed");
+    expect(failed.notifyAttempts).toBe(WATCHDOG_NOTIFY_MAX_ATTEMPTS);
+    expect(eventsOf("watchdog-notify-failed")[0]!["reason"]).toBe("notification-channel-failed");
+  });
 });
 
 // ─────────────────────── ① 认领与通知非原子 → 永久静音 ───────────────────────
@@ -420,6 +480,7 @@ describe("V093-04①：认领了但通知未落地 → 下一轮重发（不再�
     expect(after.members["a|sess_a"]?.notifyAttempts).toBe(WATCHDOG_NOTIFY_MAX_ATTEMPTS);
     expect(eventsOf("watchdog-notify-failed")).toHaveLength(1);
     expect(eventsOf("watchdog-notify-failed")[0]!["member"]).toBe("a");
+    expect(eventsOf("watchdog-notify-failed")[0]!["reason"]).toBe("no-live-recipients");
 
     // failed 之后不再重发（有界，不会无限重试）
     const summary = await sweepMembersOnce(deps());

@@ -271,8 +271,10 @@ export function renderLeadTransfer(
   to: string,
   delivered: "wake" | "mailbox",
   startConfirmed?: boolean,
+  warnings: readonly string[] = [],
 ): string {
-  return `Lead role transferred from ${from} to ${to}. This is a metadata role: no tasks, mailboxes or registrations moved (new lead notice: ${renderDeliveryOutcome(delivered, startConfirmed)}).`;
+  const warningText = warnings.length > 0 ? ` Warnings: ${warnings.join('; ')}.` : '';
+  return `Lead role transferred from ${from} to ${to}. This is a metadata role: no tasks, mailboxes or registrations moved (new lead notice: ${renderDeliveryOutcome(delivered, startConfirmed)}).${warningText}`;
 }
 
 export function renderLeadRelease(released: boolean, teamId: string): string {
@@ -1515,6 +1517,16 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           return { alreadyLead, leadKey: me.agentKey, takeoverFrom };
         });
 
+        // 接管已经提交：先留审计与快照，再尝试锁外通知；通知失败不得抹掉已提交事实。
+        await refreshSnapshotBestEffort(stateRoot, me.teamId);
+        await logEngineEvent(stateRoot, {
+          event: "lead-set",
+          teamId: me.teamId,
+          by: me.agentKey,
+          alreadyLead: out.alreadyLead,
+          ...(out.takeoverFrom !== undefined ? { takeover: true, from: out.takeoverFrom } : {}),
+        });
+
         // 锁外（F-4 hunk ③）：接管时通知旧 lead（mailbox+唤醒；唤醒失败=mailbox 兜底）。
         if (out.takeoverFrom !== undefined) {
           const notice = createMessage(me.agentKey, out.takeoverFrom, JSON.stringify({
@@ -1547,14 +1559,6 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           }
         }
 
-        await refreshSnapshotBestEffort(stateRoot, me.teamId);
-        await logEngineEvent(stateRoot, {
-          event: "lead-set",
-          teamId: me.teamId,
-          by: me.agentKey,
-          alreadyLead: out.alreadyLead,
-          ...(out.takeoverFrom !== undefined ? { takeover: true, from: out.takeoverFrom } : {}),
-        });
         return okResult(renderTeamInit(me.teamId, out.leadKey, out.alreadyLead), {
           teamId: me.teamId,
           leadKey: out.leadKey,
@@ -1972,7 +1976,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           ...(reason === undefined ? {} : { reason }),
           messageId: prepared.noticeId,
         });
-        return okResult(renderLeadTransfer(me.agentKey, prepared.to, delivered, wakeStartConfirmed), {
+        return okResult(renderLeadTransfer(me.agentKey, prepared.to, delivered, wakeStartConfirmed, warnings), {
           teamId: me.teamId,
           from: me.agentKey,
           to: prepared.to,
@@ -2565,10 +2569,11 @@ async function catchUpWakeAfterCompact(
     return { messageIds: arrivedIds, delivered: sent.delivered === "wake" ? "wake" : "mailbox" };
   } catch (error) {
     if (error instanceof LockBusyError) {
+      const lockLabel = error.lock.includes('team-') ? `团队锁 ${error.lock}` : `锁 ${error.lock}`;
       return {
         messageIds: arrivedIds,
         delivered: "mailbox",
-        warning: "补醒没能发起：团队锁被占用；消息已在邮箱，成员需自行查收或等下次唤醒。",
+        warning: `补醒没能发起：${lockLabel} 被占用；消息已在邮箱，成员需自行查收或等下次唤醒。`,
       };
     }
     return undefined; // 其他唤醒失败不掩盖主结果；消息已在邮箱，pull 兜底
@@ -3026,7 +3031,11 @@ export async function handleTeamCompact(
         + `${outcome.truePostCompactTokenCount !== undefined ? ` (host truePost ${outcome.truePostCompactTokenCount})` : ""}`
         + `${checkpointPath !== undefined ? `; checkpoint ${checkpointPath}` : "; no checkpoint on disk (force)"}`
         + `${noticeSummary}; audit member-compacted.`
-        + `${catchUp !== undefined ? ` Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).` : ""}`,
+        + (catchUp !== undefined
+          ? catchUp.warning !== undefined
+            ? ` 补醒没发出去。${catchUp.warning}`
+            : ` Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).`
+          : ""),
       {
         name: key,
         sessionId: member.sessionId,

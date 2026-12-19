@@ -10,7 +10,7 @@ import { payloadOf } from "./protocol.js";
 import { identityStore } from "./identity.js";
 import { provisionMember, ProvisionSupersededError } from "../engine/provision.js";
 import { bindName, readSession, writeSession, writeSessionWitness } from "../core/registry.js";
-import { acquireFileLock, withTeamLock } from "../core/lock.js";
+import { acquireFileLock, LockBusyError, withTeamLock } from "../core/lock.js";
 import { inboxFile, registryLockNames, teamFile, teamLockNames } from "../core/paths.js";
 import { memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
 import { readTeam, writeTeam, sweepStaleProvisioningLocked } from "../core/teamstate.js";
@@ -276,6 +276,21 @@ describe("v0.10.3 member-add background supply", () => {
     pending.resolve(success("m"));
     await waitFor(async () => engineEvents().some((e) => e.event === "member-provision-receipt-failed" && e.state === "ready"));
     expect((await readTeam(deps.stateRoot, "default"))!.members.find((m) => m.key === "m")!.state).toBe("ready");
+  });
+
+  it("provision receipt 锁忙：先落 append-failed 审计再重抛，不回滚 ready", async () => {
+    const pending = deferred<ReturnType<typeof success>>();
+    mockedProvision.mockReturnValueOnce(pending.promise);
+    await add({ XC_MEMBER_ADD_SOFT_BUDGET_MS: "1000" });
+    mockedAppendMailbox.mockRejectedValueOnce(new LockBusyError("team-provision-busy"));
+    pending.resolve(success("m"));
+    await waitFor(async () => engineEvents().some((e) => e.event === "member-provision-receipt-failed" && e.state === "ready"));
+    const failures = engineEvents().filter((e) => e.event === "mailbox-notice-append-failed" && e.kind === "provision-receipt");
+    expect(failures).toEqual([
+      expect.objectContaining({ teamId: "default", to: "ldr", kind: "provision-receipt", error: expect.stringContaining("team-provision-busy") }),
+    ]);
+    expect((await readTeam(deps.stateRoot, "default"))!.members.find((m) => m.key === "m")!.state).toBe("ready");
+    expect(await receipts()).toHaveLength(0);
   });
 
   it("F11 in-progress retry audits stale sweeps before returning", async () => {

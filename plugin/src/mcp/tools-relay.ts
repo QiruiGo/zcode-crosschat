@@ -42,7 +42,7 @@
  *   `{requested,result:"preempted"|"deferred-next-turn"|"unsupported",reason,stopped?,turn?}`。
  *   peer 轴/跨 team 一律拒绝（steer_peer_axis_unsupported）。
  * - 撤回（v0.9 G-3）：`withdrawMessageIds`（仅队内轴，与 msg/urgent/interrupt/summary/
- *   source* 互斥）——只撤自己发给该目标的未读件：整行删除（mailbox.deleteMailboxMessages）
+ *   source* 互斥）——只撤自己发给该目标的未读件：整行删除（mailbox.deleteMailboxMessagesLocked）
  *   + withdrawal-notice 通知帧 + engine 事件 + 尽力唤醒；含已读/非本人/不存在/已作废件
  *   整单拒绝（`withdraw_rejected`）并逐条报状态。peer 轴显式拒收
  *   （`withdraw_peer_axis_unsupported`）。v0.9.2（V090-10）：通知帧自身不可撤

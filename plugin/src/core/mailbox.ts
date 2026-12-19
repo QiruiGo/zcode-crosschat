@@ -613,8 +613,9 @@ export async function readPendingMailbox(
  * 「不丢」底线由 JSONL 追加真源 + 坏行跳过审计（jsonl.ts）承担，防磁盘篡改的
  * 对抗件在个人/内部威胁模型下不成立。mailbox JSONL 追加语义与 v0.5.3 逐字节一致
  * （只是不再写 sidecar；存量 `.jsonl.int` 文件成为无害孤儿，不做迁移）。
+ *
+ * 锁内追加：调用方必须已持该团队的团队锁。
  */
-/** 锁内追加：调用方必须已持该团队的团队锁。 */
 export async function appendMailboxLocked(
   stateRoot: string,
   teamId: string,
@@ -624,7 +625,7 @@ export async function appendMailboxLocked(
   await appendJsonl(mailboxPath(stateRoot, teamId, agentKey), [JSON.stringify(message)]);
 }
 
-/** 自动取团队锁后追加；等待预算同时约束进程队列与文件锁。 */
+/** 自动取团队锁后追加；与锁内形态共用同一 JSONL 追加语义，等待预算同时约束进程队列与文件锁。 */
 export async function appendMailbox(
   stateRoot: string,
   teamId: string,

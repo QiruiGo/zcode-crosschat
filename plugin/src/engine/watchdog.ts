@@ -630,8 +630,9 @@ async function markDeathNotified(stateRoot: string, ledgerKeys: readonly string[
 }
 
 /**
- * v0.9.3 打回第 1 轮（V093-04）：登记一次 pending 重发尝试——成功 ⇒ 'sent'；失败 ⇒  attempts+1，
+ * v0.9.3 打回第 1 轮（V093-04）：登记一次 pending 重发尝试——成功 ⇒ 'sent'；失败 ⇒ attempts+1，
  * 达上限 ⇒ 'failed' + `watchdog-notify-failed` 事件（把「告知通道持续不通」变成可见错误面）。
+ * 锁忙是暂时性等待，不消耗重发次数；无存活收件人与通知通道失败分别记实际原因。
  * v0.9.6（A2/V095-06）：台账定位用**复合键**（{@link watchdogLedgerKey}，(成员,会话)）；
  * 事件 `member` 字段仍是成员名（审计按成员身份读）。
  */
@@ -639,6 +640,7 @@ async function recordRenotifyAttempt(
   stateRoot: string,
   entries: ReadonlyArray<{ memberKey: string; ledgerKey: string }>,
   delivered: boolean,
+  failureReason: 'no-live-recipients' | 'notification-channel-failed',
   teamId: string,
   now: number,
 ): Promise<void> {
@@ -659,9 +661,11 @@ async function recordRenotifyAttempt(
             teamId,
             member: memberKey,
             attempts,
-            reason: 'no-live-recipients',
-            note: '成员死亡告警的重发次数已用尽仍无人可通知（lead 死且无其他活成员/全员不可寻址）——'
-              + '请用 xc_overview 核对后用 xc_dispatch 重派其名下任务，或 xc_team({action:"member-add"}) 幂等重供给',
+            reason: failureReason,
+            note: failureReason === 'no-live-recipients'
+              ? '成员死亡告警的重发次数已用尽仍无人可通知（lead 死且无其他活成员/全员不可寻址）——'
+                + '请用 xc_overview 核对后用 xc_dispatch 重派其名下任务，或 xc_team({action:"member-add"}) 幂等重供给'
+              : '成员死亡告警的通知通道持续失败，重发次数已用尽——请检查邮箱写入与唤醒通道后手动补告',
           });
         } else {
           locked.members[ledgerKey] = { ...entry, notifyAttempts: attempts, lastNotifyAttemptAt: now };
@@ -1122,6 +1126,11 @@ async function recipientTurnBusy(
  * 不新增任何键——§15.5 的可选键枚举不动）。判据与理由见 {@link recipientTurnBusy}；
  * 收件人空闲时本闸不生效——wake 调用、审计、回执三面逐字节不变。
  */
+interface WatchdogNotifyResult {
+  delivered: boolean;
+  lockBusy: boolean;
+}
+
 async function notifyAndWake(
   deps: WatchdogDeps,
   teamId: string,
@@ -1130,11 +1139,12 @@ async function notifyAndWake(
   scene: string,
   summary: WatchdogSweepSummary,
   opts: { leadKey: string; wakeLead: boolean; team: TeamState },
-): Promise<boolean> {
+): Promise<WatchdogNotifyResult> {
   const { stateRoot, workspace, env } = deps;
   const now = Date.now();
   const messageIds: Array<string | undefined> = [];
   let appendFailed = false;
+  let lockBusy = false;
   for (const recipient of recipients) {
     const message = createMessage('engine', recipient.key, text, { urgent: true, deliveryClaimedAt: now });
     try {
@@ -1143,6 +1153,7 @@ async function notifyAndWake(
       messageIds.push(message.id);
     } catch (error) {
       appendFailed = true;
+      if (error instanceof LockBusyError) lockBusy = true;
       messageIds.push(undefined);
       await logEngineEvent(stateRoot, {
         event: 'mailbox-notice-append-failed', teamId, to: recipient.key, kind: 'watchdog-alert',
@@ -1221,7 +1232,7 @@ async function notifyAndWake(
         : {}),
     });
   }
-  return !appendFailed;
+  return { delivered: !appendFailed, lockBusy };
 }
 
 /** 本轮事故的合并文案（按 incident 顺序编号；无事故返回 undefined）。
@@ -2611,7 +2622,7 @@ export async function sweepMembersOnce(
           // v0.9.3 打回第 1 轮（V093-04）：通知已发出 → 台账改 'sent'（best-effort；写失败
           // 的代价是下一轮重发一条，方向是「宁可重发，不永久静音」）。
           // v0.9.6（A2/V095-06）：按台账复合键定位（summary.dead 是成员名）。
-          if (notified) await markDeathNotified(
+          if (notified.delivered) await markDeathNotified(
             stateRoot,
             summary.dead
               .map((key) => {
@@ -2635,14 +2646,21 @@ export async function sweepMembersOnce(
       await backfillMemberDeadEvents(stateRoot, teamId, renotifyPending);
       const recipients = planRecipients({ team, leadKey, viewsByKey, leadCurrentlyDead: summary.leadCurrentlyDead });
       let delivered = false;
+      let lockBusy = false;
+      const failureReason: 'no-live-recipients' | 'notification-channel-failed' = recipients.length === 0
+        ? 'no-live-recipients'
+        : 'notification-channel-failed';
       if (recipients.length === 0) {
         // 仍无人可通知：delivered 保持 false ⇒ 计入一次尝试（有上限，不会无限重试），
         // 也不重复刷 watchdog-notify-skipped 审计（主路径已刷过）。
       } else {
         try {
-          delivered = await notifyAndWake(deps, teamId, recipients, renderRenotifyText(keys, leadKey, summary.leadCurrentlyDead), 'message', summary, { leadKey, wakeLead, team });
-        } catch {
-          /* 通知通道失败：计入一次尝试，下轮再试 */
+          const notified = await notifyAndWake(deps, teamId, recipients, renderRenotifyText(keys, leadKey, summary.leadCurrentlyDead), 'message', summary, { leadKey, wakeLead, team });
+          delivered = notified.delivered;
+          lockBusy = notified.lockBusy;
+        } catch (error) {
+          if (error instanceof LockBusyError) lockBusy = true;
+          /* 其他通知通道失败：计入一次尝试，下轮再试 */
         }
       }
       summary.renotified.push(...keys);
@@ -2654,10 +2672,11 @@ export async function sweepMembersOnce(
         note: '死亡告警此前只完成台账认领、通知未落地（认领与通知非原子 / 进程崩在两者之间 / 台账陈旧恢复）——按 pending 补发；'
           + 'member-dead 事件按「是否已有」条件式补发（一次死亡一条，A3 事故摘要不双计）',
       });
-      await recordRenotifyAttempt(
+      if (!lockBusy) await recordRenotifyAttempt(
         stateRoot,
         renotifyPending.map((entry) => ({ memberKey: entry.key, ledgerKey: entry.ledgerKey })),
         delivered,
+        failureReason,
         teamId,
         now,
       );
