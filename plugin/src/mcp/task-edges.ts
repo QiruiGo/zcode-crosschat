@@ -182,11 +182,14 @@ export interface UnblockedTaskInfo {
 export interface DeadlockedTaskInfo {
   taskId: string;
   createdBy: string;
-  messageId: string;
+  /** 取消回执已落箱时的消息号；未送达时缺省。 */
+  messageId?: string;
   /** 死锁根因的上游任务 id（状态 failed/cancelled）。 */
   deadlockedBy: string;
-  /** 已对该创建者发起逃逸唤醒（false = 有开放任务/供给中/failed/removed → 只入箱）。 */
+  /** 已对该创建者发起逃逸唤醒；false 表示有开放任务、只入箱、回执未送达或被供给状态挡住。 */
   woken: boolean;
+  /** v0.10.10-05-D：取消回执是否落箱；失败时仍保留 cancelled 板面。 */
+  receiptDelivered?: boolean;
 }
 
 export interface TaskEdgeOutcome {
@@ -796,19 +799,39 @@ async function cascadeDependencyDeadlockLocked(
   deadTaskId: string,
   deadStatus: "failed" | "cancelled",
   now: number,
-): Promise<{ deadlocked: DeadlockedTaskInfo[]; wakePlan: WakePlanItem[] }> {
+): Promise<{ deadlocked: DeadlockedTaskInfo[]; wakePlan: WakePlanItem[]; warnings: string[]; incomplete: string[]; writeError?: string }> {
   const teamId = team.teamId;
   const tasks = deadlockedDependents(team.tasks, deadTaskId);
-  if (tasks.length === 0) return { deadlocked: [], wakePlan: [] };
+  if (tasks.length === 0) return { deadlocked: [], wakePlan: [], warnings: [], incomplete: [] };
 
   const deadlocked: DeadlockedTaskInfo[] = [];
+  const warnings: string[] = [];
+  const incomplete: string[] = [];
+  let writeError: string | undefined;
   const perCreator = new Map<string, { sessionId: string | null; ids: string[]; ticket: string; woken: boolean }>();
-  for (const task of tasks) {
+  for (let index = 0; index < tasks.length; index += 1) {
+    const task = tasks[index]!;
     // 引擎特权解除：走合法边 pending→cancelled，但根因是依赖死锁而非人工取消——
     // history 记 dependency-deadlock（区别于 xc_cancel 的 "cancelled" 事件）。
     task.status = "cancelled";
     task.error = `dependency-deadlock: upstream task ${deadTaskId} ${deadStatus} — this task can never start`;
     appendTaskHistory(task, "dependency-deadlock", "engine", undefined, now);
+    // v0.10.10-05：取消事实先落板；后续回执失败不得让板面回滚。
+    try {
+      await writeTeam(stateRoot, team);
+    } catch (err) {
+      writeError = String(err instanceof Error ? err.message : err);
+      incomplete.push(...tasks.slice(index).map((item) => item.id));
+      break;
+    }
+    await logEngineEvent(stateRoot, {
+      event: "dependency-deadlock",
+      teamId,
+      taskId: task.id,
+      createdBy: task.createdBy,
+      deadlockedBy: deadTaskId,
+      deadStatus,
+    });
     // 回执（与 xc_cancel 的 cancelled 回执同构；cancelledBy=engine 表明自动解除）。
     const receipt = JSON.stringify({
       type: "task-receipt",
@@ -827,11 +850,21 @@ async function cascadeDependencyDeadlockLocked(
       sourceTaskStatus: deadStatus,
       deliveryClaimedAt: now,
     });
-    await appendMailboxLocked(stateRoot, teamId, task.createdBy, msg);
-    deadlocked.push({ taskId: task.id, createdBy: task.createdBy, messageId: msg.id, deadlockedBy: deadTaskId, woken: false });
+    let delivered = false;
+    try {
+      await appendMailboxLocked(stateRoot, teamId, task.createdBy, msg);
+      delivered = true;
+    } catch (err) {
+      warnings.push(`cancel receipt not delivered for task ${task.id} to ${task.createdBy}: ${String(err instanceof Error ? err.message : err)}`);
+    }
+    deadlocked.push({
+      taskId: task.id, createdBy: task.createdBy,
+      ...(delivered ? { messageId: msg.id } : {}),
+      deadlockedBy: deadTaskId, woken: false, receiptDelivered: delivered,
+    });
     const memberRecord = team.members.find((m) => m.key === task.createdBy);
-    const woken =
-      memberOpenTasks(team.tasks, task.createdBy).length === 0
+    const woken = delivered
+      && memberOpenTasks(team.tasks, task.createdBy).length === 0
       && !blocksWake(memberProvisionState(memberRecord));
     const entry = perCreator.get(task.createdBy) ?? {
       sessionId: memberRecord?.sessionId ?? null,
@@ -839,17 +872,9 @@ async function cascadeDependencyDeadlockLocked(
       ticket: receipt,
       woken: false,
     };
-    entry.ids.push(msg.id);
+    if (delivered) entry.ids.push(msg.id);
     entry.woken = entry.woken || woken;
     perCreator.set(task.createdBy, entry);
-    await logEngineEvent(stateRoot, {
-      event: "dependency-deadlock",
-      teamId,
-      taskId: task.id,
-      createdBy: task.createdBy,
-      deadlockedBy: deadTaskId,
-      deadStatus,
-    });
   }
 
   const wakePlan: WakePlanItem[] = [];
@@ -861,7 +886,7 @@ async function cascadeDependencyDeadlockLocked(
   for (const info of deadlocked) {
     info.woken = perCreator.get(info.createdBy)?.woken ?? false;
   }
-  return { deadlocked, wakePlan };
+  return { deadlocked, wakePlan, warnings, incomplete, ...(writeError !== undefined ? { writeError } : {}) };
 }
 
 // ─────────────────────────── 模块级边沿助手（E-b 边沿与周期清扫共用） ───────────────────────────
@@ -1162,9 +1187,15 @@ export function withTaskEdges(core: ToolCore, deps: ToolDeps): ToolCore {
     },
 
     async xc_report(args, connectionKey) {
-      const result = await core.xc_report(args, connectionKey);
-      if (result.isError === true) return result; // 错误信封：原样透传
+      let result = await core.xc_report(args, connectionKey);
       const payload = payloadOf(result);
+      // v0.10.10-05：仅补回执不重跑清扫、依赖解除、级联取消、通知或快照刷新。
+      if (Object.prototype.hasOwnProperty.call(payload, "receiptReissued")) return result;
+      const committedFailure = result.isError === true
+        && payload["committed"] === true
+        && typeof payload["taskId"] === "string"
+        && typeof payload["status"] === "string";
+      if (result.isError === true && !committedFailure) return result; // 未提交错误：原样透传
       const taskId = payload["taskId"];
       const status = payload["status"];
       if (typeof taskId !== "string" || typeof status !== "string") return result;
@@ -1172,6 +1203,8 @@ export function withTaskEdges(core: ToolCore, deps: ToolDeps): ToolCore {
       const teamId = DEFAULT_TEAM_ID;
       const now = Date.now();
       const outcome: TaskEdgeOutcome = { swept: [], unblocked: [], deadlocked: [], offline: [] };
+      let cascadeIncomplete: string[] = [];
+      let cascadeWriteError: string | undefined;
       try {
         if (TERMINAL_TASK_STATUSES.includes(status as (typeof TERMINAL_TASK_STATUSES)[number])) {
           // E-b 边沿：① 清扫 → ② 依赖解除（completed）→ ②' 依赖死锁解除（failed）
@@ -1204,7 +1237,8 @@ export function withTaskEdges(core: ToolCore, deps: ToolDeps): ToolCore {
               // 产生（transitionTable 无此入边），此分支不处理。
               const deadlock = await cascadeDependencyDeadlockLocked(stateRoot, team, taskId, "failed", now);
               outcome.deadlocked = deadlock.deadlocked;
-              if (deadlock.deadlocked.length > 0) await writeTeam(stateRoot, team);
+              cascadeIncomplete = deadlock.incomplete;
+              cascadeWriteError = deadlock.writeError;
               return [...sweep.wakePlan, ...deadlock.wakePlan];
             }
             return sweep.wakePlan;
@@ -1224,7 +1258,41 @@ export function withTaskEdges(core: ToolCore, deps: ToolDeps): ToolCore {
         return result;
       }
 
+      if (cascadeIncomplete.length > 0) {
+        await logEngineEvent(stateRoot, {
+          event: "task-edges-failed", teamId, taskId, reportStatus: status,
+          error: cascadeWriteError ?? "cascade board write failed",
+          cascadeIncomplete,
+        });
+      }
+      // v0.10.10-05：级联取消已落板，但某张下游的取消回执未送达时点名披露。
+      const existingWarnings = Array.isArray(payload["warnings"])
+        ? payload["warnings"].filter((item): item is string => typeof item === "string")
+        : [];
+      const addedWarnings = outcome.deadlocked
+        .filter((item) => item.receiptDelivered === false)
+        .map((item) => `cancel receipt not delivered for task ${item.taskId} to ${item.createdBy}`);
+      if (cascadeIncomplete.length > 0) {
+        addedWarnings.push(`cascade incomplete: downstream task(s) ${cascadeIncomplete.join(", ")} remain pending; no automatic retry`);
+      }
+      const warnings = [...new Set([...existingWarnings, ...addedWarnings])];
+      if (addedWarnings.length > 0) {
+        payload["warnings"] = warnings;
+        result = {
+          ...result,
+          content: result.isError === true
+            ? [{ type: "text", text: JSON.stringify({ ...payload, warnings }, null, 2) }]
+            : [
+                { type: "text", text: `${result.content[0]!.text} ${addedWarnings.join("; ")}` },
+                { type: "text", text: JSON.stringify({ ...payload, warnings }, null, 2) },
+              ],
+        };
+        if (result.isError === true) return result;
+      }
+
       // 成功信封追加边沿结果（第二 text 块机器可读；人可读首块保持基座原样）。
+      // 首次提交后的回执失败只执行边沿动作，错误信封仍原样返回。
+      if (result.isError === true) return result;
       const edges: Record<string, unknown> = {};
       if (outcome.swept.length > 0) edges["swept"] = outcome.swept;
       if (outcome.unblocked.length > 0) edges["unblocked"] = outcome.unblocked;

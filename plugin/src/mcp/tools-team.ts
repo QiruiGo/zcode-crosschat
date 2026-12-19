@@ -77,7 +77,7 @@ import {
 } from "../core/types.js";
 import { applyLivenessTransition, freshEvidence, PROVISION_FLATTEN_FRESH_MS, sessionRecordPid, sessionTurnInProgress } from "../core/liveness.js";
 import type { LeadHistoryEntry, MemberState, TeamMember, TeamMessage, TeamState } from "../core/types.js";
-import { revokeAttempt } from "../core/graph.js";
+import { deadlockedDependents, revokeAttempt } from "../core/graph.js";
 import { cascadeDependencyDeadlockLocked, staleThresholdMsFromEnv } from "./task-edges.js";
 import { errorResult, invalidParamsError, mapToolError, okResult, ToolError, type ToolResult } from "./protocol.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
@@ -295,6 +295,60 @@ async function runTeamTool(fn: () => Promise<ToolResult>): Promise<ToolResult> {
     if (err instanceof LockBusyError) return errorResult(err.toStructured());
     return mapToolError(err);
   }
+}
+
+/** v0.10.10-05-D：从原取消历史恢复回执种类、发送者与死锁上游。 */
+function cancellationHistory(task: TeamState["tasks"][number]): { kind: "manual" | "dependency-deadlock"; from: string; upstreamTaskId?: string; upstreamStatus?: "failed" | "cancelled" } {
+  const entry = [...task.history].reverse().find((item) => item.event === "cancelled" || item.event === "dependency-deadlock");
+  if (entry?.event === "dependency-deadlock") {
+    const upstream = /upstream task (\S+) (failed|cancelled)/.exec(task.error ?? "");
+    return {
+      kind: "dependency-deadlock", from: "engine",
+      ...(upstream ? { upstreamTaskId: upstream[1], upstreamStatus: upstream[2] as "failed" | "cancelled" } : {}),
+    };
+  }
+  return { kind: "manual", from: entry?.by ?? task.assignee ?? "engine" };
+}
+
+/** 按原取消历史重建回执；不新增任务状态或消息类别。 */
+function cancellationReceiptText(task: TeamState["tasks"][number], teamId: string, from: string): string {
+  return JSON.stringify({
+    type: "task-receipt",
+    teamId,
+    taskId: task.id,
+    attemptId: task.attemptId ?? "",
+    status: "cancelled",
+    result: task.result,
+    error: task.error,
+    evidence: task.evidence,
+    cancelledBy: from,
+  });
+}
+
+function hasCancellationReceipt(mailbox: TeamMessage[], task: TeamState["tasks"][number], from: string): boolean {
+  return mailbox.some((message) => {
+    if (message.from !== from || message.to !== task.createdBy) return false;
+    try {
+      const frame = JSON.parse(message.content) as Record<string, unknown>;
+      return frame["type"] === "task-receipt" && frame["taskId"] === task.id
+        && frame["status"] === "cancelled" && frame["attemptId"] === (task.attemptId ?? "");
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** v0.10.10-05：通知失败审计与 03 接管同形，描述已提交的改板。 */
+async function logNoticeDeliveryFailed(stateRoot: string, payload: Record<string, unknown>, error: unknown): Promise<void> {
+  await logEngineEvent(stateRoot, {
+    event: "notice-delivery-failed", teamId: payload["teamId"] ?? TEAM_ID,
+    action: payload["action"], missingNotice: payload["missingNotice"],
+    ...(typeof payload["taskId"] === "string" ? { taskId: payload["taskId"] } : {}),
+    ...(Array.isArray(payload["cascadeIncomplete"]) ? { cascadeIncomplete: payload["cascadeIncomplete"] } : {}),
+    ...(Array.isArray(payload["cascadeCommitted"]) ? { cascadeCommitted: payload["cascadeCommitted"] } : {}),
+    ...(typeof payload["to"] === "string" ? { to: payload["to"] } : {}),
+    error: String(error instanceof Error ? error.message : error),
+  });
 }
 
 /**
@@ -1763,6 +1817,100 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
               message: `only the team lead ("${team.leadKey ?? team.founderKey}") or the task creator ("${task.createdBy}") can cancel task ${task.id} (§7.3.3)`,
             });
           }
+          if (task.status === "cancelled") {
+            const history = cancellationHistory(task);
+            let existing: boolean;
+            try {
+              existing = hasCancellationReceipt(await readMailbox(stateRoot, me.teamId, task.createdBy), task, history.from);
+            } catch (err) {
+              const payload = {
+                error: "notice_delivery_failed", committed: true, action: "team-cancel", missingNotice: "cancel-receipt",
+                taskId: task.id, to: task.createdBy,
+                message: `任务已取消，但创建者邮箱读不了，无法确认取消回执是否已在；请恢复邮箱后再次执行 xc_team cancel。${String(err instanceof Error ? err.message : err)}`,
+              };
+              await logNoticeDeliveryFailed(stateRoot, payload, err);
+              throw new ToolError(payload);
+            }
+            let messageId: string | null = null;
+            if (!existing) {
+              const message = createMessage(history.from, task.createdBy,
+                cancellationReceiptText(task, me.teamId, history.from), {
+                  taskId: task.id,
+                  sourceTaskId: history.upstreamTaskId ?? task.id,
+                  sourceTaskStatus: history.upstreamStatus ?? "cancelled",
+                  deliveryClaimedAt: Date.now(),
+                });
+              try {
+                await appendMailboxLocked(stateRoot, me.teamId, task.createdBy, message);
+              } catch (err) {
+                const payload = {
+                  error: "notice_delivery_failed", committed: true, action: "team-cancel", missingNotice: "cancel-receipt",
+                  taskId: task.id, to: task.createdBy,
+                  message: `任务已取消，取消回执未送达；再次执行 xc_team cancel 即可补发。${String(err instanceof Error ? err.message : err)}`,
+                };
+                await logNoticeDeliveryFailed(stateRoot, payload, err);
+                throw new ToolError(payload);
+              }
+              messageId = message.id;
+            }
+            const cascadeTasks = team.tasks.filter((other) => other.id !== task.id && other.status === "cancelled"
+              && other.history.some((entry) => entry.event === "dependency-deadlock")
+              && (other.error ?? "").includes(`upstream task ${task.id} `));
+            const cascadeReceipts: Array<{
+              taskId: string; to: string; reissued: boolean; failed: boolean; kind: "manual" | "dependency-deadlock";
+              from: string; messageId: string | null; toSessionId: string | null; wakeAllowed: boolean;
+            }> = [];
+            const reissueWarnings: string[] = [];
+            for (const downstream of cascadeTasks) {
+              const downstreamHistory = cancellationHistory(downstream);
+              let downstreamExists = false;
+              let downstreamMessageId: string | null = null;
+              let downstreamFailed = false;
+              try {
+                downstreamExists = hasCancellationReceipt(
+                  await readMailbox(stateRoot, me.teamId, downstream.createdBy), downstream, downstreamHistory.from,
+                );
+                if (!downstreamExists) {
+                  const downstreamMessage = createMessage(downstreamHistory.from, downstream.createdBy,
+                    cancellationReceiptText(downstream, me.teamId, downstreamHistory.from), {
+                      taskId: downstream.id,
+                      sourceTaskId: downstreamHistory.upstreamTaskId ?? downstream.id,
+                      sourceTaskStatus: downstreamHistory.upstreamStatus ?? "cancelled",
+                      deliveryClaimedAt: Date.now(),
+                    });
+                  await appendMailboxLocked(stateRoot, me.teamId, downstream.createdBy, downstreamMessage);
+                  downstreamMessageId = downstreamMessage.id;
+                }
+              } catch (err) {
+                downstreamFailed = true;
+                const payload = {
+                  error: "notice_delivery_failed", committed: true, action: "team-cancel", missingNotice: "cancel-receipt",
+                  taskId: downstream.id, to: downstream.createdBy,
+                  message: `任务已取消，取消回执未送达；再次执行 xc_team cancel 即可补发。${String(err instanceof Error ? err.message : err)}`,
+                };
+                await logNoticeDeliveryFailed(stateRoot, payload, err);
+                reissueWarnings.push(`cancel receipt not delivered for task ${downstream.id} to ${downstream.createdBy}: ${String(err instanceof Error ? err.message : err)}`);
+              }
+              const downstreamMember = team.members.find((member) => member.key === downstream.createdBy);
+              cascadeReceipts.push({
+                taskId: downstream.id, to: downstream.createdBy, reissued: downstreamMessageId !== null,
+                failed: downstreamFailed,
+                kind: downstreamHistory.kind, from: downstreamHistory.from, messageId: downstreamMessageId,
+                toSessionId: downstreamMember?.sessionId ?? null,
+                wakeAllowed: memberOpenTasks(team.tasks, downstream.createdBy).length === 0
+                  && (downstreamMember === undefined || !blocksWake(memberState(downstreamMember))),
+              });
+            }
+            const creatorMember = team.members.find((member) => member.key === task.createdBy);
+            return {
+              reissue: true as const, kind: history.kind, taskId: task.id, createdBy: task.createdBy,
+              messageId, createdBySessionId: creatorMember?.sessionId ?? null,
+              ownReissued: !existing, cascadeReceipts, warnings: reissueWarnings, ownFrom: history.from,
+              cascadeIncomplete: deadlockedDependents(team.tasks, task.id).map((item) => item.id),
+              wakeAllowed: history.kind === "manual" || (memberOpenTasks(team.tasks, task.createdBy).length === 0
+                && (creatorMember === undefined || !blocksWake(memberState(creatorMember)))),
+            };
+          }
           if (TERMINAL_TASK_STATUSES.includes(task.status)) {
             throw new ToolError({
               error: "task_already_terminal",
@@ -1791,10 +1939,56 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             sourceTaskStatus: "cancelled",
             deliveryClaimedAt: Date.now(),
           });
-          await appendMailboxLocked(stateRoot, me.teamId, task.createdBy, message);
+          let receiptFailure: string | undefined;
+          try {
+            await appendMailboxLocked(stateRoot, me.teamId, task.createdBy, message);
+          } catch (err) {
+            receiptFailure = String(err instanceof Error ? err.message : err);
+          }
           // v0.5.3（A3 修复）：cancelled 上游的依赖死锁解除。
           const deadlock = await cascadeDependencyDeadlockLocked(stateRoot, team, task.id, "cancelled", Date.now());
-          if (deadlock.deadlocked.length > 0) await writeTeam(stateRoot, team);
+          const failureWarnings = [
+            ...deadlock.warnings,
+            ...(receiptFailure !== undefined ? [`cancel receipt not delivered for task ${task.id} to ${task.createdBy}: ${receiptFailure}`] : []),
+          ];
+          if (deadlock.incomplete.length > 0) {
+            const payload = {
+              error: "notice_delivery_failed", committed: true, action: "team-cancel", missingNotice: "cascade-cancel",
+              taskId: task.id, cascadeIncomplete: deadlock.incomplete,
+              cascadeCommitted: deadlock.deadlocked.map((item) => item.taskId),
+              ...(receiptFailure !== undefined ? { to: task.createdBy } : {}),
+              ...(failureWarnings.length > 0 ? { warnings: failureWarnings } : {}),
+              message: `任务 ${task.id} 已取消；级联已提交下游：${deadlock.deadlocked.map((item) => item.taskId).join(", ") || "无"}；未提交下游：${deadlock.incomplete.join(", ")}。${receiptFailure !== undefined ? `上游取消回执也未送达；再次执行 xc_team cancel 可补发上游回执。` : ""}请人工处理未完成的下游。`,
+            };
+            await logEngineEvent(stateRoot, {
+              event: "cancel", teamId: me.teamId, taskId: task.id, by: me.agentKey,
+              receiptTo: task.createdBy, committed: true,
+              ...(deadlock.deadlocked.length > 0 ? { deadlocked: deadlock.deadlocked.length } : {}),
+            });
+            await logNoticeDeliveryFailed(stateRoot, payload, deadlock.writeError ?? "cascade board write failed");
+            await refreshSnapshotBestEffort(stateRoot, me.teamId);
+            return { failure: payload, deadlock };
+          }
+          if (receiptFailure !== undefined) {
+            const missingRecipients = [...new Set([
+              task.createdBy,
+              ...deadlock.deadlocked.filter((item) => item.receiptDelivered === false).map((item) => item.createdBy),
+            ])];
+            const payload = {
+              error: "notice_delivery_failed", committed: true, action: "team-cancel", missingNotice: "cancel-receipt",
+              taskId: task.id, to: missingRecipients.join(", "),
+              ...(failureWarnings.length > 0 ? { warnings: failureWarnings } : {}),
+              message: `任务已取消（级联取消的下游：${deadlock.deadlocked.map((item) => item.taskId).join(", ") || "无"}），取消回执未送达给：${missingRecipients.join(", ")}；再次执行 xc_team cancel 即可一并补发。${receiptFailure}`,
+            };
+            await logEngineEvent(stateRoot, {
+              event: "cancel", teamId: me.teamId, taskId: task.id, by: me.agentKey,
+              receiptTo: task.createdBy, committed: true,
+              ...(deadlock.deadlocked.length > 0 ? { deadlocked: deadlock.deadlocked.length } : {}),
+            });
+            await logNoticeDeliveryFailed(stateRoot, payload, receiptFailure);
+            await refreshSnapshotBestEffort(stateRoot, me.teamId);
+            return { failure: payload, deadlock };
+          }
           return {
             taskId: task.id,
             createdBy: task.createdBy,
@@ -1803,6 +1997,122 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             deadlock,
           };
         });
+
+        if ("failure" in prepared && prepared.failure !== undefined && prepared.deadlock !== undefined) {
+          for (const item of prepared.deadlock.wakePlan) {
+            if (item.to === me.agentKey || item.sessionId === null) continue;
+            try {
+              await attemptWake({
+                stateRoot, teamId: me.teamId, toAgentKey: item.to, toSessionId: item.sessionId,
+                workspace, reason: "dependency-deadlock", receiptIds: item.receiptIds,
+                ticket: `收到 CrossChat 回执：任务依赖的上游 ${prepared.failure.taskId} 已取消，pending 下游已被引擎解除`, env: deps.env,
+              });
+            } catch {
+              // 唤醒失败不影响已提交事实，邮箱回执兜底。
+            }
+          }
+          return errorResult(prepared.failure);
+        }
+
+        if ("reissue" in prepared && prepared.reissue) {
+          const targets = [
+            ...(prepared.messageId !== null ? [{
+              taskId: prepared.taskId, to: prepared.createdBy, from: prepared.ownFrom, kind: prepared.kind,
+              messageId: prepared.messageId, toSessionId: prepared.createdBySessionId,
+              wakeAllowed: prepared.wakeAllowed, reason: prepared.kind === "dependency-deadlock" ? "dependency-deadlock" : "cancel",
+            }] : []),
+            ...prepared.cascadeReceipts.filter((item) => item.messageId !== null).map((item) => ({
+              taskId: item.taskId, to: item.to, from: item.from, kind: item.kind,
+              messageId: item.messageId!, toSessionId: item.toSessionId,
+              wakeAllowed: item.wakeAllowed, reason: "dependency-deadlock",
+            })),
+          ];
+          let wakeReceipt: Awaited<ReturnType<typeof attemptWake>> | undefined;
+          const wakeByTarget: Array<{ to: string; delivered: "wake" | "mailbox"; wakeDeferred?: string; note?: string }> = [];
+          const loggedAudits = new Set<string>();
+          const groups = new Map<string, {
+            to: string; sessionId: string; reason: string; receiptIds: string[];
+            targets: Array<(typeof targets)[number]>;
+          }>();
+          for (const target of targets) {
+            if (!target.wakeAllowed || target.to === me.agentKey || target.toSessionId === null) continue;
+            const group = groups.get(target.to) ?? {
+              to: target.to, sessionId: target.toSessionId, reason: target.reason,
+              receiptIds: [], targets: [],
+            };
+            group.receiptIds.push(target.messageId);
+            group.targets.push(target);
+            if (target.reason === "dependency-deadlock") group.reason = "dependency-deadlock";
+            groups.set(target.to, group);
+          }
+          for (const group of groups.values()) {
+            const sent = await attemptWake({
+              stateRoot, teamId: me.teamId, toAgentKey: group.to, toSessionId: group.sessionId,
+              workspace, reason: group.reason, receiptIds: group.receiptIds,
+              ticket: `收到 CrossChat 补发取消回执：${group.targets.map((target) => `task ${target.taskId} = cancelled（${target.kind}）`).join("；")}`,
+              env: deps.env,
+            });
+            wakeReceipt ??= sent;
+            wakeByTarget.push({
+              to: group.to, delivered: sent.delivered,
+              ...(sent.wakeDeferredReason !== undefined ? { wakeDeferred: sent.wakeDeferredReason } : {}),
+              ...(sent.note !== undefined ? { note: sent.note } : {}),
+            });
+            for (const target of group.targets) {
+              loggedAudits.add(target.taskId);
+              await logEngineEvent(stateRoot, {
+                event: "cancel-receipt-reissued", teamId: me.teamId, taskId: target.taskId,
+                by: me.agentKey, from: target.from, to: target.to, kind: target.kind,
+                woke: sent.delivered === "wake", wakeBack: sent.delivered,
+                ...(sent.wakeDeferredReason !== undefined ? { wakeDeferred: sent.wakeDeferredReason } : {}),
+                ...(sent.startConfirmed !== undefined ? { startConfirmed: sent.startConfirmed } : {}),
+                ...(sent.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
+              });
+            }
+          }
+          // 没有唤醒目标时也要留补发审计；唤醒结果随后写的那条另行保留。
+          for (const target of targets) {
+            if (loggedAudits.has(target.taskId)) continue;
+            await logEngineEvent(stateRoot, {
+              event: "cancel-receipt-reissued", teamId: me.teamId, taskId: target.taskId,
+              by: me.agentKey, from: target.from, to: target.to, kind: target.kind,
+              woke: false, wakeBack: "mailbox",
+            });
+          }
+          const ownLine = prepared.messageId !== null
+            ? `Task ${prepared.taskId} already cancelled (${prepared.kind}): cancel receipt re-issued to ${prepared.createdBy}.`
+            : `Task ${prepared.taskId} already cancelled (${prepared.kind}): cancel receipt already present, nothing appended.`;
+          const cascadeLines = prepared.cascadeReceipts.map((item) => item.failed
+            ? `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt not delivered to ${item.to}.`
+            : item.reissued
+              ? `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt re-issued to ${item.to}.`
+              : `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt already present, nothing appended.`);
+          const anyReissued = prepared.ownReissued || prepared.cascadeReceipts.some((item) => item.reissued);
+          const wakeBack = wakeReceipt?.delivered ?? "mailbox";
+          const wakeDeferred = wakeReceipt?.wakeDeferredReason;
+          const incompleteWarning = prepared.cascadeIncomplete.length > 0
+            ? `cascade incomplete: downstream task(s) ${prepared.cascadeIncomplete.join(", ")} remain pending; no automatic retry`
+            : undefined;
+          const warnings = [...(incompleteWarning !== undefined ? [incompleteWarning] : []), ...prepared.warnings];
+          const wakeNotes = wakeByTarget.filter((item) => item.delivered !== "wake")
+            .map((item) => `未唤醒：${item.to}${item.wakeDeferred !== undefined ? `（${item.wakeDeferred}）` : ""}${item.note !== undefined ? ` ${item.note}` : ""}`);
+          return okResult(
+            `${[ownLine, ...cascadeLines].join(" ")}${wakeNotes.length > 0 ? ` ${wakeNotes.join("; ")}` : ""}${warnings.length > 0 ? ` ${warnings.join("; ")}` : ""}`,
+            {
+              taskId: prepared.taskId, status: "cancelled", receiptReissued: anyReissued,
+              receiptTo: prepared.createdBy, delivered: wakeBack,
+              cascadeReceiptsReissued: prepared.cascadeReceipts.map(({ taskId, to, reissued }) => ({ taskId, to, reissued })),
+              ...(prepared.cascadeIncomplete.length > 0 ? { cascadeIncomplete: prepared.cascadeIncomplete } : {}),
+              ...(warnings.length > 0 ? { warnings } : {}),
+              ...(wakeByTarget.length > 0 ? { wakeByTarget } : {}),
+              ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+              ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
+              ...(wakeReceipt?.wakeTiers !== undefined ? { wakeTiers: wakeReceipt.wakeTiers } : {}),
+              ...(wakeReceipt?.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
+              ...(wakeReceipt?.failureEvidence !== undefined ? { failureEvidence: wakeReceipt.failureEvidence } : {}),
+            },
+          );
+        }
 
         // 锁外唤醒 createdBy（§2.7-4）；取消者即 createdBy 时不自唤醒。
         // v0.9.6（V095-14）：wake 态回执带启动确认/三级指标/失败第三态结构化键。
@@ -1850,6 +2160,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           }
         }
         const deadlockedCount = prepared.deadlock?.deadlocked.length ?? 0;
+        const warnings = prepared.deadlock?.warnings ?? [];
         await refreshSnapshotBestEffort(stateRoot, me.teamId);
         await logEngineEvent(stateRoot, {
           event: "cancel",
@@ -1860,18 +2171,19 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           delivered,
           ...(deadlockedCount > 0 ? { deadlocked: deadlockedCount } : {}),
         });
-        return okResult(renderCancel(prepared.taskId, me.agentKey, prepared.createdBy, delivered, wakeStartConfirmed), {
+        return okResult(`${renderCancel(prepared.taskId, me.agentKey, prepared.createdBy, delivered, wakeStartConfirmed)}${warnings.length > 0 ? ` ${warnings.join("; ")}` : ""}`, {
           taskId: prepared.taskId,
           status: "cancelled",
           cancelledBy: me.agentKey,
           receiptTo: prepared.createdBy,
           delivered,
+          ...(warnings.length > 0 ? { warnings } : {}),
           ...(wakeStartConfirmed !== undefined ? { startConfirmed: wakeStartConfirmed } : {}),
           ...(wakeTiers !== undefined ? { wakeTiers } : {}),
           ...(wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
           ...(failureEvidence !== undefined ? { failureEvidence } : {}),
           ...(deadlockedCount > 0
-            ? { deadlocked: prepared.deadlock?.deadlocked.map((d) => ({ taskId: d.taskId, createdBy: d.createdBy, deadlockedBy: d.deadlockedBy, woken: d.woken })) }
+            ? { deadlocked: prepared.deadlock?.deadlocked.map((d) => ({ taskId: d.taskId, createdBy: d.createdBy, deadlockedBy: d.deadlockedBy, woken: d.woken, receiptDelivered: d.receiptDelivered })) }
             : {}),
           ...(note !== undefined ? { note } : {}),
         });
@@ -1928,7 +2240,22 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             to,
             ...(reason === undefined ? {} : { reason }),
           }), { deliveryClaimedAt: now });
-          await appendMailboxLocked(stateRoot, me.teamId, to, notice);
+          try {
+            await appendMailboxLocked(stateRoot, me.teamId, to, notice);
+          } catch (err) {
+            const payload = {
+              error: "notice_delivery_failed", committed: true, action: "lead-transfer", missingNotice: "lead-transfer-notice",
+              to,
+              message: `主控已移交；通知未送达，用 xc_relay 告知。${String(err instanceof Error ? err.message : err)}`,
+            };
+            await logNoticeDeliveryFailed(stateRoot, payload, err);
+            await logEngineEvent(stateRoot, {
+              event: "lead-transfer", teamId: me.teamId, from: me.agentKey, to,
+              ...(reason === undefined ? {} : { reason }), committed: true,
+            });
+            await refreshSnapshotBestEffort(stateRoot, me.teamId);
+            throw new ToolError(payload);
+          }
           return { to, noticeId: notice.id, toSessionId: target.sessionId };
         });
 
@@ -2334,7 +2661,27 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
           ...(queuedBehind !== undefined ? { queuedBehind } : {}),
           ...(args.unblockNote !== undefined ? { unblockNote: args.unblockNote } : {}),
         }), { taskId: task.id, deliveryClaimedAt: now });
-        await appendMailboxLocked(deps.stateRoot, me.teamId, assignee, notice);
+        try {
+          await appendMailboxLocked(deps.stateRoot, me.teamId, assignee, notice);
+        } catch (err) {
+          const restored = queuedBehind !== undefined
+            ? `已恢复并排在任务 ${queuedBehind.join(", ")} 之后`
+            : `已恢复到 ${task.status}`;
+          const payload = {
+            error: "notice_delivery_failed", committed: true, action: "team-unblock", missingNotice: "unblock-notice",
+            taskId: task.id, status: task.status, to: assignee,
+            ...(queuedBehind !== undefined ? { queuedBehind } : {}),
+            message: `任务 ${task.id} ${restored}；解除通知未送达；用 xc_relay 告知成员，或等看门狗补醒、成员自己查板。${String(err instanceof Error ? err.message : err)}`,
+          };
+          await logNoticeDeliveryFailed(deps.stateRoot, payload, err);
+          await logEngineEvent(deps.stateRoot, {
+            event: "unblock", teamId: me.teamId, taskId: task.id, by: me.agentKey,
+            status: task.status, delivered: "skipped", committed: true,
+            ...(queuedBehind !== undefined ? { queuedBehind } : {}),
+          });
+          await refreshSnapshotBestEffort(deps.stateRoot, me.teamId);
+          throw new ToolError(payload);
+        }
         messageId = notice.id;
       }
       return {
@@ -2417,6 +2764,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
       status: prepared.status,
       delivered,
       ...(wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
+      ...(prepared.repooled === true ? { repooled: true } : {}),
     });
     // v0.10.10：解除提交后、返回之前锁外刷一次快照（观测面 best-effort）——恢复排队
     // 改变了单槽指针（openTaskId），快照不再等下一次查板才更新。

@@ -77,6 +77,7 @@ import { engineLogFile } from "../core/paths.js";
 import { findInflightWakeNonce, readSession } from "../core/registry.js";
 import { receiverInjectBudget, contextCharsFromEnv, truncateField } from "../core/budget.js";
 import { sha256Of } from "../core/msgstore.js";
+import { deadlockedDependents } from "../core/graph.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
 
@@ -391,6 +392,59 @@ function ticketText(args: DispatchArgs): string {
  */
 export function dispatchDedupKey(toKey: string, ticket: string): string {
   return `to=${toKey}|ticket=${sha256Of(ticket).slice(0, 16)}`;
+}
+
+/** v0.10.10-05：同终态重报只比对板面真源，不重读或重算历史证据。 */
+export function isSameTerminalReport(
+  task: TeamState["tasks"][number],
+  args: ReportArgs,
+  from: string,
+): boolean {
+  if (!TERMINAL_TASK_STATUSES.includes(task.status)) return false;
+  if (task.status !== "completed" && task.status !== "failed") return false;
+  if (args.status !== task.status) return false;
+  if (!args.attemptId || args.attemptId !== task.attemptId || task.assignee !== from) return false;
+  if (args.result !== undefined && args.result !== task.result) return false;
+  if (args.error !== undefined && args.error !== task.error) return false;
+  if (args.evidence === undefined) return true;
+  const stored = task.evidence ?? [];
+  if (args.evidence.length !== stored.length) return false;
+  return args.evidence.every((item, index) => {
+    const previous = stored[index]!;
+    if (item.path !== previous.path || sanitizeEvidenceNote(item.note) !== sanitizeEvidenceNote(previous.note)) return false;
+    const claimed = typeof item.sha256 === "string" ? item.sha256.trim().toLowerCase() : "";
+    return claimed === "" || claimed === (previous.sha256 ?? "").toLowerCase();
+  });
+}
+
+/** 回执查重键：收发方、帧类型、任务号、终态与帧内尝试号全部相同；已读也算已有。 */
+function hasTaskReceipt(
+  mailbox: TeamMessage[],
+  task: TeamState["tasks"][number],
+  from: string,
+  to: string,
+): boolean {
+  return mailbox.some((message) => {
+    if (message.from !== from || message.to !== to) return false;
+    try {
+      const frame = JSON.parse(message.content) as Record<string, unknown>;
+      return frame["type"] === "task-receipt"
+        && frame["taskId"] === task.id
+        && frame["status"] === task.status
+        && frame["attemptId"] === task.attemptId;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** 回执未送达的文案按回报状态区分：非终态重报会按普通转换再记一笔历史。 */
+function receiptDeliveryFailureMessage(status: string, detail: string, reissue = false): string {
+  const terminal = status === "completed" || status === "failed";
+  const reason = terminal
+    ? (reissue ? "任务板已记下该终态，回执仍未送达，原样重报即可再试。" : "任务板已记下该终态，回执未送达；原样重报即可补发。")
+    : `任务板已记下这次回报（${status}），回执未送达；再回报一次会按普通回报处理并再记一笔历史。`;
+  return `${reason} receipt delivery failed: ${detail}`;
 }
 
 /** 回执消息内容：机器可解析 JSON，attempt 关联保留在此（见 xc_report 内注释）。
@@ -753,6 +807,8 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               });
             }
 
+            // v0.10.10-05：先持久化序号，再写信封；即使最终写板失败，也不会复用该号。
+            await writeTeam(stateRoot, { ...team, seq: team.seq + 1 });
             // 建任务（pending，M1 makeTask 推进 seq 并入队）+ 写 to 邮箱（§2.8）。
             // v0.6（C2）：priority 透传（makeTask 防御性收敛，枚举外归 absent）。
             // v0.6.1（红队四番战 安全对-3 修复）：受领人 toKey 落盘——xc_claim 只
@@ -1081,6 +1137,10 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
         // 慢操作（sha256 现算），一并纳入 turn 临界区——「回报」这个写操作从校验到
         // 落盘对同一 sessionId 只允许一个回合在做。
         return withSessionTurnGuard(stateRoot, me, "xc_report", async () => {
+          // v0.10.10-05：先无锁预读，同终态原样重报跳过证据门；锁内仍权威复核。
+          const previewTeam = await readTeam(stateRoot, me.teamId);
+          const previewTask = previewTeam === undefined ? undefined : getTask(previewTeam, args.taskId);
+          const likelyReissue = previewTask !== undefined && isSameTerminalReport(previewTask, args, me.agentKey);
           // 慢操作在锁外：证据门（§1.2 T4）。三道门全在锁外现算/现查：
           // ① 工作区内路径（evidence_path_outside_workspace，v0.5.2 bug-05 修复不回退）；
           // ② 必须是**普通文件**（evidence_not_a_file，v0.7.1 边界-8：目录/设备文件不得充证据）；
@@ -1097,7 +1157,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             || (process.platform === "win32"
               ? abs.toLowerCase().startsWith(wsPrefix.toLowerCase())
               : abs.startsWith(wsPrefix));
-          for (const e of args.evidence ?? []) {
+          for (const e of likelyReissue ? [] : args.evidence ?? []) {
             const abs = resolve(e.path);
             if (!underWorkspace(abs)) {
               throw new ToolError({
@@ -1177,7 +1237,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           const blockedReceipt = args.status === "blocked";
           let urgentHonored = urgentRequested;
           let urgentDowngradedReason: string | undefined;
-          if (urgentRequested && !blockedReceipt) {
+          if (urgentRequested && !blockedReceipt && !likelyReissue) {
             const max = urgentReportMaxFromEnv(deps.env);
             const recent = await countRecentUrgentReports(stateRoot, me.agentKey, Date.now());
             if (recent >= max) {
@@ -1199,6 +1259,42 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 assignee: task.assignee,
                 message: `task ${task.id} is assigned to "${task.assignee}", not you`,
               });
+            }
+            if (isSameTerminalReport(task, args, me.agentKey)) {
+              const to = task.createdBy;
+              let existing = false;
+              let messageId: string | null = null;
+              try {
+                existing = hasTaskReceipt(await readMailbox(stateRoot, me.teamId, to), task, me.agentKey, to);
+                if (!existing) {
+                  const message = createMessage(me.agentKey, to, receiptText(task.id, task.attemptId ?? "", task.status, task), {
+                    taskId: task.id,
+                    sourceTaskId: task.id,
+                    sourceTaskStatus: task.status,
+                    deliveryClaimedAt: Date.now(),
+                  });
+                  await appendMailboxLocked(stateRoot, me.teamId, to, message);
+                  messageId = message.id;
+                }
+              } catch (err) {
+                const detail = String(err instanceof Error ? err.message : err);
+                await logEngineEvent(stateRoot, {
+                  event: "report-receipt-failed", teamId: me.teamId, taskId: task.id,
+                  from: me.agentKey, to, status: task.status, error: detail,
+                });
+                throw new ToolError({
+                  error: "receipt_delivery_failed", taskId: task.id, status: task.status,
+                  committed: true, receiptReissued: false, to,
+                  message: receiptDeliveryFailureMessage(task.status, detail, true),
+                });
+              }
+              const toSessionId = team.members.find((m) => m.key === to)?.sessionId ?? null;
+              return {
+                reissued: true as const, taskId: task.id, status: task.status, receiptReissued: !existing,
+                receipt: { to, messageId }, toSessionId,
+                cascadeIncomplete: deadlockedDependents(team.tasks, task.id).map((item) => item.id),
+                reportedAt: Date.now(),
+              };
             }
             if (args.status === "continuation") {
               const revokedIndex = task.history.findIndex(
@@ -1310,6 +1406,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             let leadDeferred = false;
             let leadMessageId: string | null = null;
             let leadSessionId: string | null = null;
+            const warnings: string[] = [];
             // 收件人（创建者）在花名册上的 sessionId——回合进行中判据与唤醒目标同源。
             const toSessionId = team.members.find((m) => m.key === task.createdBy)?.sessionId ?? null;
             const forcedUrgent = urgentHonored || blockedReceipt;
@@ -1341,7 +1438,19 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 ),
                 extras,
               );
-              await appendMailboxLocked(stateRoot, me.teamId, to, msg);
+              try {
+                await appendMailboxLocked(stateRoot, me.teamId, to, msg);
+              } catch (err) {
+                const detail = String(err instanceof Error ? err.message : err);
+                await logEngineEvent(stateRoot, {
+                  event: "report-receipt-failed", teamId: me.teamId, taskId: task.id,
+                  from: me.agentKey, to, status: args.status, error: detail,
+                });
+                throw new ToolError({
+                  error: "receipt_delivery_failed", taskId: task.id, status: args.status, committed: true, to,
+                  message: receiptDeliveryFailureMessage(args.status, detail),
+                });
+              }
               receipt = { to, messageId: msg.id };
               if (forcedUrgent) {
                 const leadKey = leadKeyOf(team);
@@ -1361,9 +1470,17 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                       + (leadDeferred ? ` wakeDeferred:"${RECIPIENT_TURN_RUNNING}"` : ""),
                     { urgent: true, taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: args.status },
                   );
-                  await appendMailboxLocked(stateRoot, me.teamId, leadKey, leadMessage);
-                  leadMessageId = leadMessage.id;
-                  leadNotified = true;
+                  try {
+                    await appendMailboxLocked(stateRoot, me.teamId, leadKey, leadMessage);
+                  } catch (err) {
+                    warnings.push(`lead notice not delivered: ${String(err instanceof Error ? err.message : err)}`);
+                    leadDeferred = false;
+                    leadSessionId = null;
+                  }
+                  if (warnings.length === 0) {
+                    leadMessageId = leadMessage.id;
+                    leadNotified = true;
+                  }
                 }
               }
             }
@@ -1380,6 +1497,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               leadMessageId,
               leadSessionId,
               forcedUrgent,
+              warnings,
               ...(remainingExecutingTasks !== undefined && remainingExecutingTasks.length > 0
                 ? { remainingExecutingTasks }
                 : {}),
@@ -1389,6 +1507,46 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             };
           });
 
+          if ("reissued" in out && out.reissued) {
+            let wakeBack: "wake" | "mailbox" = "mailbox";
+            let wakeDeferred: string | undefined;
+            let wakeReceipt: WakeReceiptState | undefined;
+            if (out.receiptReissued && out.toSessionId !== null) {
+              const sent = await wake(out.receipt.to, out.toSessionId, "report", [out.receipt.messageId!],
+                `收到 CrossChat 补发回执：task ${out.taskId} = ${out.status}`);
+              wakeBack = sent.delivered;
+              wakeDeferred = sent.wakeDeferredReason;
+              wakeReceipt = sent;
+            }
+            if (out.receiptReissued) {
+              await logEngineEvent(stateRoot, {
+                event: "report-receipt-reissued", teamId: me.teamId, taskId: out.taskId,
+                from: me.agentKey, to: out.receipt.to, woke: wakeBack === "wake", wakeBack,
+                ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+                ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
+                ...(wakeReceipt?.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
+              });
+            }
+            const line = out.receiptReissued
+              ? `Task ${out.taskId} already ${out.status}: receipt re-issued to ${out.receipt.to}.`
+              : `Task ${out.taskId} already ${out.status}: receipt already present, nothing appended.`;
+            const incompleteWarning = out.cascadeIncomplete.length > 0
+              ? `cascade incomplete: downstream task(s) ${out.cascadeIncomplete.join(", ")} remain pending; no automatic retry`
+              : undefined;
+            return okResult(
+              `${line}${incompleteWarning !== undefined ? ` ${incompleteWarning}` : ""}${wakeDeferred !== undefined ? ` 未唤醒：${wakeDeferred}。` : ""}${wakeReceipt?.note ? ` ${wakeReceipt.note}` : ""}`,
+              {
+                taskId: out.taskId, status: out.status, reportedAt: out.reportedAt,
+                receiptReissued: out.receiptReissued, receipt: out.receipt, wakeBack,
+                ...(out.cascadeIncomplete.length > 0 ? { cascadeIncomplete: out.cascadeIncomplete, warnings: [incompleteWarning!] } : {}),
+                ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+                ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
+                ...(wakeReceipt?.wakeTiers !== undefined ? { wakeTiers: wakeReceipt.wakeTiers } : {}),
+                ...(wakeReceipt?.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
+                ...(wakeReceipt?.failureEvidence !== undefined ? { failureEvidence: wakeReceipt.failureEvidence } : {}),
+              },
+            );
+          }
           if (out.continuation) {
             await logEngineEvent(stateRoot, {
               event: "task-continuation",
@@ -1517,12 +1675,13 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             ? `名下还有执行任务：${out.remainingExecutingTasks.join(", ")}（先做排在最前的那张；每张先从 xc_overview 任务板取 attemptId 并核对属主是你，xc_report(in_progress) 后再做）`
             : "";
           return okResult(
-            `${renderReport(out.taskId, out.status, out.receipt?.to ?? null, wakeBack, wakeReceipt, urgentState)}${remainingSentence !== "" ? ` ${remainingSentence}` : ""}`,
+            `${renderReport(out.taskId, out.status, out.receipt?.to ?? null, wakeBack, wakeReceipt, urgentState)}${remainingSentence !== "" ? ` ${remainingSentence}` : ""}${out.warnings.length > 0 ? ` ${out.warnings.join("; ")}` : ""}`,
             {
               taskId: out.taskId,
               status: out.status,
               reportedAt: out.reportedAt,
               wakeBack,
+              ...(out.warnings.length > 0 ? { warnings: out.warnings } : {}),
               ...(out.remainingExecutingTasks !== undefined ? { remainingExecutingTasks: out.remainingExecutingTasks } : {}),
               ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
               ...(urgentHonored ? { urgent: true } : {}),
