@@ -604,8 +604,7 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     expect(result.isError).toBeFalsy();
     expect(payload["warnings"]).toEqual([expect.stringContaining(expected)]);
     expect(payload["catchUpWake"]).toMatchObject({ delivered: "mailbox" });
-    expect(String(result.content[0]?.text)).toContain("补醒没发出去");
-    expect(String(result.content[0]?.text)).toContain(expected);
+    expect(String(result.content[0]?.text)).toContain("Catch-up wake was not sent after compaction (no automatic retry; see warnings).");
   });
 
   it("9. force 成功路径（检查点超龄）→ 协议被调、说明带 force 前缀、审计记 force:true、邮箱收通知且 attemptWake 不被调（F23）", async () => {

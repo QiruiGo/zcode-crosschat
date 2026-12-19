@@ -1297,10 +1297,21 @@ export function sweepStaleProvisioningLocked(
   return swept;
 }
 
-// ---------------------------------------------------------------------------
-// v0.10.0（组 D / G-25）：成员职能声明（duty）的落盘助手。
-//
-// 写入面有两个（xc_identify 的注册/改名/接管 与 xc_team member-add 的供给），
+/** v0.10.10-04：连接身份与花名册当前持有者是否一致。 */
+export type MemberBindingVerdict = "ok" | "not_a_member" | "member_removed" | "identity_stale";
+
+export function memberBindingVerdict(team: TeamState, agentKey: string, sessionId: string): MemberBindingVerdict {
+  const member = team.members.find((entry) => entry.key === agentKey);
+  if (member === undefined) return "not_a_member";
+  if ((member.state ?? "ready") === "removed") return "member_removed";
+  if (member.sessionId === "" || member.sessionId !== sessionId) return "identity_stale";
+  return "ok";
+}
+
+/**
+ * v0.10.0（组 D / G-25）：成员职能声明（duty）的落盘助手。
+ *
+ * 写入面有两个（xc_identify 的注册/改名/接管 与 xc_team member-add 的供给），
 // 共用本助手保证「读改写 + 持 team 锁」同一纪律（§2.7-4：本模块从不自己持锁的
 // 规矩在这里破例是因为调用方（identify）的注册主体在 identity.ts 的
 // registry→team 组合锁里，无法把 duty 一并带进去——joinTeam 是那边的事实源）。
@@ -1324,18 +1335,24 @@ export async function setMemberDuty(
   teamId: string,
   agentKey: string,
   duty: string | undefined,
+  holder?: { sessionId: string },
 ): Promise<MemberDutyWrite> {
   if (duty === undefined) return { ok: true };
+  let holderError: string | undefined;
   try {
     await withTeamLock(stateRoot, teamId, async () => {
       const team = await readTeam(stateRoot, teamId);
       if (team === undefined) return;
+      if (holder !== undefined && memberBindingVerdict(team, agentKey, holder.sessionId) === "identity_stale") {
+        holderError = "identity_stale: member duty holder changed";
+        return;
+      }
       const idx = team.members.findIndex((m) => m.key === agentKey);
       if (idx < 0) return;
       team.members[idx] = { ...team.members[idx]!, duty };
       await writeTeam(stateRoot, team);
     });
-    return { ok: true };
+    return holderError === undefined ? { ok: true } : { ok: false, error: holderError };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }

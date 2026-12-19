@@ -38,6 +38,7 @@ import {
   auditHookFailure,
   auditStateRootAnchorStale,
   boundNamesForSession,
+  boundNameStillOwned,
   emitAdditionalContext,
   logHookEvent,
   markInjectedConsumed,
@@ -202,16 +203,22 @@ async function main(): Promise<void> {
   if (names.length > 0) {
     try {
       const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId);
+      names = collection.names;
       const summary = summarizeBoundUnread(collection);
       let unrelayed: Array<{ id: string; title: string }> = [];
       if (collection.team !== undefined) unrelayed = unrelayedCompletedTasks(collection.team, summary.groups.flatMap((group) => group.messages));
       if (summary.count > 0 || unrelayed.length > 0) {
-        for (const name of collection.names) await markInjectedConsumed(ctx.stateRoot, name);
+        const ownedNames: string[] = [];
+        for (const name of collection.names) {
+          if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
+        }
+        names = ownedNames;
+        for (const name of ownedNames) await markInjectedConsumed(ctx.stateRoot, name);
         const handoff = unrelayed.length > 0
           ? `\n另有 ${unrelayed.length} 个已完成任务尚未被你接力：${unrelayed.map((task) => `${task.id}「${task.title}」`).join('、')}。`
           : '';
-        blocks.unshift(summary.text + handoff);
-        if (summary.text.startsWith('⛔')) {
+        if (names.length > 0) blocks.unshift(summary.text + handoff);
+        if (names.length > 0 && summary.text.startsWith('⛔')) {
           const [banner, ...rest] = summary.text.split('\n');
           interruptBanner = banner;
           blocks[0] = rest.join('\n') + handoff;

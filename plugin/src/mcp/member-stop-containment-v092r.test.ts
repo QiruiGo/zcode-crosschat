@@ -76,7 +76,7 @@ function teamWith(members: TeamMember[], tasks: Task[] = []): TeamState {
 }
 
 function member(key: string, state: TeamMember["state"]): TeamMember {
-  return { key, sessionId: "", role: "worker", identity: "engine", joinedAt: 1, lastSeen: 1, state };
+  return { key, sessionId: `sess-${key}`, role: "worker", identity: "engine", joinedAt: 1, lastSeen: 1, state };
 }
 
 async function bindConn(key: string): Promise<string> {

@@ -46,6 +46,8 @@ import {
   type StatusSnapshot,
 } from "./render.js";
 import { identityStore } from "./identity.js";
+import { memberBindingVerdict } from "../core/teamstate.js";
+import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding.js";
 import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 // v0.9.3（A2）：唤醒三级指标（判据与取数的单一真源在 engine/wake.ts）。
 import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
@@ -481,8 +483,9 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
     async xc_status(args, connectionKey) {
       return runCore(stateRoot, async () => {
         const teamId = "default"; // v1 单队固定 default（v0.6：teamId 调用面参数移除）
-        const me = identityStore.get(connectionKey); // 豁免注册（§2.8）：未注册省略个人字段
+        const bound = identityStore.get(connectionKey); // 豁免注册（§2.8）：未注册省略个人字段
         const team = await readTeam(stateRoot, teamId);
+        const me = bound !== undefined && (team === undefined || memberBindingVerdict(team, bound.agentKey, bound.sessionId) !== "identity_stale") ? bound : undefined;
         const now = Date.now();
         // v0.5（R-23）：任务 result/error 观测面截断（磁盘真源 team.json 不动，xc_read scope:"task" 拉全文）。
         const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
@@ -1083,7 +1086,10 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
  */
 async function callerDeclaredContextChars(deps: ToolDeps, connectionKey: string): Promise<number | undefined> {
   try {
-    const sessionId = identityStore.get(connectionKey)?.sessionId ?? getPeerSessionContext()?.sessionId;
+    const bound = identityStore.get(connectionKey);
+    const team = await readTeam(deps.stateRoot, "default");
+    const boundSessionId = bound !== undefined && (team === undefined || memberBindingVerdict(team, bound.agentKey, bound.sessionId) !== "identity_stale") ? bound.sessionId : undefined;
+    const sessionId = boundSessionId ?? getPeerSessionContext()?.sessionId;
     if (sessionId === undefined) return undefined;
     const scan = await scanPeers(peerRootFromEnv(deps.env), Date.now(), { sweep: false });
     const rows = [...scan.active, ...scan.dead.map((row) => row.record)];
@@ -1222,8 +1228,9 @@ function renderStatusLines(input: StatusRenderInput, level: StatusDegradeLevel):
 export async function statusView(deps: ToolDeps, connectionKey: string): Promise<ToolResult> {
   return runCore(deps.stateRoot, async () => {
     const teamId = "default"; // v1 单队固定 default
-    const me = identityStore.get(connectionKey); // 豁免注册：未注册省略个人字段
+    const bound = identityStore.get(connectionKey);
     const team = await readTeam(deps.stateRoot, teamId);
+    const me = bound !== undefined && (team === undefined || memberBindingVerdict(team, bound.agentKey, bound.sessionId) !== "identity_stale") ? bound : undefined;
     const now = Date.now();
     const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
     // v0.10.8-05：只读 watchdog 台账中的残留审计计数；不触发采样、不写状态。

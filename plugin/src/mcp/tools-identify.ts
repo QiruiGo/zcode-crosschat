@@ -32,8 +32,10 @@
 import { z } from "zod";
 import { okResult, ToolError, type ToolResult } from "./protocol.js";
 import { renderRegister } from "./render.js";
-import { connectionKeyOf, identityStore, xcRegister } from "./identity.js";
-import { withTeamLock, withRegistryThenTeamLocks } from "../core/lock.js";
+import { connectionKeyOf, identityStore, xcRegister, xcRegisterLocked } from "./identity.js";
+import { requireCurrentMemberRead } from "./member-binding.js";
+import { pidAlive, withRegistryThenTeamLocks } from "../core/lock.js";
+import { sessionRecordPid } from "../core/liveness.js";
 import { appendMailboxLocked, createMessage, readMailbox } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
 import { readNames, readSession, unbindName, bindName, findInflightWakeNonce, WAKE_INFLIGHT_MS } from "../core/registry.js";
@@ -299,6 +301,7 @@ async function takeoverGates(
   sessionId: string,
   oldSessionId: string,
   now: number,
+  checkPeerAxis = true,
 ): Promise<void> {
   // ① 在途唤醒标记：磁盘可跨进程读；15min 内命中 → 旧持有者可能正跑长回合。
   const inflight = await findInflightWakeNonce(deps.stateRoot, agentKey, { teamId: TEAM_ID, now });
@@ -314,7 +317,7 @@ async function takeoverGates(
   }
   // ② 接管方自己的新 sid 已被别的活进程持有 → 拒。放在换绑前：否则 unbindName
   //    已发生而随后的注册才失败，花名会卡在「已解绑未重绑」的中间态。
-  const newHolder = await findLiveSessionIdHolder(peerRootFromEnv(deps.env), sessionId);
+  const newHolder = checkPeerAxis ? await findLiveSessionIdHolder(peerRootFromEnv(deps.env), sessionId) : undefined;
   if (newHolder !== undefined) {
     throw new ToolError({
       error: "session_id_in_use",
@@ -330,7 +333,7 @@ async function takeoverGates(
   //    lead 的 member-stop / xc_team transfer）。死持有者的记录不在 active
   //    （惰性清扫）→ 合法 dead-sid 接管不受影响。
   if (oldSessionId !== "") {
-    const oldHolder = await findLiveSessionIdHolder(peerRootFromEnv(deps.env), oldSessionId);
+    const oldHolder = checkPeerAxis ? await findLiveSessionIdHolder(peerRootFromEnv(deps.env), oldSessionId) : undefined;
     if (oldHolder !== undefined) {
       const boundName = oldHolder.name ?? `pid-${oldHolder.pid}`;
       throw new ToolError({
@@ -339,58 +342,70 @@ async function takeoverGates(
         sessionId: oldSessionId,
         boundName,
         boundPid: oldHolder.pid,
+        source: "peer-record",
         message: `member "${agentKey}" is still held by a live session (sid "${oldSessionId}", name "${boundName}") — ` +
           "takeover refused: wait for the old holder to exit (its process dead), or use the normal flows " +
           "(the holder renames itself; the lead runs xc_team transfer / member-stop)",
       });
     }
   }
+  // ④ 队内轴会话记录：自述未 dead 且进程号仍活 → 拒（自述 dead 不认进程号）。
+  if (oldSessionId !== "") {
+    const record = await readSession(deps.stateRoot, oldSessionId);
+    const boundPid = sessionRecordPid(record);
+    if (record?.liveness !== "dead" && boundPid !== undefined && pidAlive(boundPid)) {
+      throw new ToolError({
+        error: "takeover_live_holder", agentKey, sessionId: oldSessionId,
+        boundPid, source: "session-record",
+        message: `member "${agentKey}" still has a live session-record process ${boundPid}; takeover refused`,
+      });
+    }
+  }
 }
 
-/** 接管执行：名下 OPEN（含 blocked）任务 revokeAttempt 回池 + 创建者回执（team 锁内）。 */
-async function takeoverRevokeTasks(
+/** 接管执行（调用方已持组合锁）：名下 OPEN 任务回池 + 创建者回执。 */
+async function takeoverRevokeTasksLocked(
   stateRoot: string,
   agentKey: string,
   by: string,
   now: number,
 ): Promise<Array<{ taskId: string; title: string; previousStatus: string }>> {
   const revoked: Array<{ taskId: string; title: string; previousStatus: string }> = [];
-  await withTeamLock(stateRoot, TEAM_ID, async () => {
-    const team = await readTeam(stateRoot, TEAM_ID);
-    if (team === undefined) return;
-    for (const task of memberOpenTasks(team.tasks, agentKey)) {
-      const previousStatus = task.status;
-      revokeAttempt(task, { event: "revoked-rebind-takeover", by, now });
-      revoked.push({ taskId: task.id, title: task.title, previousStatus });
-      // 创建者回执（复用僵尸清扫/成员停止的回执形态；不带 sourceAttemptId——
-      // 收回后任务无当前 attempt，携带旧 token 会被 isCurrentMail 判陈旧）。
-      const receipt = createMessage(
-        agentKey,
-        task.createdBy,
-        JSON.stringify({
-          type: "task-receipt",
-          teamId: TEAM_ID,
-          taskId: task.id,
-          status: "failed",
-          error: `revoked: member "${agentKey}" was taken over by a new session (xc_identify takeover); task returned to the pending pool`,
-          title: task.title,
-        }),
-        { taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: task.status, deliveryClaimedAt: now },
-      );
-      await appendMailboxLocked(stateRoot, TEAM_ID, task.createdBy, receipt);
-    }
-    // 被接管名 == leadKey：追加 leadHistory（reason=member-rebind-takeover，L-n2）。
-    if (team.leadKey === agentKey) {
-      pushLeadHistory(team, {
-        event: "transfer",
-        from: agentKey,
-        to: agentKey,
-        ts: now,
-        reason: "member-rebind-takeover",
-      });
-    }
-    await writeTeam(stateRoot, team);
-  });
+  const team = await readTeam(stateRoot, TEAM_ID);
+  if (team === undefined) return [];
+  for (const task of memberOpenTasks(team.tasks, agentKey)) {
+    const previousStatus = task.status;
+    revokeAttempt(task, { event: "revoked-rebind-takeover", by, now });
+    revoked.push({ taskId: task.id, title: task.title, previousStatus });
+    // 创建者回执（复用僵尸清扫/成员停止的回执形态；不带 sourceAttemptId——
+    // 收回后任务无当前 attempt，携带旧 token 会被 isCurrentMail 判陈旧）。
+    const receipt = createMessage(
+      agentKey,
+      task.createdBy,
+      JSON.stringify({
+        type: "task-receipt",
+        teamId: TEAM_ID,
+        taskId: task.id,
+        status: "failed",
+        error: `revoked: member "${agentKey}" was taken over by a new session (xc_identify takeover); task returned to the pending pool`,
+        title: task.title,
+      }),
+      { taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: task.status, deliveryClaimedAt: now },
+    );
+    await appendMailboxLocked(stateRoot, TEAM_ID, task.createdBy, receipt);
+  }
+  // 被接管名 == leadKey：追加 leadHistory（reason=member-rebind-takeover，L-n2）。
+  if (team.leadKey === agentKey) {
+    pushLeadHistory(team, {
+      event: "transfer",
+      from: agentKey,
+      to: agentKey,
+      ts: now,
+      reason: "member-rebind-takeover",
+    });
+  }
+  await writeTeam(stateRoot, team);
+
   return revoked;
 }
 
@@ -402,9 +417,9 @@ async function takeoverRevokeTasks(
  * 失败只产出一条 warning 进回执——注册本身已成功，不为一句职能声明把整次
  * identify 判失败（调用方重试即补上）。
  */
-async function applyDuty(stateRoot: string, agentKey: string, duty: string | undefined): Promise<string[]> {
+async function applyDuty(stateRoot: string, agentKey: string, duty: string | undefined, holder?: { sessionId: string }): Promise<string[]> {
   if (duty === undefined) return [];
-  const applied = await setMemberDuty(stateRoot, TEAM_ID, agentKey, duty);
+  const applied = await setMemberDuty(stateRoot, TEAM_ID, agentKey, duty, holder === undefined ? undefined : { sessionId: holder.sessionId });
   return applied.ok ? [] : [`duty declaration could not be persisted: ${applied.error ?? "unknown"}`];
 }
 
@@ -447,7 +462,7 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
         wakeToken: rawArgs.wakeToken,
       }, connectionKey, { peerRoot: peerRootFromEnv(deps.env) });
       // v0.10.0（组 D / G-25）：职能声明随本次注册落盘（无头回合自带说明时）。
-      const dutyWarnings = await applyDuty(deps.stateRoot, newKey, duty);
+      const dutyWarnings = await applyDuty(deps.stateRoot, newKey, duty, identityStore.get(connectionKey) ?? { sessionId: rawArgs.sessionId });
       return okResult(
         renderRegister(newKey, rawArgs.sessionId, outcome.teamId, outcome.roster, outcome.warnings),
         {
@@ -589,6 +604,24 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
         // 接管语义（takeover/claim 路径），改名面不越权改别人的索引行。
         await withRegistryThenTeamLocks(deps.stateRoot, existing.teamId, async () => {
           const namesNow = await readNames(deps.stateRoot);
+          const lockedTeam = await readTeam(deps.stateRoot, existing.teamId);
+          requireCurrentMemberRead(lockedTeam, existing, "rename");
+          const lockedHolder = lockedTeam?.members.find((member) => member.key === newKey);
+          const lockedClean = await teamMemberCleanForRename(deps.stateRoot, existing.teamId, existing.agentKey);
+          if (lockedHolder !== undefined || !lockedClean.clean) {
+            const reason = lockedHolder !== undefined
+              ? `name "${newKey}" is held by another member on the team roster (session ${lockedHolder.sessionId})`
+              : lockedClean.reason;
+            throw new ToolError({
+              error: "team_rename_blocked", agentKey: existing.agentKey, requestedName: rawArgs.name,
+              reason, renamed: { peer: false, team: false },
+              ...(lockedHolder === undefined ? {
+                openTaskIds: lockedClean.openTaskIds, designatedPendingIds: lockedClean.designatedPendingIds,
+                mailboxCount: lockedClean.mailboxCount, terminalTaskRefs: lockedClean.terminalRefCount,
+              } : {}),
+              message: `rename refused on both axes: ${reason}; neither axis was changed`,
+            });
+          }
           await unbindName(deps.stateRoot, existing.agentKey, existing.sessionId);
           const foreign = namesNow[newKey];
           if (foreign === undefined || foreign.sessionId === existing.sessionId) {
@@ -598,7 +631,7 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
               registeredAt: now,
             });
           }
-          const team = await readTeam(deps.stateRoot, existing.teamId);
+          const team = lockedTeam;
           if (team !== undefined) {
             const idx = team.members.findIndex((m) => m.key === existing.agentKey);
             if (idx >= 0) {
@@ -777,22 +810,38 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
           message: `session "${rawArgs.sessionId}" is already bound to name "${sidBoundElsewhere[0]}"`,
         });
       }
-      // 三道活信号闸（在途唤醒 / 接管方新 sid 活冲突 / v0.6.1 安全对-4：旧持有者活性）。
+      // 锁外预检保留慢速 peer 扫描；首个不可逆操作前在组合锁内权威复核。
       await takeoverGates(deps, newKey, rawArgs.sessionId, rosterMember.sessionId, now);
-      // 名下 OPEN（含 blocked）任务回池 + 创建者回执 + lead 追加审计。
-      const revoked = await takeoverRevokeTasks(deps.stateRoot, newKey, `takeover-by:${rawArgs.sessionId}`, now);
-      // 花名换绑：unbind 旧 sid 绑定，交给 xcRegister 重新绑定（registry→team 锁序）。
-      await withRegistryThenTeamLocks(deps.stateRoot, TEAM_ID, async () => {
+      let revoked: Array<{ taskId: string; title: string; previousStatus: string }> = [];
+      const outcome = await withRegistryThenTeamLocks(deps.stateRoot, TEAM_ID, async () => {
+        const lockedNames = await readNames(deps.stateRoot);
+        const lockedTeam = await readTeam(deps.stateRoot, TEAM_ID);
+        const lockedMember = lockedTeam?.members.find((member) => member.key === newKey);
+        if (lockedNames[newKey]?.sessionId !== rosterMember.sessionId
+          || lockedMember?.sessionId !== rosterMember.sessionId) {
+          const nameSessionId = lockedNames[newKey]?.sessionId;
+          const memberSessionId = lockedMember?.sessionId;
+          const stableReason = memberSessionId === ""
+            ? `member row "${newKey}" has an empty session id; retry is useless until the member state is corrected`
+            : nameSessionId !== undefined && nameSessionId !== memberSessionId
+              ? `names.json binds "${newKey}" to ${nameSessionId} while the member row remains ${memberSessionId}; retry is useless until the two records are reconciled`
+              : "takeover preconditions changed before the combined lock; nothing was modified";
+          throw new ToolError({
+            error: "takeover_precondition_changed", agentKey: newKey,
+            sessionId: rawArgs.sessionId, previousSessionId: rosterMember.sessionId,
+            nameSessionId, memberSessionId, message: stableReason,
+          });
+        }
+        await takeoverGates(deps, newKey, rawArgs.sessionId, rosterMember.sessionId, now, false);
+        revoked = await takeoverRevokeTasksLocked(deps.stateRoot, newKey, `takeover-by:${rawArgs.sessionId}`, now);
         await unbindName(deps.stateRoot, newKey, rosterMember.sessionId);
+        return xcRegisterLocked(deps.stateRoot, {
+          name: rawArgs.name, sessionId: rawArgs.sessionId, role: rawArgs.role,
+        }, connectionKey, { peerRoot: peerRootFromEnv(deps.env) }, true);
       });
-      const outcome = await xcRegister(deps.stateRoot, {
-        name: rawArgs.name,
-        sessionId: rawArgs.sessionId,
-        role: rawArgs.role,
-      }, connectionKey, { peerRoot: peerRootFromEnv(deps.env) });
       // v0.10.0（组 D / G-25）：接管可同时（重）声明职能；未声明则既有 duty 随
       // 成员行原样保留（joinTeam 的 upsert spread）——「换代不丢知识」。
-      const dutyWarnings = await applyDuty(deps.stateRoot, newKey, duty);
+      const dutyWarnings = await applyDuty(deps.stateRoot, newKey, duty, identityStore.get(connectionKey) ?? { sessionId: rawArgs.sessionId });
       await logEngineEvent(deps.stateRoot, {
         event: "member-takeover",
         teamId: TEAM_ID,
@@ -886,7 +935,7 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
     }
     // peer 轴注册成功：两轴身份都在场（catch 分支已在上面抛错，走到这里即成功路径）。
     // v0.10.0（组 D / G-25）：职能声明在两轴都成功后落盘（与注册同一成败面）。
-    const dutyWarnings = await applyDuty(deps.stateRoot, newKey, duty);
+    const dutyWarnings = await applyDuty(deps.stateRoot, newKey, duty, identityStore.get(connectionKey) ?? { sessionId: rawArgs.sessionId });
     return okResult(
       renderRegister(newKey, rawArgs.sessionId, teamOutcome.teamId, teamOutcome.roster, teamOutcome.warnings) +
         ` Peer axis registered: ${peerOutcome!.name} (pid=${peerOutcome!.pid}, endpoint=${peerOutcome!.socketPath}).`,

@@ -90,6 +90,7 @@ import { isPeerQueueItem, type PeerQueueItem } from "../core/peermsg.js";
 import { sendPeerFrame, type MsgFrame } from "../transport/pipe.js";
 import { appendPeerEnvelopes, getPeerSessionContext } from "./peer-drain.js";
 import { connectionKeyOf, identityStore, type BoundIdentity } from "./identity.js";
+import { requireCurrentMember } from "./member-binding.js";
 import {
   checkToolRequestFrame,
   checkToolResultFrame,
@@ -719,6 +720,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           const outcome = await withTeamLock(stateRoot, me.teamId, async () => {
             const team = await readTeam(stateRoot, me.teamId);
             if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+            await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
             const recipient = team.members.find((m) => m.key === toKey);
             if (recipient === undefined) {
               throw new ToolError({
@@ -1052,6 +1054,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         const out = await withTeamLock(stateRoot, me.teamId, async () => {
           const team = await readTeam(stateRoot, me.teamId);
           if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+          await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
           const recipient = team.members.find((m) => m.key === toKey);
           if (recipient === undefined) {
             throw new ToolError({

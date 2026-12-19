@@ -335,8 +335,32 @@ export async function boundNamesForSession(stateRoot: string, sessionId: string)
     readSession(stateRoot, sessionId).catch(() => undefined),
   ]);
   const bound = namesBoundToSession(names, sessionId);
-  if (bound.length > 0) return bound;
-  return session?.boundName !== undefined ? [session.boundName] : [];
+  if (bound.length > 0) {
+    const owned: string[] = [];
+    for (const name of bound) {
+      if (await boundNameStillOwned(stateRoot, sessionId, name, names)) owned.push(name);
+    }
+    return owned;
+  }
+  if (session?.boundName === undefined) return [];
+  return await boundNameStillOwned(stateRoot, sessionId, session.boundName, names) ? [session.boundName] : [];
+}
+
+/** 04/C2：会话记录回退与盖章前共用的归属复验。 */
+export async function boundNameStillOwned(
+  stateRoot: string,
+  sessionId: string,
+  name: string,
+  knownNames?: Record<string, { sessionId: string }>,
+): Promise<boolean> {
+  const [names, team] = await Promise.all([
+    knownNames === undefined ? readNames(stateRoot).catch(() => NO_NAMES) : Promise.resolve(knownNames),
+    readTeam(stateRoot, DEFAULT_TEAM_ID).catch(() => undefined),
+  ]);
+  const binding = names[name];
+  if (binding !== undefined && binding.sessionId !== sessionId) return false;
+  const member = team?.members.find((row) => row.key === name);
+  return member === undefined || member.sessionId === "" || member.sessionId === sessionId;
 }
 
 export interface UnreadSummary {

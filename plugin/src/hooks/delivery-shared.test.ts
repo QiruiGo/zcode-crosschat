@@ -18,9 +18,9 @@ async function fixture(): Promise<string> {
   roots.push(root);
   const team = newTeamState({
     teamId: DEFAULT_TEAM_ID, founderKey: 'lead', now: 1,
-    founder: { key: 'lead', sessionId: 'sid-lead', role: 'peer', joinedAt: 1, lastSeen: 1 },
+    founder: { key: 'lead', sessionId: 'sid-main', role: 'peer', joinedAt: 1, lastSeen: 1 },
   });
-  team.members.push({ key: 'alice', sessionId: 'sid-alice', role: 'worker', joinedAt: 1, lastSeen: 1 });
+  team.members.push({ key: 'alice', sessionId: 'sid-main', role: 'worker', joinedAt: 1, lastSeen: 1 });
   await writeTeam(root, team);
   await writeNames(root, {
     lead: { sessionId: 'sid-main', role: 'peer', registeredAt: 1 },
@@ -43,7 +43,7 @@ describe('v0.10.4 hook shared collection', () => {
     expect(summary.text.split('\n').filter((line) => line.includes('same id across boxes') && line.startsWith('[须处理]'))).toHaveLength(1);
     expect(summary.text).toContain('second binding only');
     expect(summary.text).toContain('→alice');
-    expect(summary.text).toContain('sid-alice');
+    expect(summary.text).toContain('sid-main');
   });
 
   it('collect-bound-unread-propagates-mailbox-read-failure', async () => {

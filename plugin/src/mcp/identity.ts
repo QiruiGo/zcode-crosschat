@@ -483,6 +483,18 @@ export async function xcRegister(
   connectionKey: string,
   options: { peerRoot?: string } = {},
 ): Promise<RegisterOutcome> {
+  return withRegistryThenTeamLocks(stateRoot, DEFAULT_TEAM_ID, () =>
+    xcRegisterLocked(stateRoot, args, connectionKey, options, true));
+}
+
+/** 04：调用方已持 registry→team 组合锁的注册主体。 */
+export async function xcRegisterLocked(
+  stateRoot: string,
+  args: RegisterArgs,
+  connectionKey: string,
+  options: { peerRoot?: string } = {},
+  locksHeld = false,
+): Promise<RegisterOutcome> {
   const name = args.name.trim();
   if (!name) throw invalidParamsError("name is required");
   // v0.6.1（红队四番战 安全对-2 修复）：花名严格校验——拒绝任何会被 sanitizeKey
@@ -504,7 +516,7 @@ export async function xcRegister(
   const teamId = DEFAULT_TEAM_ID;
 
   // 锁序 registry → team（§2.7-3）：M1 组合锁一次持有两把，整个校验+绑定+入队在其内。
-  return withRegistryThenTeamLocks(stateRoot, teamId, async () => {
+  const registerLocked = async (): Promise<RegisterOutcome> => {
     const now = Date.now();
     const warnings: string[] = [];
     let via: "hook" | "wake";
@@ -577,6 +589,21 @@ export async function xcRegister(
             attemptId: stored.provisionAttemptId,
             currentAttemptId,
             message: `member "${agentKey}" provisioning attempt ${stored.provisionAttemptId} is no longer current; late welcome registration was refused`,
+          });
+        }
+      }
+      // 04：普通票据只以成员行当前持有者复验；名字表可能陈旧，不作拒绝依据。
+      if (stored.provisionAttemptId === undefined) {
+        const holder = teamNow?.members.find((row) => row.key === agentKey);
+        if (holder !== undefined && holder.sessionId !== "" && holder.sessionId !== stored.sid) {
+          await logEngineEvent(stateRoot, {
+            event: "wake-target-rebound", teamId, name: agentKey,
+            ticketSessionId: stored.sid, holderSessionId: holder.sessionId,
+          });
+          throw new ToolError({
+            error: "wake_target_rebound", name: agentKey,
+            ticketSessionId: stored.sid, holderSessionId: holder.sessionId,
+            message: `wake ticket for "${agentKey}" targets ${stored.sid}, but the member now belongs to ${holder.sessionId}; the ticket was not consumed`,
           });
         }
       }
@@ -893,7 +920,8 @@ export async function xcRegister(
       via,
       rollback,
     };
-  });
+  };
+  return locksHeld ? registerLocked() : withRegistryThenTeamLocks(stateRoot, teamId, registerLocked);
 }
 
 /** team 入队：不存在则建队（首个注册者=founderKey，§2.2）；存在则 upsert 成员。

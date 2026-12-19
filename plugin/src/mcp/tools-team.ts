@@ -42,7 +42,7 @@ import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome
 import { engineHolderIsHeadless } from "../core/config.js";
 import { LOCK_WAIT_MS, LockBusyError, SessionTurnBusyError, pidAlive, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
-import { appendMailbox, appendMailboxLocked, createMessage, readMailbox, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
+import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, mutateMailbox, readMailbox, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
 import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
 import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, readTeam, repoolUnclaimedTasksLocked, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
@@ -81,6 +81,7 @@ import { deadlockedDependents, revokeAttempt } from "../core/graph.js";
 import { cascadeDependencyDeadlockLocked, staleThresholdMsFromEnv } from "./task-edges.js";
 import { errorResult, invalidParamsError, mapToolError, okResult, ToolError, type ToolResult } from "./protocol.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
+import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding.js";
 import type { ToolDeps } from "./core.js";
 
 const TEAM_ID = DEFAULT_TEAM_ID;
@@ -507,7 +508,7 @@ export async function raceWithSoftBudget<T>(
   }
 }
 
-async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; reasoningLevel?: string; note?: string; contextChars?: number; duty?: string; compact?: boolean }, me: BoundIdentity): Promise<ToolResult> {
+async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; reasoningLevel?: string; note?: string; contextChars?: number; duty?: string; compact?: boolean }, me: BoundIdentity, connectionKey: string): Promise<ToolResult> {
   const { stateRoot, workspace, env } = deps;
   // v0.10.0（组 D / G-25）：职能声明清洗（与 xc_identify 同一纯函数；控制字符清掉、
   // ≤120 字符；声明为空 = 不声明）。锁外快洗，零副作用。
@@ -541,6 +542,7 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
         message: 'no team on disk; register first (xc_identify) or run xc_team init to become lead',
       });
     }
+    await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
     if (leadKeyOf(team) !== me.agentKey) {
       throw new ToolError({
         error: "not_lead",
@@ -718,6 +720,33 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
       // （mcp/identity.ts bindName）已把 names.json 改绑成新 sid，此处再读绑定只能拿到
       // 新 sid、翻平块会被整个跳过（真实联调 S3 实证的根因）。
       const prevSid = plan.prevSid;
+      // 04/C1：换会话号的重供给在计算投产积压之前作废上一任的停机命令。
+      if (prevSid !== result.sessionId) {
+        try {
+          const shutdownIds = (await readMailbox(stateRoot, me.teamId, plan.key))
+            .filter((message) => {
+              const frame = classifyFrame(message.content);
+              return frame.kind === "frame" && frame.frameType === "shutdown-request";
+            })
+            .map((message) => message.id);
+          if (shutdownIds.length > 0) {
+            await mutateMailbox(stateRoot, me.teamId, plan.key, shutdownIds, (message) => ({
+              ...message, discardedAt: message.discardedAt ?? readyAt,
+            }));
+            await logEngineEvent(stateRoot, {
+              event: "member-provision-shutdown-invalidated", teamId: me.teamId,
+              name: plan.key, previousSessionId: prevSid, sessionId: result.sessionId,
+              messageIds: shutdownIds, reason: "superseded-holder-shutdown",
+            });
+          }
+        } catch (error) {
+          await logEngineEvent(stateRoot, {
+            event: "member-provision-shutdown-invalidate-failed", teamId: me.teamId,
+            name: plan.key, previousSessionId: prevSid, sessionId: result.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
       await bindName(stateRoot, plan.key, {
         sessionId: result.sessionId,
         role: "worker",
@@ -1259,7 +1288,7 @@ function assertStopAuthorized(team: TeamState, me: BoundIdentity, key: string): 
   return member;
 }
 
-async function memberStop(deps: ToolDeps, args: { name: string; reason?: string; archive?: boolean }, me: BoundIdentity): Promise<ToolResult> {
+async function memberStop(deps: ToolDeps, args: { name: string; reason?: string; archive?: boolean }, me: BoundIdentity, connectionKey: string): Promise<ToolResult> {
   const { stateRoot, workspace, env } = deps;
   const key = sanitizeKey(args.name);
   if (key === "") throw invalidParamsError(`name ${JSON.stringify(args.name)} sanitizes to an empty key`);
@@ -1270,6 +1299,7 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
   if (preflightTeam === undefined) {
     throw new ToolError({ error: "no_team", message: "no team on disk yet" });
   }
+  await requireCurrentMember(stateRoot, preflightTeam, me, connectionKey, "team-axis");
   assertStopAuthorized(preflightTeam, me, key);
 
   // ---- 停止前留档（C4，缺省 true；写失败不阻断停止——任务照常回池，「不丢」）----
@@ -1300,6 +1330,7 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
     if (team === undefined) {
       throw new ToolError({ error: "no_team", message: "no team on disk yet" });
     }
+    await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
     // 权威复核（V092R-08 预检的锁内副本；错误信封逐字一致）。
     const member = assertStopAuthorized(team, me, key);
 
@@ -1492,13 +1523,13 @@ export function createMemberToolCore(deps: ToolDeps): MemberToolCore {
     async xc_member_add(args, connectionKey) {
       return runTeamTool(async () => {
         const me = identityStore.require(connectionKey);
-        return memberAdd(deps, args, me);
+        return memberAdd(deps, args, me, connectionKey);
       });
     },
     async xc_member_stop(args, connectionKey) {
       return runTeamTool(async () => {
         const me = identityStore.require(connectionKey);
-        return memberStop(deps, args, me);
+        return memberStop(deps, args, me, connectionKey);
       });
     },
   };
@@ -1531,6 +1562,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
 
         const out = await withTeamLock(stateRoot, me.teamId, async () => {
           let team = await readTeam(stateRoot, me.teamId);
+          const hadTeam = team !== undefined;
           if (team === undefined) {
             // 防御分支：注册路径已建队；异常丢失时此处重建（founder=调用者）。
             team = newTeamState({
@@ -1541,6 +1573,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
               now,
             });
           }
+          if (hadTeam) requireCurrentMemberRead(team, me, "team-init");
           // ★R-1：lead_exists 错误载荷补现任 lead 的 sessionId；F-4 接管须显式传 {takeover:true}。
           if (team.leadKey !== undefined && team.leadKey !== me.agentKey && args.takeover !== true) {
             throw new ToolError({
@@ -1633,6 +1666,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           if (team === undefined) {
             throw new ToolError({ error: "no_team", message: "no team on disk yet; register first" });
           }
+          await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
           if (!team.members.some((m) => m.key === me.agentKey)) {
             throw new ToolError({
               error: "not_a_member",
@@ -1793,6 +1827,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           if (team === undefined) {
             throw new ToolError({ error: "no_team", message: "no team on disk yet" });
           }
+          await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
           if (!team.members.some((m) => m.key === me.agentKey)) {
             throw new ToolError({
               error: "not_a_member",
@@ -1880,7 +1915,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
                   message: `任务已取消，但创建者邮箱读不了，无法确认取消回执是否已在；请恢复邮箱后再次执行 xc_team cancel。${detail}`,
                 };
                 await logNoticeDeliveryFailed(stateRoot, payload, err);
-                reissueWarnings.push(`task ${downstream.id} to ${downstream.createdBy}: 读不了，无法确认取消回执是否已在：${detail}`);
+                reissueWarnings.push(`task ${downstream.id} to ${downstream.createdBy}: creator mailbox unreadable, cannot confirm whether the cancel receipt is already there: ${detail}`);
               }
               if (!downstreamFailed && downstreamMailbox !== undefined) {
                 try {
@@ -2102,7 +2137,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             : `Task ${prepared.taskId} already cancelled (${prepared.kind}): cancel receipt already present, nothing appended.`;
           const cascadeLines = prepared.cascadeReceipts.map((item) => item.failed
             ? item.failureReason === "read"
-              ? `Task ${item.taskId} already cancelled (${item.kind}): 创建者邮箱读不了，无法确认取消回执是否已在。`
+              ? `Task ${item.taskId} already cancelled (${item.kind}): creator mailbox unreadable, cannot confirm whether the cancel receipt is already there.`
               : `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt not delivered to ${item.to}.`
             : item.reissued
               ? `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt re-issued to ${item.to}.`
@@ -2224,6 +2259,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
         const prepared = await withTeamLock(stateRoot, me.teamId, async () => {
           const team = await readTeam(stateRoot, me.teamId);
           if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet; register first" });
+          await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
           if (!team.members.some((m) => m.key === me.agentKey)) {
             throw new ToolError({
               error: "not_a_member",
@@ -2347,6 +2383,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
         const out = await withTeamLock(stateRoot, me.teamId, async () => {
           const team = await readTeam(stateRoot, me.teamId);
           if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+          requireCurrentMemberRead(team, me, "lead-release");
           if (leadKeyOf(team) !== me.agentKey) {
             throw new ToolError({
               error: "not_lead",
@@ -2430,6 +2467,7 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
     const me = identityStore.require(connectionKey);
     const team = await readTeam(deps.stateRoot, me.teamId);
     if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+    requireCurrentMemberRead(team, me, "team-axis");
     const now = Date.now();
     const member = team.members.find((m) => m.key === me.agentKey);
     const openTasks = memberOpenTasks(team.tasks, me.agentKey);
@@ -2592,6 +2630,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
     const prepared = await withTeamLock(deps.stateRoot, me.teamId, async () => {
       const team = await readTeam(deps.stateRoot, me.teamId);
       if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+      await requireCurrentMember(deps.stateRoot, team, me, connectionKey, "team-axis");
       if (!team.members.some((m) => m.key === me.agentKey)) {
         throw new ToolError({
           error: "not_a_member",
@@ -2725,7 +2764,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
     // 都不命中才 attemptWake。v0.9.6（V095-14）：wake 态回执带启动确认/三级指标/失败
     // 第三态结构化键。
     let delivered: "wake" | "mailbox" | "skipped" = "skipped";
-    let wakeSkipped: "no-notice" | "repooled" | "no-session-id" | "member-state" | "turn-running" | undefined;
+    let wakeSkipped: "no-notice" | "repooled" | "no-session-id" | "member-state" | "turn-running" | "rebound" | undefined;
     let memberStateSkipText: string | undefined;
     let wakeStartConfirmed: boolean | undefined;
     let wakeTiers: { spawnOk: "ok"; childAlive: "ok" | "no"; consumed: "pending" } | undefined;
@@ -2740,7 +2779,9 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
     } else {
       const team = await readTeam(deps.stateRoot, me.teamId);
       const memberRecord = team?.members.find((m) => m.key === prepared.assignee);
-      if (memberRecord === undefined) {
+      if (memberRecord !== undefined && memberRecord.sessionId !== prepared.toSessionId) {
+        wakeSkipped = "rebound";
+      } else if (memberRecord === undefined) {
         wakeSkipped = "member-state";
         memberStateSkipText = "成员已不在板上";
       } else if (blocksWake(memberState(memberRecord))) {
@@ -2799,9 +2840,11 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
           ? "已入箱（未尝试唤醒：成员没有会话号；pull 兜底）"
           : wakeSkipped === "member-state"
             ? `已入箱（未尝试唤醒：${memberStateSkipText ?? "成员状态挡唤醒"}）`
-            : wakeSkipped === "turn-running"
-              ? "已入箱（未尝试唤醒：成员回合进行中，回合结束后由看门狗补醒）"
-              : "已入箱（未尝试唤醒）"
+            : wakeSkipped === "rebound"
+              ? "已入箱（未尝试唤醒：该花名已换人）"
+              : wakeSkipped === "turn-running"
+                ? "已入箱（未尝试唤醒：成员回合进行中，回合结束后由看门狗补醒）"
+                : "已入箱（未尝试唤醒）"
       : renderDeliveryOutcome(delivered, wakeStartConfirmed);
     if (prepared.repooled === true) {
       return okResult(
@@ -3000,6 +3043,7 @@ export async function handleTeamCompact(
 
     // ---- 闸 1：lead-only（member-add 同款判定与信封）----
     const team = await readTeam(stateRoot, me.teamId);
+    requireCurrentMemberRead(team, me, "team-axis");
     if (team === undefined) {
       throw new ToolError({
         error: "not_lead",
@@ -3401,7 +3445,7 @@ export async function handleTeamCompact(
         + `${noticeSummary}; audit member-compacted.`
         + (catchUp !== undefined
           ? catchUp.warning !== undefined
-            ? ` 补醒没发出去。${catchUp.warning}`
+            ? ` Catch-up wake was not sent after compaction (no automatic retry; see warnings).`
             : ` Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).`
           : ""),
       {

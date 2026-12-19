@@ -23,6 +23,7 @@ import { z } from "zod";
 import { invalidParamsError, okResult, ToolError, type ToolResult } from "./protocol.js";
 import { renderInbox } from "./render.js";
 import { identityStore } from "./identity.js";
+import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding.js";
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { getTask, leadKeyOf, memberOpenTasks, orderedExecutingTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
@@ -336,6 +337,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
         const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
         const consumed = await withTeamLock(stateRoot, me.teamId, async () => {
           const team = (await readTeam(stateRoot, me.teamId)) ?? teamBefore;
+          await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
           const current = await readCurrentMailboxLocked(stateRoot, team, me.agentKey, undefined, diagnostics);
           const unreadAll = current.filter((m) => m.readAt === undefined);
           const thread = args.thread;
@@ -528,21 +530,37 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
           throw invalidParamsError(`unknown messageId "${args.messageId}"; xc_read({scope:"mail"}) only reads your own mailbox history`);
         }
         const itemBudget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env).item;
-        const gate = parseToolFrameType(message.content) === "tool_request"
-          ? await gateToolRequestRender(message, { stateRoot, teamId: me.teamId, readerKey: me.agentKey, now: Date.now(), teamLockHeld: false })
-          : undefined;
+        let gate: ToolGateRenderResult | undefined;
+        if (parseToolFrameType(message.content) === "tool_request") {
+          gate = await withTeamLock(stateRoot, me.teamId, async () => {
+            const team = await readTeam(stateRoot, me.teamId);
+            if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+            await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
+            const gated = await gateToolRequestRender(message, { stateRoot, teamId: me.teamId, readerKey: me.agentKey, now: Date.now(), teamLockHeld: true });
+            if (message.consumedAt === undefined && message.discardedAt === undefined) {
+              await markMailboxConsumed(stateRoot, me.teamId, me.agentKey, [message.id]);
+            }
+            return gated;
+          });
+        } else {
+          requireCurrentMemberRead(await readTeam(stateRoot, me.teamId), me, "team-axis");
+        }
         const source = gate?.text ?? message.content;
         const page = paginateText(source, args.offset, args.limit, itemBudget);
         // v0.9.1（G-12v3 机制 B）：mail scope 读件 = 成员回合实际消费——回写
         // consumedAt（best-effort 团队锁，2s 预算；锁忙跳过，下条/下回合再写）。
         // 防的是「只翻历史不读 inbox」的形态被 limbo 误判成「盖章未消费」。
         // readAt 不动：本 scope 是历史分页通道（§2.8 读路径无锁纪律保留）。
-        if (message.consumedAt === undefined && message.discardedAt === undefined) {
+        if (gate === undefined && message.consumedAt === undefined && message.discardedAt === undefined) {
           try {
             await withTeamLock(stateRoot, me.teamId, async () => {
+              const team = await readTeam(stateRoot, me.teamId);
+              if (team === undefined) return;
+              requireCurrentMemberRead(team, me, "team-axis");
               await markMailboxConsumed(stateRoot, me.teamId, me.agentKey, [message.id]);
             }, { waitMs: 2_000 });
-          } catch {
+          } catch (err) {
+            if (err instanceof ToolError && err.payload["error"] === "identity_stale") throw err;
             /* 锁忙/IO：消费回写尽力而为（inbox scope 的 acknowledge 仍会写） */
           }
         }
@@ -578,6 +596,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
         const me = identityStore.require(connectionKey);
         const team = await readTeam(stateRoot, me.teamId);
         if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+        requireCurrentMemberRead(team, me, "team-axis");
         const task = getTask(team, args.taskId);
         if (task === undefined) throw invalidParamsError(`unknown task "${args.taskId}"`);
         const text = args.field === "evidence"
@@ -695,11 +714,12 @@ function renderStatusLine(hit: MessageStatusHit): string {
  */
 async function messageStatusResult(
   deps: ToolDeps,
-  me: { agentKey: string; teamId: string },
+  me: { agentKey: string; teamId: string; sessionId: string },
   messageId: string,
 ): Promise<ToolResult> {
   const team = await readTeam(deps.stateRoot, me.teamId);
   if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+  requireCurrentMemberRead(team, me, "team-axis");
   const hit = await findMessageStatus(deps.stateRoot, me.teamId, messageId);
   if (hit === undefined) {
     // 拒绝对未知 id 猜态：unknown 不是 8 态之一，是「本队邮箱里没有这条」的如实回答。
@@ -1123,6 +1143,7 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
   const now = Date.now();
   const team = await readTeam(deps.stateRoot, me.teamId);
   if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+  requireCurrentMemberRead(team, me, "team-axis");
   const filter = resolveHandoffFilter(args.id, team);
   if (filter === undefined) {
     const candidates = handoffIdCandidates(team);

@@ -24,19 +24,22 @@
  */
 
 import { identityStore, type BoundIdentity } from "./identity.js";
-import { errorResult, mapToolError, okResult, ToolError, type ToolResult } from "./protocol.js";
+import { requireCurrentMember } from "./member-binding.js";
+import { errorResult, invalidParamsError, mapToolError, okResult, ToolError, type ToolResult } from "./protocol.js";
 import { LockBusyError } from "../core/lock.js";
-import { appendMailbox, createMessage, FRAME_TYPES } from "../core/mailbox.js";
+import { appendMailboxLocked, createMessage, FRAME_TYPES } from "../core/mailbox.js";
+import { withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
 import { sanitizeKey } from "../core/sanitize.js";
-import { readTeam } from "../core/teamstate.js";
+import { getTask, readTeam } from "../core/teamstate.js";
+import { redactSummarySecrets } from "../core/mail-summary.js";
 import { memberState } from "../core/types.js";
 import { appendHeldMessage, readInboundPolicy } from "../core/policy.js";
 import { parseToolFrameType } from "../core/toolrelay.js";
 // v0.9.9（V098-02）：hold 挡下 steer 的如实回执块（与内核 hold 分支同源，防两处漂移）
 // + steer 权限闸（直调组装链核心时的第二道防线）。tools-relay.ts 对本模块只有
 // type-only 反向依赖（ToolDeps），无运行时环。
-import { authorizeSteerForTeamAxis, steerHeldReceipt, validateReplyTarget, type SteerAuthorizedFlag } from "./tools-relay.js";
+import { authorizeSteerForTeamAxis, resolveMessageRefs, steerHeldReceipt, validateReplyTarget, type SteerAuthorizedFlag } from "./tools-relay.js";
 import type { RelayArgs } from "./tools-relay.js";
 import type { ToolCore, ToolDeps } from "./core.js";
 import type { TeamMessage } from "../core/types.js";
@@ -68,7 +71,7 @@ function chatExtrasOf(args: Parameters<ToolCore["xc_message"]>[0]): ChatExtras {
  * 顺序契约（server.ts）：withTaskEdges 在内、withGuards 在外——守卫先于一切边沿动作。
  */
 export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
-  const { stateRoot, env } = deps;
+  const { stateRoot, workspace, env } = deps;
 
   /** removed 成员硬拒（§7.3.3）：roster 中该成员已是 removed → 结构化拒绝。 */
   async function assertCallerNotRemoved(me: BoundIdentity): Promise<void> {
@@ -107,8 +110,8 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
     }
   }
 
-  /** chat 入站策略执行（§7.4-I4）：仅 chat 到这里；source 字段不成对/自发消息等
-   * 异常参数原样透传给内层校验（保持 v0.1.0 错误口径不变）。
+  /** chat 入站策略执行（§7.4-I4）：仅 chat 到这里；自发消息与「有 attempt、无 task」
+   * 的非法来源形态直通内核校验，其余发送继续走本层策略临界区。
    * v0.6：队内轴发送入参为 RelayArgs（`msg` 必填；forwardOf 已砍）——hold 隔离副本
    * 的 forwardOf 指针占位一并移除（转发机制在主路径即被显式拒绝，不可达）。
    * v0.9.9（V098-02）：hold 分支补 **steer 归一 + 元数据保留 + 如实回执**——
@@ -122,13 +125,15 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
     gated(args, connectionKey, async (a, ck) => {
       const me = identityStore.require(ck);
       // Production preflight: replyTo must be rejected before hold/refuse can write.
+      let replyParent: TeamMessage | undefined;
       if (a.replyTo !== undefined && a.msg !== undefined && a.withdrawMessageIds === undefined) {
-        await validateReplyTarget({ stateRoot, teamId: me.teamId, senderKey: me.agentKey, replyTo: a.replyTo });
+        replyParent = await validateReplyTarget({ stateRoot, teamId: me.teamId, senderKey: me.agentKey, replyTo: a.replyTo });
       }
       const toKey = sanitizeKey(a.to);
-      // v0.1.0 错误口径保留：自发消息 / source 字段不成对 → 内层 invalid_params。
+      // v0.10.10（04 审查后修订）：只有「有 attempt、无 task」这一种内核非法形态直通；
+      // 只带 sourceTaskId 是合法输入，必须继续走守卫层的策略临界区。
       if (toKey === me.agentKey) return core.xc_message(a, ck);
-      if ((a.sourceTaskId === undefined) !== (a.sourceAttemptId === undefined)) {
+      if (a.sourceAttemptId !== undefined && a.sourceTaskId === undefined) {
         return core.xc_message(a, ck);
       }
       // v0.7（C6，DESIGN-V0.7 §2.2）：C6/C7 协议帧免入站策略——与文件头注「协议帧
@@ -163,11 +168,48 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
         // v0.9（G-2）：软中断元数据同样保留（接受审阅后信封横幅随读取面渲染不丢）。
         // v0.9.9（V098-02）：steer 元数据同样保留（J1/J2/J3 的读面宽容拷贝认它；
         // 字段白名单在 core/types.ts 非本文件域，故与 tools-relay.ts 主路径同款补键）。
-        const msg = createMessage(me.agentKey, toKey, a.msg, chatExtrasOf(a));
-        if (urgent) msg.urgent = true;
-        if (interruptRequested) msg.interrupt = true;
-        if (steerRequested) (msg as TeamMessage & { steer?: boolean }).steer = true;
-        await appendHeld(stateRoot, me.teamId, toKey, msg);
+        const refs = await resolveMessageRefs(workspace, a.refs);
+        const content = a.msg;
+        const replyExtras = replyParent === undefined ? {} : {
+          replyToFrom: replyParent.from,
+          replyToExcerpt: redactSummarySecrets(replyParent.content.split(/\r?\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
+        };
+        const msg = await withTeamLock(stateRoot, me.teamId, async () => {
+          const team = await readTeam(stateRoot, me.teamId);
+          if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+          await requireCurrentMember(stateRoot, team, me, ck, "team-axis");
+          // 与内核正常路径同源：显式来源按任务板复验，只给 task 时补当前 attempt。
+          const source: { sourceTaskId?: string; sourceAttemptId?: string; sourceTaskStatus?: TeamMessage['sourceTaskStatus'] } = chatExtrasOf(a);
+          if (source.sourceTaskId !== undefined) {
+            const task = getTask(team, source.sourceTaskId);
+            if (task === undefined) throw invalidParamsError(`unknown sourceTaskId "${source.sourceTaskId}"`);
+            const sourceAttemptId = source.sourceAttemptId ?? task.attemptId;
+            if (sourceAttemptId === null) {
+              throw new ToolError({
+                error: "source_attempt_unavailable", sourceTaskId: task.id,
+                message: `source task "${task.id}" has no attempt yet; ask the assignee to call xc_claim first`,
+              });
+            }
+            if (task.assignee !== me.agentKey || sourceAttemptId !== task.attemptId) {
+              throw new ToolError({
+                error: "stale_source_attempt", sourceTaskId: source.sourceTaskId,
+                message: "stale or foreign source attempt; stop sending results from the revoked task",
+              });
+            }
+            source.sourceAttemptId = sourceAttemptId;
+            source.sourceTaskStatus = task.status;
+          }
+          const heldMessage = createMessage(me.agentKey, toKey, content, {
+            ...source,
+            ...(urgent ? { urgent: true } : {}),
+            ...(interruptRequested ? { interrupt: true } : {}),
+            ...(a.replyTo !== undefined ? { replyTo: a.replyTo, ...replyExtras } : {}),
+          });
+          if (refs !== undefined) heldMessage.refs = refs;
+          if (steerRequested) (heldMessage as TeamMessage & { steer?: boolean }).steer = true;
+          await appendHeld(stateRoot, me.teamId, toKey, heldMessage);
+          return heldMessage;
+        });
         return okResult(
           `Message held by inbound policy (mode=hold, source=${policy.source}): quarantined in ` +
             `${toKey}.held.jsonl; hooks/wakes never see it until xc_review accepts it.`,
@@ -178,6 +220,7 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
             delivered: "held",
             policy: "hold",
             ...(urgent ? { urgent: true } : {}),
+            ...(refs !== undefined ? { refs } : {}),
             // held 件不带 envelope 标注——信封未进可读邮箱（接受审阅后随元数据渲染）。
             // v0.9.9（V098-02）：steer 请求 → 明说「steer 未执行」（与内核 hold 分支
             // 同一形状 + E3 顶层别名，防两处漂移）。非 steer 路径仍不带 interrupt 块
@@ -197,14 +240,14 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
         JSON.stringify({ type: "delivery-refused", teamId: me.teamId, to: toKey, reason: "inbound policy refuse" }),
         { deliveryClaimedAt: now },
       );
-      await appendMailbox(stateRoot, me.teamId, me.agentKey, receipt);
-      await logEngineEvent(stateRoot, {
-        event: "inbound-refused",
-        teamId: me.teamId,
-        from: me.agentKey,
-        to: toKey,
-        messageId: receipt.id,
-        policySource: policy.source,
+      await withTeamLock(stateRoot, me.teamId, async () => {
+        const team = await readTeam(stateRoot, me.teamId);
+        if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+        await requireCurrentMember(stateRoot, team, me, ck, "team-axis");
+        await appendMailboxLocked(stateRoot, me.teamId, me.agentKey, receipt);
+        await logEngineEvent(stateRoot, {
+          event: "inbound-refused", teamId: me.teamId, from: me.agentKey, to: toKey, messageId: receipt.id, policySource: policy.source,
+        });
       });
       return errorResult({
         error: "inbound_refused",

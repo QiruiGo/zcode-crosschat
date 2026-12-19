@@ -24,7 +24,7 @@
  *
  * @module core/toolgate
  */
-import { appendMailbox, appendMailboxLocked, createMessage } from './mailbox.js';
+import { appendMailboxLocked, createMessage, readMailbox } from './mailbox.js';
 import { logEngineEvent } from './log.js';
 import { leadKeyOf, readTeam } from './teamstate.js';
 import {
@@ -54,7 +54,7 @@ export interface ToolGateContext {
   readerKey: string;
   now: number;
   /** 调用方是否已持该团队锁；决定门内回执使用锁内还是自动追加形态。 */
-  teamLockHeld: boolean;
+  teamLockHeld: true;
 }
 
 export type ToolGateOutcome = 'pass' | 'refuse';
@@ -117,11 +117,6 @@ function readRequestShape(content: string): ToolRequestFrame | undefined {
 // 侧效应（首次拒 / lead 待批通知）
 // ---------------------------------------------------------------------------
 
-/** 门内回执的锁态由调用方声明；历史分页在 04 前仍走自动形态。 */
-async function appendToolGateMailbox(ctx: ToolGateContext, agentKey: string, message: TeamMessage): Promise<void> {
-  await (ctx.teamLockHeld ? appendMailboxLocked : appendMailbox)(ctx.stateRoot, ctx.teamId, agentKey, message);
-}
-
 /** 回投请求方一帧 tool_result{refused,reason}（§2.6/§2.7；from=执行方）。 */
 async function replyRefusal(
   ctx: ToolGateContext,
@@ -130,7 +125,7 @@ async function replyRefusal(
 ): Promise<string> {
   const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, reason, ctx.now);
   const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: ctx.now });
-  await appendToolGateMailbox(ctx, ledger.from, msg);
+  await appendMailboxLocked(ctx.stateRoot, ctx.teamId, ledger.from, msg);
   return msg.id;
 }
 
@@ -148,7 +143,7 @@ async function notifyLeadApprovalRequest(
     + `or call xc_review({action:"approve", axis:"approval", id:"${ledger.requestId}"})`;
   const frame = buildApprovalRequest(ledger.requestId, ledger.from, ledger.tool, ledger.reason, ledger.expiresAt, approveHow);
   const msg = createMessage('engine', leadKey, JSON.stringify(frame), { deliveryClaimedAt: ctx.now });
-  await appendToolGateMailbox(ctx, leadKey, msg);
+  await appendMailboxLocked(ctx.stateRoot, ctx.teamId, leadKey, msg);
   await logEngineEvent(ctx.stateRoot, {
     event: 'tool-approval-request',
     teamId: ctx.teamId,
@@ -204,9 +199,23 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
   if (ledger === undefined) {
     // fail-closed：台账缺失（从未建立/被清/损坏）——遮蔽 + 回投信封 from + 审计。
     const reason = 'request ledger missing';
+    // 04：台账缺失没有可迁移的真源，以请求方箱内同 requestId 的拒收回执去重。
+    const existing = (await readMailbox(ctx.stateRoot, ctx.teamId, message.from)).some((entry) => {
+      try {
+        const receiptFrame = JSON.parse(entry.content) as Record<string, unknown>;
+        return receiptFrame['type'] === 'tool_result' && receiptFrame['status'] === 'refused' && receiptFrame['requestId'] === frame.requestId;
+      } catch { return false; }
+    });
+    if (existing) {
+      await logEngineEvent(ctx.stateRoot, {
+        event: 'tool-decision', teamId: ctx.teamId, requestId: frame.requestId,
+        decision: 'refused', reason, from: message.from, to: message.to, tool: frame.tool, duplicateReceipt: true,
+      });
+      return { gate: 'refuse', requestId: frame.requestId, state: 'unknown', reason, text: maskedToolRequestText(frame.requestId, 'unknown', reason), transitioned: false };
+    }
     const receiptFrame = buildRefusedToolResult(frame.requestId, frame.tool, message.to, reason, ctx.now);
     const receipt = createMessage(message.to, message.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: ctx.now });
-    await appendToolGateMailbox(ctx, message.from, receipt);
+    await appendMailboxLocked(ctx.stateRoot, ctx.teamId, message.from, receipt);
     await logEngineEvent(ctx.stateRoot, {
       event: 'tool-decision',
       teamId: ctx.teamId,

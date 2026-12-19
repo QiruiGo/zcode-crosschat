@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { appendMailbox, createMessage, readMailbox } from "../core/mailbox";
-import { newTeamState, writeTeam } from "../core/teamstate";
+import { newTeamState, readTeam, writeTeam } from "../core/teamstate";
 import { writeSession } from "../core/registry";
 import type { TeamMember, TeamState } from "../core/types";
 import { WORKSPACE_CONFIG_FILENAME, workspaceConfigFile } from "../core/config";
@@ -354,10 +354,7 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
   it("F6 sessionNotFound retry uses the shared busy gate and marks wakeDeferred", async () => {
     await seedTeamWithMember("engine", "sess_b");
     await seedSessionRecord("sess_b", "b");
-    // 先固定重绑目标为忙态，避免失败侦听与测试写盘竞态决定重试是否走 busy gate。
-    await seedTeamWithMember("engine", "sess_b2");
-    await writeSession(root, { sessionId: "sess_b2", cwd: "D:\\ws", startedAt: 1, lastSeen: 1,
-      boundName: "b", liveness: "running", livenessTs: Date.now() });
+    // 初始目标仍是 sess_b；失败侦听落盘时再换绑并写忙态，避免与入口复验竞态。
     const messageId = await seedMailbox();
     const captured: CapturedSpawn[] = [];
     await attemptWake(baseReq({
@@ -365,7 +362,21 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
       receiptIds: [messageId],
       watchWindowMs: 1500,
       watchPollMs: 20,
-      spawn: spawnThenLog(captured, 100, "Error: Session not found: sess_b"),
+      spawn: (opts: SpawnResumeOptions): SpawnResumeResult => {
+        captured.push(opts);
+        setTimeout(() => {
+          void (async () => {
+          mkdirSync(dirname(opts.logFile), { recursive: true });
+          appendFileSync(opts.logFile, "Error: Session not found: sess_b\n");
+          const team = (await readTeam(root, "default"))!;
+          team.members.find((member) => member.key === "b")!.sessionId = "sess_b2";
+          await writeTeam(root, team);
+          writeSession(root, { sessionId: "sess_b2", cwd: "D:\\ws", startedAt: 1, lastSeen: 1,
+            boundName: "b", liveness: "running", livenessTs: Date.now() });
+          })();
+        }, 100);
+        return { pid: 4242, logFile: opts.logFile };
+      },
     }));
     expect(await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-retry-skipped"
       && e["reason"] === "recipient-turn-running: 目标会话回合进行中，只落邮箱，交由 Stop 或看门狗补醒"))).toBe(true);
@@ -462,7 +473,7 @@ describe("V090-05 attemptWake：engine 标行被交互式会话接管后不被�
     await seedMailbox();
     seedConfig(JSON.stringify({ wake_enabled: true }));
     const captured: CapturedSpawn[] = [];
-    const res = await attemptWake(baseReq({ env: { XC_MEM_WAKE_GATE: "off" }, spawn: fakeSpawn(74, captured) }));
+    const res = await attemptWake(baseReq({ toSessionId: "sess_INT_B", env: { XC_MEM_WAKE_GATE: "off" }, spawn: fakeSpawn(74, captured) }));
     expect(res.delivered).toBe("wake");
     expect(captured).toHaveLength(1);
     const wake = readEngineEvents().find((e) => e["event"] === "wake")!;

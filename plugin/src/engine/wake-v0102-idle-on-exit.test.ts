@@ -32,7 +32,7 @@
  * 本文件共 **11 例**（上表 8 条契约中第 3 条含「超窗放行」对照例、第 7 条含「重试后
  * 成功不误报审计」对照例，故例数多于契约条数）。
  */
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -92,6 +92,14 @@ async function seedResidualRecord(ts: number): Promise<void> {
     livenessTs: ts,
     lastEventTs: ts,
   });
+}
+
+/** spawn 回调内同步播种，确保忙闸先看到 idle，而监视首拍已看到 running 残留。 */
+function seedResidualRecordSync(ts: number): void {
+  writeFileSync(join(root, "registry", "sessions", "sess_b.json"), JSON.stringify({
+    sessionId: "sess_b", cwd: "D:\\ws", startedAt: 1, lastSeen: ts,
+    liveness: "running", livenessTs: ts, lastEventTs: ts,
+  }));
 }
 
 async function seedMailbox(): Promise<string> {
@@ -186,11 +194,11 @@ describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
       lifecycleWindowMs: 5_000,
       pidAliveProbe: () => false, // 唤醒子已亡（被杀/崩溃/退出码不可观测一律视为回合已结束）
       spawn: (opts: SpawnResumeOptions): SpawnResumeResult => {
+        seedResidualRecordSync(Date.now() - 30_000);
         opts.onHelperSpawned?.(ghostPid);
         return { pid: 4242, logFile: opts.logFile };
       },
     }));
-    await seedResidualRecord(Date.now() - 30_000); // 唤醒已发起后模拟上一回合残留
     expect(await waitUntil(async () => (await readSession(root, "sess_b"))?.liveness === "idle")).toBe(true);
     const record = await readSession(root, "sess_b");
     expect(record?.livenessTs).toBeGreaterThan(Date.now() - 60_000); // 翻转时刻 = 观测时刻附近
@@ -278,11 +286,11 @@ describe("v0.10.2 修复①：唤醒子进程退出即翻 idle", () => {
       lifecycleWindowMs: 5_000,
       pidAliveProbe: () => false,
       spawn: (opts: SpawnResumeOptions): SpawnResumeResult => {
+        seedResidualRecordSync(Date.now() - 30_000);
         opts.onHelperSpawned?.(0x7ffffff3);
         return { pid: 4242, logFile: opts.logFile };
       },
     }));
-    await seedResidualRecord(Date.now() - 30_000);
     expect(await waitUntil(async () => (await readSession(root, "sess_b"))?.liveness === "idle")).toBe(true);
     expect(await waitUntil(() => sessionIdleEvents().length >= 1)).toBe(true);
     expect(sessionIdleEvents()[0]!["reason"]).toBe("wake-child-exit");

@@ -161,7 +161,7 @@ describe("member_add 名额闸（A12 修复重放：max=2，lead+failed 不计�
 
   it("非 lead 调用者仍被 not_lead 硬拒（名额修复不触碰 lead 校验）", async () => {
     await bindLead();
-    await writeTeam(stateRoot, teamWith([member("ldr1", "ready")]));
+    await writeTeam(stateRoot, teamWith([member("ldr1", "ready"), { ...member("peon", "ready"), sessionId: "sess_peon" }]));
     identityStore.bind("conn-other", {
       sessionKey: "xc:default:peon", teamId: "default", name: "peon", agentKey: "peon",
       sessionId: "sess_peon", role: "worker", boundAt: Date.now(),

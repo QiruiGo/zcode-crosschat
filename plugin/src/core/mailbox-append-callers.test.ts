@@ -3,6 +3,7 @@
  * v0.10.10-05（门禁返修）：xc_report 的同终态补回执新增一处锁内追加，登记数 2→3、总数 34→35。
  * v0.10.10-05（改板后通知收口）：xc_cancel 的取消回执补发新增一处锁内追加，登记数 1→2、总数 35→36。
  * v0.10.10-05（复审后修订）：上游补发顺带补级联回执，xc_cancel 锁内追加 2→3、总数 36→37。
+ * v0.10.10-04：审批决定、策略拒收与审批门改为锁内形态；接管锁内助手提取后改名，总数仍 37。
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
@@ -38,12 +39,12 @@ const CALLERS: CallerRule[] = [
   { file: 'mcp/task-edges.ts', form: 'auto', fn: 'closeLeadApprovalRequest', count: 1 },
   { file: 'core/teamstate.ts', form: 'locked', fn: 'repoolUnclaimedTasksLocked', count: 1 },
   { file: 'core/policy.ts', form: 'locked', fn: 'acceptHeldMessages', count: 1 },
-  { file: 'mcp/tools-identify.ts', form: 'locked', fn: 'takeoverRevokeTasks', count: 1 },
-  { file: 'mcp/tools-review.ts', form: 'auto', fn: 'handleApprovalDecision', count: 2 },
-  { file: 'mcp/guards.ts', form: 'auto', fn: 'guardedMessage', count: 1 },
-  { file: 'core/toolgate.ts', form: 'context', fn: 'replyRefusal', count: 1 },
-  { file: 'core/toolgate.ts', form: 'context', fn: 'notifyLeadApprovalRequest', count: 1 },
-  { file: 'core/toolgate.ts', form: 'context', fn: 'gateToolRequestRender', count: 1 },
+  { file: 'mcp/tools-identify.ts', form: 'locked', fn: 'takeoverRevokeTasksLocked', count: 1 },
+  { file: 'mcp/tools-review.ts', form: 'locked', fn: 'handleApprovalDecision', count: 2 },
+  { file: 'mcp/guards.ts', form: 'locked', fn: 'guardedMessage', count: 1 },
+  { file: 'core/toolgate.ts', form: 'locked', fn: 'replyRefusal', count: 1 },
+  { file: 'core/toolgate.ts', form: 'locked', fn: 'notifyLeadApprovalRequest', count: 1 },
+  { file: 'core/toolgate.ts', form: 'locked', fn: 'gateToolRequestRender', count: 1 },
   { file: 'engine/watchdog.ts', form: 'auto', fn: 'notifyAndWake', count: 1 },
   { file: 'engine/wake.ts', form: 'auto', fn: 'notifyLeadUrgent', count: 1 },
 ];
@@ -94,7 +95,7 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
       const visit = (node: ts.Node): void => {
         if (ts.isCallExpression(node)) {
           const name = callName(node);
-          if (name === 'appendMailbox' || name === 'appendMailboxLocked' || name === 'appendToolGateMailbox') {
+          if (name === 'appendMailbox' || name === 'appendMailboxLocked') {
             actual.push({
               file: rel,
               form: name === 'appendMailboxLocked' ? 'locked' : name === 'appendMailbox' ? 'auto' : 'context',
@@ -149,10 +150,11 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
     expect(malformedReferences).toEqual([]);
   });
 
-  it('审批门按调用方声明的 teamLockHeld 选择锁内或自动形态', () => {
+  it('审批门只允许锁内形态', () => {
     const source = readFileSync(join(SRC, 'core', 'toolgate.ts'), 'utf8');
-    expect(source).toContain('teamLockHeld: boolean');
-    expect(source).toMatch(/ctx\.teamLockHeld\s*\?\s*appendMailboxLocked\s*:\s*appendMailbox/);
+    expect(source).toContain('teamLockHeld: true');
+    expect(source).toContain('appendMailboxLocked(ctx.stateRoot, ctx.teamId');
+    expect(source).not.toMatch(/appendMailbox\(/);
   });
 
   it('撤回整文件改写使用锁内形态，旧名不得再导出', () => {

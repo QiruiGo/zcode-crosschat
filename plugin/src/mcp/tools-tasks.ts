@@ -40,6 +40,7 @@ import {
 import { withRegistryLock, withTeamLock, withSessionTurnLock, SessionTurnBusyError } from "../core/lock.js";
 import { attemptWake } from "../engine/wake.js";
 import { identityStore } from "./identity.js";
+import { requireCurrentMember } from "./member-binding.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { DEFAULT_TEAM_ID, memberState, TERMINAL_TASK_STATUSES, TASK_PRIORITIES, plausibleLivenessTs } from "../core/types.js";
 import { sessionTurnInProgress } from "../core/liveness.js";
@@ -696,6 +697,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               teamResetWarning = await noteTeamReset(stateRoot, me.teamId);
               team = newTeamState({ teamId: me.teamId, name: me.teamId, founderKey: me.agentKey, now });
             }
+            await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
             requireMember(team, toKey); // §2.6：to 必须是已注册成员
             // v0.7.2（C8-B3 修复）：已停机（removed）成员不接受派单（显式拒绝，不建单）。
             await requireDispatchTarget(stateRoot, team, toKey, now);
@@ -987,7 +989,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           const out = await withTeamLock(stateRoot, me.teamId, async () => {
             const team = await readTeam(stateRoot, me.teamId);
             if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet; register first" });
-            requireMember(team, me.agentKey); // 会籍有效（§2.6）
+            await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
             if (team.phase === "halted") {
               throw new ToolError({ error: "team_halted", message: `team "${me.teamId}" is halted` });
             }
@@ -1249,7 +1251,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           const out = await withTeamLock(stateRoot, me.teamId, async () => {
             const team = await readTeam(stateRoot, me.teamId);
             if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
-            requireMember(team, me.agentKey);
+            await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
             const task = getTask(team, args.taskId);
             if (task === undefined) throw invalidParamsError(`unknown task "${args.taskId}"`);
             if (task.assignee !== null && task.assignee !== me.agentKey) {

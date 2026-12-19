@@ -770,8 +770,8 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     mkdirSync(file);
     const retry = await callTool(client, "xc_team", { action: "cancel", taskId: upstream });
     expect(retry.isError).toBeFalsy();
-    expect(toolPayload(retry)["warnings"]).toEqual([expect.stringContaining("读不了，无法确认取消回执是否已在")]);
-    expect(retry.content[0]!.text).toContain("读不了，无法确认取消回执是否已在");
+    expect(toolPayload(retry)["warnings"]).toEqual([expect.stringContaining("creator mailbox unreadable, cannot confirm whether the cancel receipt is already there")]);
+    expect(retry.content[0]!.text).toContain("creator mailbox unreadable, cannot confirm whether the cancel receipt is already there");
     expect(retry.content[0]!.text).not.toContain(`cancel receipt not delivered to c`);
     expect(cancelReceipts("a", upstream)).toHaveLength(1);
     rmdirSync(file);

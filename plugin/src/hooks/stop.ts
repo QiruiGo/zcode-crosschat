@@ -13,6 +13,7 @@ import {
   auditHookFailure,
   auditStateRootAnchorStale,
   boundNamesForSession,
+  boundNameStillOwned,
   collectBoundUnread,
   emitAdditionalContext,
   HOOK_LOCK_WAIT_MS,
@@ -116,7 +117,9 @@ export async function runStopHook(): Promise<void> {
             byMailbox.set(message.to, ids);
           }
           for (const [name, ids] of byMailbox) {
-            await markMailboxGuarded(ctx.stateRoot, DEFAULT_TEAM_ID, name, ids);
+            if (await boundNameStillOwned(ctx.stateRoot, sessionId, name)) {
+              await markMailboxGuarded(ctx.stateRoot, DEFAULT_TEAM_ID, name, ids);
+            }
           }
         }, { waitMs: HOOK_LOCK_WAIT_MS });
       } catch (error) {

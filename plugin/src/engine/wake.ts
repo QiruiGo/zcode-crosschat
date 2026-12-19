@@ -4189,6 +4189,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   //    注：旧版「不碰磁盘先判」的优化随分层取消——file 层与成员身份都在盘上，
   //    这是 G-6「配置跟工作区走」决策的固有代价（小文件、投递频率级读取）。
   const target = await readWakeTargetMember(stateRoot, req.teamId, toKey);
+  const targetReboundAtEntry = target !== undefined && target.sessionId !== "" && target.sessionId !== req.toSessionId;
   const wakeTeam = await readTeam(stateRoot, req.teamId).catch(() => undefined);
   const wakeLeadKey = wakeTeam !== undefined ? leadKeyOf(wakeTeam) : undefined;
   // v0.9.8（S1）：steer 目标分类（**早分类**——attemptWake 的每条返回路径都要能带
@@ -4398,6 +4399,11 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(pre.reason) }, { skipReason: pre.reason });
   }
+  // 入口比对只记录；分层闸的既有 wake-skipped 语义优先，放行后才放弃已换人的目标。
+  if (targetReboundAtEntry) {
+    await logEngineEvent(stateRoot, { event: "wake-abandoned-rebound", teamId: req.teamId, to: toKey });
+    return attachSteer({ delivered: "mailbox", note: "target member was rebound; wake abandoned" }, { skipReason: "目标花名已换人" });
+  }
   // v0.10.4 B6: ordinary wakes always take the turn lock. Steer may preempt only
   // when the locked snapshot confirms a live turn; an idle steer degrades to a
   // normal wake and immediately rechecks the busy gate before proceeding.
@@ -4577,7 +4583,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // 恒缺，规格宣称不实且 V094-04 的两面判据分裂不可观测）。
   type NonceIssue =
     | { kind: "issued"; token: string; inflight?: StoredWakeNonce }
-    | { kind: "blocked"; inflight: StoredWakeNonce };
+    | { kind: "blocked"; inflight: StoredWakeNonce }
+    | { kind: "abandoned" };
   let nonceIssue: NonceIssue;
   try {
     nonceIssue = await withRegistryLock(stateRoot, async (): Promise<NonceIssue> => {
@@ -4588,6 +4595,12 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       // 则在锁内复验命中后直接 mailbox 降级。
       if (lockedInflight !== undefined && req.steer === undefined) {
         return { kind: "blocked", inflight: lockedInflight };
+      }
+      const currentTeam = await readTeam(stateRoot, req.teamId);
+      const holder = currentTeam?.members.find((member) => member.key === toKey);
+      if (holder !== undefined && holder.sessionId !== "" && holder.sessionId !== req.toSessionId) {
+        await logEngineEvent(stateRoot, { event: "wake-abandoned-rebound", teamId: req.teamId, to: toKey });
+        return { kind: "abandoned" };
       }
       const created = await createWakeNonce(stateRoot, {
         teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, now,
@@ -4615,6 +4628,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
     }
+  }
+  if (nonceIssue.kind === "abandoned") {
+    return attachSteer({ delivered: "mailbox", note: "target member was rebound before ticket issuance; wake abandoned" }, { skipReason: "目标花名已换人" });
   }
   if (nonceIssue.kind === "blocked") {
     const d = decideDelivery({ wakeGate: gate, ownerAbsent: req.ownerAbsent, inflight: true });

@@ -886,9 +886,11 @@ describe('v0.10.6 A2/B3/C2：时效门槛与边界', () => {
     // 的用例时序互等死锁（原 advance(INTERVAL) 的 void tick() 同款 fire-and-forget）。
     const tick1 = handle?.runTick();
     await waitFor(() => connector.queriedSessions().includes('run-1'), '迁移已进入锁队列');
-    const promptWrite = refreshSessionLastSeen(root, 'run-1', { now: NOW });
+    // 新回合写入与生产钩子同纪律：调用方持 registry 锁。先完成写入再放开锁，
+    // 确保迁移出锁后一定看到新 lastTurnTs，避免无锁写入与迁移获取锁的调度竞态。
+    await refreshSessionLastSeen(root, 'run-1', { now: NOW });
     releaseLock();
-    await Promise.all([holding, promptWrite, tick1 ?? Promise.resolve()]); // 真定时器下锁退避自然推进
+    await Promise.all([holding, tick1 ?? Promise.resolve()]); // 真定时器下锁退避自然推进
     await handle?.runTick(); // 再直驱一拍完成（原 advance(INTERVAL * 2)）
     expect((await readSession(root, 'run-1'))?.liveness).toBe('running');
     expect((await readSession(root, 'run-1'))?.lastTurnTs).toBe(NOW);

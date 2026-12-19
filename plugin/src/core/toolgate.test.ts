@@ -18,7 +18,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { gateToolRequestRender, maskedToolRequestText, approvedToolRequestText } from './toolgate.js';
+import { gateToolRequestRender, maskedToolRequestText, approvedToolRequestText, type ToolGateContext } from './toolgate.js';
 import { createToolRequest, readToolRequest, type ToolRequestLedger } from './toolledger.js';
 import { writeApprovalFile, type ApprovalFile } from './toolapproval.js';
 import { newTeamState, writeTeam } from './teamstate.js';
@@ -77,8 +77,8 @@ async function seedLedger(overrides: Partial<ToolRequestLedger> = {}): Promise<v
   });
 }
 
-function ctx(now = NOW, readerKey = 'aye') {
-  return { stateRoot, teamId: 'default', readerKey, now, teamLockHeld: false };
+function ctx(now = NOW, readerKey = 'aye'): ToolGateContext {
+  return { stateRoot, teamId: 'default', readerKey, now, teamLockHeld: true };
 }
 
 async function approvalFile(overrides: Partial<ApprovalFile> = {}): Promise<void> {

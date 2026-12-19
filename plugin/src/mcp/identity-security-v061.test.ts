@@ -237,6 +237,7 @@ describe("安全对-4（P1）：takeover 对活成员的真实防护（红队 se
     );
     expect(result.isError).toBe(true);
     expect(payload.error).toBe("takeover_live_holder");
+    expect(payload.source).toBe("peer-record");
     expect(payload.agentKey).toBe("victim");
     expect(payload.sessionId).toBe("sess-victim");
     expect(payload.boundPid).toBe(livePid);

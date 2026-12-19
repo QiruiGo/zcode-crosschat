@@ -22,11 +22,12 @@
 import { z } from "zod";
 import { invalidParamsError, okResult, ToolError, type ToolResult } from "./protocol.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
+import { requireCurrentMember } from "./member-binding.js";
 import { errorResult, mapToolError } from "./protocol.js";
 import { LockBusyError, withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
 import { acceptHeldMessages, discardHeldMessages, readHeldMessages } from "../core/policy.js";
-import { appendMailbox, createMessage } from "../core/mailbox.js";
+import { appendMailboxLocked, createMessage } from "../core/mailbox.js";
 import { leadKeyOf, readTeam } from "../core/teamstate.js";
 import { approvalsFile } from "../core/paths.js";
 import { listPendingToolRequests, readToolRequest, updateToolRequest } from "../core/toolledger.js";
@@ -121,166 +122,171 @@ async function handleApprovalDecision(
   me: BoundIdentity,
   args: ReviewArgs,
   action: "approve" | "deny",
+  connectionKey: string,
 ): Promise<ToolResult> {
   const { stateRoot } = deps;
   const requestId = args.id;
   if (requestId === undefined || requestId === "") {
     throw invalidParamsError(`action "${action}" requires "id" (the tool_request requestId)`);
   }
-  const now = Date.now();
-  const ledger = await readToolRequest(stateRoot, requestId);
-  if (ledger === undefined) {
-    throw new ToolError({
-      error: "tool_request_not_found",
-      requestId,
-      message: `no tool_request ledger for "${requestId}" — the request may have expired and been cleaned up`,
-    });
-  }
-  // 终态闸（§3.1；v0.7.2 C7-B6）：已回投（executed/error）或已过期（expired）的
-  // 请求不再接受任何审批动作——不写审批文件、不发回执、不改台账。
-  if (ledger.state === "executed" || ledger.state === "error" || ledger.state === "expired") {
-    throw new ToolError({
-      error: "request_already_finalized",
-      requestId,
-      ledgerState: ledger.state,
-      message: `tool-transfer request "${requestId}" is already final (state=${ledger.state}); `
-        + "an approval cannot be added after the request has been answered or has expired — "
-        + "ask the requester to send a fresh request",
-    });
-  }
-
-  if (action === "approve") {
-    // lead 闸（§3.2）。
+  return await withTeamLock(stateRoot, me.teamId, async () => {
     const team = await readTeam(stateRoot, me.teamId);
-    const leadKey = team !== undefined ? leadKeyOf(team) : null;
-    if (leadKey === null || leadKey === "" || leadKey !== me.agentKey) {
+    if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+    await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
+    const now = Date.now();
+    const ledger = await readToolRequest(stateRoot, requestId);
+    if (ledger === undefined) {
       throw new ToolError({
-        error: "not_lead",
-        leadKey,
-        message: `only the current team lead can approve tool-transfer requests (lead=${leadKey ?? "none"}); `
-          + 'ask the lead to run xc_review({action:"approve", axis:"approval", id:"' + requestId + '"}), '
-          + "or write the approval file yourself (file track: .crosschat/approvals/" + requestId + ".json)",
+        error: "tool_request_not_found",
+        requestId,
+        message: `no tool_request ledger for "${requestId}" — the request may have expired and been cleaned up`,
       });
     }
-    // 自批闸（§2.3/§3.2）：lead 恰为请求双方时仍拒——只能走文件轨（用户落盘）。
-    if (me.agentKey === ledger.from || me.agentKey === ledger.to) {
+    // 终态闸（§3.1；v0.7.2 C7-B6）：已回投（executed/error）或已过期（expired）的
+    // 请求不再接受任何审批动作——不写审批文件、不发回执、不改台账。
+    if (ledger.state === "executed" || ledger.state === "error" || ledger.state === "expired") {
       throw new ToolError({
-        error: "self-approval refused",
+        error: "request_already_finalized",
         requestId,
-        message: `you are the requester ("${ledger.from}") or the executor ("${ledger.to}") of this request; `
-          + "an approval must come from the user or a third party (write the approval file directly)",
-      });
-    }
-    const remaining = ledger.expiresAt - now;
-    if (remaining <= 0) {
-      throw new ToolError({
-        error: "approval_window_closed",
-        requestId,
-        expiresAt: ledger.expiresAt,
-        message: `request "${requestId}" already expired at ${new Date(ledger.expiresAt).toISOString()}; `
+        ledgerState: ledger.state,
+        message: `tool-transfer request "${requestId}" is already final (state=${ledger.state}); `
+          + "an approval cannot be added after the request has been answered or has expired — "
           + "ask the requester to send a fresh request",
       });
     }
-    const requestedTtl = args.ttlMs;
-    const ttlMs = requestedTtl === undefined ? remaining : Math.min(requestedTtl, remaining);
-    const clamped = requestedTtl !== undefined && requestedTtl > remaining;
-    const expiresAt = now + ttlMs;
+
+    if (action === "approve") {
+      // lead 闸（§3.2）。
+      const leadKey = leadKeyOf(team);
+      if (leadKey === null || leadKey === "" || leadKey !== me.agentKey) {
+        throw new ToolError({
+          error: "not_lead",
+          leadKey,
+          message: `only the current team lead can approve tool-transfer requests (lead=${leadKey ?? "none"}); `
+            + 'ask the lead to run xc_review({action:"approve", axis:"approval", id:"' + requestId + '"}), '
+            + "or write the approval file yourself (file track: .crosschat/approvals/" + requestId + ".json)",
+        });
+      }
+      // 自批闸（§2.3/§3.2）：lead 恰为请求双方时仍拒——只能走文件轨（用户落盘）。
+      if (me.agentKey === ledger.from || me.agentKey === ledger.to) {
+        throw new ToolError({
+          error: "self-approval refused",
+          requestId,
+          message: `you are the requester ("${ledger.from}") or the executor ("${ledger.to}") of this request; `
+            + "an approval must come from the user or a third party (write the approval file directly)",
+        });
+      }
+      const remaining = ledger.expiresAt - now;
+      if (remaining <= 0) {
+        throw new ToolError({
+          error: "approval_window_closed",
+          requestId,
+          expiresAt: ledger.expiresAt,
+          message: `request "${requestId}" already expired at ${new Date(ledger.expiresAt).toISOString()}; `
+            + "ask the requester to send a fresh request",
+        });
+      }
+      const requestedTtl = args.ttlMs;
+      const ttlMs = requestedTtl === undefined ? remaining : Math.min(requestedTtl, remaining);
+      const clamped = requestedTtl !== undefined && requestedTtl > remaining;
+      const expiresAt = now + ttlMs;
+      const approval = buildApprovalFile({
+        requestId,
+        decision: "approved",
+        approvedBy: me.agentKey,
+        decidedAt: now,
+        expiresAt,
+        tool: ledger.tool,
+        ...(args.note !== undefined ? { note: args.note } : {}),
+      });
+      const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
+      const next = await updateToolRequest(stateRoot, requestId, (l) =>
+        l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved"
+          ? { ...l, state: "approved", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "approved via xc_review" }
+          : undefined,
+      );
+      const receiptFrame = buildApprovalResult(requestId, "approved", me.agentKey, now, expiresAt);
+      const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: now });
+      await appendMailboxLocked(stateRoot, me.teamId, ledger.from, receipt);
+      await logEngineEvent(stateRoot, {
+        event: "tool-approval",
+        teamId: me.teamId,
+        requestId,
+        decision: "approved",
+        approvedBy: me.agentKey,
+        from: ledger.from,
+        to: ledger.to,
+        tool: ledger.tool,
+        expiresAt,
+        approvalFile: file,
+        ledgerState: next?.state ?? ledger.state,
+        receiptMessageId: receipt.id,
+        ...(clamped ? { approvalWindowClamped: true } : {}),
+      });
+      return okResult(
+        `Tool-transfer request ${requestId} approved by lead "${me.agentKey}" (window ${ttlMs}ms until ${new Date(expiresAt).toISOString()}); `
+          + `an approval_result receipt was sent to "${ledger.from}".`,
+        {
+          action,
+          axis: "approval",
+          requestId,
+          decision: "approved",
+          approvedBy: me.agentKey,
+          expiresAt,
+          approvalFile: file,
+          ledgerState: next?.state ?? ledger.state,
+          receiptMessageId: receipt.id,
+          ...(clamped ? { approvalWindowClamped: true, requestedTtlMs: requestedTtl, requestRemainingMs: remaining } : {}),
+        },
+      );
+    }
+
+    // deny：无 lead 门（§3.2）。
     const approval = buildApprovalFile({
       requestId,
-      decision: "approved",
+      decision: "denied",
       approvedBy: me.agentKey,
       decidedAt: now,
-      expiresAt,
+      expiresAt: now,
       tool: ledger.tool,
       ...(args.note !== undefined ? { note: args.note } : {}),
     });
     const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
     const next = await updateToolRequest(stateRoot, requestId, (l) =>
-      l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved"
-        ? { ...l, state: "approved", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "approved via xc_review" }
+      l.state === "pending" || l.state === "approved" || l.state === "refused"
+        ? { ...l, state: "denied", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "denied via xc_review" }
         : undefined,
     );
-    const receiptFrame = buildApprovalResult(requestId, "approved", me.agentKey, now, expiresAt);
+    const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, now);
     const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: now });
-    await appendMailbox(stateRoot, me.teamId, ledger.from, receipt);
+    await appendMailboxLocked(stateRoot, me.teamId, ledger.from, receipt);
     await logEngineEvent(stateRoot, {
       event: "tool-approval",
       teamId: me.teamId,
       requestId,
-      decision: "approved",
+      decision: "denied",
       approvedBy: me.agentKey,
       from: ledger.from,
       to: ledger.to,
       tool: ledger.tool,
-      expiresAt,
       approvalFile: file,
       ledgerState: next?.state ?? ledger.state,
       receiptMessageId: receipt.id,
-      ...(clamped ? { approvalWindowClamped: true } : {}),
     });
     return okResult(
-      `Tool-transfer request ${requestId} approved by lead "${me.agentKey}" (window ${ttlMs}ms until ${new Date(expiresAt).toISOString()}); `
-        + `an approval_result receipt was sent to "${ledger.from}".`,
+      `Tool-transfer request ${requestId} denied by "${me.agentKey}"; an approval_result receipt was sent to "${ledger.from}".`,
       {
         action,
         axis: "approval",
         requestId,
-        decision: "approved",
+        decision: "denied",
         approvedBy: me.agentKey,
-        expiresAt,
         approvalFile: file,
         ledgerState: next?.state ?? ledger.state,
         receiptMessageId: receipt.id,
-        ...(clamped ? { approvalWindowClamped: true, requestedTtlMs: requestedTtl, requestRemainingMs: remaining } : {}),
       },
     );
-  }
-
-  // deny：无 lead 门（§3.2）。
-  const approval = buildApprovalFile({
-    requestId,
-    decision: "denied",
-    approvedBy: me.agentKey,
-    decidedAt: now,
-    expiresAt: now,
-    tool: ledger.tool,
-    ...(args.note !== undefined ? { note: args.note } : {}),
   });
-  const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
-  const next = await updateToolRequest(stateRoot, requestId, (l) =>
-    l.state === "pending" || l.state === "approved" || l.state === "refused"
-      ? { ...l, state: "denied", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "denied via xc_review" }
-      : undefined,
-  );
-  const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, now);
-  const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: now });
-  await appendMailbox(stateRoot, me.teamId, ledger.from, receipt);
-  await logEngineEvent(stateRoot, {
-    event: "tool-approval",
-    teamId: me.teamId,
-    requestId,
-    decision: "denied",
-    approvedBy: me.agentKey,
-    from: ledger.from,
-    to: ledger.to,
-    tool: ledger.tool,
-    approvalFile: file,
-    ledgerState: next?.state ?? ledger.state,
-    receiptMessageId: receipt.id,
-  });
-  return okResult(
-    `Tool-transfer request ${requestId} denied by "${me.agentKey}"; an approval_result receipt was sent to "${ledger.from}".`,
-    {
-      action,
-      axis: "approval",
-      requestId,
-      decision: "denied",
-      approvedBy: me.agentKey,
-      approvalFile: file,
-      ledgerState: next?.state ?? ledger.state,
-      receiptMessageId: receipt.id,
-    },
-  );
 }
 
 /** v0.7 C7（§3.2）：axis:"approval" 待批清单——台账 pending 且无审批文件的请求。
@@ -341,7 +347,7 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
 
   // v0.7 C7（§3.2）：审批轨——approve/deny 与 axis:"approval" 待批清单。
   if (action === "approve" || action === "deny") {
-    return await handleApprovalDecision(deps, me, args, action);
+    return await handleApprovalDecision(deps, me, args, action, connectionKey);
   }
   if (axis === "approval") {
     // axis:"approval" 只服务 list（待批清单）与 approve/deny（上面已分支）——
@@ -414,11 +420,14 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
   let teamActionResult: ToolResult | undefined;
   if (axis === "team" || args.ids === undefined || routed.teamIds.length > 0) {
     try {
-      const moved = await withTeamLock(deps.stateRoot, me.teamId, async () =>
-        action === "accept"
+      const moved = await withTeamLock(deps.stateRoot, me.teamId, async () => {
+        const team = await readTeam(deps.stateRoot, me.teamId);
+        if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+        await requireCurrentMember(deps.stateRoot, team, me, connectionKey, "team-axis");
+        return action === "accept"
           ? acceptHeldMessages(deps.stateRoot, me.teamId, me.agentKey, routed.teamIds, Date.now())
-          : discardHeldMessages(deps.stateRoot, me.teamId, me.agentKey, routed.teamIds),
-      );
+          : discardHeldMessages(deps.stateRoot, me.teamId, me.agentKey, routed.teamIds);
+      });
       await logEngineEvent(deps.stateRoot, {
         event: "inbound-review",
         teamId: me.teamId,
@@ -428,6 +437,7 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
       });
       teamResult = { action, count: moved.length, messages: moved as TeamMessage[] };
     } catch (err) {
+      if (err instanceof ToolError && ["identity_stale", "member_removed", "not_a_member"].includes(String(err.payload["error"]))) throw err;
       teamError = { error: err instanceof LockBusyError ? "busy" : "team_review_failed", message: err instanceof Error ? err.message : String(err) };
     }
   }

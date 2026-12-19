@@ -72,7 +72,7 @@ describe('v0.10.4 L3：真实 UserPromptSubmit 入口的多绑定汇总与按 id
     // 队内两个花名绑定同一 sid（lead 与 alice 都指向 sess-multi-1）。
     const team = newTeamState({
       teamId: DEFAULT_TEAM_ID, founderKey: 'lead', now: now - 60_000,
-      founder: { key: 'lead', sessionId: 'sid-lead', role: 'peer', joinedAt: now - 60_000, lastSeen: now - 60_000 },
+      founder: { key: 'lead', sessionId: sid, role: 'peer', joinedAt: now - 60_000, lastSeen: now - 60_000 },
     });
     team.members.push({ key: 'alice', sessionId: sid, role: 'worker', joinedAt: now - 60_000, lastSeen: now - 60_000 });
     await writeTeam(root, team);

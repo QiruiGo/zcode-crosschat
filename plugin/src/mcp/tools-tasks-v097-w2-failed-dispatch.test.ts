@@ -26,6 +26,7 @@ import { createToolCore, type ToolCore } from "./core.js";
 import { writeSession } from "../core/registry.js";
 import { engineLogFile } from "../core/paths.js";
 import { readTeam, writeTeam } from "../core/teamstate.js";
+import { readMailbox } from "../core/mailbox.js";
 
 let workDir: string;
 let stateRoot: string;
@@ -130,7 +131,10 @@ describe("v0.9.7 W2：failed/removed 成员派单显式拒绝、不建单", () =
     const res = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
     expect(res.isError).toBe(true);
     const inbox = await core.xc_check_inbox({}, "conn-b");
-    expect(payloadOf(inbox)["unreadCount"]).toBe(0);
+    // v0.10.10-04：空会话号按 identity_stale 拒绝；磁盘仍须零派单信封。
+    expect(inbox.isError).toBe(true);
+    expect(payloadOf(inbox)).toMatchObject({ error: "identity_stale", currentSessionId: "" });
+    expect(await readMailbox(stateRoot, "default", "b")).toEqual([]);
   });
 
   it("【硬回归】removed 成员派单 → member_removed（v0.7.2 C8-B3 行为不减）+ 零新任务", async () => {

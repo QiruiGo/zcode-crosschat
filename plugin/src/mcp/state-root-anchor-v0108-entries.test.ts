@@ -190,8 +190,8 @@ describe("v0.10.8-07：adoptHookBoundIdentity（第三解析入口）", () => {
   });
 
   it("真实 server 与传输层：默认关闭采纳面也经锚根解析并采纳身份", async () => {
-    const team = newTeamState({ teamId: "default", founderKey: "a", now: Date.now() });
-    team.members.push({ key: "a", sessionId: SID, role: "worker", joinedAt: Date.now(), lastSeen: Date.now() });
+    const team = newTeamState({ teamId: "default", founderKey: "m1", now: Date.now() });
+    team.members.push({ key: "m1", sessionId: SID, role: "worker", joinedAt: Date.now(), lastSeen: Date.now() });
     await writeTeam(anchoredRoot, team);
     const priorCwd = process.cwd();
     const priorEnv = { ...process.env };
