@@ -62,11 +62,12 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.10（05 审查后修订）：重报失败短路、唤醒披露与非终态失败文案增量，xc_report 工具描述 1766→1793，内容断言不变。
  *  v0.10.10（05 改板后通知收口）：取消补发与通知失败披露增量，xc_team 描述 duty 行号 3136→3273，内容断言不变。
  *  v0.10.10（05 复审后修订）：级联写板失败披露、多收件人补发、通知审计与唤醒门增量，xc_team 描述 duty 行号 3273→3399，内容断言不变。
- *  v0.10.10（05 收口修订）：审计字段恢复、warnings 合并与多目标唤醒增量，xc_report urgent 参数 137→138、工具描述 1793→1799、xc_team 描述 duty 3399→3484，内容断言不变。 */
+ *  v0.10.10（05 收口修订）：审计字段恢复、warnings 合并与多目标唤醒增量，xc_report urgent 参数 137→138、工具描述 1793→1799、xc_team 描述 duty 3399→3484，内容断言不变。
+ *  v0.10.10（05 收口补丁）：completed 重报条件与下游读失败文案增量，xc_team 描述 duty 3484→3504，内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 138, what: "xc_report urgent 参数 describe" },
   { file: "plugin/src/mcp/tools-tasks.ts", line: 1799, what: "xc_report 工具描述" },
-  { file: "plugin/src/mcp/tools-team.ts", line: 3484, what: "xc_team 描述 duty" },
+  { file: "plugin/src/mcp/tools-team.ts", line: 3504, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 931, what: "xc_identify duty 参数 describe" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1520, what: "xc_overview 描述 duty/headlessTurn（两处）" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1524, what: "xc_overview status 视图描述" },
@@ -174,7 +175,7 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
     const expected: Array<[string, number, number]> = [
       ["plugin/src/mcp/tools-tasks.ts", 138, 1],
       ["plugin/src/mcp/tools-tasks.ts", 1799, 1],
-      ["plugin/src/mcp/tools-team.ts", 3484, 1],
+      ["plugin/src/mcp/tools-team.ts", 3504, 1],
       ["plugin/src/mcp/tools-identify.ts", 931, 1],
       ["plugin/src/mcp/tools-overview.ts", 1520, 2],
       ["plugin/src/mcp/tools-overview.ts", 1524, 1],

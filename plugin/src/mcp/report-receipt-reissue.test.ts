@@ -377,6 +377,39 @@ describe("v0.10.10-05 完成回报回执重发", () => {
     expect(events("report-receipt-reissued")[0]).toMatchObject({ woke: false, wakeBack: "mailbox", wakeDeferred: "recipient-turn-running" });
   });
 
+  it("W1 completed 上游带 pending 下游：原样重报不误报 cascadeIncomplete", async () => {
+    const upstream = await dispatch("a", "b", "completed-downstream");
+    const downstream = await dispatch("a", "c", "completed-child", [upstream]);
+    const attemptId = await start(upstream);
+    const request = { taskId: upstream, attemptId, status: "completed", result: "done", evidence: [{ path: evidencePath }] };
+    as("b");
+    expect((await callTool(client, "xc_report", request)).isError).toBeFalsy();
+    expect((await readTeam(stateRoot, "default"))!.tasks.find((item) => item.id === downstream)!.status).toBe("pending");
+    const again = await callTool(client, "xc_report", request);
+    expect(toolPayload(again)["receiptReissued"]).toBe(false);
+    expect(toolPayload(again)).not.toHaveProperty("cascadeIncomplete");
+    expect(toolPayload(again)).not.toHaveProperty("warnings");
+    expect(again.content[0]!.text).not.toContain("cascade incomplete");
+  });
+
+  it("W1b completed 上游带菱形 pending 下游：原样重报不误报 cascadeIncomplete", async () => {
+    const upstream = await dispatch("a", "b", "diamond-completed");
+    const other = await dispatch("a", "c", "diamond-other");
+    await start(other, "c");
+    const downstream = await dispatch("a", "b", "diamond-child", [upstream, other]);
+    const attemptId = await start(upstream);
+    const request = { taskId: upstream, attemptId, status: "completed", result: "done", evidence: [{ path: evidencePath }] };
+    as("b");
+    expect((await callTool(client, "xc_report", request)).isError).toBeFalsy();
+    const board = (await readTeam(stateRoot, "default"))!;
+    expect(board.tasks.find((item) => item.id === downstream)!.status).toBe("pending");
+    expect(board.tasks.find((item) => item.id === other)!.status).toBe("in_progress");
+    const again = await callTool(client, "xc_report", request);
+    expect(toolPayload(again)).not.toHaveProperty("cascadeIncomplete");
+    expect(toolPayload(again)).not.toHaveProperty("warnings");
+    expect(again.content[0]!.text).not.toContain("cascade incomplete");
+  });
+
   it("E11 下游通知已读：重报不再解除或重发通知", async () => {
     const upstream = await dispatch("a", "b", "upstream");
     const downstream = await dispatch("a", "c", "downstream", [upstream]);

@@ -1290,8 +1290,8 @@ export function withTaskEdges(core: ToolCore, deps: ToolDeps): ToolCore {
         if (result.isError === true) return result;
       }
 
-      // 成功信封追加边沿结果（第二 text 块机器可读；人可读首块保持基座原样）。
-      // 首次提交后的回执失败只执行边沿动作，错误信封仍原样返回。
+      // 成功信封追加边沿结果；注入 warnings 时会先重建内容块，此处保留其首块。
+      // 首次提交后的回执失败只执行边沿动作；错误结果若已注入 warnings，则原样返回该结果。
       if (result.isError === true) return result;
       const edges: Record<string, unknown> = {};
       if (outcome.swept.length > 0) edges["swept"] = outcome.swept;

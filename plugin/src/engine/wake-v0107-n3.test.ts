@@ -157,25 +157,26 @@ describe("attemptWake 失败侦听（N3：落 failed 前核对回合完成度）
     await seedTeamWithLeadAndMember();
     const message = await seedMailbox();
     let ticks = 0;
+    let logFile = "";
     const res = await attemptWake(baseReq({
       receiptIds: [message.id],
       now: 2_000_000,
       watchWindowMs: 1500,
       watchPollMs: 20,
-      watchTickProbe: () => { ticks += 1; },
-      spawn: (opts) => {
-        // 回合中途的瞬态报错（刻意避开 provider 限流关键词——那条链另有 wake-degraded 告警）。
-        setTimeout(() => {
-          mkdirSync(dirname(opts.logFile), { recursive: true });
-          appendFileSync(opts.logFile, "Error: ECONNRESET transient network failure, retrying\n");
-        }, 40);
-        // 数拍后回合以完整收尾 JSON 结束（重试后苦斗成功）。
-        setTimeout(() => {
+      watchTickProbe: () => {
+        ticks += 1;
+        // 用拍数而不是墙钟推进夹具：第 2 拍写报错，第 6 拍写完整收尾。
+        if (ticks === 2) appendFileSync(logFile, "Error: ECONNRESET transient network failure, retrying\n");
+        if (ticks === 6) {
           appendFileSync(
-            opts.logFile,
+            logFile,
             '{"sessionId":"sess_b","response":"done after retry","usage":{"total_tokens":9},"projection":{"status":"idle"}}\n',
           );
-        }, 140);
+        }
+      },
+      spawn: (opts) => {
+        logFile = opts.logFile;
+        mkdirSync(dirname(opts.logFile), { recursive: true });
         // 唤醒子存活（本进程 pid）：pending 期间每拍探测不到退出。
         return { pid: process.pid, logFile: opts.logFile };
       },
@@ -186,7 +187,7 @@ describe("attemptWake 失败侦听（N3：落 failed 前核对回合完成度）
       readEngineEvents().some((e) => e["event"] === "wake-completed-with-retries"));
     expect(sawCompleted).toBe(true);
 
-    // 防空转：轮询确实跑过多拍（报错 40ms、收尾 140ms、20ms 一拍）。
+    // 防空转：夹具明确在第 2 拍报错、第 6 拍收尾，轮询必须跑过这些拍。
     expect(ticks).toBeGreaterThanOrEqual(4);
 
     const events = readEngineEvents();
@@ -211,23 +212,25 @@ describe("attemptWake 失败侦听（N3：落 failed 前核对回合完成度）
     let ticks = 0;
     let childAlive = true;
     let exitedAt = 0;
+    let logFile = "";
     await attemptWake(baseReq({
       receiptIds: [message.id],
       now: 3_000_000,
       watchWindowMs: 1500,
       watchPollMs: 20,
-      watchTickProbe: () => { ticks += 1; },
-      pidAliveProbe: (pid) => (pid === 4242 ? childAlive : true),
-      spawn: (opts) => {
-        setTimeout(() => {
-          mkdirSync(dirname(opts.logFile), { recursive: true });
-          appendFileSync(opts.logFile, "Error: ECONNRESET transient network failure, retrying\n");
-        }, 40);
-        // 报错之后唤醒子退出（无收尾）：判失败必须等这一刻，而不是见到报错即判。
-        setTimeout(() => {
+      watchTickProbe: () => {
+        ticks += 1;
+        // 第 2 拍写失败证据，第 4 拍让唤醒子退出；避免墙钟抖动造成拍数不足。
+        if (ticks === 2) appendFileSync(logFile, "Error: ECONNRESET transient network failure, retrying\n");
+        if (ticks === 4) {
           childAlive = false;
           exitedAt = Date.now();
-        }, 120);
+        }
+      },
+      pidAliveProbe: (pid) => (pid === 4242 ? childAlive : true),
+      spawn: (opts) => {
+        logFile = opts.logFile;
+        mkdirSync(dirname(opts.logFile), { recursive: true });
         return { pid: 4242, logFile: opts.logFile };
       },
     }));
@@ -235,7 +238,7 @@ describe("attemptWake 失败侦听（N3：落 failed 前核对回合完成度）
     const sawFailure = await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-failed"));
     expect(sawFailure).toBe(true);
 
-    // 防空转：轮询确实跑过多拍（报错 40ms、子退 120ms、20ms 一拍）。
+    // 防空转：夹具明确在第 2 拍报错、第 4 拍子退，轮询必须跑过这些拍。
     expect(ticks).toBeGreaterThanOrEqual(4);
 
     const failed = readEngineEvents().find((e) => e["event"] === "wake-failed");

@@ -338,7 +338,7 @@ function hasCancellationReceipt(mailbox: TeamMessage[], task: TeamState["tasks"]
   });
 }
 
-/** v0.10.10-05：通知失败审计与 03 接管同形，描述已提交的改板。 */
+/** v0.10.10-05：通知与补发失败审计，与 03 接管同形；补发路径没有改板。 */
 async function logNoticeDeliveryFailed(stateRoot: string, payload: Record<string, unknown>, error: unknown): Promise<void> {
   await logEngineEvent(stateRoot, {
     event: "notice-delivery-failed", teamId: payload["teamId"] ?? TEAM_ID,
@@ -1857,7 +1857,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
               && other.history.some((entry) => entry.event === "dependency-deadlock")
               && (other.error ?? "").includes(`upstream task ${task.id} `));
             const cascadeReceipts: Array<{
-              taskId: string; to: string; reissued: boolean; failed: boolean; kind: "manual" | "dependency-deadlock";
+              taskId: string; to: string; reissued: boolean; failed: boolean; failureReason?: "read" | "append"; kind: "manual" | "dependency-deadlock";
               from: string; messageId: string | null; toSessionId: string | null; wakeAllowed: boolean;
             }> = [];
             const reissueWarnings: string[] = [];
@@ -1866,35 +1866,53 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
               let downstreamExists = false;
               let downstreamMessageId: string | null = null;
               let downstreamFailed = false;
+              let downstreamFailureReason: "read" | "append" | undefined;
+              let downstreamMailbox: TeamMessage[] | undefined;
               try {
-                downstreamExists = hasCancellationReceipt(
-                  await readMailbox(stateRoot, me.teamId, downstream.createdBy), downstream, downstreamHistory.from,
-                );
-                if (!downstreamExists) {
-                  const downstreamMessage = createMessage(downstreamHistory.from, downstream.createdBy,
-                    cancellationReceiptText(downstream, me.teamId, downstreamHistory.from), {
-                      taskId: downstream.id,
-                      sourceTaskId: downstreamHistory.upstreamTaskId ?? downstream.id,
-                      sourceTaskStatus: downstreamHistory.upstreamStatus ?? "cancelled",
-                      deliveryClaimedAt: Date.now(),
-                    });
-                  await appendMailboxLocked(stateRoot, me.teamId, downstream.createdBy, downstreamMessage);
-                  downstreamMessageId = downstreamMessage.id;
-                }
+                downstreamMailbox = await readMailbox(stateRoot, me.teamId, downstream.createdBy);
               } catch (err) {
                 downstreamFailed = true;
+                downstreamFailureReason = "read";
+                const detail = String(err instanceof Error ? err.message : err);
                 const payload = {
                   error: "notice_delivery_failed", committed: true, action: "team-cancel", missingNotice: "cancel-receipt",
                   taskId: downstream.id, to: downstream.createdBy,
-                  message: `任务已取消，取消回执未送达；再次执行 xc_team cancel 即可补发。${String(err instanceof Error ? err.message : err)}`,
+                  message: `任务已取消，但创建者邮箱读不了，无法确认取消回执是否已在；请恢复邮箱后再次执行 xc_team cancel。${detail}`,
                 };
                 await logNoticeDeliveryFailed(stateRoot, payload, err);
-                reissueWarnings.push(`cancel receipt not delivered for task ${downstream.id} to ${downstream.createdBy}: ${String(err instanceof Error ? err.message : err)}`);
+                reissueWarnings.push(`task ${downstream.id} to ${downstream.createdBy}: 读不了，无法确认取消回执是否已在：${detail}`);
+              }
+              if (!downstreamFailed && downstreamMailbox !== undefined) {
+                try {
+                  downstreamExists = hasCancellationReceipt(downstreamMailbox, downstream, downstreamHistory.from);
+                  if (!downstreamExists) {
+                    const downstreamMessage = createMessage(downstreamHistory.from, downstream.createdBy,
+                      cancellationReceiptText(downstream, me.teamId, downstreamHistory.from), {
+                        taskId: downstream.id,
+                        sourceTaskId: downstreamHistory.upstreamTaskId ?? downstream.id,
+                        sourceTaskStatus: downstreamHistory.upstreamStatus ?? "cancelled",
+                        deliveryClaimedAt: Date.now(),
+                      });
+                    await appendMailboxLocked(stateRoot, me.teamId, downstream.createdBy, downstreamMessage);
+                    downstreamMessageId = downstreamMessage.id;
+                  }
+                } catch (err) {
+                  downstreamFailed = true;
+                  downstreamFailureReason = "append";
+                  const payload = {
+                    error: "notice_delivery_failed", committed: true, action: "team-cancel", missingNotice: "cancel-receipt",
+                    taskId: downstream.id, to: downstream.createdBy,
+                    message: `任务已取消，取消回执未送达；再次执行 xc_team cancel 即可补发。${String(err instanceof Error ? err.message : err)}`,
+                  };
+                  await logNoticeDeliveryFailed(stateRoot, payload, err);
+                  reissueWarnings.push(`cancel receipt not delivered for task ${downstream.id} to ${downstream.createdBy}: ${String(err instanceof Error ? err.message : err)}`);
+                }
               }
               const downstreamMember = team.members.find((member) => member.key === downstream.createdBy);
               cascadeReceipts.push({
                 taskId: downstream.id, to: downstream.createdBy, reissued: downstreamMessageId !== null,
                 failed: downstreamFailed,
+                ...(downstreamFailureReason !== undefined ? { failureReason: downstreamFailureReason } : {}),
                 kind: downstreamHistory.kind, from: downstreamHistory.from, messageId: downstreamMessageId,
                 toSessionId: downstreamMember?.sessionId ?? null,
                 wakeAllowed: memberOpenTasks(team.tasks, downstream.createdBy).length === 0
@@ -2070,7 +2088,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
               });
             }
           }
-          // 没有唤醒目标时也要留补发审计；唤醒结果随后写的那条另行保留。
+          // 每个目标只写一条补发审计；已写入的目标由 loggedAudits 去重。
           for (const target of targets) {
             if (loggedAudits.has(target.taskId)) continue;
             await logEngineEvent(stateRoot, {
@@ -2083,7 +2101,9 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             ? `Task ${prepared.taskId} already cancelled (${prepared.kind}): cancel receipt re-issued to ${prepared.createdBy}.`
             : `Task ${prepared.taskId} already cancelled (${prepared.kind}): cancel receipt already present, nothing appended.`;
           const cascadeLines = prepared.cascadeReceipts.map((item) => item.failed
-            ? `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt not delivered to ${item.to}.`
+            ? item.failureReason === "read"
+              ? `Task ${item.taskId} already cancelled (${item.kind}): 创建者邮箱读不了，无法确认取消回执是否已在。`
+              : `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt not delivered to ${item.to}.`
             : item.reissued
               ? `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt re-issued to ${item.to}.`
               : `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt already present, nothing appended.`);

@@ -1292,7 +1292,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               return {
                 reissued: true as const, taskId: task.id, status: task.status, receiptReissued: !existing,
                 receipt: { to, messageId }, toSessionId,
-                cascadeIncomplete: deadlockedDependents(team.tasks, task.id).map((item) => item.id),
+                cascadeIncomplete: task.status === "failed" ? deadlockedDependents(team.tasks, task.id).map((item) => item.id) : [],
                 reportedAt: Date.now(),
               };
             }

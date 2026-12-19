@@ -355,6 +355,8 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     appendFailure.enabled = false;
     expect(result.isError).toBeFalsy();
     expect(toolPayload(result)["warnings"]).toEqual([expect.stringContaining(downstream)]);
+    expect(toolPayload(result)["deadlocked"]).toEqual([expect.objectContaining({ taskId: downstream, receiptDelivered: false })]);
+    expect(toolPayload(result)["deadlocked"]).toEqual([expect.not.objectContaining({ messageId: expect.anything() })]);
     expect(cancelReceipts("a", upstream)).toHaveLength(1);
     expect(cancelReceipts("c", downstream)).toHaveLength(0);
     expect(attemptWakeMock.mock.calls.map((call) => (call[0] as { toAgentKey: string }).toAgentKey)).not.toContain("c");
@@ -425,6 +427,9 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     appendFailure.enabled = false;
     expect(toolPayload(first)["error"]).toBe("notice_delivery_failed");
     expect(events("cancel")).toHaveLength(1);
+    expect(events("cancel")[0]).toMatchObject({ committed: true, taskId });
+    expect(events("cancel")[0]).not.toHaveProperty("delivered");
+    expect(events("notice-delivery-failed")).toHaveLength(1);
     expect(events("notice-delivery-failed")[0]).toMatchObject({ action: "team-cancel", missingNotice: "cancel-receipt", to: "a", taskId });
     const snapshot = JSON.parse(readFileSync(snapshotFile(stateRoot, "default"), "utf8")) as { tasks: Array<{ id: string; status: string }> };
     expect(snapshot.tasks.find((item) => item.id === taskId)!.status).toBe("cancelled");
@@ -440,6 +445,10 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     expect(toolPayload(first)["error"]).toBe("notice_delivery_failed");
     expect((await readTeam(stateRoot, "default"))!.leadKey).toBe("t");
     expect(events("lead-transfer")).toHaveLength(1);
+    expect(events("lead-transfer")[0]).toMatchObject({ committed: true, from: "ldr", to: "t" });
+    expect(events("lead-transfer")[0]).not.toHaveProperty("messageId");
+    expect(events("lead-transfer")[0]).not.toHaveProperty("delivered");
+    expect(events("notice-delivery-failed")).toHaveLength(1);
     expect(events("notice-delivery-failed")[0]).toMatchObject({ action: "lead-transfer", missingNotice: "lead-transfer-notice", to: "t" });
     expect(existsSync(snapshotFile(stateRoot, "default"))).toBe(true);
     expect(rows("ldr").filter((row) => row["type"] === "lead-transfer")).toHaveLength(0);
@@ -462,6 +471,9 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     expect(toolPayload(first)["message"]).toContain(`已恢复并排在任务 ${queued} 之后`);
     expect((await task(running)).status).toBe("claimed");
     expect(events("unblock")).toHaveLength(1);
+    expect(events("unblock")[0]).toMatchObject({ committed: true, taskId: running, delivered: "skipped" });
+    expect(events("unblock")[0]).not.toHaveProperty("wakeFailureSeen");
+    expect(events("notice-delivery-failed")).toHaveLength(1);
     expect(events("notice-delivery-failed")[0]).toMatchObject({ action: "team-unblock", to: "b", taskId: running });
     const snapshot = JSON.parse(readFileSync(snapshotFile(stateRoot, "default"), "utf8")) as { tasks: Array<{ id: string; status: string }> };
     expect(snapshot.tasks.find((item) => item.id === running)!.status).toBe("claimed");
@@ -547,6 +559,7 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     expect(events("cancel")).toHaveLength(1);
     expect(events("cancel")[0]).toMatchObject({ taskId: upstream, by: "ldr", receiptTo: "a", delivered: "wake", deadlocked: 1 });
     expect(events("cancel")[0]).not.toHaveProperty("committed");
+    expect(toolPayload(cancelled)["deadlocked"]).toEqual([expect.objectContaining({ receiptDelivered: true })]);
 
     const blocked = await dispatch("b", "audit-unblock");
     await claimAndBlock(blocked);
@@ -590,6 +603,11 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     expect(toolPayload(first)["error"]).toBe("notice_delivery_failed");
     expect(cancelReceipts("c", downstream)).toHaveLength(1);
     expect(attemptWakeMock.mock.calls.map((call) => (call[0] as { toAgentKey: string }).toAgentKey)).toContain("c");
+    appendFailure.enabled = false;
+    attemptWakeMock.mockClear();
+    const retry = await callTool(client, "xc_team", { action: "cancel", taskId: upstream });
+    expect(toolPayload(retry)["cascadeReceiptsReissued"]).toEqual([{ taskId: downstream, to: "c", reissued: false }]);
+    expect(attemptWakeMock.mock.calls.map((call) => (call[0] as { toAgentKey: string }).toAgentKey)).toEqual(["a"]);
   });
 
   it("A2 上游回执失败叠加首张级联写板失败：to、warnings 与补发指引齐全", async () => {
@@ -737,6 +755,25 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     const retry = await callTool(client, "xc_team", { action: "cancel", taskId: upstream });
     expect(toolPayload(retry)["error"]).toBe("notice_delivery_failed");
     expect(toolPayload(retry)["message"]).toContain("读不了，无法确认取消回执是否已在");
+    rmdirSync(file);
+  });
+
+  it("W8 下游创建者邮箱读失败：文案说明无法确认已在", async () => {
+    const upstream = await dispatch("b", "w8-up");
+    const downstream = await dispatchFrom("c", "d", "w8-down", [upstream]);
+    failOn("a", "c");
+    as("ldr");
+    await callTool(client, "xc_team", { action: "cancel", taskId: upstream });
+    appendFailure.enabled = false;
+    const file = inboxFile(stateRoot, "default", "c");
+    rmSync(file, { force: true });
+    mkdirSync(file);
+    const retry = await callTool(client, "xc_team", { action: "cancel", taskId: upstream });
+    expect(retry.isError).toBeFalsy();
+    expect(toolPayload(retry)["warnings"]).toEqual([expect.stringContaining("读不了，无法确认取消回执是否已在")]);
+    expect(retry.content[0]!.text).toContain("读不了，无法确认取消回执是否已在");
+    expect(retry.content[0]!.text).not.toContain(`cancel receipt not delivered to c`);
+    expect(cancelReceipts("a", upstream)).toHaveLength(1);
     rmdirSync(file);
   });
 
