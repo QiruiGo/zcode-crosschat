@@ -39,9 +39,9 @@ import { bootstrapTimeoutFromEnv, provisionMember, ProvisionError, ProvisionSupe
 // v0.10.1（G-26）：主控代成员压缩的协议客户端（app-server 瞬态 keeper）。
 import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome } from "../engine/compact.js";
 import { engineHolderIsHeadless } from "../core/config.js";
-import { LockBusyError, SessionTurnBusyError, pidAlive, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
+import { LOCK_WAIT_MS, LockBusyError, SessionTurnBusyError, pidAlive, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
-import { appendMailbox, createMessage, readMailbox, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
+import { appendMailbox, appendMailboxLocked, createMessage, readMailbox, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
 import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
 import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, readTeam, repoolUnclaimedTasksLocked, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
@@ -386,7 +386,15 @@ async function provisionReceipt(
     at,
     ...detail,
   }));
-  await appendMailbox(deps.stateRoot, plan.teamId, plan.creatorKey, message);
+  try {
+    await appendMailbox(deps.stateRoot, plan.teamId, plan.creatorKey, message, { waitMs: LOCK_WAIT_MS });
+  } catch (error) {
+    await logEngineEvent(deps.stateRoot, {
+      event: 'mailbox-notice-append-failed', teamId: plan.teamId,
+      to: plan.creatorKey, kind: 'provision-receipt', error: String(error instanceof Error ? error.message : error),
+    });
+    throw error;
+  }
 }
 
 async function reportReceiptFailure(
@@ -1257,7 +1265,7 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
         }),
         { taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: task.status, deliveryClaimedAt: now },
       );
-      await appendMailbox(stateRoot, me.teamId, task.createdBy, receipt);
+      await appendMailboxLocked(stateRoot, me.teamId, task.createdBy, receipt);
     }
 
     // shutdown-request 帧（§6.1：成员按守则 7 收尾；FRAME_TYPES 白名单类型）。
@@ -1272,7 +1280,7 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
       }),
       { deliveryClaimedAt: now },
     );
-    await appendMailbox(stateRoot, me.teamId, key, shutdown);
+    await appendMailboxLocked(stateRoot, me.teamId, key, shutdown);
 
     const idx = team.members.findIndex((m) => m.key === key);
     team.members[idx] = {
@@ -1511,7 +1519,16 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           const notice = createMessage(me.agentKey, out.takeoverFrom, JSON.stringify({
             type: "lead-transfer", teamId: me.teamId, from: me.agentKey, to: me.agentKey, status: "taken-over",
           }), { deliveryClaimedAt: Date.now() });
-          await appendMailbox(stateRoot, me.teamId, out.takeoverFrom, notice);
+          try {
+            await appendMailbox(stateRoot, me.teamId, out.takeoverFrom, notice);
+          } catch (error) {
+            const detail = String(error instanceof Error ? error.message : error);
+            return errorResult({
+              error: 'notice_delivery_failed', committed: true, action: 'team-init-takeover',
+              missingNotice: 'takeover-notice-to-previous-lead', to: out.takeoverFrom,
+              message: `接管已生效；给旧主控的通知未入箱：${detail}`,
+            });
+          }
           const oldSessionId = (await readTeam(stateRoot, me.teamId))?.members
             .find((m) => m.key === out.takeoverFrom)?.sessionId ?? null;
           if (oldSessionId !== null && oldSessionId !== "") {
@@ -1647,7 +1664,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             result: args.result ?? null,
           });
           const message = createMessage(me.agentKey, to, frame, { deliveryClaimedAt: Date.now() });
-          await appendMailbox(stateRoot, me.teamId, to, message);
+          await appendMailboxLocked(stateRoot, me.teamId, to, message);
           return {
             to,
             messageId: message.id,
@@ -1769,7 +1786,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             sourceTaskStatus: "cancelled",
             deliveryClaimedAt: Date.now(),
           });
-          await appendMailbox(stateRoot, me.teamId, task.createdBy, message);
+          await appendMailboxLocked(stateRoot, me.teamId, task.createdBy, message);
           // v0.5.3（A3 修复）：cancelled 上游的依赖死锁解除。
           const deadlock = await cascadeDependencyDeadlockLocked(stateRoot, team, task.id, "cancelled", Date.now());
           if (deadlock.deadlocked.length > 0) await writeTeam(stateRoot, team);
@@ -1906,14 +1923,19 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             to,
             ...(reason === undefined ? {} : { reason }),
           }), { deliveryClaimedAt: now });
-          await appendMailbox(stateRoot, me.teamId, to, notice);
+          await appendMailboxLocked(stateRoot, me.teamId, to, notice);
           return { to, noticeId: notice.id, toSessionId: target.sessionId };
         });
 
         const receipt = createMessage(me.agentKey, me.agentKey, JSON.stringify({
           type: "lead-transfer", teamId: me.teamId, from: me.agentKey, to: prepared.to, status: "completed",
         }), { deliveryClaimedAt: Date.now() });
-        await appendMailbox(stateRoot, me.teamId, me.agentKey, receipt);
+        const warnings: string[] = [];
+        try {
+          await appendMailbox(stateRoot, me.teamId, me.agentKey, receipt);
+        } catch (error) {
+          warnings.push(`receipt to self not delivered: ${String(error instanceof Error ? error.message : error)}`);
+        }
         // v0.9.6（V095-14）：wake 态回执带启动确认/三级指标/失败第三态结构化键。
         let delivered: "wake" | "mailbox" = "mailbox";
         let note: string | undefined;
@@ -1961,6 +1983,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           ...(wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
           ...(failureEvidence !== undefined ? { failureEvidence } : {}),
           ...(note !== undefined ? { note } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
         });
       });
     },
@@ -2295,7 +2318,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
           ...(queuedBehind !== undefined ? { queuedBehind } : {}),
           ...(args.unblockNote !== undefined ? { unblockNote: args.unblockNote } : {}),
         }), { taskId: task.id, deliveryClaimedAt: now });
-        await appendMailbox(deps.stateRoot, me.teamId, assignee, notice);
+        await appendMailboxLocked(deps.stateRoot, me.teamId, assignee, notice);
         messageId = notice.id;
       }
       return {
@@ -2494,7 +2517,7 @@ async function catchUpWakeAfterCompact(
   excludeIds: ReadonlySet<string>,
   finishedNote: string,
   byAgentKey: string,
-): Promise<{ messageIds: string[]; delivered: "wake" | "mailbox" } | undefined> {
+): Promise<{ messageIds: string[]; delivered: "wake" | "mailbox"; warning?: string } | undefined> {
   let arrivedIds: string[];
   try {
     arrivedIds = (await readUnreadMailbox(stateRoot, teamId, toAgentKey))
@@ -2521,8 +2544,15 @@ async function catchUpWakeAfterCompact(
       env,
     });
     return { messageIds: arrivedIds, delivered: sent.delivered === "wake" ? "wake" : "mailbox" };
-  } catch {
-    return undefined; // 唤醒失败不掩盖主结果；消息已在邮箱，pull 兜底
+  } catch (error) {
+    if (error instanceof LockBusyError) {
+      return {
+        messageIds: arrivedIds,
+        delivered: "mailbox",
+        warning: "补醒没能发起：团队锁被占用；消息已在邮箱，成员需自行查收或等下次唤醒。",
+      };
+    }
+    return undefined; // 其他唤醒失败不掩盖主结果；消息已在邮箱，pull 兜底
   }
 }
 
@@ -2947,20 +2977,36 @@ export async function handleTeamCompact(
         : `最新检查点：无（本次 force 未依据检查点）。下一回合先查收邮箱未读并按任务板续作（接手包 xc_read({scope:"handoff"}) 亦可）。`)
       + "邮箱里的未读照常处理。";
     const notice = createMessage(me.agentKey, key, noticeText, { deliveryClaimedAt: now });
-    await appendMailbox(stateRoot, me.teamId, key, notice);
+    const warnings: string[] = [];
+    let noticeMessageId: string | undefined;
+    try {
+      await appendMailbox(stateRoot, me.teamId, key, notice);
+      noticeMessageId = notice.id;
+    } catch (error) {
+      if (!(error instanceof LockBusyError)) throw error;
+      warnings.push("完成通知没能写进成员邮箱：团队锁被占用；锁释放后不会自动补写，成员不会自动得知，主控需自行告知或等下次唤醒。");
+      await logEngineEvent(stateRoot, {
+        event: "mailbox-notice-append-failed", teamId: me.teamId, to: key,
+        kind: "compact-completion-notice", error: String(error.message),
+      });
+    }
     // 评审 F7 成功路径补偿：压缩窗口内到达的消息（不含刚投的通知本身——契约是不唤醒
-    // 投递）补发一次唤醒，成员不再带未读闲置。
+    // 投递）补发一次唤醒，成员不再带未读闲置。通知写入失败时不得虚构 noticeMessageId。
     const catchUp = await catchUpWakeAfterCompact(
       stateRoot, me.teamId, key, member.sessionId, workspace, env, baselineUnreadIds,
-      new Set([notice.id]),
+      new Set(noticeMessageId === undefined ? [] : [noticeMessageId]),
       args.force === true ? "已完成（force，无新鲜检查点依据）" : "已完成",
       me.agentKey,
     );
+    if (catchUp?.warning !== undefined) warnings.push(catchUp.warning);
+    const noticeSummary = noticeMessageId === undefined
+      ? "; completion notice was not written because the team lock was busy (no automatic retry; the lead must tell the member or wait for the next wake)"
+      : "; notice left in its mailbox (no wake)";
     return okResult(
       `Member "${key}" context compacted by lead: tokens ${tokensSummary}`
         + `${outcome.truePostCompactTokenCount !== undefined ? ` (host truePost ${outcome.truePostCompactTokenCount})` : ""}`
         + `${checkpointPath !== undefined ? `; checkpoint ${checkpointPath}` : "; no checkpoint on disk (force)"}`
-        + `; notice left in its mailbox (no wake); audit member-compacted.`
+        + `${noticeSummary}; audit member-compacted.`
         + `${catchUp !== undefined ? ` Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).` : ""}`,
       {
         name: key,
@@ -2971,8 +3017,9 @@ export async function handleTeamCompact(
         ...(outcome.operationId !== undefined ? { operationId: outcome.operationId } : {}),
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
         ...(args.force === true ? { force: true } : {}),
-        noticeMessageId: notice.id,
+        ...(noticeMessageId !== undefined ? { noticeMessageId } : {}),
         ...(catchUp !== undefined ? { catchUpWake: catchUp } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
         durationMs: outcome.durationMs,
       },
     );

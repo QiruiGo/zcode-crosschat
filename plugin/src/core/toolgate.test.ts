@@ -78,7 +78,7 @@ async function seedLedger(overrides: Partial<ToolRequestLedger> = {}): Promise<v
 }
 
 function ctx(now = NOW, readerKey = 'aye') {
-  return { stateRoot, teamId: 'default', readerKey, now };
+  return { stateRoot, teamId: 'default', readerKey, now, teamLockHeld: false };
 }
 
 async function approvalFile(overrides: Partial<ApprovalFile> = {}): Promise<void> {

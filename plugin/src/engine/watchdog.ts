@@ -75,7 +75,7 @@ import { mustProcessMessage, renderMailSummary } from '../core/mail-summary.js';
 // v0.9.3 打回第 2 轮（V093-01 残留①）：重发路径补发 member-dead 事件前的「是否已有」判据，
 // 复用 M1 的 engine.jsonl 尾部窗口读单一实现（不复制一套 tail 读）。
 import { readIncidentsSince } from '../core/incidents.js';
-import { LockBusyError, pidAlive, withFileLock, withProcessLock, withTeamLock } from '../core/lock.js';
+import { LOCK_WAIT_MS, LockBusyError, pidAlive, withFileLock, withProcessLock, withTeamLock } from '../core/lock.js';
 import {
   appendMailbox,
   createMessage,
@@ -1130,14 +1130,24 @@ async function notifyAndWake(
   scene: string,
   summary: WatchdogSweepSummary,
   opts: { leadKey: string; wakeLead: boolean; team: TeamState },
-): Promise<void> {
+): Promise<boolean> {
   const { stateRoot, workspace, env } = deps;
   const now = Date.now();
-  const messageIds: string[] = [];
+  const messageIds: Array<string | undefined> = [];
+  let appendFailed = false;
   for (const recipient of recipients) {
     const message = createMessage('engine', recipient.key, text, { urgent: true, deliveryClaimedAt: now });
-    await appendMailbox(stateRoot, teamId, recipient.key, message);
-    messageIds.push(message.id);
+    try {
+      await appendMailbox(stateRoot, teamId, recipient.key, message, { waitMs: LOCK_WAIT_MS });
+      messageIds.push(message.id);
+    } catch (error) {
+      appendFailed = true;
+      messageIds.push(undefined);
+      await logEngineEvent(stateRoot, {
+        event: 'mailbox-notice-append-failed', teamId, to: recipient.key, kind: 'watchdog-alert',
+        error: String(error instanceof Error ? error.message : error),
+      });
+    }
   }
   for (const [index, recipient] of recipients.entries()) {
     if (recipient.sessionId === null || recipient.sessionId === '') continue; // 无 sid：邮箱兜底
@@ -1210,6 +1220,7 @@ async function notifyAndWake(
         : {}),
     });
   }
+  return !appendFailed;
 }
 
 /** 本轮事故的合并文案（按 incident 顺序编号；无事故返回 undefined）。
@@ -2595,11 +2606,11 @@ export async function sweepMembersOnce(
             deadThisRound: summary.dead,
           });
         } else {
-          await notifyAndWake(deps, teamId, recipients, text, 'message', summary, { leadKey, wakeLead, team });
-          // v0.9.3 打回第 1 轮（V093-04）：通知已发出 → 台账改 'sent'（best-effort；写失败
+          const notified = await notifyAndWake(deps, teamId, recipients, text, 'message', summary, { leadKey, wakeLead, team });
+          // 通知已发出 → 台账改 'sent'（best-effort；写失败
           // 的代价是下一轮重发一条，方向是「宁可重发，不永久静音」）。
           // v0.9.6（A2/V095-06）：按台账复合键定位（summary.dead 是成员名）。
-          await markDeathNotified(
+          if (notified) await markDeathNotified(
             stateRoot,
             summary.dead
               .map((key) => {
@@ -2628,8 +2639,7 @@ export async function sweepMembersOnce(
         // 也不重复刷 watchdog-notify-skipped 审计（主路径已刷过）。
       } else {
         try {
-          await notifyAndWake(deps, teamId, recipients, renderRenotifyText(keys, leadKey, summary.leadCurrentlyDead), 'message', summary, { leadKey, wakeLead, team });
-          delivered = true;
+          delivered = await notifyAndWake(deps, teamId, recipients, renderRenotifyText(keys, leadKey, summary.leadCurrentlyDead), 'message', summary, { leadKey, wakeLead, team });
         } catch {
           /* 通知通道失败：计入一次尝试，下轮再试 */
         }

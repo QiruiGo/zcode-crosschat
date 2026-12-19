@@ -619,15 +619,30 @@ export function withTeamLock<T>(
     const run = teamIdOrFn;
     const options = (fnOrOptions ?? {}) as FileLockOptions;
     const parsed = teamLockNamesFromKey(keyOrStateRoot);
-    if (parsed === undefined) return withProcessLock(keyOrStateRoot, run);
-    return withProcessLock(parsed.processKey, () => withFileLock(parsed.stateRoot, parsed.file, run, options));
+    if (parsed === undefined) return withProcessLock(keyOrStateRoot, run, options);
+    const startedAt = Date.now();
+    return withProcessLock(parsed.processKey, () => {
+      const remainingMs = options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (Date.now() - startedAt));
+      if (options.waitMs !== undefined && options.waitMs > 0 && remainingMs === 0) {
+        throw new LockBusyError(parsed.file, `team lock budget exhausted: ${parsed.file}`);
+      }
+      return withFileLock(parsed.stateRoot, parsed.file, run, { ...options, ...(remainingMs === undefined ? {} : { waitMs: remainingMs }) });
+    }, options);
   }
   if (typeof fnOrOptions !== 'function') {
     throw new TypeError('withTeamLock: missing runner function');
   }
   const run = fnOrOptions as () => Promise<T> | T;
-  return withProcessLock(teamLockNames(keyOrStateRoot, teamIdOrFn).processKey, () =>
-    withFileLock(keyOrStateRoot, teamLockNames(keyOrStateRoot, teamIdOrFn).file, run, maybeOptions ?? {}));
+  const options = maybeOptions ?? {};
+  const names = teamLockNames(keyOrStateRoot, teamIdOrFn);
+  const startedAt = Date.now();
+  return withProcessLock(names.processKey, () => {
+    const remainingMs = options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (Date.now() - startedAt));
+    if (options.waitMs !== undefined && options.waitMs > 0 && remainingMs === 0) {
+      throw new LockBusyError(names.file, `team lock budget exhausted: ${names.file}`);
+    }
+    return withFileLock(keyOrStateRoot, names.file, run, { ...options, ...(remainingMs === undefined ? {} : { waitMs: remainingMs }) });
+  }, options);
 }
 
 /**

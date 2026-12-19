@@ -34,7 +34,7 @@ import { okResult, ToolError, type ToolResult } from "./protocol.js";
 import { renderRegister } from "./render.js";
 import { connectionKeyOf, identityStore, xcRegister } from "./identity.js";
 import { withTeamLock, withRegistryThenTeamLocks } from "../core/lock.js";
-import { appendMailbox, createMessage, readMailbox } from "../core/mailbox.js";
+import { appendMailboxLocked, createMessage, readMailbox } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
 import { readNames, readSession, unbindName, bindName, findInflightWakeNonce, WAKE_INFLIGHT_MS } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
@@ -377,7 +377,7 @@ async function takeoverRevokeTasks(
         }),
         { taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: task.status, deliveryClaimedAt: now },
       );
-      await appendMailbox(stateRoot, TEAM_ID, task.createdBy, receipt);
+      await appendMailboxLocked(stateRoot, TEAM_ID, task.createdBy, receipt);
     }
     // 被接管名 == leadKey：追加 leadHistory（reason=member-rebind-takeover，L-n2）。
     if (team.leadKey === agentKey) {

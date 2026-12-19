@@ -157,7 +157,7 @@ import { mkdir, readFile, rm as rmAsync, open, readdir } from "node:fs/promises"
 import { readJsonl } from "../core/jsonl";
 import { inboxFile } from "../core/paths";
 import { logEngineEvent } from "../core/log";
-import { LockBusyError, pidAlive, readLockHolder, sessionTurnLockName, withFileLock, withRegistryLock, withTeamLock } from "../core/lock";
+import { LOCK_WAIT_MS, LockBusyError, pidAlive, readLockHolder, sessionTurnLockName, withFileLock, withRegistryLock, withTeamLock } from "../core/lock";
 import { wakeLifecycleFile, wakeLogFile, engineLogFile, wakeDir, wakeFile, logsDir } from "../core/paths";
 import { dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "../core/atomic.js";
@@ -2608,7 +2608,15 @@ async function notifyLeadUrgent(
       if (leadKey === "") return;
       const lead = team.members.find((member) => member.key === leadKey);
       const message = createMessage("engine", leadKey, text, { urgent: true, deliveryClaimedAt: Date.now() });
-      await appendMailbox(stateRoot, teamId, leadKey, message);
+      try {
+        await appendMailbox(stateRoot, teamId, leadKey, message, { waitMs: LOCK_WAIT_MS });
+      } catch (error) {
+        await logEngineEvent(stateRoot, {
+          event: 'mailbox-notice-append-failed', teamId, to: leadKey, kind: 'lead-alert',
+          error: String(error instanceof Error ? error.message : error),
+        });
+        return;
+      }
       if (lead?.sessionId === undefined || lead.sessionId === '') return;
       await attemptWake({
         stateRoot,

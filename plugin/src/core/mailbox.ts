@@ -37,7 +37,7 @@ import { writeFileAtomic, stripLeadingBom } from './atomic.js';
 import { sanitizeKey } from './sanitize.js';
 import { isRecord, isTeamMessage, normalizeMessage, OPEN_TASK_STATUSES, TERMINAL_TASK_STATUSES, type TeamMessage, type TeamState } from './types.js';
 import { logEngineEvent } from './log.js';
-import { withFileLock, withProcessLock } from './lock.js';
+import { withFileLock, withProcessLock, withTeamLock } from './lock.js';
 import { engineLogFile, inboxDir, inboxFile, teamLockNames } from './paths.js';
 import { readTeam } from './teamstate.js';
 
@@ -614,13 +614,25 @@ export async function readPendingMailbox(
  * 对抗件在个人/内部威胁模型下不成立。mailbox JSONL 追加语义与 v0.5.3 逐字节一致
  * （只是不再写 sidecar；存量 `.jsonl.int` 文件成为无害孤儿，不做迁移）。
  */
-export async function appendMailbox(
+/** 锁内追加：调用方必须已持该团队的团队锁。 */
+export async function appendMailboxLocked(
   stateRoot: string,
   teamId: string,
   agentKey: string,
   message: TeamMessage,
 ): Promise<void> {
   await appendJsonl(mailboxPath(stateRoot, teamId, agentKey), [JSON.stringify(message)]);
+}
+
+/** 自动取团队锁后追加；等待预算同时约束进程队列与文件锁。 */
+export async function appendMailbox(
+  stateRoot: string,
+  teamId: string,
+  agentKey: string,
+  message: TeamMessage,
+  options: { waitMs?: number } = {},
+): Promise<void> {
+  await withTeamLock(stateRoot, teamId, () => appendMailboxLocked(stateRoot, teamId, agentKey, message), options);
 }
 
 /**
@@ -903,7 +915,7 @@ export async function discardMailboxMessages(
  * 调用方必须已持团队锁（与一切邮箱变更同规）。撤回的其余语义（未读校验、整单拒绝、
  * 给收方投 withdrawal-notice 帧、engine 事件）在 xc_relay 的队内轴核心实现。
  */
-export async function deleteMailboxMessages(
+export async function deleteMailboxMessagesLocked(
   stateRoot: string, teamId: string, agentKey: string, ids: readonly string[],
 ): Promise<number> {
   if (ids.length === 0) return 0;
@@ -934,6 +946,9 @@ export async function deleteMailboxMessages(
   if (removed > 0) await writeFileAtomic(file, lines.join('\n'));
   return removed;
 }
+
+/** 兼容旧测试调用；语义仍是调用方持团队锁，不新增自动取锁入口。 */
+export { deleteMailboxMessagesLocked as deleteMailboxMessages };
 
 /**
  * Read current (non-stale) unread mail while the caller holds the team lock:

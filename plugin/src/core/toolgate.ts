@@ -24,7 +24,7 @@
  *
  * @module core/toolgate
  */
-import { appendMailbox, createMessage } from './mailbox.js';
+import { appendMailbox, appendMailboxLocked, createMessage } from './mailbox.js';
 import { logEngineEvent } from './log.js';
 import { leadKeyOf, readTeam } from './teamstate.js';
 import {
@@ -53,6 +53,8 @@ export interface ToolGateContext {
   /** 读取者成员键（执行方候选；必须 === 台账.to）。 */
   readerKey: string;
   now: number;
+  /** 调用方是否已持该团队锁；决定门内回执使用锁内还是自动追加形态。 */
+  teamLockHeld: boolean;
 }
 
 export type ToolGateOutcome = 'pass' | 'refuse';
@@ -115,6 +117,11 @@ function readRequestShape(content: string): ToolRequestFrame | undefined {
 // 侧效应（首次拒 / lead 待批通知）
 // ---------------------------------------------------------------------------
 
+/** 门内回执的锁态由调用方声明；历史分页在 04 前仍走自动形态。 */
+async function appendToolGateMailbox(ctx: ToolGateContext, agentKey: string, message: TeamMessage): Promise<void> {
+  await (ctx.teamLockHeld ? appendMailboxLocked : appendMailbox)(ctx.stateRoot, ctx.teamId, agentKey, message);
+}
+
 /** 回投请求方一帧 tool_result{refused,reason}（§2.6/§2.7；from=执行方）。 */
 async function replyRefusal(
   ctx: ToolGateContext,
@@ -123,7 +130,7 @@ async function replyRefusal(
 ): Promise<string> {
   const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, reason, ctx.now);
   const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: ctx.now });
-  await appendMailbox(ctx.stateRoot, ctx.teamId, ledger.from, msg);
+  await appendToolGateMailbox(ctx, ledger.from, msg);
   return msg.id;
 }
 
@@ -141,7 +148,7 @@ async function notifyLeadApprovalRequest(
     + `or call xc_review({action:"approve", axis:"approval", id:"${ledger.requestId}"})`;
   const frame = buildApprovalRequest(ledger.requestId, ledger.from, ledger.tool, ledger.reason, ledger.expiresAt, approveHow);
   const msg = createMessage('engine', leadKey, JSON.stringify(frame), { deliveryClaimedAt: ctx.now });
-  await appendMailbox(ctx.stateRoot, ctx.teamId, leadKey, msg);
+  await appendToolGateMailbox(ctx, leadKey, msg);
   await logEngineEvent(ctx.stateRoot, {
     event: 'tool-approval-request',
     teamId: ctx.teamId,
@@ -199,7 +206,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     const reason = 'request ledger missing';
     const receiptFrame = buildRefusedToolResult(frame.requestId, frame.tool, message.to, reason, ctx.now);
     const receipt = createMessage(message.to, message.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: ctx.now });
-    await appendMailbox(ctx.stateRoot, ctx.teamId, message.from, receipt);
+    await appendToolGateMailbox(ctx, message.from, receipt);
     await logEngineEvent(ctx.stateRoot, {
       event: 'tool-decision',
       teamId: ctx.teamId,

@@ -35,7 +35,7 @@ import { mkdir, readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { appendJsonl, readJsonl, type MalformedLine } from './jsonl.js';
-import { appendMailbox } from './mailbox.js';
+import { appendMailboxLocked } from './mailbox.js';
 import { logEngineEvent } from './log.js';
 import { sanitizeKey } from './sanitize.js';
 import { isRecord, type TeamMessage } from './types.js';
@@ -187,7 +187,7 @@ export async function acceptHeldMessages(
   for (const message of selected) {
     // 入主邮箱的时机=审阅者放行：此刻盖 deliveredAt/readAt 语义保持 v0.1.0 惯例——
     // deliveredAt 盖 now（进入主邮箱=一次真实投递），readAt 留给收件人消费。
-    await appendMailbox(stateRoot, teamId, agentKey, {
+    await appendMailboxLocked(stateRoot, teamId, agentKey, {
       ...message,
       deliveredAt: message.deliveredAt ?? now,
       deliveryClaimedAt: undefined,

@@ -350,7 +350,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
           // state 裁决：拒 → 遮蔽占位 + 标记 discarded（不进注入面；首拒已由门回投
           // 请求方并通知 lead）；放 → 「APPROVAL VERIFIED」头 + 全文。门只对
           // tool_request 生效，其他消息原路径（零影响）。
-          const gateCtx: ToolGateContext = { stateRoot, teamId: me.teamId, readerKey: me.agentKey, now };
+          const gateCtx: ToolGateContext = { stateRoot, teamId: me.teamId, readerKey: me.agentKey, now, teamLockHeld: true };
           const gated = new Map<string, ToolGateRenderResult>();
           for (const m of unread) {
             if (parseToolFrameType(m.content) === "tool_request") {
@@ -529,7 +529,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
         }
         const itemBudget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env).item;
         const gate = parseToolFrameType(message.content) === "tool_request"
-          ? await gateToolRequestRender(message, { stateRoot, teamId: me.teamId, readerKey: me.agentKey, now: Date.now() })
+          ? await gateToolRequestRender(message, { stateRoot, teamId: me.teamId, readerKey: me.agentKey, now: Date.now(), teamLockHeld: false })
           : undefined;
         const source = gate?.text ?? message.content;
         const page = paginateText(source, args.offset, args.limit, itemBudget);

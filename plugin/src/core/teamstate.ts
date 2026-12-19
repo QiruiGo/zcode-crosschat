@@ -17,7 +17,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
-import { appendMailbox, createMessage } from './mailbox.js';
+import { appendMailboxLocked, createMessage } from './mailbox.js';
 import { engineLogFile, inboxDir, inboxFile, snapshotFile, teamBackupFile, teamCorruptFile, teamDir, teamFile } from './paths.js';
 import { sanitizeKey } from './sanitize.js';
 import {
@@ -682,7 +682,7 @@ export async function repoolUnclaimedTasksLocked(
   await writeTeam(stateRoot, team);
   const detail = input.detail !== undefined && input.detail.trim() !== '' ? `: ${input.detail.trim().slice(0, 300)}` : '';
   for (const entry of released) {
-    await appendMailbox(stateRoot, team.teamId, entry.createdBy, createMessage(
+    await appendMailboxLocked(stateRoot, team.teamId, entry.createdBy, createMessage(
       key,
       entry.createdBy,
       JSON.stringify({

@@ -64,7 +64,7 @@ import {
   writeTeam,
 } from "../core/teamstate.js";
 import {
-  appendMailbox,
+  appendMailboxLocked,
   createMessage,
   isCurrentMail,
   markMailboxConsumed,
@@ -796,7 +796,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 : {}),
             };
             const message = createMessage(me.agentKey, toKey, ticket, messageExtras);
-            await appendMailbox(stateRoot, me.teamId, toKey, message);
+            await appendMailboxLocked(stateRoot, me.teamId, toKey, message);
             await writeTeam(stateRoot, team);
             // v0.10.0（R2/G-28）：**忙闲闸判据采集**（锁内一次读盘；判据本身在锁外
             // wake 之前生效，采集放锁内是为了与建单用同一份 team 快照——两次读盘之间
@@ -1341,7 +1341,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 ),
                 extras,
               );
-              await appendMailbox(stateRoot, me.teamId, to, msg);
+              await appendMailboxLocked(stateRoot, me.teamId, to, msg);
               receipt = { to, messageId: msg.id };
               if (forcedUrgent) {
                 const leadKey = leadKeyOf(team);
@@ -1361,7 +1361,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                       + (leadDeferred ? ` wakeDeferred:"${RECIPIENT_TURN_RUNNING}"` : ""),
                     { urgent: true, taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: args.status },
                   );
-                  await appendMailbox(stateRoot, me.teamId, leadKey, leadMessage);
+                  await appendMailboxLocked(stateRoot, me.teamId, leadKey, leadMessage);
                   leadMessageId = leadMessage.id;
                   leadNotified = true;
                 }

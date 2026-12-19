@@ -78,7 +78,7 @@ import { LockBusyError, withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { DEFAULT_TEAM_ID, memberState } from "../core/types.js";
 import type { TeamMessage, TeamState } from "../core/types.js";
-import { appendMailbox, classifyFrame, createMessage, deleteMailboxMessages, readMailbox } from "../core/mailbox.js";
+import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, deleteMailboxMessagesLocked, readMailbox } from "../core/mailbox.js";
 import { getTask, readTeam, leadKeyOf, soleOpenTaskWithAttempt } from "../core/teamstate.js";
 import { appendHeldMessage, readInboundPolicy } from "../core/policy.js";
 import { localPidDomain, peerInboxFile, peerKeyFile, peerRootFromEnv, readPeerBaseRecord } from "../core/peerdir.js";
@@ -764,7 +764,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
                   + "(unread-only, own-sent); nothing was deleted",
               });
             }
-            const removed = await deleteMailboxMessages(stateRoot, me.teamId, toKey, uniqueIds);
+            const removed = await deleteMailboxMessagesLocked(stateRoot, me.teamId, toKey, uniqueIds);
             if (removed !== uniqueIds.length) {
               // 锁内读改写一致性对账：删除数 ≠ 请求数 = 邮箱在锁内被并发改写——
               // 显式失败（不静默少删），调用方可直接重试（幂等：缺失件报 not_found）。
@@ -777,7 +777,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             const notice = createMessage(me.agentKey, toKey, buildWithdrawalNoticeFrame(uniqueIds, now), {
               deliveryClaimedAt: now,
             });
-            await appendMailbox(stateRoot, me.teamId, toKey, notice);
+            await appendMailboxLocked(stateRoot, me.teamId, toKey, notice);
             await logEngineEvent(stateRoot, {
               event: "message-withdrawn",
               teamId: me.teamId,
@@ -1194,7 +1194,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           // TeamMessage 之外补键。steer 恒蕴含 interrupt:true（S1），此键是显式自描述
           // （不双计：isInterruptOrSteer 两键同一判定）。
           if (steerRequested) (msg as TeamMessage & { steer?: boolean }).steer = true;
-          await appendMailbox(stateRoot, me.teamId, toKey, msg);
+          await appendMailboxLocked(stateRoot, me.teamId, toKey, msg);
 
           // v0.7（C6，§2.5）：tool_result 回投终填台账（ok→executed / error→error /
           // refused→refused——B-04 修复：辞谢也是终态，落账后不再接受第二次回投，

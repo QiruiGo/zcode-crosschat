@@ -812,10 +812,16 @@ describe("v0.10.1 G-26：并发与互斥（评审 F6/F12/F24/F14/F5/F1）", () =
       expect(result.isError).toBeFalsy();
       expect(payload).toMatchObject({ name: "m1", preCompactTokenCount: 7, postCompactTokenCount: 3 });
       expect(payload["error"]).toBeUndefined();
+      expect(payload["warnings"]).toEqual([expect.stringContaining("完成通知没能写进成员邮箱：团队锁被占用")]);
+      expect(payload["noticeMessageId"]).toBeUndefined();
       // 失败事实留痕
       const cleared = auditOf(await auditEvents(), "member-compact-flag-clear-failed");
       expect(cleared).toHaveLength(1);
       expect(cleared[0]).toMatchObject({ name: "m1", by: "ldr1" });
+      const noticeFailures = auditOf(await auditEvents(), "mailbox-notice-append-failed")
+        .filter((event) => event["kind"] === "compact-completion-notice");
+      expect(noticeFailures).toHaveLength(1);
+      expect(noticeFailures[0]).toMatchObject({ teamId: "default", to: "m1", kind: "compact-completion-notice" });
       // 标记残留（诚实披露）：由新鲜窗 fail-open + 下次置位清扫 + 重供给复位兜底
       const team = (await readTeam(stateRoot, "default"))!;
       expect(team.members.find((m) => m.key === "m1")!.compactInProgressAt).toBeDefined();

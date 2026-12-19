@@ -57,9 +57,9 @@ import {
   type SessionWitness,
   type SweepOwnerGuard,
 } from "../core/liveness.js";
-import { appendMailbox, createMessage, readMailbox } from "../core/mailbox.js";
+import { appendMailbox, appendMailboxLocked, createMessage, readMailbox } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
-import { pidAlive, withTeamLock } from "../core/lock.js";
+import { LOCK_WAIT_MS, pidAlive, withTeamLock } from "../core/lock.js";
 import { appendTaskHistory, leadKeyOf, memberOpenTasks, readTeam, writeTeam } from "../core/teamstate.js";
 import {
   collectDependencyOutputs,
@@ -369,7 +369,7 @@ async function sweepStaleTasksLocked(
       sourceTaskStatus: "pending",
       deliveryClaimedAt: now,
     });
-    await appendMailbox(stateRoot, teamId, task.createdBy, msg);
+    await appendMailboxLocked(stateRoot, teamId, task.createdBy, msg);
     if (!seenRecipients.has(task.createdBy)) {
       seenRecipients.add(task.createdBy);
       wakePlan.push({
@@ -648,7 +648,7 @@ async function notifyOfflineLeadLocked(
     });
     for (const recipient of recipients) {
       const msg = createMessage("engine", recipient.key, notice, { deliveryClaimedAt: now });
-      await appendMailbox(stateRoot, teamId, recipient.key, msg);
+      await appendMailboxLocked(stateRoot, teamId, recipient.key, msg);
       wakePlan.push({
         to: recipient.key,
         sessionId: recipient.sessionId,
@@ -736,7 +736,7 @@ async function unblockDependentsLocked(
       sourceTaskId: completedTaskId,
       deliveryClaimedAt: now,
     });
-    await appendMailbox(stateRoot, teamId, recipient, msg);
+    await appendMailboxLocked(stateRoot, teamId, recipient, msg);
 
     // 唤醒判定：无开放任务 + 非供给中/失败/移除（§6.3 / §7.3.3）。
     const memberRecord = team.members.find((m) => m.key === recipient);
@@ -827,7 +827,7 @@ async function cascadeDependencyDeadlockLocked(
       sourceTaskStatus: deadStatus,
       deliveryClaimedAt: now,
     });
-    await appendMailbox(stateRoot, teamId, task.createdBy, msg);
+    await appendMailboxLocked(stateRoot, teamId, task.createdBy, msg);
     deadlocked.push({ taskId: task.id, createdBy: task.createdBy, messageId: msg.id, deadlockedBy: deadTaskId, woken: false });
     const memberRecord = team.members.find((m) => m.key === task.createdBy);
     const woken =
@@ -1038,7 +1038,15 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
     for (const ledger of expiredList) {
       const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
       const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
-      await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg);
+      try {
+        await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
+      } catch (error) {
+        await logEngineEvent(stateRoot, {
+          event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+          to: ledger.from, kind: 'tool-expired', error: String(error instanceof Error ? error.message : error),
+        });
+        continue;
+      }
       await logEngineEvent(stateRoot, {
         event: "tool-expired",
         teamId: DEFAULT_TEAM_ID,
@@ -1093,7 +1101,15 @@ async function closeLeadApprovalRequest(stateRoot: string, ledger: ToolRequestLe
   if (leadKey === null || leadKey === "") return;
   const closeFrame = buildApprovalResult(ledger.requestId, decision, "engine", now);
   const closeMsg = createMessage("engine", leadKey, JSON.stringify(closeFrame), { deliveryClaimedAt: now });
-  await appendMailbox(stateRoot, DEFAULT_TEAM_ID, leadKey, closeMsg);
+  try {
+    await appendMailbox(stateRoot, DEFAULT_TEAM_ID, leadKey, closeMsg, { waitMs: LOCK_WAIT_MS });
+  } catch (error) {
+    await logEngineEvent(stateRoot, {
+      event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+      to: leadKey, kind: 'approval-expired', error: String(error instanceof Error ? error.message : error),
+    });
+    return;
+  }
   await logEngineEvent(stateRoot, {
     event: "tool-approval-request",
     teamId: DEFAULT_TEAM_ID,

@@ -400,7 +400,7 @@ describe("v0.9.3 A1：看门狗 sweep 释放（跨源门槛：真尝试 ∧ 不�
     }));
     await appendMailbox(root, "default", "a", request);
     const gate = await gateToolRequestRender(request, {
-      stateRoot: root, teamId: "default", readerKey: "a", now,
+      stateRoot: root, teamId: "default", readerKey: "a", now, teamLockHeld: false,
     });
     expect(gate.gate).toBe("refuse");
 
