@@ -184,7 +184,7 @@ import {
   workspaceConfigFile,
   type WakeGate,
 } from "../core/config";
-import { readTeam, leadKeyOf } from "../core/teamstate";
+import { readTeam, leadKeyOf, orderedExecutingTasks } from "../core/teamstate";
 import {
   adoptByPpidEnabledFromEnv,
   consumeWakeNonce,
@@ -1117,6 +1117,11 @@ export interface WakePromptInput {
    */
   taskAction?: "claim" | "resume";
   /**
+   * v0.10.10（审查后修订）：resume 时板面上排在本任务之前的同一成员执行单。
+   * 非空 ⇒ 行动行写明先做完这些前单；缺省/空 ⇒ 用「已在你名下」的通用续做行。
+   */
+  resumeBehind?: readonly string[];
+  /**
    * v0.9.5（A1/V094-02）：**ppid 采纳档**（XC_ADOPT_BY_PPID=1 时 attemptWake 传 true）。
    * true = 身份行/守则规则 1 按「钩子已自动绑定，不要再调 xc_identify」口径（v0.9.4 A6）；
    * false/缺省（默认档）= 身份行/守则规则 1 按「wakeToken 调一次 xc_identify 自证」口径
@@ -1147,15 +1152,15 @@ export interface WakePromptInput {
  */
 const MEMBER_RULES_V2_TAIL = [
   "2) 工作循环（一个回合可以做多单，做完一单领下一单）：",
-  "   a. 取一单：优先看收件箱未读的 task-assignment / unblock-notice；",
-  "   b. xc_claim(taskId) 拿 attemptId → xc_report(in_progress) → 执行；",
+  "   a. 取一单：优先看收件箱未读的 task-assignment / unblock-notice（unblock-notice 对应的任务已在名下，不要 xc_claim）；",
+  "   b. task-assignment：xc_claim(taskId) 拿 attemptId → xc_report(in_progress) → 执行；已在名下的（unblock-notice、恢复或排队的任务）：用 xc_overview 任务板取 attemptId、核对属主是你 → xc_report(in_progress) → 执行；",
   "   c. 预计超过 10 分钟的任务每 ≤10 分钟 xc_report(in_progress)（心跳，附一句进展）；",
   "   d. 完成：xc_report(completed, result=结果摘要, evidence=[文件路径+至少一条])；",
-  "      失败：xc_report(failed, error=原因)。名下还有别的执行任务时（回执会列出剩余执行任务），先做排在最前的那张，attemptId 从 xc_overview 任务板取。回执发出后回到 a 取下一单。",
+  "      失败：xc_report(failed, error=原因)。名下还有别的执行任务时（回执会列出剩余执行任务），先做排在最前的那张；每张先从 xc_overview 任务板取 attemptId 并核对属主是你，xc_report(in_progress) 后再做。回执发出后回到 a 取下一单。",
   "3) 没有可做的活：向 lead 发 xc_team({action:\"idle\"})（summary 必填；刚完成的单附 completedTaskId/completedStatus），",
   "   然后立即结束回合。不要空转轮询。（例外：首次供给的欢迎回合无单直接结束回合、不发 idle 通知",
   "   ——就绪由 roster state 表达。）",
-  "4) xc_claim 被拒：task_not_pending（已被领）→ 不重试，回到 a；",
+  "4) xc_claim 被拒：task_not_pending（已被领，或本就在名下）→ 不重试；在名下的改走 2-b 的后一条，其余回到 a；",
   "   dependencies_unmet → 该任务等 unblock-notice 再做，回到 a 看有没有别的活；",
   "   already_has_open_task → 先把手头的单做完报掉。",
   "5) stale attempt（attemptId 不匹配）→ 立即停手，该任务已被重置，回 a 取别的；",
@@ -1176,8 +1181,9 @@ export const MEMBER_RULES_V2 = composeMemberRulesV2(
 );
 
 /**
- * v0.9.4（A6）：**唤醒回合**的守则 v2（规则 1 按「唤醒一次到位」改写，第 2-8 条逐字
- * 不变）。与欢迎回合版（{@link MEMBER_RULES_V2}）的唯一差别在规则 1：
+ * v0.9.4（A6）：**唤醒回合**的守则 v2（规则 1 按「唤醒一次到位」改写，第 2–8 条与欢迎
+ * 回合版共用同一尾部；恢复/排队任务的分流见第 2 条）。与欢迎回合版（{@link MEMBER_RULES_V2}）
+ * 的差别在规则 1：
  * - 身份：SessionStart 钩子在会话启动时消费唤醒票据已自动绑定（队内轴 + peer 轴），
  *   **不需要**模型调 xc_identify；自动绑定未生效时才用本 prompt 的 wakeToken 调一次
  *   兜底（兜底路径保留 v0.9.3 的全部校验：一次性/目标 sid/活性闸）；
@@ -1296,7 +1302,9 @@ export function buildWakePrompt(input: WakePromptInput, maxChars: number = WAKE_
   // task_not_pending，被拒就放弃的守则会把恢复当场卡死。
   const action = input.taskId !== undefined && input.taskId !== ""
     ? input.taskAction === "resume"
-      ? `任务 ${input.taskId} 已恢复或排队（你已持有它）：不要 xc_claim；先用 xc_overview 任务板取它当前的 attemptId，核对属主是你，再 xc_report(in_progress) 继续。`
+      ? input.resumeBehind !== undefined && input.resumeBehind.length > 0
+        ? `任务 ${input.taskId} 已恢复并排在任务 ${input.resumeBehind.join("、")} 之后（你已持有它）：不要 xc_claim；先做完 ${input.resumeBehind.join("、")}，再做它（确认互不冲突也可以并行）；这些任务的 attemptId 都从 xc_overview 任务板取，核对属主是你，各先 xc_report(in_progress) 再做。顺手 xc_read({scope:"inbox"}) 把箱里的解除通知读掉。`
+        : `任务 ${input.taskId} 已在你名下：不要 xc_claim；用 xc_overview 任务板取它当前的 attemptId，核对属主是你，先 xc_report(in_progress)，再继续做。顺手 xc_read({scope:"inbox"}) 把箱里的解除通知读掉。`
       : `任务票 taskId=${input.taskId}：正文已内嵌——不要 xc_read，直接 xc_claim("${input.taskId}") 拿 attempt 开工。`
     : input.scene !== undefined && wakePromptEmbedsMessageBody(input.scene)
       ? `正文已内嵌——不要 xc_read({scope:"inbox"})，直接按正文处理。`
@@ -2609,6 +2617,7 @@ async function notifyLeadUrgent(
       const lead = team.members.find((member) => member.key === leadKey);
       const message = createMessage("engine", leadKey, text, { urgent: true, deliveryClaimedAt: Date.now() });
       try {
+        // 任何追加失败都落审计并降级（错误原文进 error 字段）。
         await appendMailbox(stateRoot, teamId, leadKey, message, { waitMs: LOCK_WAIT_MS });
       } catch (error) {
         await logEngineEvent(stateRoot, {
@@ -3254,13 +3263,14 @@ async function resolveReceiptTaskId(
  *   task_not_pending（对暂停任务也不例外：绑到它的普通来信会经看门狗宽口径补醒）；
  * - 板上找不到（含 team 读不到）→ 只带任务号不分流：保留派单票先于建单落箱等
  *   瞬态的既有行动行（wake-v094-a6 钉着「任务不在板上仍给 claim 指引」）。
+ *   与 02 任务单 §2.2-9 的字面不同，原因见此。
  * 首次唤醒与重唤醒（sessionNotFound 重试）共用；看门狗补醒走同一 attemptWake 入口。
  */
 function wakeTaskActionOf(
   team: TeamState | undefined,
   taskId: string | undefined,
   recipientKey: string,
-): { taskId: string; taskAction?: "claim" | "resume" } | undefined {
+): { taskId: string; taskAction?: "claim" | "resume"; resumeBehind?: readonly string[] } | undefined {
   if (taskId === undefined) return undefined;
   const task = team?.tasks.find((t) => t.id === taskId);
   if (task === undefined) return { taskId };
@@ -3268,7 +3278,10 @@ function wakeTaskActionOf(
     return { taskId, taskAction: 'claim' };
   }
   if ((task.status === 'claimed' || task.status === 'in_progress') && task.assignee === recipientKey) {
-    return { taskId, taskAction: 'resume' };
+    const executing = orderedExecutingTasks(team!.tasks, recipientKey);
+    const index = executing.findIndex((t) => t.id === taskId);
+    const resumeBehind = executing.slice(0, index).map((t) => t.id);
+    return { taskId, taskAction: 'resume', ...(resumeBehind.length > 0 ? { resumeBehind } : {}) };
   }
   return undefined;
 }
@@ -4740,7 +4753,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     scene: req.reason,
     adoptByPpidEnabled: adoptByPpid,
     ...(receiptTaskAction !== undefined
-      ? { taskId: receiptTaskAction.taskId, ...(receiptTaskAction.taskAction !== undefined ? { taskAction: receiptTaskAction.taskAction } : {}) }
+      ? { taskId: receiptTaskAction.taskId, ...(receiptTaskAction.taskAction !== undefined ? { taskAction: receiptTaskAction.taskAction } : {}), ...(receiptTaskAction.resumeBehind !== undefined ? { resumeBehind: receiptTaskAction.resumeBehind } : {}) }
       : {}),
     ...(req.urgent === true ? { urgent: true } : {}),
     // v0.9.8（R1）：队友名单（除自己外的队内成员键）——首次/重唤醒都带。
@@ -5165,8 +5178,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // v0.9.5（A1）：重试 prompt 的身份行同样按 ppid 采纳档分流。
     // v0.9.8（S1/R1）：steer 重试轮同样带 steer 信封（aborted 沿用首轮终止实况）与队友名单。
     const retryReceiptTaskId = await resolveReceiptTaskId(stateRoot, req.teamId, toKey, retryIds);
-    // v0.10.10：重试轮次同样按任务现状分流（同 wakeTeam；幂等：同一批消息，任务号不变）。
-    const retryTaskAction = wakeTaskActionOf(wakeTeam, retryReceiptTaskId, toKey);
+    // v0.10.10：重试轮重读任务板后再定行动行（同一批消息，任务号不变，状态可能已变）。
+    const retryTaskAction = wakeTaskActionOf(retryTeam, retryReceiptTaskId, toKey);
     const retrySteerEnvelope = req.steer !== undefined
       ? buildSteerEnvelope({
           body: req.ticket,
@@ -5190,7 +5203,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       scene: req.reason,
       adoptByPpidEnabled: adoptByPpid,
       ...(retryTaskAction !== undefined
-        ? { taskId: retryTaskAction.taskId, ...(retryTaskAction.taskAction !== undefined ? { taskAction: retryTaskAction.taskAction } : {}) }
+        ? { taskId: retryTaskAction.taskId, ...(retryTaskAction.taskAction !== undefined ? { taskAction: retryTaskAction.taskAction } : {}), ...(retryTaskAction.resumeBehind !== undefined ? { resumeBehind: retryTaskAction.resumeBehind } : {}) }
         : {}),
       ...(req.urgent === true ? { urgent: true } : {}),
       ...(wakeRoster.length > 0 ? { roster: wakeRoster } : {}),

@@ -347,6 +347,10 @@ function buildHandoffSuggestions(input: HandoffInput): string[] {
   if (input.filter.kind === 'self' && input.continuityHint !== undefined && input.continuityHint !== '') {
     items.push(input.continuityHint);
   }
+  // v0.10.10：执行顺序必须先于逐任务建议，避免被 5 条基础帽截掉。
+  if (input.filter.kind === 'self' && input.executionOrder !== undefined && input.executionOrder.length >= 2) {
+    items.push(`执行顺序：先做 ${input.executionOrder[0]}，再做 ${input.executionOrder[1]}（attemptId 从 xc_overview 任务板取）`);
+  }
   for (const t of input.tasks) {
     const flag = flagById.get(t.taskId);
     if (flag !== undefined) {
@@ -387,10 +391,6 @@ function buildHandoffSuggestions(input: HandoffInput): string[] {
       }
     } else if (claimable !== null) {
       items.push(`无在途任务且有待领 → 可认领 ${claimable}（pending 且依赖已满足）`);
-    }
-    // v0.10.10：执行单 ≥2 时给一行确定的先后（attemptId 不内嵌——任务板才是真源）。
-    if (input.executionOrder !== undefined && input.executionOrder.length >= 2) {
-      items.push(`执行顺序：先做 ${input.executionOrder[0]}，再做 ${input.executionOrder[1]}（attemptId 从 xc_overview 任务板取）`);
     }
   }
   if (input.filter.kind === 'member' && input.tasks.length > 0) {

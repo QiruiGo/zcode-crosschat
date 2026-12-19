@@ -1138,6 +1138,7 @@ async function notifyAndWake(
   for (const recipient of recipients) {
     const message = createMessage('engine', recipient.key, text, { urgent: true, deliveryClaimedAt: now });
     try {
+      // 任何追加失败都落审计并降级（错误原文进 error 字段）。
       await appendMailbox(stateRoot, teamId, recipient.key, message, { waitMs: LOCK_WAIT_MS });
       messageIds.push(message.id);
     } catch (error) {
@@ -2535,7 +2536,7 @@ export async function sweepMembersOnce(
         : `[zcode-crosschat 看门狗·补醒] 成员 "${candidate.key}" 回合已结束而收件箱有未读派单`
           + `（${candidate.messageIds.length} 条${taskIds.length > 0 ? `，任务 ${taskIds.join(', ')}` : ''}）——`
           + '按普通派单场景补一次唤醒（scene=dispatch-resume；容量闸照常判定，紧急不豁免）。'
-          + '请 xc_read({scope:"inbox"}) 消费未读派单并按需 xc_claim 认领。';
+          + '请 xc_read({scope:"inbox"}) 消费未读派单；已在名下的任务按上面的行动行处理，不要 xc_claim；其余任务再 xc_claim 认领。';
       const sent = await attemptWake({
         stateRoot,
         teamId,
@@ -2607,7 +2608,7 @@ export async function sweepMembersOnce(
           });
         } else {
           const notified = await notifyAndWake(deps, teamId, recipients, text, 'message', summary, { leadKey, wakeLead, team });
-          // 通知已发出 → 台账改 'sent'（best-effort；写失败
+          // v0.9.3 打回第 1 轮（V093-04）：通知已发出 → 台账改 'sent'（best-effort；写失败
           // 的代价是下一轮重发一条，方向是「宁可重发，不永久静音」）。
           // v0.9.6（A2/V095-06）：按台账复合键定位（summary.dead 是成员名）。
           if (notified) await markDeathNotified(

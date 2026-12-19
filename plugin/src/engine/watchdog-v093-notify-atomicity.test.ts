@@ -30,13 +30,14 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { waitChildExit } from "../test-setup/wait-child-exit.js";
 import { readMailbox } from "../core/mailbox";
+import * as mailboxModule from "../core/mailbox";
 import { newTeamState, writeTeam } from "../core/teamstate";
 import { logEngineEvent } from "../core/log";
 import { readIncidentsSince } from "../core/incidents";
-import { pidAlive } from "../core/lock.js";
+import { LockBusyError, pidAlive } from "../core/lock.js";
 import { localPidDomain } from "../core/peerdir";
 import { writePeerRecord, type PeerRecord } from "../core/peerregistry";
 import {
@@ -199,6 +200,41 @@ describe("V093-04：看门狗告知两段式（常量与台账形状）", () => 
     expect(second.renotified).toEqual([]);
     expect(eventsOf("member-dead")).toHaveLength(1);
     expect((await readMailbox(root, "default", "a")).length).toBe(1);
+  });
+
+  it("A2 看门狗告警追加遇 LockBusyError：落审计、保持 pending，不标 sent", async () => {
+    await seedTeam();
+    await seedPeerRecord("sess_a", process.pid, Date.now());
+    await seedDeadPeer("sess_b", Date.now());
+    expect((await sweepMembersOnce(deps())).deathSuspects).toEqual(["b"]);
+    const fault = new LockBusyError("test-team-lock");
+    const append = vi.spyOn(mailboxModule, "appendMailbox").mockRejectedValueOnce(fault);
+    try {
+      const summary = await sweepMembersOnce(deps());
+      expect(summary.dead).toEqual(["b"]);
+      expect((await readWatchdogState(root)).members["b|sess_b"]?.notify).toBe("pending");
+      expect(eventsOf("mailbox-notice-append-failed").some((event) =>
+        event["kind"] === "watchdog-alert" && String(event["error"]).includes("test-team-lock"))).toBe(true);
+    } finally {
+      append.mockRestore();
+    }
+  });
+
+  it("A2 看门狗告警追加遇其他异常：同样落审计并降级，扫描不抛", async () => {
+    await seedTeam();
+    await seedPeerRecord("sess_a", process.pid, Date.now());
+    await seedDeadPeer("sess_b", Date.now());
+    expect((await sweepMembersOnce(deps())).deathSuspects).toEqual(["b"]);
+    const fault = new Error("append-disk-failure");
+    const append = vi.spyOn(mailboxModule, "appendMailbox").mockRejectedValueOnce(fault);
+    try {
+      await expect(sweepMembersOnce(deps())).resolves.toMatchObject({ dead: ["b"] });
+      expect(eventsOf("mailbox-notice-append-failed").some((event) => event["kind"] === "watchdog-alert"
+        && String(event["error"]).includes("append-disk-failure"))).toBe(true);
+      expect((await readWatchdogState(root)).members["b|sess_b"]?.notify).toBe("pending");
+    } finally {
+      append.mockRestore();
+    }
   });
 });
 

@@ -18,8 +18,9 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectToolClient, callTool, toolPayload } from "../test-setup/mcp-client.js";
 import { identityStore } from "./identity.js";
-import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
+import { newTeamState, orderedExecutingTasks, readTeam, writeTeam } from "../core/teamstate.js";
 import { readMailbox } from "../core/mailbox.js";
+import * as mailboxModule from "../core/mailbox.js";
 import { markSessionIdle, writeSession } from "../core/registry.js";
 import type { TeamMember } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
@@ -51,7 +52,8 @@ vi.mock("../engine/wake.js", async (importOriginal) => {
         capacitySample: greenSample,
         watchWindowMs: 0,
         lifecyclePollMs: 20,
-        lifecycleWindowMs: 6_000,
+        // 用例结束前不留下仍在写生命周期的监视器，避免删除临时根后又被重建。
+        lifecycleWindowMs: 0,
         spawn: (opts: SpawnResumeOptions): SpawnResumeResult => {
           spawnedPrompts.push({ reason: req.reason, prompt: opts.prompt });
           opts.onHelperSpawned?.(4242); // 启动证据 → startConfirmed=true
@@ -112,16 +114,19 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await closeClient();
-  identityStore.unbind("__stdio__");
-  for (const key of HOME_KEYS) {
-    const value = savedEnv[key];
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+  try {
+    await closeClient();
+  } finally {
+    identityStore.unbind("__stdio__");
+    for (const key of HOME_KEYS) {
+      const value = savedEnv[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(peerRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-  vi.restoreAllMocks();
-  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  rmSync(peerRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 /** 真实客户端的连接键恒为 "__stdio__"——换绑即换操作者。 */
@@ -183,6 +188,10 @@ function snapshotOpenTaskOf(memberKey: string): string | null | undefined {
   return parsed.members?.find((m) => m.key === memberKey)?.openTaskId;
 }
 
+function humanLine(res: { content: Array<{ type: string; text?: string }> }): string {
+  return res.content.find((c) => c.type === "text")?.text ?? "";
+}
+
 /** 在工作区内写一个证据文件（completed 回单的门），返回绝对路径。 */
 function evidenceFile(name: string): string {
   const path = join(root, name);
@@ -230,6 +239,9 @@ describe("v0.10.10-02：路径与排队（真实 MCP 入口）", () => {
     expect(notice).toBeDefined();
     expect(notice!["taskId"]).toBe(t1);
     expect(notice!["queuedBehind"]).toEqual([t2]);
+    expect(humanLine(res)).toContain(
+      `Task ${t1} unblocked and queued behind ${t2} (status=claimed, not started; the member may xc_report(in_progress) to run it in parallel); notice `,
+    );
   });
 
   it("P2 路径 B 原夹具（T2 仅已认领）：成员自解 T1 成功，两张各归各位（基线钉桩）", async () => {
@@ -237,6 +249,7 @@ describe("v0.10.10-02：路径与排队（真实 MCP 入口）", () => {
     as("b");
     const resume = await callTool(client, "xc_report", { taskId: t1, attemptId: attempt1, status: "in_progress" });
     expect(resume.isError, JSON.stringify(toolPayload(resume))).toBeFalsy();
+    expect(toolPayload(resume)["remainingExecutingTasks"]).toBeUndefined();
     expect((await taskOf(t1)).status).toBe("in_progress");
     expect((await taskOf(t2)).status).toBe("claimed");
   });
@@ -251,6 +264,18 @@ describe("v0.10.10-02：路径与排队（真实 MCP 入口）", () => {
     expect(resume.isError, JSON.stringify(toolPayload(resume))).toBeFalsy();
     expect((await taskOf(t1)).status).toBe("in_progress");
     expect((await taskOf(t2)).status).toBe("in_progress");
+  });
+
+  it("P5 路径 A 排队后成员显式报进行中：成功并行，T2 仍 claimed", async () => {
+    const { t1, attempt1, t2 } = await blockedPlusExecuting();
+    const queued = await unblockAs("a", t1);
+    expect(toolPayload(queued)["queuedBehind"]).toEqual([t2]);
+    as("b");
+    const parallel = await callTool(client, "xc_report", { taskId: t1, attemptId: attempt1, status: "in_progress" });
+    expect(parallel.isError, JSON.stringify(toolPayload(parallel))).toBeFalsy();
+    expect(toolPayload(parallel)).toMatchObject({ taskId: t1, status: "in_progress", wakeBack: "mailbox" });
+    expect((await taskOf(t1)).status).toBe("in_progress");
+    expect((await taskOf(t2)).status).toBe("claimed");
   });
 
   it("P4 成员没有其他执行单：unblock 回 preBlockedStatus（in_progress），无 queuedBehind（钉桩）", async () => {
@@ -325,6 +350,7 @@ describe("v0.10.10-02：执行顺序与接续", () => {
     expect((await taskOf(t1)).status).toBe("claimed");
     const line = (done.content.find((c) => c.type === "text")?.text) ?? "";
     expect(line).toContain(`名下还有执行任务：${t1}`);
+    expect(line).toContain("先做排在最前的那张；每张先从 xc_overview 任务板取 attemptId 并核对属主是你，xc_report(in_progress) 后再做");
   });
 
   it("S4 前单再次暂停：P1 之后报 T2 暂停 → remainingExecutingTasks=[T1]；快照与接手包都指向 T1", async () => {
@@ -343,6 +369,56 @@ describe("v0.10.10-02：执行顺序与接续", () => {
     const handoff = await callTool(client, "xc_read", { scope: "handoff" });
     const suggestions = (toolPayload(handoff)["suggestions"] as string[]).join("\n");
     expect(suggestions).toContain(`单在途任务规则：先 xc_report 收尾当前任务（${t1}）再认领 ${t3}`);
+  });
+
+  it("S6 唯一执行单完成：回执不出 remainingExecutingTasks 键", async () => {
+    const taskId = await dispatchAsB("唯一的单");
+    const attemptId = await claimAndStartAsB(taskId);
+    as("b");
+    const done = await callTool(client, "xc_report", {
+      taskId, attemptId, status: "completed", result: "完成", evidence: [{ path: evidenceFile("evidence-s6.txt") }],
+    });
+    expect(done.isError, JSON.stringify(toolPayload(done))).toBeFalsy();
+    expect("remainingExecutingTasks" in toolPayload(done)).toBe(false);
+  });
+
+  it("S7 拨时钟复现锁外取时刻：回执、通知、板序、接手包与 openTaskId 四面一致", async () => {
+    const { t1, t2 } = await blockedPlusExecuting();
+    const frontClaimTs = (await taskOf(t2)).history.filter((h) => h.event === "claimed").at(-1)!.ts;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(frontClaimTs - 5_000);
+    let queued: Awaited<ReturnType<typeof unblockAs>>;
+    try {
+      queued = await unblockAs("a", t1);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(queued.isError, JSON.stringify(toolPayload(queued))).toBeFalsy();
+    expect(toolPayload(queued)["queuedBehind"]).toEqual([t2]);
+    expect((await unblockNoticeOfB())!["queuedBehind"]).toEqual([t2]);
+    const team = (await readTeam(stateRoot, "default"))!;
+    expect(orderedExecutingTasks(team.tasks, "b").map((t) => t.id)).toEqual([t2, t1]);
+    expect((await taskOf(t1)).history.at(-1)!.ts).toBeGreaterThanOrEqual(frontClaimTs);
+    expect(snapshotOpenTaskOf("b")).toBe(t2);
+    as("b");
+    const handoff = await callTool(client, "xc_read", { scope: "handoff" });
+    const suggestions = (toolPayload(handoff)["suggestions"] as string[]).join("\n");
+    expect(suggestions).toContain(`执行顺序：先做 ${t2}，再做 ${t1}`);
+  });
+
+  it("R16 排队单直接报完成会被拒；唤醒指引明确各先报进行中", async () => {
+    const { t1, attempt1, t2 } = await blockedPlusExecuting();
+    await markSessionIdle(stateRoot, "sess_b");
+    enableWakeByConfig();
+    const queued = await unblockAs("a", t1);
+    expect(toolPayload(queued)["queuedBehind"]).toEqual([t2]);
+    const prompt = spawnedPrompts.at(-1)!.prompt;
+    expect(prompt).toContain(`任务 ${t1} 已恢复并排在任务 ${t2} 之后（你已持有它）：不要 xc_claim；先做完 ${t2}，再做它（确认互不冲突也可以并行）；这些任务的 attemptId 都从 xc_overview 任务板取，核对属主是你，各先 xc_report(in_progress) 再做。顺手 xc_read({scope:"inbox"}) 把箱里的解除通知读掉。`);
+    as("b");
+    const done = await callTool(client, "xc_report", {
+      taskId: t1, attemptId: attempt1, status: "completed", result: "直接报完成", evidence: [{ path: evidenceFile("evidence-r16.txt") }],
+    });
+    expect(done.isError).toBe(true);
+    expect(toolPayload(done)["error"]).toBe("illegal_transition");
   });
 
   it("S5 通知已读后重新接手：新连接同花名同会话注册 → 两张都在，建议有执行顺序；任务板 T1 带 attemptId", async () => {
@@ -410,7 +486,7 @@ describe("v0.10.10-02：快照的两个写入者", () => {
 
 describe("v0.10.10-02：解除后的直接唤醒门", () => {
   it("W1 成员空闲：attemptWake 恰被调用一次（unblock），prompt 是 resume 指引；delivered 取替身实际值", async () => {
-    const { t1 } = await blockedPlusExecuting(); // 夹具期闸关：零 spawn、零在途票据
+    const { t1, t2 } = await blockedPlusExecuting(); // 夹具期闸关：零 spawn、零在途票据
     // 成员空闲：夹具的工具调用把会话记录自述成 running（本进程内无 Stop 钩子翻回），
     // 显式落一次 idle（markSessionIdle：记录 + 证言一起翻）。
     await markSessionIdle(stateRoot, "sess_b");
@@ -425,10 +501,27 @@ describe("v0.10.10-02：解除后的直接唤醒门", () => {
     expect(spawnedPrompts.at(-1)!.reason).toBe("unblock");
     expect(spawnedPrompts.at(-1)!.prompt).toContain("不要 xc_claim");
     expect(spawnedPrompts.at(-1)!.prompt).not.toContain("直接 xc_claim");
+    expect(spawnedPrompts.at(-1)!.prompt).toContain(
+      `任务 ${t1} 已恢复并排在任务 ${t2} 之后（你已持有它）：不要 xc_claim；先做完 ${t2}，再做它（确认互不冲突也可以并行）；这些任务的 attemptId 都从 xc_overview 任务板取，核对属主是你，各先 xc_report(in_progress) 再做。顺手 xc_read({scope:"inbox"}) 把箱里的解除通知读掉。`,
+    );
     const payload = toolPayload(res);
     expect(payload["delivered"]).toBe("wake"); // 替身实际返回（spawn 注入启动证据）
     expect(payload["startConfirmed"]).toBe(true);
     expect(payload["wakeSkipped"]).toBeUndefined();
+  });
+
+  it("W1b 纯恢复（无前单）：行动行用不依赖排队场景的说法，并提示顺手读箱", async () => {
+    const taskId = await dispatchAsB("纯恢复单");
+    const attemptId = await claimAndStartAsB(taskId);
+    as("b");
+    expect((await callTool(client, "xc_report", { taskId, attemptId, status: "blocked", error: "等" })).isError).toBeFalsy();
+    await markSessionIdle(stateRoot, "sess_b");
+    enableWakeByConfig();
+    const res = await unblockAs("a", taskId);
+    expect(res.isError, JSON.stringify(toolPayload(res))).toBeFalsy();
+    expect(spawnedPrompts.at(-1)!.prompt).toContain(
+      `任务 ${taskId} 已在你名下：不要 xc_claim；用 xc_overview 任务板取它当前的 attemptId，核对属主是你，先 xc_report(in_progress)，再继续做。顺手 xc_read({scope:"inbox"}) 把箱里的解除通知读掉。`,
+    );
   });
 
   it("W2 成员回合进行中：不调 attemptWake；delivered=skipped、wakeSkipped=turn-running；通知在箱里未读", async () => {
@@ -473,11 +566,52 @@ describe("v0.10.10-02：解除后的直接唤醒门", () => {
     await mutateTeam((team) => {
       team.members.find((m) => m.key === "b")!.state = "provisioning";
     });
+    const { attemptWake } = await import("../engine/wake.js");
+    const callsBefore = vi.mocked(attemptWake)!.mock.calls.length;
     const res = await unblockAs("a", t1);
     expect(res.isError).toBeFalsy();
+    expect(vi.mocked(attemptWake)!.mock.calls.length).toBe(callsBefore);
     const payload = toolPayload(res);
     expect(payload["delivered"]).toBe("skipped");
     expect(payload["wakeSkipped"]).toBe("member-state");
+  });
+
+  it("W4b 成员已移除：并入 member-state，回执明说成员已移除", async () => {
+    const { t1 } = await blockedPlusExecuting();
+    await mutateTeam((team) => {
+      team.members.find((m) => m.key === "b")!.state = "removed";
+    });
+    await writeSession(stateRoot, {
+      sessionId: "sess_b", cwd: root, startedAt: Date.now() - 60_000, lastSeen: Date.now(),
+      liveness: "running", livenessTs: Date.now(), lastEventTs: Date.now(),
+    });
+    const { attemptWake } = await import("../engine/wake.js");
+    const callsBefore = vi.mocked(attemptWake)!.mock.calls.length;
+    const res = await unblockAs("a", t1);
+    expect(res.isError).toBeFalsy();
+    expect(vi.mocked(attemptWake)!.mock.calls.length).toBe(callsBefore);
+    expect(toolPayload(res)).toMatchObject({ delivered: "skipped", wakeSkipped: "member-state" });
+    expect(humanLine(res)).toContain("成员已移除");
+  });
+
+  it("W5 成员行在锁外重读前缺失：走 member-state，不抛 TypeError", async () => {
+    const { t1 } = await blockedPlusExecuting();
+    const original = mailboxModule.appendMailboxLocked;
+    const append = vi.spyOn(mailboxModule, "appendMailboxLocked").mockImplementation(async (...args) => {
+      const result = await original(...args);
+      await mutateTeam((team) => {
+        team.members = team.members.filter((member) => member.key !== "b");
+      });
+      return result;
+    });
+    try {
+      const res = await unblockAs("a", t1);
+      expect(res.isError, JSON.stringify(toolPayload(res))).toBeFalsy();
+      expect(toolPayload(res)).toMatchObject({ delivered: "skipped", wakeSkipped: "member-state" });
+      expect(humanLine(res)).toContain("成员已不在板上");
+    } finally {
+      append.mockRestore();
+    }
   });
 });
 

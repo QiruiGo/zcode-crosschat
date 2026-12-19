@@ -3,9 +3,10 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
+import * as mailboxModule from '../core/mailbox.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { writeSession } from '../core/registry.js';
-import { sessionTurnLockName, withFileLock } from '../core/lock.js';
+import { LockBusyError, sessionTurnLockName, withFileLock } from '../core/lock.js';
 import { attemptWake, buildWakePrompt, WAKE_TURN_LOCK_WAIT_MS, type WakeRequest } from './wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 
@@ -179,6 +180,39 @@ describe('v0.10.4 wake delivery', () => {
     expect(result.delivered).toBe('wake');
     expect(captured).toHaveLength(1);
     expect(result.steer?.result).toBe('deferred-next-turn');
+  });
+
+  it('A2 lead-alert 追加遇 LockBusyError：落审计并按 mailbox 收场', async () => {
+    await team();
+    const fault = new LockBusyError('test-team-lock');
+    const append = vi.spyOn(mailboxModule, 'appendMailbox').mockRejectedValueOnce(fault);
+    try {
+      const result = await attemptWake(req({
+        toAgentKey: 'worker', toSessionId: 'sid-worker', reason: 'message', receiptIds: [],
+        env: { XC_WAKE_ENABLED: 'true' }, spawn: (() => { throw new Error('spawn failed'); }) as NonNullable<WakeRequest['spawn']>,
+      }));
+      expect(result.delivered).toBe('mailbox');
+      expect(events().some((event) => event['event'] === 'mailbox-notice-append-failed'
+        && event['kind'] === 'lead-alert' && String(event['error']).includes('test-team-lock'))).toBe(true);
+    } finally {
+      append.mockRestore();
+    }
+  });
+
+  it('A2 lead-alert 追加遇其他异常：同样落审计并降级，不阻断唤醒收场', async () => {
+    await team();
+    const fault = new Error('append-disk-failure');
+    const append = vi.spyOn(mailboxModule, 'appendMailbox').mockRejectedValueOnce(fault);
+    try {
+      await expect(attemptWake(req({
+        toAgentKey: 'worker', toSessionId: 'sid-worker', reason: 'message', receiptIds: [],
+        env: { XC_WAKE_ENABLED: 'true' }, spawn: (() => { throw new Error('spawn failed'); }) as NonNullable<WakeRequest['spawn']>,
+      }))).resolves.toMatchObject({ delivered: 'mailbox' });
+      expect(events().some((event) => event['event'] === 'mailbox-notice-append-failed'
+        && event['kind'] === 'lead-alert' && String(event['error']).includes('append-disk-failure'))).toBe(true);
+    } finally {
+      append.mockRestore();
+    }
   });
 
   it('lead-notice-busy-and-recursion-guard', async () => {

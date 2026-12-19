@@ -947,9 +947,6 @@ export async function deleteMailboxMessagesLocked(
   return removed;
 }
 
-/** 兼容旧测试调用；语义仍是调用方持团队锁，不新增自动取锁入口。 */
-export { deleteMailboxMessagesLocked as deleteMailboxMessages };
-
 /**
  * Read current (non-stale) unread mail while the caller holds the team lock:
  * stale messages are discarded on disk and not returned. 1:1 port of

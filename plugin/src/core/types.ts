@@ -18,7 +18,7 @@
  * Task machine statuses (DESIGN.md §2.6).
  * v0.6（C2，DESIGN-V0.6.md §3.2）：扩为七态——`blocked` 是「认领者显式申报的暂停」：
  * 唯一入口 = 认领者 xc_report(status:"blocked", error=阻塞原因必填)（attempt 保留）；
- * 退出 = xc_team unblock（回 preBlockedStatus）/ 认领者自解 report(in_progress) / cancel。
+ * 退出 = xc_team unblock（回 preBlockedStatus；成员已有执行单时回到 claimed 并排队）/ 认领者自解 report(in_progress) / cancel。
  */
 export const TASK_STATUSES = [
   'pending',
@@ -77,8 +77,8 @@ export const TASK_PRIORITY_RANK: Readonly<Record<TaskPriority, number>> = {
  * - pending **不**列 blocked（L-n3：blocked 唯一入口是认领者 report——需 attempt，
  *   pending 无 attempt 无认领者，该边不可达，删除而非保留死配置）。
  * - claimed/in_progress → blocked：认领者 xc_report(status:"blocked") 显式申报。
- * - blocked → pending 仅作 unblock 兜底的防御边（preBlockedStatus 缺失时回池）；
- *   正常解除回到 preBlockedStatus ∈ {claimed, in_progress}。
+ * - blocked → pending 仅保留为状态机兼容边；现行 unblock 只回 claimed / in_progress，
+ *   缺失或非法目标由工具层直接回池，不经此边。
  * - blocked → failed 故意无此边：阻塞中放弃先自解（report in_progress）再 failed，
  *   或由 lead/创建者 cancel（blocked → cancelled 合法）。
  */
@@ -221,7 +221,7 @@ export interface Task {
   blockedReason?: string;
   /** v0.6（C2）：进入 blocked 的时刻（epoch ms）。 */
   blockedAt?: number;
-  /** v0.6（C2）：解除目标态（进入 blocked 前的 status）；unblock 校验 ∈ OPEN_TASK_STATUSES。 */
+  /** v0.6（C2）：解除目标态（进入 blocked 前的 status）；unblock 只接受 claimed / in_progress。 */
   preBlockedStatus?: TaskStatus;
   /**
    * v0.6.1（红队四番战 安全对-3 修复）：派发时指定的受领成员（sanitized key，

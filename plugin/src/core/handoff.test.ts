@@ -470,6 +470,24 @@ describe("handoff: 建议下一步可达性", () => {
     expect(noOpen.payload.suggestions.join("\n")).toContain("无在途任务且有待领 → 可认领 p-1");
   });
 
+  it("self 视角：执行顺序建议位于逐任务建议之前，不被 5 条帽截掉", () => {
+    const tasks = [
+      task({ taskId: "t-running", status: "in_progress" }),
+      task({ taskId: "t-queued", status: "claimed" }),
+      ...["t-blocked-1", "t-blocked-2", "t-blocked-3", "t-blocked-4"].map((taskId) =>
+        task({ taskId, status: "blocked", blockedReason: "等待" })),
+    ];
+    const { payload } = assembleHandoff(baseInput({
+      tasks,
+      pool: [poolItem({ taskId: "p-1" })],
+      poolTotal: 1,
+      myOpenTaskId: "t-running",
+      executionOrder: ["t-running", "t-queued"],
+    }));
+    expect(payload.suggestions[0]).toBe("执行顺序：先做 t-running，再做 t-queued（attemptId 从 xc_overview 任务板取）");
+    expect(payload.truncated?.cappedItems.suggestions?.total).toBe(6);
+  });
+
   it("停滞/阻塞建议用 stallSuggestion 原文；无项时回落行", () => {
     const stalled = assembleHandoff(baseInput({
       tasks: [task({ taskId: "t-a1", status: "in_progress" })],

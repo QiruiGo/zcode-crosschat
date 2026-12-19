@@ -59,7 +59,7 @@ import {
 } from "../core/liveness.js";
 import { appendMailbox, appendMailboxLocked, createMessage, readMailbox } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
-import { LOCK_WAIT_MS, pidAlive, withTeamLock } from "../core/lock.js";
+import { LOCK_WAIT_MS, LockBusyError, pidAlive, withTeamLock } from "../core/lock.js";
 import { appendTaskHistory, leadKeyOf, memberOpenTasks, readTeam, writeTeam } from "../core/teamstate.js";
 import {
   collectDependencyOutputs,
@@ -1039,6 +1039,7 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
       const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
       const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
       try {
+        // 任何追加失败都落审计并降级（错误原文进 error 字段）。
         await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
       } catch (error) {
         await logEngineEvent(stateRoot, {
@@ -1084,7 +1085,8 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
       });
     }
     return { expired: expiredList.length, cleanedLedgers: cleaned.ledgers.length, cleanedApprovals: cleaned.approvals.length };
-  } catch {
+  } catch (error) {
+    if (error instanceof LockBusyError) return empty;
     // 永不抛出（清扫面纪律）：下轮节拍重算。
     return empty;
   }
@@ -1102,6 +1104,7 @@ async function closeLeadApprovalRequest(stateRoot: string, ledger: ToolRequestLe
   const closeFrame = buildApprovalResult(ledger.requestId, decision, "engine", now);
   const closeMsg = createMessage("engine", leadKey, JSON.stringify(closeFrame), { deliveryClaimedAt: now });
   try {
+    // 任何追加失败都落审计并降级（错误原文进 error 字段）。
     await appendMailbox(stateRoot, DEFAULT_TEAM_ID, leadKey, closeMsg, { waitMs: LOCK_WAIT_MS });
   } catch (error) {
     await logEngineEvent(stateRoot, {

@@ -9,8 +9,9 @@
  * 该任务认领者）。
  *
  * v0.6 增量：
- * - `unblock`（C2，§3.2）：blocked 任务解除——回 preBlockedStatus + unblock-notice
- *   帧回投认领者 + 尽力唤醒；core 半边 = teamstate.unblockTask（M2）。
+ * - `unblock`（C2，§3.2）：blocked 任务解除——回 preBlockedStatus；名下已有执行单时
+ *   回到已认领并排在该执行单之后，unblock-notice 帧回投认领者 + 尽力唤醒；core 半边 =
+ *   teamstate.unblockTask（M2）。
  * - `member-stop` 增 `archive`（C4，§3.4，缺省 true）：停止前先写
  *   `.crosschat/archive/<name>/`（journal.md + meta.json，core/archive.ts）；
  *   写失败不阻断停止（任务照常回池 = 「不丢」），失败详情入 payload + 审计。
@@ -95,9 +96,9 @@ export interface ToolDepsLike {
 // R1 唤醒门控（§5.1 E-c / §6.3）
 // ---------------------------------------------------------------------------
 
-/** R1 唤醒门控（§5.1 E-c / §6.3）：供给中或失败的成员只入箱，不触发唤醒。 */
+/** R1 唤醒门控（§5.1 E-c / §6.3）：供给中、失败或已移除的成员只入箱，不触发唤醒。 */
 export function blocksWake(provisionState: MemberState): boolean {
-  return provisionState === "provisioning" || provisionState === "failed";
+  return provisionState === "provisioning" || provisionState === "failed" || provisionState === "removed";
 }
 
 // ---------------------------------------------------------------------------
@@ -2237,7 +2238,6 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
 export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; unblockNote?: string }, connectionKey: string): Promise<ToolResult> {
   return runTeamTool(async () => {
     const me = identityStore.require(connectionKey);
-    const now = Date.now();
     const prepared = await withTeamLock(deps.stateRoot, me.teamId, async () => {
       const team = await readTeam(deps.stateRoot, me.teamId);
       if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
@@ -2265,6 +2265,8 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
           message: `unblock is allowed for the lead ("${team.leadKey ?? team.founderKey}"), the task creator ("${task.createdBy}") or the claimant ("${task.assignee ?? "none"}") only`,
         });
       }
+      // 时刻必须在团队锁内、读完任务板之后取；锁外旧 now 可能早于等待期间落盘的认领。
+      let now = Date.now();
       const back = task.preBlockedStatus ?? "pending";
       // v0.10.10（恢复排队与直接唤醒）：成员名下已有别的执行单（claimed/in_progress）
       // 时，恢复默认**排队**——目标态落 claimed（未开工），回执与通知带 queuedBehind
@@ -2276,9 +2278,19 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
         && (back === "claimed" || back === "in_progress")
         && orderedExecutingTasks(team.tasks, task.assignee).some((t) => t.id !== task.id)
       ) {
-        queuedBehind = orderedExecutingTasks(team.tasks, task.assignee)
-          .filter((t) => t.id !== task.id)
-          .map((t) => t.id);
+        const queuedTasks = orderedExecutingTasks(team.tasks, task.assignee)
+          .filter((t) => t.id !== task.id);
+        queuedBehind = queuedTasks.map((t) => t.id);
+        // 排队单的进入时刻不得早于它后面的任务：取其中最晚的进入已认领时刻作为下界。
+        const latestQueuedEnterTs = Math.max(0, ...queuedTasks.map((queued) => {
+          for (let i = queued.history.length - 1; i >= 0; i -= 1) {
+            const entry = queued.history[i]!;
+            if (entry.event === "claimed" || entry.event === "unblocked->claimed") return entry.ts;
+          }
+          return 0;
+        }));
+        // 同刻仍按任务号字典序，故排队单必须严格晚于前单，才能稳定排在其后。
+        now = now > latestQueuedEnterTs ? now : latestQueuedEnterTs + 1;
       }
       const err = unblockTask(task, now, { by: me.agentKey, ...(queuedBehind !== undefined ? { queue: true } : {}) });
       if (err === "restore_target_invalid") {
@@ -2309,7 +2321,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
       // unblock-notice 帧回投认领者（复用既有帧型；排队时正文多一个 queuedBehind）。
       const assignee = task.assignee;
       let messageId: string | undefined;
-      if (assignee !== null && back !== "pending") {
+      if (assignee !== null) {
         const notice = createMessage(me.agentKey, assignee, JSON.stringify({
           type: "unblock-notice",
           teamId: me.teamId,
@@ -2343,6 +2355,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
     // 第三态结构化键。
     let delivered: "wake" | "mailbox" | "skipped" = "skipped";
     let wakeSkipped: "no-notice" | "repooled" | "no-session-id" | "member-state" | "turn-running" | undefined;
+    let memberStateSkipText: string | undefined;
     let wakeStartConfirmed: boolean | undefined;
     let wakeTiers: { spawnOk: "ok"; childAlive: "ok" | "no"; consumed: "pending" } | undefined;
     let wakeFailureSeen: boolean | undefined;
@@ -2356,8 +2369,12 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
     } else {
       const team = await readTeam(deps.stateRoot, me.teamId);
       const memberRecord = team?.members.find((m) => m.key === prepared.assignee);
-      if (blocksWake(memberState(memberRecord!))) {
+      if (memberRecord === undefined) {
         wakeSkipped = "member-state";
+        memberStateSkipText = "成员已不在板上";
+      } else if (blocksWake(memberState(memberRecord))) {
+        wakeSkipped = "member-state";
+        memberStateSkipText = memberState(memberRecord) === "removed" ? "成员已移除" : "成员供给中或已失效";
       } else {
         // 与派单忙闲闸第二项同源（liveness.sessionTurnInProgress：running 自述 ∧ 时刻可信）。
         let record;
@@ -2401,7 +2418,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
     // 改变了单槽指针（openTaskId），快照不再等下一次查板才更新。
     await refreshSnapshotBestEffort(deps.stateRoot, me.teamId);
     // v0.9.6（O3/B2）+ v0.10.10：回执措辞按实际发生的事分流——wake → 启动两态措辞；
-    // mailbox → 仅落邮箱；skipped 按四种真实原因（no-notice/repooled/no-session-id/
+    // mailbox → 仅落邮箱；skipped 按五种真实原因（no-notice/repooled/no-session-id/
     // member-state/turn-running）如实写，不许被读成「已投递」。
     const unblockNoticeText = delivered === "skipped"
       ? wakeSkipped === "repooled" || wakeSkipped === "no-notice"
@@ -2409,8 +2426,10 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
         : wakeSkipped === "no-session-id"
           ? "已入箱（未尝试唤醒：成员没有会话号；pull 兜底）"
           : wakeSkipped === "member-state"
-            ? "已入箱（未尝试唤醒：成员供给中或已失效）"
-            : "已入箱（未尝试唤醒：成员回合进行中，回合结束后由看门狗补醒）"
+            ? `已入箱（未尝试唤醒：${memberStateSkipText ?? "成员状态挡唤醒"}）`
+            : wakeSkipped === "turn-running"
+              ? "已入箱（未尝试唤醒：成员回合进行中，回合结束后由看门狗补醒）"
+              : "已入箱（未尝试唤醒）"
       : renderDeliveryOutcome(delivered, wakeStartConfirmed);
     if (prepared.repooled === true) {
       return okResult(
@@ -3106,7 +3125,7 @@ export function registerTeamTools(
     "Command family in one tool (actions: init/transfer/release/member-add/member-stop/idle/cancel/unblock/checkpoint/compact). " +
     "action=init becomes lead (takeover:true ONLY on explicit user instruction); transfer/release move/drop the metadata lead role; " +
     "member-add provisions an engine member (lead only; duty (optional, v0.10.0) declares what the member is responsible for — one line, <=120 chars, kept on the team.json member row and shown on xc_overview member rows / the xc_read handoff roster); member-stop removes a member, requeues its open tasks and returns its unclaimed dispatches (pending tasks reserved via `to`) to the shared pending pool — both with creator receipts — and (default archive:true) writes .crosschat/archive/<name>/ first (C4); " +
-    "idle reports idleness to the lead; cancel cancels a task (lead or creator); unblock releases a blocked task back to its preBlocked status (lead/creator/claimant) with an unblock-notice to the claimant; " +
+    "idle reports idleness to the lead; cancel cancels a task (lead or creator); unblock releases a blocked task back to its preBlocked status, or back to claimed and queued behind the member's current executing task when one exists (lead/creator/claimant), with an unblock-notice to the claimant; " +
     "checkpoint writes a 7-section handoff checkpoint to .crosschat/checkpoints/<you>/<ISO>.md server-side (keeps the newest 20 per member; note goes into section 7); " +
     "there is no PreCompact hook on this platform, so use it before accepting compression or handing over; " +
     "compact (lead only, v0.10.1) compacts an idle engine member's context via a transient app-server (session/resume + session/compact): gates run in order not_lead/unknown_member/self_not_allowed/member_removed/interactive_unsupported (state=provisioning/failed reports member_provisioning instead)/compact_opted_out/member_busy/checkpoint_required (a fresh checkpoint within XC_COMPACT_CHECKPOINT_MAX_AGE_MIN, default 30 min, else a wake asking the member to run xc_team checkpoint first — force:true skips this gate)/compact_failed; success returns pre/post token counts and the checkpoint path used, the member gets a mailbox notice (no wake) and a catch-up wake (scene compact-resume) for messages that arrived during the compact window.";

@@ -1514,7 +1514,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // v0.10.10：终态/暂停回报且名下还有执行任务时，行尾追加接续指引（与守则
           // 第 2-d 条同款）；没有剩余执行任务时人可读行逐字不变。
           const remainingSentence = out.remainingExecutingTasks !== undefined
-            ? `名下还有执行任务：${out.remainingExecutingTasks.join(", ")}（先做排在最前的那张，attemptId 从 xc_overview 任务板取）`
+            ? `名下还有执行任务：${out.remainingExecutingTasks.join(", ")}（先做排在最前的那张；每张先从 xc_overview 任务板取 attemptId 并核对属主是你，xc_report(in_progress) 后再做）`
             : "";
           return okResult(
             `${renderReport(out.taskId, out.status, out.receipt?.to ?? null, wakeBack, wakeReceipt, urgentState)}${remainingSentence !== "" ? ` ${remainingSentence}` : ""}`,

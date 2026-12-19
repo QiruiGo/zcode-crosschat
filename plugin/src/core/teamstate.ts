@@ -569,7 +569,7 @@ export function memberExecutingTasks(tasks: readonly Task[], assignee: string): 
 /**
  * v0.10.10（恢复排队与直接唤醒）：成员执行单的**确定顺序**——进行中在前（组内保持
  * 数组顺序），已认领按「最近一次进入已认领的历史事件」（claimed（beginTaskAttempt
- * 记）与 unblocked->claimed）时间升序，同刻按任务号全序化保证稳定。恢复排队的
+ * 记）与 unblocked->claimed）时间升序，同刻按任务号**字典序**全序化保证稳定。恢复排队的
  * queuedBehind、单槽视角（快照 openTaskId / 接手包 myOpenTaskId / 单在途任务规则）
  * 与 xc_report 的 remainingExecutingTasks 回执共用本序；纯函数，不改传入数组。
  */

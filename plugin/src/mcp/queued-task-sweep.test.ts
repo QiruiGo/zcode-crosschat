@@ -1,7 +1,7 @@
 /**
  * v0.10.10-02（恢复排队与直接唤醒）：排队任务是 claimed，与普通已认领任务一样进
  * 清扫候选——本组不改清扫代码，只把既有两层判据（updatedAt 超阈 → 属主活性豁免）
- * 落成可执行的钉桩断言（**没有红阶段**：给既有行为钉桩）。
+ * 落成可执行的钉桩断言。K1–K6 在 02 红阶段即绿；K7 断言新增回执键，在 02 红日志里为红。
  *
  * 判据钉桩（task-edges.ts sweepStaleTasksOnce 的第二参可控时钟）：
  * - K1 未超阈值不扫；K2 running 证言两倍阈值内豁免（task-sweep-deferred 审计）；
@@ -13,11 +13,11 @@
  * 真实入口建队（createToolCore + xc_dispatch/xc_claim），夹具钉临时 peer 根；
  * 不触真实用户目录与真实注册表。
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { payloadOf } from "./protocol.js";
 import { createToolCore, type ToolCore, type ToolDeps } from "./core.js";
 import { handleTeam } from "./tools-team.js";
@@ -28,6 +28,8 @@ import { createWakeNonce, writeSession, writeSessionWitness } from "../core/regi
 import { readTeam, writeTeam } from "../core/teamstate.js";
 
 const dirs: string[] = [];
+const HOME_KEYS = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH"] as const;
+const savedEnv: Record<string, string | undefined> = {};
 let workDir: string;
 let stateRoot: string;
 let core: ToolCore;
@@ -38,12 +40,28 @@ const THRESHOLD_MS = 60_000; // XC_STALE_TASK_MINUTES=1
 beforeEach(() => {
   workDir = mkdtempSync(join(tmpdir(), "xc-queued-sweep-"));
   dirs.push(workDir);
+  const fakeHome = join(workDir, "home");
+  mkdirSync(fakeHome, { recursive: true });
+  for (const key of HOME_KEYS) {
+    savedEnv[key] = process.env[key];
+    process.env[key] = key === "HOMEDRIVE" ? fakeHome.slice(0, 2)
+      : key === "HOMEPATH" ? fakeHome.slice(2)
+      : fakeHome;
+  }
   stateRoot = join(workDir, ".crosschat");
   deps = {
     stateRoot, workspace: workDir,
     env: { XC_MESSAGING_DIR: join(workDir, "peer-root"), XC_STALE_TASK_MINUTES: "1" },
   };
   core = createToolCore(deps);
+});
+
+afterEach(() => {
+  for (const key of HOME_KEYS) {
+    const value = savedEnv[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
 });
 
 afterAll(() => {
@@ -123,7 +141,7 @@ async function deadPid(): Promise<number> {
   });
 }
 
-describe("v0.10.10-02：排队任务的清扫口径（钉桩，无红阶段）", () => {
+describe("v0.10.10-02：排队任务的清扫口径（K1–K6 钉桩，K7 红阶段为新契约）", () => {
   it("K1 updatedAt 距 now 小于阈值：不扫", async () => {
     const { t1 } = await queuedFixture();
     const now = Date.now(); // 刚建/刚认领：updatedAt 新鲜，远未超阈
@@ -154,6 +172,16 @@ describe("v0.10.10-02：排队任务的清扫口径（钉桩，无红阶段）",
     const summary = await sweepStaleTasksOnce(deps, now);
     expect(summary).toMatchObject({ swept: 0, skipped: true });
     expect((await taskOf(t1)).status).toBe("claimed");
+  });
+
+  it("K3b 超过一倍、不到两倍的非 running 证言：仍扫回（只豁免 running 的两倍窗）", async () => {
+    const { t1 } = await queuedFixture();
+    const now = Date.now();
+    await backdate(t1, 2 * THRESHOLD_MS, now);
+    await writeSessionWitness(stateRoot, "sess_b", "idle", now - 90_000); // 1.5×阈值：非 running 不享两倍窗
+    const summary = await sweepStaleTasksOnce(deps, now);
+    expect(summary).toMatchObject({ swept: 1, skipped: false });
+    expect((await taskOf(t1)).status).toBe("pending");
   });
 
   it("K4 超阈值但属主有在途唤醒票据：不扫", async () => {

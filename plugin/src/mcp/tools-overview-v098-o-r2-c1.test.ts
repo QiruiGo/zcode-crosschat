@@ -4,7 +4,9 @@
  * **R2 team 板面成员行可寻址名**：payload members[].peerName = 该成员 sessionId
  * 对应的活跃 peer 花名（与 panel agents() 同一解析源 peerNameBySessionId——
  * 「两面一致」）；snapshot.json（落盘板面）**不 gaining** peerName：花名是注册表
- * 活查询，不是花名册状态，不进盘。
+ * 活查询，不是花名册状态，不进盘；v0.10.10 起成员行另有 openTaskId（单槽视角），
+ * 其余形状不变。
+ * v0.10.10（审查后修订）：快照成员行键集合补入 openTaskId，并单独钉 peerName 不进盘。
  *
  * **C1 status 上下文体积估算**：
  * - payload `context` 块恒在（无团队 → 空块，键集稳定）：threshold + byMember
@@ -173,11 +175,14 @@ describe("v0.9.8 组 O R2：team 板面成员行 peerName", () => {
     expect(byKey["bob"]).toBeUndefined();
     expect(byKey["lead"]).toBeUndefined();
 
-    // 落盘快照形状不变：peerName 是注册表活查询，不是花名册状态（不进 snapshot.json）。
+    // v0.10.10：成员行新增 openTaskId（单槽视角），其余形状不变；peerName 仍不进盘。
     const snapshot = JSON.parse(await readFile(snapshotFile(stateRoot, "default"), "utf8")) as {
       members: Array<Record<string, unknown>>;
     };
-    for (const m of snapshot.members) expect(Object.keys(m).sort()).toEqual(["key", "lastSeen", "role", "sessionId"]);
+    for (const m of snapshot.members) {
+      expect(Object.keys(m).sort()).toEqual(["key", "lastSeen", "openTaskId", "role", "sessionId"]);
+      expect("peerName" in m).toBe(false);
+    }
   });
 });
 

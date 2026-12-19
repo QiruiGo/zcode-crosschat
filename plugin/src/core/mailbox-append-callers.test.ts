@@ -122,11 +122,12 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
     expect(source).toMatch(/ctx\.teamLockHeld\s*\?\s*appendMailboxLocked\s*:\s*appendMailbox/);
   });
 
-  it('撤回整文件改写使用锁内形态，旧导出仅保留兼容别名', () => {
+  it('撤回整文件改写使用锁内形态，旧名不得再导出', () => {
     const mailbox = readFileSync(join(SRC, 'core', 'mailbox.ts'), 'utf8');
     const relay = readFileSync(join(SRC, 'mcp', 'tools-relay.ts'), 'utf8');
     expect(mailbox).toContain('export async function deleteMailboxMessagesLocked(');
-    expect(mailbox).toMatch(/export\s*\{\s*deleteMailboxMessagesLocked as deleteMailboxMessages\s*\}/);
+    expect(mailbox).not.toMatch(/export\s*\{\s*deleteMailboxMessagesLocked as deleteMailboxMessages\s*\}/);
+    expect(mailbox).not.toContain(' as deleteMailboxMessages');
     expect(relay).toContain('deleteMailboxMessagesLocked(stateRoot');
     expect(relay).not.toContain('deleteMailboxMessages(stateRoot');
   });
