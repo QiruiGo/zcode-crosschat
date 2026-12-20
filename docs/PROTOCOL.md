@@ -120,13 +120,13 @@ C6/C7 帧型同样只做通知/回执，**授权只认审批文件**（§11.2）
 | `pending` | 待领；认领按优先级序建议（`priority`：high/normal/low，缺省 normal） |
 | `claimed` | 已认领，持一次性 `attemptId` |
 | `in_progress` | 执行中（report 推进） |
-| `blocked` | 暂停；入口=认领者 `xc_report(status:"blocked")` 且 `error`（阻塞原因）必填；attempt 保留；出口=`xc_team({action:"unblock"})`（回 `preBlockedStatus`）/ 认领者自解 `report(in_progress)` / cancel |
+| `blocked` | 暂停；入口=认领者 `xc_report(status:"blocked")` 且 `error`（阻塞原因）必填；attempt 保留；出口=`xc_team({action:"unblock"})`（成员已有 claimed/in_progress 执行单时默认恢复为 claimed 并排队，回执与通知带 `queuedBehind`；否则回 `preBlockedStatus`）/ 认领者自解 `report(in_progress)` / cancel |
 | `completed` | 终态；必须带 evidence（工作区内普通文件 + 现算 sha256 + 可选摘要） |
 | `failed` | 终态；依赖闭包内 pending 下游自动解除（置 cancelled + 回执创建者） |
 | `cancelled` | 终态（cancel 或依赖解除联动） |
 
 集合口径：`OPEN_TASK_STATUSES = {claimed, in_progress, blocked}`（单开槽位；blocked 有属主不可他领）；
-`TERMINAL = {completed, failed, cancelled}`；`SWEEPABLE = {claimed, in_progress}`——**blocked 不进僵尸清扫**（合法暂停不得被误回收）。
+`TERMINAL = {completed, failed, cancelled}`；`SWEEPABLE = {claimed, in_progress}`——**blocked 不进僵尸清扫**（合法暂停不得被误回收）。v0.10.10 起单执行槽不再对解除恢复与显式启动设防：成员已有执行单时解除默认回到 claimed 并排队，成员可显式 `xc_report(in_progress)` 并行推进；`xc_claim` 的认领闸不变，插件不做冲突检测。
 attempt 令牌：claim 时铸造一次性 attemptId，report 不匹配即硬拒；接管/停机经 `revokeAttempt` 回池并回执创建者。
 `priority` 只影响呈现与取单建议顺序，**不做抢占**——claim 始终是显式 taskId。
 
@@ -396,16 +396,16 @@ total = clamp(16000 × scale, 4000, 64000)，且 total ≥ item  # 批次基准�
   `xc_identify({takeover:true})` 立即换绑并回池其未完任务（受在途唤醒活信号闸保护：15min 内有在途回合 → `takeover_inflight` 拒绝）。
   **错误文案自带接管指引**（v0.8.1 C2-B7）：队内轴 `name_taken` 的 message 明示「若该会话已死，改带 `takeover:true` 重试」——
   「≤3 次工具调用接手」的第 1 步就要这个参数，而注册前 `xc_read({scope:"handoff"})` 得 `not_registered` 读不到包，
-  错误文案是唯一在途指引面（活持有者仍被 `takeover_live_holder` 拒）。
+  错误文案是唯一在途指引面（活持有者仍被 `takeover_live_holder` 拒）。v0.10.10 起第四道闸读取旧持有者会话记录：记录未自述 `dead` 且进程号仍活时也拒，`takeover_live_holder.source` 区分 `peer-record` 与 `session-record`。首个不可逆操作前在 registry→team 组合锁内复验旧绑定、在途票据与第四道闸；预检后变化返回 `takeover_precondition_changed` 且零副作用，peer 轴慢扫描仍在锁外。
 - 证据门（v0.7.1 边界-7/边界-8）：evidence = 工作区内**普通文件** + 现算 sha256 + 可选摘要；三道路径/形态门（`evidence_path_outside_workspace` / `evidence_not_a_file` / `evidence_file_missing`）+ sha256 复核（`evidence_checksum_mismatch`）；调用方声明的 sha256 必须与工具现算值一致，缺省则由工具现算后落库并随回执披露（详见 §4.1）。
 - peers 视图寻址（v0.7.1 边界-9）：`[ref]`（= sessionId 末 8 位）只在**跨会话可寻址行**（self/session）上渲染，且照抄即可作地址（`to="名字 [ref]"`）；`member` 行是队内花名册的只读投影，**不渲染 `[ref]`**，队内寻址用裸名或 `名字 [team]` 后缀。
 - **两轴操作的原子性**（v0.7.1 边界-4/边界-6）：`xc_identify` 的注册与改名都是「队内轴 + peer 轴」一次调用办两件事，任一轴失败都不留半边状态——
   - 注册：peer 轴失败（`name_taken` / `session_not_anchored` / 锁忙等）→ **队内轴回滚**（names.json 绑定、team.json 成员行、连接绑定全部撤销；本次新建的队伍连 team.json 一起撤），错误信封 `peer_axis_failed` 带 `teamAxis:{registered:false, rolledBack:true}`。调用方可以把错误当「无副作用」直接重试（精确对重绑幂等）。回滚自身失败时如实写 `registered:true, rolledBack:false` + `rollbackError`。
   - 改名：队内轴被「板面不干净」守卫阻止（开放任务引用/指定受领的 pending/**未读**件，判据见下）→ **两轴都不改**，显式 `team_rename_blocked`（payload `renamed:{peer:false,team:false}`，挡路明细 `openTaskIds`/`designatedPendingIds`/`mailboxCount`/`terminalTaskRefs`）；peer 轴改名失败（`name_taken`）→ 队内轴改名回滚到原键，同样不给「队内新名 + peer 旧名」的半个改名。
-  - **v0.8.1（M01 修复，P1）：改名两轴前置校验**——队内轴花名换绑落地**之前**先问两件事：① 新花名已是队内花名册另一位成员 → `team_rename_blocked`（reason: held by another member on the team roster）；② 新花名在 peer 轴被另一个**活**会话占着（只读扫描，死记录不挡——死名可 reclaim）→ `peer_axis_failed`（`peer.name_taken`，`teamAxis.registered:false`）。两种都在任何状态变更之前拒、零副作用：v0.8.0 及以前二者都会先把队内轴写成重复成员键（team.json 与 .bak 双重复员键双双中毒、全队 team-axis 工具 internal、回滚自己也读不了损坏文件——红队 M01）。
+  - **v0.8.1（M01 修复，P1）：改名两轴前置校验**——队内轴花名换绑落地**之前**先问两件事：① 新花名已是队内花名册另一位成员 → `team_rename_blocked`（reason: held by another member on the team roster）；② 新花名在 peer 轴被另一个**活**会话占着（只读扫描，死记录不挡——死名可 reclaim）→ `peer_axis_failed`（`peer.name_taken`，`teamAxis.registered:false`）。两种都在任何状态变更之前拒、零副作用：v0.8.0 及以前二者都会先把队内轴写成重复成员键（team.json 与 .bak 双重复员键双双中毒、全队 team-axis 工具 internal、回滚自己也读不了损坏文件——红队 M01）。v0.10.10 起在 registry→team 组合锁内、任何写入之前复验调用者仍是旧花名持有者，并重跑**队内**花名册占用与板面干净守卫；预检后被队内占用或出现开放/指定/未读引用仍报 `team_rename_blocked`，两轴都拒、零写入（改名占用竞态）。peer 轴占用只在锁外预检；预检之后才被 peer 轴占用的，按 peer 改名失败处理，返回 `peer_axis_failed` 并回滚队内轴改名，不报 `team_rename_blocked`。
 - **v0.8.1（M01 修复）：中毒 team.json 的工具面自愈**——万一份 team.json 已被写成重复成员键（旧版本痕迹/外部损坏），免注册的 `xc_doctor({action:"repair-team"})` 做确定性修复：names.json 权威索引指向的成员行保留、改名残留行丢弃（无权威绑定时兜底保留先到行并披露 `fallbackKeys`），残损字节保全为 `team.json.corrupt`，真源与 .bak 一并重写，审计 `team-state-repaired`；非重复键缺陷不猜不修（`reason:"unrepairable"` + defect，交还原人工恢复路径）。缺省调用（无 action）仍是纯只读体检、一个字节都不写。
 - **v0.10.9（-02）：`xc_doctor` 增只读 action `prune-preview`（死登记清理的只读预览）**——入参 `{action:"prune-preview"}`（无其他参数），按与看门狗清理完全相同的判据返回会删多少：`enabled`/`retentionDays`/`sessions`/`witnesses`/`maxPerSweep`/`samples`（至多 20 条 `{sessionId, kind, fileMtimeMs}`，`fileMtimeMs` 是文件修改时间，不是「最后活动时间」）；`sessions`/`witnesses` 是**全部**可清理数，不受每轮 100 额度截断。预览是发现阶段口径：不持锁、零写盘、不认领清扫窗口，实际删除前清理在注册表锁内逐条复验，数字可能有小出入；名册或团队状态读不了时计数为零并带 `note`（是「判不了」，不是「没有陈旧登记」）。何时用：升级到带自动清理的版本前后想知道按当前保留判据会删多少。`repair-team` 仍是 `xc_doctor` 唯一的写面。
-- **改名守卫的判据**（v0.8.1 C6-BUG-6 修正）：只挡**非终态**引用——名下开放任务（assignee/createdBy）、指定受领（`to`）的 pending 任务、邮箱**未读**件。completed/cancelled/failed 是历史审计痕迹（assignee/createdBy 永驻），不挡改名（v0.8.0 及以前「做完手上的活再改名」永远做不到：终态记录无工具可移除，有任务历史的成员永远无法改名——红队 lane-b6）；已读邮件历史同理（换名后只是旧箱留痕，没有功能路径再读它）。改名成功回执披露保留的终态引用数 `terminalTaskRefs`。
+- **改名守卫的判据**（v0.8.1 C6-BUG-6 修正）：只挡**非终态**引用——名下开放任务（assignee/createdBy）、指定受领（`to`）的 pending 任务、邮箱**未读**件。completed/cancelled/failed 是历史审计痕迹（assignee/createdBy 永驻），不挡改名（v0.8.0 及以前「做完手上的活再改名」永远做不到：终态记录无工具可移除，有任务历史的成员永远无法改名——红队 lane-b6）；已读邮件历史同理（换名后只是旧箱留痕，没有功能路径再读它）。改名成功回执披露保留的终态引用数 `terminalTaskRefs`。v0.10.10 只把该判据移入组合锁内、写入前复验，判据本身未改。
 - **改名连续性**（v0.8.1 C2-B3 修复）：改名成功时检查点目录随花名搬迁（`checkpoints/<旧名>/` → `checkpoints/<新名>/`，含 `.nudge`；best-effort——搬失败只在回执披露旧路径，不阻断改名）——默认 self 接手包的「最近检查点」不再因换名静默变 null。另：self 接手包三要素（任务/未读/检查点）全空、而花名册有**不在场**成员持有这三类状态时，接手包给一条置顶 continuity 建议（指向 `xc_read({scope:"handoff", id:<该成员名>"})` 成员视角）——「新花名 identify 接手」的落地点不再是一张静默白纸。
 - **takeover 的失败无副作用**（v0.8.1 C6-BUG-1 修复）：`takeover:true` 的 sessionId 校验（锚定存在性 → `session_not_anchored`；sid 未被别的花名绑定 → `session_already_bound`）前置到**任何状态变更之前**——v0.8.0 及以前先撤销在途 attempt、任务回池、摘 names 绑定才报错，调用方不能把失败当「无副作用」重试（红队 lane-b1-repro）。
 - **改名后 names.json 写新绑定**（v0.7.2 CB-01 修复）：队内花名换绑在 registry 锁内「解绑旧键 + **写新键绑定**（`{sessionId, role, registeredAt}`）」一次完成——v0.7.0~v0.7.1 只解绑旧名、新键从不写入，names.json 对该 sid 零绑定，而 SessionStart 钩子的「已注册花名」判定（`hooks/shared.ts boundNamesForSession`）就读 names.json，于是改名成功的会话下一轮钩子注入误报「尚未注册跨会话花名」（红队 capbug1 实测；功能路由不受影响、无冒名窗口，但观测面自相矛盾）。**冲突保护**：新键已被**别的 sid** 绑定（陈旧死绑定）时不覆盖——那属于接管语义（takeover/claim 路径），改名面不越权改别人的索引行；改名被守卫整体阻止时两键都不动。
@@ -1644,6 +1644,8 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 - 未读**紧急回执**（task-receipt ∧ `urgent===true` ∨ 帧上 `wakeDeferred==="recipient-turn-running"`）→ scene `report-resume` 且 `urgent:true`；
 - 未读**带结构化 `wakeDeferred:"recipient-turn-running"` 的须处理消息**（不限于回执）→ scene `report-resume` 且 `urgent:true`，与派单/回执按消息 id 去重后一并补醒。
 
+v0.10.10 起，`xc_team({action:"unblock"})` 在 `unblock-notice` 入箱后直接尝试唤醒持有者：回池/无通知/无会话号/成员状态挡唤醒/回合进行中/目标已换人分别给 `wakeSkipped:"repooled"|"no-notice"|"no-session-id"|"member-state"|"turn-running"|"rebound"`，只有其余情况才调 `attemptWake`；看门狗只承诺条件满足时尝试补醒。唤醒提示按任务现状分流：仍可认领的 pending 派单才提示直接 `xc_claim`；本人已持有的 claimed/in_progress（含恢复与排队）改为从 `xc_overview` 任务板取 attemptId、核对属主后先 `xc_report(in_progress)`；blocked、他人任务与终态不附任务行动，避免必然被拒的认领指令。
+
 非紧急 task-receipt（stale 清扫回执等）且无上述延后标记时**不**触发补醒。三类共用同一冷却窗（缺省 120s，env `XC_DISPATCH_RESUME_COOLDOWN_MS` 覆盖；`0` = 不冷却），照常经过容量闸、补醒防风暴闸与在途 nonce 闸（紧急不豁免）。收件人回合进行中（活性视图非 idle / 引擎证言非 idle / 有在途 nonce）**绝不补醒**。
 
 **补醒防风暴闸（第 5 轮，对抗 ADV-02；v0.10.4–v0.10.6 口径）**：同一成员 **10 分钟窗内最多 5 次真唤醒补醒**（常量 `RESUME_WAKE_WINDOW_MS = 600000`、`RESUME_WAKE_MAX_DEFAULT = 5`，env `XC_RESUME_WAKE_MAX` 覆盖；正整数，未设/空串/非正/不可解析 → 缺省 5，**不接受「`0` = 关闭」**——把配错当成关了会让风暴重现，要停补醒语义请把冷却设成正数的大值或关看门狗）。计数真源 = engine.jsonl 的 `dispatch-resume`/`report-resume` 事件 ∧ `to` 命中 ∧ `delivered !== "mailbox"` ∧ 时刻落窗内（有界尾读；被任何闸挡下只落邮箱的行不占额度）。达标后**不调 attemptWake、不动邮箱**（零 nonce、零生命周期账），消息仍留邮箱未读、pull 兜底不丢，只落审计（事件键集见下面两个冻结块）。**v0.10.7 起改为按尝试计数，且中断恢复补醒审计增加可选 `note`/`wakeDeferredReason`，见 §19.3 与 §19.7**：
@@ -1779,6 +1781,7 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 - 唤醒判定为 config.json `wake_enabled` > env `XC_WAKE_ENABLED` > 默认；仅主控且前两层都未设时默认 true，来源 `interactive-lead`，且只放行本次须处理消息。引擎供给成员恒 true。`attemptWake` 统一用 `sessionTurnInProgress` 忙闸：进行中只落邮箱并标记结构化 `wakeDeferred:"recipient-turn-running"`，不写 nonce。Stop 钩子宿主时限为 10s，唤醒侧 turn 锁等待上限为 12s；只有等待超时仍拿不到锁才延后。显式 steer 先取锁确认目标确实忙才抢占；若取锁时已空闲，则降级普通唤醒并立即复过忙闸，复检变忙仍落 `wakeDeferred`。Stop 的读邮箱→判定→标 idle 与忙闸取同一会话 turn 锁，取锁后重新读取活性，关闭交接漏醒窗口。
 - blocked 回报不论 urgent 都给任务创建者 urgent 回执并尝试唤醒，不占也不受 `XC_URGENT_REPORT_MAX` 约束；审计 `urgentSource:"blocked"`。三类主控通知（urgent 回执 lead 通知、看门狗告警、唤醒失败/容量告警）空闲时尝试唤醒，忙时只落邮箱。report/告警/notify 唤醒正文首位携带同一摘要要点，行动提示保留，总长 ≤4000。
 - `xc_relay` 可选 `replyTo:string`（仅队内轴）：只校验目标存在于队内邮箱历史，找不到整单拒绝且零写入，不在此处检查环；消息落盘 replyTo。`xc_read({scope:"inbox",thread})` 可选 `thread:string`（taskId 或消息 id）：按同一线索键只取该组未读（含 replyTo 链），保持原排序/审批门/窗口，窗口外不消费，payload `thread{key,matched,returned,group}` 标明组头。
+- v0.10.10 恢复排队与直接唤醒：成员名下已有 claimed/in_progress 执行单时，解除默认恢复为 claimed 并排在执行单之后（`queuedBehind`），成员可显式 `xc_report(in_progress)` 并行；终态与暂停回执条件性带 `remainingExecutingTasks`，快照 `openTaskId` 与 self 接手包按同一执行顺序取首张，解除后刷新快照。直接唤醒的六种跳过原因与提示分流见 §16.3、§21.2。
 - 边界：插件没有已证实的外部回合中注入/排队通道；空闲唤醒是另起无头回合；Stop 连续拦截上限以宿主为准（3 次）；跨 app-server 并发保护未核实。详见 LIMITATIONS 第 3/31/32 条。
 
 ## 19. v0.10.7 增量：peermsg 锁位置、活性纠正与唤醒降噪
@@ -1889,3 +1892,64 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 ### 20.8 兼容与测试
 
 工具仍恰 10、命令仍 8、0 新增必填配置。测试走真实 MCP 或真实钩子入口覆盖 mailbox 零唤醒与冲突零写入、blocked 槽位与续接一次性、回执精简/全文/合并、回合中提醒、残留只读审计、登记清理五道闸/锁内复验/重新登记、状态根三入口/无头子/钩子重钉。`staleDiscarded` 保持 0.10.7 的本次新丢弃口径，仅补回归覆盖。
+
+## 21. v0.10.10 增量：暂停来信、恢复排队、邮箱互斥、旧连接守卫与半提交
+
+本节只追加新契约，不改 §3/§7/§7.1/§15.2/§15.3/§15.5 的冻结示例与既有键集。工具仍恰 10、命令仍 8、0 新增必填配置、0 新增环境变量。以下审计键集均含行级 `ts`；可选键只在有值时在场。
+
+### 21.1 暂停任务补认与自动绑定（01）
+
+- 收件侧绑定来信的现行判据是三个独立条件的合取：信封 `taskId` 指向的任务仍属开放态（claimed/in_progress/blocked）；信封 `attemptId` 等于该任务当前尝试号；任务属主等于收件人。完成、失败、取消终态，撤销回池（attempt 清空），换代（attempt 变化）仍使来信失效；带来源快照的消息还须满足来源任务仍由发件人持有同一尝试，来源任务先到终态且与快照状态不同也失效。
+- 自动绑定只在成员名下开放任务**总数恰一**且该任务 `attemptId != null` 时发生；多张开放任务不取数组第一张。`xc_relay` 的收件快照、发件自动快照与 `xc_dispatch` 发件快照共用该规则；显式 `sourceTaskId`/`sourceAttemptId` 分支不变。
+- 无绑定消息按成员投递：顶层不带 `taskId`/`attemptId`，也不带自动 `sourceTaskId`/`sourceAttemptId`/`sourceTaskStatus`。去重键仍含任务号、尝试号与来源字段，无绑定件已读即退出去重键；线索键退回复链或消息号，按任务号读线索时看不到它，整箱读仍送达；看门狗宽口径只认带任务号的非回执消息，无绑定普通消息不进该候选，但被「回合进行中」打回的无绑定加急/中断件仍会补醒；撤回只认发件人与未读，不看任务号。
+- 绑到本人暂停任务的普通来信会进入看门狗宽口径候选；唤醒提示不得对它下达必然被拒的认领指令，按 §21.2 的现状分流处理。
+
+### 21.2 恢复排队、直接唤醒与清扫（02）
+
+- `xc_team({action:"unblock"})` 检查成员名下是否另有 claimed/in_progress 执行单：有则恢复目标固定为 claimed，回执与 `unblock-notice` 带 `queuedBehind`；无则回 `preBlockedStatus`。执行顺序为 in_progress 在前（组内保持任务板数组序），claimed 按最近一次进入已认领（`claimed` 或 `unblocked->claimed`）时间升序，同刻按任务号字典序。两张都显式报为 in_progress 后仍按板面数组序，不按进入 in_progress 的时刻重排。
+- 单执行槽不再对恢复与显式启动设防：成员可对排队任务显式 `xc_report(in_progress)` 并行推进，插件不做冲突检测；`xc_claim` 的认领闸与成员自解行为不变。`preBlockedStatus` 缺失或非法时按回池字段口径清属主、尝试号与指定受领，回执 `repooled:true`、`status:"pending"`，不写通知、不唤醒；任务历史记 `unblocked-repool`（任务历史事件，不是 engine 审计事件）。
+- `xc_report` 的 completed/failed/blocked 回执在名下仍有执行任务时带 `remainingExecutingTasks`；in_progress 与唯一执行单完成时不带。两个快照写入者都取同一执行序的首张作为 `openTaskId`：解除后刷新快照，self 接手包任务列表按「in_progress、claimed、blocked」排列，`executionOrder` 与建议同步；执行任务不少于两张时，建议先给一行执行顺序，不被基础帽截掉。
+- 解除通知入箱后直接尝试唤醒：回池/无通知/无会话号/成员状态挡唤醒/回合进行中/目标已换人分别返回 `wakeSkipped:"repooled"|"no-notice"|"no-session-id"|"member-state"|"turn-running"|"rebound"`；只有其余情况才调 `attemptWake`。成员行缺失或 removed 都归 `member-state`，文案分别说明已不在板上或已移除；看门狗只承诺条件满足时尝试补醒。
+- 唤醒提示按任务**当前状态**分流：pending 且无指定受领人或受领人就是被唤醒成员时提示直接 `xc_claim`；claimed/in_progress 且属主就是被唤醒成员时改为从 `xc_overview` 任务板取 attemptId、核对属主后先 `xc_report(in_progress)`，并在有前单时列出先做哪张；blocked、他人任务与终态不附任务号或 taskAction，避免必然被拒的认领指令。板上找不到任务时保留既有兜底（派单票可能先于建单落箱），首次唤醒、sessionNotFound 重试与看门狗补醒共用同一分流。
+- 排队任务清扫先看任务自身 `updatedAt` 超过 `stale_task_minutes`，再看属主在途票据与引擎证言：running 证言在两倍阈值内豁免，其他证言在一倍阈值内豁免，进程已亡证据取消豁免。被扫回时清属主、尝试号与指定受领，回执只发创建者（`status:"pending"`、原因 `stale-swept`），不通知原认领者；每次终态回报成功后的边沿立即清扫一次，本次工具心跳在边沿动作之后才写。
+
+### 21.3 邮箱写入互斥与通知失败（03）
+
+- 队内邮箱追加与整文件改写共用团队锁：锁外 `appendMailbox` 自动取锁并等待，锁内调用必须用 `appendMailboxLocked`/`mutateMailbox`/`deleteMailboxMessagesLocked`；自动取锁可带整体等待预算，后台路径统一 15 秒。等不到时返回 `busy`，`lock` 只有锁文件名，不带状态根路径。进程内队列不传预算时没有缺省等待上限；隔离区暂存队列的同形问题本版未改。§7.1 提到的 `deleteMailboxMessages` 是旧名，现行符号是 `deleteMailboxMessagesLocked`（旧别名已删除，行为不变）。
+- 后台追加逐条等锁、逐条隔离失败：成员供给回执、转办过期、审批过期、看门狗告警与主控告知的追加失败都落 `mailbox-notice-append-failed{teamId,to,kind,error}`，`kind` 取 `provision-receipt`/`tool-expired`/`approval-expired`/`watchdog-alert`/`lead-alert`；压缩完成通知遇锁忙也落同事件，`kind:"compact-completion-notice"`，其他异常不按锁忙处理。看门狗告警仍是全有或全无：任一收件人失败，死亡台账不标 sent，下一轮对所有收件人重发；pending 重发遇锁忙不消耗重发次数，其他通道失败仍计一次，耗尽时按无存活收件人或通知通道失败写实际原因。
+- `xc_team({action:"init",takeover:true})` 的接管已生效而旧主控通知失败时返回 `notice_delivery_failed`，带 `committed:true`、`action:"team-init-takeover"`、`missingNotice:"takeover-notice-to-previous-lead"`、`to`，并不再尝试唤醒；`lead-set` 审计与快照刷新发生在通知之前。`xc_team({action:"transfer"})` 给原主控自己的回执失败时仍成功，带 `warnings`，新主控通知不受影响。
+- 审批门三条路径的最终临界区：收件箱 `xc_read({scope:"inbox"})` 的守卫、审批门、消费章与拒收回执都在团队锁内；历史分页只对 `tool_request` 帧取团队锁，锁内完成守卫、审批门与消费章；转办清扫的台账过期迁移在团队锁内，回投与主控收尾在锁外逐条隔离。`ToolGateContext.teamLockHeld` 固定为 true，收件箱与历史分页 `tool_request` 走锁内形态，其他帧只判失配。策略短路与 `xc_review approve/deny` 也整段取团队锁，拿不到返回 `busy` 且零写入。缺失台账的 `tool_request` 帧以请求方邮箱中同 requestId 的拒收回执去重，至多回投一份。
+- 压缩完成通知追加遇锁忙时 `xc_team compact` 仍成功，返回前后 token 与检查点路径，`warnings` 明示通知未写入、不会自动补写、成员不会自动得知；不带 `noticeMessageId`。其他异常仍抛出；补醒自身锁忙失败也进 `warnings`，按实际锁名说明补醒未发出。
+
+### 21.4 旧连接、身份守卫与接管（04）
+
+- 会话号不符的旧连接每次调用都得到 `identity_stale`，载荷带 `boundSessionId`、`currentSessionId`、`tool`，不清连接缓存；恢复路径是显式 `xc_identify`。审计 `identity-stale-refused{teamId,agentKey,boundSessionId,currentSessionId,tool}` 按状态根、连接、花名与新旧会话号去重，同一连接的同一次失配最多一条。
+- 入口矩阵：dispatch/claim/report、队内 relay 发送/撤回、inbox、mail 的 tool_request 帧、team 的 transfer/member-add/member-stop/idle/cancel/unblock、review 的队内暂存接受/丢弃与 approve/deny 全量判不在册、已停员、会话号失配；team init（团队已存在时）、`xc_identify` 改名、release、checkpoint/compact，以及 mail 其他帧/statusOnly、task/handoff 只判失配。peer 轴的 relay 发送与 peer 轴的审阅接受/丢弃，以及 peer/peer-msg/journal，不要求队内身份；免注册的全景与体检保持豁免。已停员成员读 inbox 从成功变为 `member_removed`，停机帧仍未读。纯读取失配时 `xc_overview` 不附个人字段，其余适用入口报 `identity_stale`。
+- 策略短路、审批决定与历史分页审批门都在团队锁内重读团队并守卫，锁忙返回 `busy` 且零写入；缺失台账首拒回执至多一份。member-add 只在入口校验主控，供给收尾不再校验，主控在供给窗口内改名不影响已授权供给成功；对 ready 的同名成员仍拒绝重供给。
+- 普通唤醒票据注册时只按成员行当前会话号复验：目标已换人得 `wake_target_rebound{name,ticketSessionId,holderSessionId}`，票据不消费，审计 `wake-target-rebound{teamId,name,ticketSessionId,holderSessionId}`；欢迎票据仍按供给代次规则。`attemptWake` 入口记录目标比对结果，分层唤醒闸的既有 `wake-skipped` 语义优先；放行后在签票前于注册表锁内重读成员行，换人则放弃唤醒、不签票/不盖租约/不 spawn，返回 `delivered:"mailbox"`，审计 `wake-abandoned-rebound{teamId,to}`。两个放弃分支都挂如实 steer 降级回执；`steer-degraded{result,reason,scene,teamId,to,by,viaUser?}` 与 `message.steerResult` 同步披露。
+- 接管第四道闸：旧持有者会话记录未自述 `dead` 且其中的进程号仍活时，`takeover_live_holder` 带 `source:"session-record"` 与 `boundPid`；peer 轴活记录路径带 `source:"peer-record"`。首个不可逆操作前在 registry→team 组合锁内复验旧绑定、在途票据与第四道闸，变化时返回 `takeover_precondition_changed` 且零副作用；稳定不满足（成员会话号为空、名字表绑第三会话而成员行仍旧）与判活后变化在 message 中区分，并带 `nameSessionId`/`memberSessionId`。peer 轴慢扫描留在锁外，组合锁内不复核 peer 轴第二、三道闸。注册后声明职能按注册后的身份落盘。
+- 改名占用竞态：改名占用与板面干净守卫移入组合锁、任何写入之前复验，不干净报 `team_rename_blocked`，两轴都拒、零写入。同会话双连接的旧缓存：由成员行会话号守卫覆盖，旧连接不能认领或消费新持有者邮箱。重供给后旧连接仍被注入：重供给在组合锁内、计算新任积压之前作废旧任未读 `shutdown-request`（保留磁盘行并盖 `discardedAt`），审计 `member-provision-shutdown-invalidated{teamId,name,previousSessionId,sessionId,messageIds,reason}`；作废失败记 `member-provision-shutdown-invalidate-failed{teamId,name,previousSessionId,sessionId,error}` 后继续 ready。
+- 钩子不在工具守卫入口矩阵内：名字表路径与会话记录回退路径共用同一个归属判定，成员行是唯一持有者依据。名字表绑旧会话而成员行已是新会话时按未归属处理；没有归属的名字在回合开始与回合结束不收进队内邮箱处理：不注入未读摘要、不动队列、不拦截，也不注入失配会话的检查点提醒、上下文体积提醒与后台回合提示，不落对应的 `hook-prompt-submit-unread`/`hook-prompt-submit-interrupt` 审计；回合开始的事故摘要块（`hook-prompt-submit-incidents`）不看归属，失配会话仍会看到。旧会话自己的 peer 信照常。解除路径锁外重读成员行发现换人时 `wakeSkipped:"rebound"`，不调 `attemptWake`。
+
+### 21.5 派单与完成回报的半提交（05）
+
+- `xc_dispatch` 在团队锁内按「查重 → 持久化预留序号 → 建任务 → 写信封 → 写完整任务板」落盘，任务号可能跳号。保证范围仅是同一份任务板延续内已发出的任务号不复用；主文件损坏后从备份恢复可能退回序号，新旧版本并存时旧进程仍先写信封后写板，追加被中断可能留下半行，均在该保证之外。
+- completed/failed 的同终态原样重报须同时满足：状态相同；attemptId 非空且等于当前尝试；回报者是当前属主且会籍校验通过。`result`/`error` 省略表示沿用板面，提供时逐字相等（含 null 与空串区别）；`evidence` 省略表示沿用板面，提供时条数、顺序、path 相同，说明经 `sanitizeEvidenceNote` 规范化后相同；显式 sha256 去首尾空白、转小写后非空时须与板面保存值相同。不重读历史证据文件、不重算哈希。内容或证据不同仍 `illegal_transition`，attemptId 不同走既有 `stale_attempt`。`note` 与 `urgent` 在重报时不生效。
+- 回执查重键为消息顶层 `from`/`to` 与正文帧的 `type:"task-receipt"`、`taskId`、`status`、`attemptId`；`readAt`/`discardedAt` 不参与已有判定。已有回执时 `receiptReissued:false`、零追加、零唤醒、零新审计；回执缺失时补一条普通回执并带 `receiptReissued:true`，随后像首次回执一样唤醒创建者，出锁唤醒后写 `report-receipt-reissued{teamId,taskId,from,to,woke,wakeBack,wakeDeferred?,startConfirmed?,wakeFailureSeen?}`。不重跑的是清扫、依赖解除、级联取消、下游通知与快照刷新，这些边沿动作自带的唤醒也不做；写板之后、返回之前被杀时边沿动作不执行，也没有重试入口。
+- 首次回报的创建者回执追加失败返回 `receipt_delivery_failed{taskId,status,committed:true,to,message}`，审计 `report-receipt-failed{teamId,taskId,from,to,status,error}`；任务板已提交，边沿动作照常。重报查重读取或补发追加失败返回同形错误并带 `receiptReissued:false`，外层据此短路；非终态回执失败会说明再次回报按普通路径再记一笔历史。给主控的通知追加失败单独进 `warnings`，不误报成创建者回执未送达。
+- 已取消任务再次 `xc_team cancel` 按原取消历史补发回执，区分 `manual` 与 `dependency-deadlock`，并顺带补级联下游缺失回执；结果带 `receiptReissued`、`cascadeReceiptsReissued:[{taskId,to,reissued}]`，全部已在时整体 false、零追加、零唤醒。补发只唤醒本次新追加的目标，同一创建者多张回执聚合为一次唤醒；实际进入唤醒的目标逐个列在 `wakeByTarget[{to,delivered,wakeDeferred?,note?}]`，被唤醒门挡下或没有会话号的目标不进该数组。审计 `cancel-receipt-reissued{teamId,taskId,by,from,to,kind,woke,wakeBack,wakeDeferred?,startConfirmed?,wakeFailureSeen?}` 在出锁唤醒后写；每个目标一条。
+- 取消、解除、移交的改板已提交而通知失败时返回 `notice_delivery_failed`，带 `committed:true`、`action`（`team-cancel`/`team-unblock`/`lead-transfer`）、`missingNotice`（`cancel-receipt`/`cascade-cancel`/`unblock-notice`/`lead-transfer-notice`）、`to`，按情形带 `taskId`、`status`、`queuedBehind`、`warnings`、`cascadeIncomplete`、`cascadeCommitted`。取消可重试补发；解除与移交通知重试仍分别被 `task_not_blocked`/`not_lead` 挡回，只披露已提交事实与恢复指引，不承诺自动补出。失败路径写同名审计（带 `committed:true`、不带唤醒结果）、`notice-delivery-failed{teamId,action,missingNotice,taskId?,cascadeIncomplete?,cascadeCommitted?,to?,error}` 并刷快照；成功路径的出锁唤醒后审计恢复既有完整字段。取消补发路径的四处失败只写 `notice-delivery-failed`，不写 `cancel`、不刷快照。
+- 级联取消逐张先写 cancelled 板面，再写该张 `dependency-deadlock` 审计与回执；回执失败不回滚、不中断其余收件人，以 `deadlocked[].receiptDelivered` 与 warnings 点名。某张写板失败时上游保留已提交事实，返回或追加 `cascadeIncomplete`（尚未提交的下游任务号）与 `cascadeCommitted`，并落 `task-edges-failed`；未完成下游需人工处理，没有自动重试入口。failed 上游仍有 pending 下游时原样重报才带 `cascadeIncomplete`；completed 上游的 pending 下游是正常待认领状态，不报。cancelled 上游再取消时仍按同一规则点名未完成下游。
+- 改板后通知缺失：取消按原历史补回执；解除与移交返回带 `committed:true` 的结构化错误，写明通知缺给了谁与恢复指引，不承诺重试自动补出。主控通知与移交自回执的失败分别按上述 warnings 与结构化错误披露。
+
+### 21.6 新旧版本并存与回退
+
+| 条 | 旧进程写、新进程读 | 新进程写、旧进程读 | 两版并发写 | 升级前残留 | 回退后残留 |
+|---|---|---|---|---|---|
+| 01 | 旧发方仍把来信绑到数组第一张，新收方对绑到暂停任务的照常送达 | 无绑定的来信在旧收方仍现行；绑到暂停任务的仍被丢弃 | 不涉及 | 已落 `discardedAt` 的来信不复活 | 无 |
+| 02 | 旧进程的解除恢复原状态，不带顺序信息 | 排队成的已认领任务在旧进程下按普通已认领处理，没有顺序提示 | 两种解除结果都合法 | 存量的两张执行单不自动拆 | 排队任务失去顺序提示 |
+| 03 | 旧进程仍无锁追加，可被新进程的改写吞掉 | 同左 | 同左 | 无 | 无 |
+| 04 | 旧进程不校验绑定，旧连接照常操作 | 旧票据在旧进程仍可覆盖绑定 | 同左 | 无 | 新版拒绝过的旧连接恢复可用 |
+| 05 | 旧进程的失败派单可能留下孤儿信封而序号没有落盘；新版随后的派单会拿到同一个号，旧票正文与新票一起送达成员，需要按任务板现状甄别 | 新版跳过的序号对旧进程无害 | 旧进程失败派单留下的孤儿信封，同样会被新版的下一次派单撞号 | 旧版本升级前留下的孤儿信封不会被清理，对应任务号一经派单就一起送达 | 新版预留后中断的号不会被任何版本复用（预留已落盘、序号已加一）；已写出的孤儿信封因任务不存在，读箱时按陈旧丢弃 |
+
+每个会话一个长驻的服务进程；所有参与同一状态根的旧进程退出以后，才能依赖本版的新约束。

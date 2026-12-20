@@ -282,6 +282,16 @@ describe("v0.10.10-04：停员重供给后旧停机命令与旧会话钩子", ()
     const wake = await waitForPostProvisionWake();
     const frameBefore = await findShutdownFrame();
     expect(frameBefore, "停员应已在 m1 邮箱留下一帧 shutdown-request").toBeDefined();
+    const invalidated = (await readEngineEvents()).filter((event) => event["event"] === "member-provision-shutdown-invalidated");
+    expect(invalidated).toHaveLength(1);
+    expect(Object.keys(invalidated[0]!).sort()).toEqual(
+      ["ts", "event", "teamId", "name", "previousSessionId", "sessionId", "messageIds", "reason"].sort(),
+    );
+    expect(invalidated[0]).toMatchObject({
+      event: "member-provision-shutdown-invalidated", teamId: "default", name: "m1",
+      previousSessionId: SID_OLD, sessionId: SID_NEW, reason: "superseded-holder-shutdown",
+    });
+    expect(invalidated[0]!["messageIds"]).toEqual([frameBefore!.id]);
     const beforeCurrent = await isCurrentUnread(frameBefore!);
     console.log(
       `[C1] post-provision-wake: backlog=${JSON.stringify(wake?.["backlog"])} delivered=${JSON.stringify(wake?.["delivered"])}` +

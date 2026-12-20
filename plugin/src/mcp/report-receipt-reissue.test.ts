@@ -188,6 +188,16 @@ describe("v0.10.10-05 完成回报回执重发", () => {
       const payload = toolPayload(flow.report);
       expect(payload).toMatchObject({ error: "receipt_delivery_failed", committed: true, taskId: flow.taskId, status });
       expect(payload["message"]).toContain("原样重报");
+      const failed = events("report-receipt-failed");
+      expect(failed).toHaveLength(1);
+      expect(Object.keys(failed[0]!).sort()).toEqual(
+        ["ts", "event", "teamId", "taskId", "from", "to", "status", "error"].sort(),
+      );
+      expect(failed[0]).toMatchObject({
+        event: "report-receipt-failed", teamId: "default", taskId: flow.taskId,
+        from: "b", to: "a", status, error: expect.any(String),
+      });
+      expect(failed[0]!["error"]).not.toBe("");
       const stored = task(flow.taskId);
       expect(stored.status).toBe(status);
       expect(stored.result).toBe(status === "completed" ? "done" : null);

@@ -22,13 +22,15 @@ describe('v0.10.4 docs and surface', () => {
     expect(read('CHANGELOG.md')).toContain('urgent 回执的主控通知、看门狗事故告警、唤醒失败与容量告警（notifyLeadUrgent）三类主控通知在主控空闲时唤醒');
     expect(read('CHANGELOG.md')).not.toContain('派单通知、团队动作通知、看门狗告警三类主控通知在主控空闲时唤醒');
     expect(read('CHANGELOG.md')).toContain('**v0.10.4**（2026-12-02');
-    expect(read('README.md').split(/\r?\n/).length).toBeLessThanOrEqual(221);
+    const readme = read('README.md');
+    const readmeLines = readme.split(/\r?\n/).length - (readme.endsWith('\n') ? 1 : 0);
+    expect(readmeLines).toBeLessThanOrEqual(219);
     for (const file of ['README.md', 'docs/PROTOCOL.md', 'CHANGELOG.md']) {
       expect(read(file)).toContain('replyTo');
       expect(read(file)).toContain('thread');
       if (file !== 'CHANGELOG.md') expect(read(file)).toContain('interactive-lead');
     }
-    expect(read('plugin/.zcode-plugin/plugin.json')).toContain('"version": "0.10.9"');
+    expect(read('plugin/.zcode-plugin/plugin.json')).toContain('"version": "0.10.10"');
   });
 
   it('F13-F14 watchdog docs match busy-gate-first lead wake semantics', () => {

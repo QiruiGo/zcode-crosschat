@@ -1383,7 +1383,7 @@ export function registerReadTools(
 ): void {
   const description =
     "Unified paged reader (scopes: inbox/mail/task/peer/peer-msg/journal/handoff). " +
-    "scope=inbox reads and consumes your team mailbox (urgent messages first, budgeted batches, leftover stays unread); " +
+    "scope=inbox reads and consumes your team mailbox (urgent messages first, budgeted batches, leftover stays unread); a removed member is refused with member_removed; " +
     "scope=mail pages one mailbox history item; scope=task pages one team.json task field (field defaults to result); " +
     "scope=peer drains cross-session messages (count = what this response actually presents; leftover stays queued and remaining tells you to poll again); scope=peer-msg pages one cross-session item; " +
     'scope=journal reads a task journal (.crosschat/tasks/<id>/journal.md) or a member handover archive (id="archive:<name>"); ' +

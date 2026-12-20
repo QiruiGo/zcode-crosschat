@@ -134,7 +134,7 @@ describe('v0.10.6 D1：依赖/配置/面不变式', () => {
 });
 
 describe('v0.10.6 E5：发出未读文档同步', () => {
-  it('outbox-status-docs-sync-and-readme-budget：PROTOCOL 新增小节写清五要素；README status 描述含发出未读且 ≤220 行', () => {
+  it('outbox-status-docs-sync-and-readme-budget：PROTOCOL 新增小节写清五要素；README status 描述含发出未读且 ≤219 行', () => {
     // PROTOCOL：新增「发出未读」小节，口径/排序/截断/只读保证/降级五要素齐全。
     const protocol = readRepo('docs/PROTOCOL.md');
     const start = protocol.indexOf('### 14.6 发出未读');
@@ -150,13 +150,13 @@ describe('v0.10.6 E5：发出未读文档同步', () => {
     expect(protocolSection).toContain('最多列 8 个');
     expect(protocolSection).toContain('等共');
     expect(protocolSection).toContain('读取失败');
-    // README：xc_overview 的 status 描述含「发出未读」（替换而非追加），行数 ≤220。
+    // README：xc_overview 的 status 描述含「发出未读」（替换而非追加），行数 ≤219。
     const readme = readRepo('README.md');
     const statusRow = readme.split(/\r?\n/).find((line) => line.includes('xc_overview({view,'));
     expect(statusRow, 'README 缺 xc_overview 工具行').toBeDefined();
     expect(statusRow!).toContain('发出未读');
     const lines = readme.split(/\r?\n/);
     const lineCount = lines.length - (readme.endsWith('\n') ? 1 : 0);
-    expect(lineCount, `README ${lineCount} 行 > 220`).toBeLessThanOrEqual(220);
+    expect(lineCount, `README ${lineCount} 行 > 219`).toBeLessThanOrEqual(219);
   });
 });

@@ -343,15 +343,15 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 // 的存在本身由本 it 守着，文档 lane 落笔前它不许消失）。
 // ---------------------------------------------------------------------------
 
-describe('A5 版本号一致性（四处版本文件 = 0.10.9；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
-  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.9', () => {
-    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.9');
-    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.9');
-    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.9');
-    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.9"');
+describe('A5 版本号一致性（四处版本文件 = 0.10.10；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
+  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.10', () => {
+    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.10');
+    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.10');
+    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.10');
+    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.10"');
     const lock = JSON.parse(readRel('plugin/package-lock.json')) as { version?: string; packages?: Record<string, { version?: string }> };
-    expect(lock.version).toBe('0.10.9');
-    expect(lock.packages?.['']?.version).toBe('0.10.9');
+    expect(lock.version).toBe('0.10.10');
+    expect(lock.packages?.['']?.version).toBe('0.10.10');
   });
 
   it('v0107-changelog-protocol-releasing-and-public-docs-gates：2026-12-09 条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {

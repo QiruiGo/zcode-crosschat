@@ -74,7 +74,7 @@ export const IdentifyShape = {
   ),
   role: z.enum(["peer", "worker"]).optional().describe("队内角色；缺省 peer"),
   takeover: z.boolean().optional().describe(
-    "显式接管：name 在册但绑定旧 sid 已死（进程被杀/崩溃）时立即换绑并回池其未完任务。缺省 false=同名校验与现行一致（name_taken）。旧持有者仍活着（peer 轴活记录）时拒（takeover_live_holder）——真实活信号，与 wake_enabled 无关。误判可恢复",
+    "显式接管：name 在册但绑定旧 sid 已死（进程被杀/崩溃）时立即换绑并回池其未完任务。缺省 false=同名校验与现行一致（name_taken）。旧持有者仍活着时拒（takeover_live_holder，source 为 peer-record 或 session-record；会话记录带存活进程号也拒）——真实活信号，与 wake_enabled 无关。误判可恢复",
   ),
   wakeToken: z.string().optional().describe("无头唤醒回合的引擎令牌；缺省走钩子锚定路径"),
   displayName: z.string().optional().describe("展示名（可含中文，不参与寻址）"),

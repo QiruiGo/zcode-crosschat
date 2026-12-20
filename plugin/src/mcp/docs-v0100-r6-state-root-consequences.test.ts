@@ -5,10 +5,10 @@
  * 归并父根」列成了边界，但用户文档里一个字都没有。本轮补三处（只加文档，不改代码行为）：
  *   ① docs/LIMITATIONS.md 新增第 30 条（既存根判据 + 两条后果）；
  *   ② docs/PROTOCOL.md §16.5 补一段「既存根的判据与两条后果」；
- *   ③ README 的「N 条已知限制」数字同步（只在原有行里改，README ≤220 行）。
+ *   ③ README 的「N 条已知限制」数字同步（只在原有行里改，README ≤219 行）。
  *
  * 覆盖：三处文档都在位 + 关键措辞逐条在（判据、两条后果、运维归属）+ **README 的数字与
- * LIMITATIONS 的实际条数一致**（防「加了条目忘了改数字」）+ README 行数不越 220 红线。
+ * LIMITATIONS 的实际条数一致**（防「加了条目忘了改数字」）+ README 行数不越 219 红线。
  */
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -75,7 +75,7 @@ describe("v0.10.0 集成员·R6：状态根向上归并的两条后果已进用�
   // 最大条目号与 README 计数同步为 38；连续性、条目内容与行数断言不动。
   // v0.10.8 文档定稿后再同步：LIMITATIONS 续增第 39–40 条（evidence 分页按码元切分的边界、
   // 唤醒传输降级审计按失败证据形状判定），计数同步为 40。
-  it("README 的条数与 LIMITATIONS 实际条数一致（40），且行数不越 220 红线", () => {
+  it("README 的条数与 LIMITATIONS 实际条数一致（40），且行数不越 219 红线", () => {
     const items = limitationItems(LIMITATIONS);
     const max = Math.max(...items.map((i) => i.n));
     expect(max, "LIMITATIONS 最大条目号").toBe(40);
@@ -87,6 +87,6 @@ describe("v0.10.0 集成员·R6：状态根向上归并的两条后果已进用�
     expect(README).not.toContain("32 条已知限制");
     expect(README).not.toContain("27–30 四条边界");
     const lines = README.split("\n").length - (README.endsWith("\n") ? 1 : 0);
-    expect(lines, "README 行数越界（≤220 红线）").toBeLessThanOrEqual(220);
+    expect(lines, "README 行数越界（≤219 红线）").toBeLessThanOrEqual(219);
   });
 });
