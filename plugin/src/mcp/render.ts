@@ -22,6 +22,7 @@ import { dirname } from "node:path";
 import { writeFileAtomic } from "../core/atomic.js";
 import { snapshotFile } from "../core/paths.js";
 import type { StatusSnapshot, StatusSnapshotTask } from "../core/snapshot.js";
+import { MAILBOX_RECEIPT_PHRASE } from "../engine/wake.js";
 
 export type { StatusSnapshot, StatusSnapshotTask };
 
@@ -59,8 +60,8 @@ export interface DispatchDeferredState {
  * 指引；未见启动证据态追加「已发起但未见启动证据（非送达确认）」。缺省（不传 wake）
  * 输出与 v0.9.6 逐字节一致（旧调用方零行为变化）。
  *
- * v0.10.0（R2/G-28）：补第五个可选参 `deferred`——忙闲闸降级（收方在途，已落邮箱，
- * 回合结束后补醒）时改写人可读行；缺省（undefined）输出与 v0.9.9 逐字节一致。
+ * v0.10.0（R2/G-28）：补第五个可选参 `deferred`——忙闲闸降级（收方在途，已落邮箱、
+ * 本次未唤醒）时改写人可读行；缺省（undefined）输出与 v0.9.9 逐字节一致。
  */
 export function renderDispatch(
   taskId: string,
@@ -73,7 +74,7 @@ export function renderDispatch(
     const open = deferred.openTaskIds.length > 0
       ? `（在途任务 ${deferred.openTaskIds.join(", ")}）`
       : "（会话回合进行中）";
-    return `Task ${taskId} dispatched to ${to} via mailbox：成员在途，已落邮箱，回合结束后补醒${open}.`;
+    return `Task ${taskId} dispatched to ${to} via mailbox：成员在途，已落邮箱、本次未唤醒（投递时刻的状态）${open}.`;
   }
   if (delivered === "wake") {
     const failure = wakeReceiptFailurePhrase(wake);
@@ -111,15 +112,15 @@ export function renderClaim(taskId: string, attempt: number, attemptId: string, 
  *
  * - `honored:true`：插队语义生效（回执消息带 urgent 排到未读最前 + 对创建者发起
  *   urgent 唤醒尝试）——人可读行以「【插队回单】」开头；唤醒被任何闸挡下时明说
- *   「已落邮箱、未唤醒」及原因（不把 delivered:mailbox 读成已送达）；
+ *   「已落邮箱、本次未唤醒」及原因（不把 delivered:mailbox 读成已送达）；
  * - `honored:false`：被防风暴闸（同一成员 10 分钟内 urgent 回单上限，
  *   XC_URGENT_REPORT_MAX 可调）降级为**普通回单**——不写【插队回单】前缀（前缀的
  *   语义是「本条真是插队回单」），但在行尾附降级条款明说。
  *
  * v0.10.0（R8 补充，用户追加裁决）：`deferredReason`——紧急回单的唤醒被
  * **收方回合进行中**闸挡下（未调用 attemptWake，防把在跑的主控拉成无头分身）：
- * 人可读行改写为「已落邮箱、未唤醒：收方回合进行中，回合结束后送达」，与容量闸/
- * 分层闸挡下的「已落邮箱、未唤醒（<note>）」分流（后者有 attemptWake 的 note 原文，
+ * 人可读行改写为「已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）」，与容量闸/
+ * 分层闸挡下的「已落邮箱、本次未唤醒（<note>）」分流（后者有 attemptWake 的 note 原文，
  * 前者根本没有发起唤醒、故无 note）。
  */
 export interface UrgentReportState {
@@ -156,13 +157,15 @@ export function renderReport(
   if ((honored && urgent?.deferredReason !== undefined) || wake?.wakeDeferredReason !== undefined) {
     // v0.10.0（R8 补充）/ v0.10.6（复审 R1）：普通、urgent、blocked 回单的唤醒被
     // 「收方回合进行中」挡下时统一明说；判据取 attemptWake 的实际降级原因。
-    line = `${prefix}Task ${taskId} ${status}; ${to}; 已落邮箱、未唤醒：收方回合进行中，回合结束后送达.`;
+    line = `${prefix}Task ${taskId} ${status}; ${to}; 已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）.`;
+  } else if (!honored && receiptTo !== null && wakeBack === "mailbox") {
+    line = `${prefix}Task ${taskId} ${status}; 回执已入 ${receiptTo} 的邮箱、本次未唤醒（投递时刻的状态）.`;
   } else if (honored && wakeBack === "mailbox") {
     // v0.10.0（R8）：插队回单的唤醒被任何闸挡下（容量闸 / 交互会话默认不唤醒 /
-    // 无 sid / 在途 nonce…）——回执必须明说「已落邮箱、未唤醒」及原因（note 原文），
+    // 无 sid / 在途 nonce…）——回执必须明说「已落邮箱、本次未唤醒」及原因（note 原文），
     // 不得让 delivered:"mailbox" 被读成「已送达」（A3 同款纪律的插队面）。
     const reason = wake?.note !== undefined && wake.note.trim() !== "" ? `（${wake.note.trim()}）` : "";
-    line = `${prefix}Task ${taskId} ${status}; ${to}; 已落邮箱、未唤醒${reason}.`;
+    line = `${prefix}Task ${taskId} ${status}; ${to}; 已落邮箱、本次未唤醒${reason}.`;
   } else if (wakeBack === "wake") {
     const failure = wakeReceiptFailurePhrase(wake);
     if (failure !== undefined) line = `${prefix}Task ${taskId} ${status}; ${to}; 回执${failure}.`;
@@ -188,22 +191,32 @@ export function renderReport(
 /**
  * v0.9.4（A3，tools-team 同款措辞）：通知类回执的投递结果措辞——wake 成功才可写
  * 「已发起唤醒」（且仍非送达确认）；mailbox 降级（wake-skipped：分层闸/在途 nonce/
- * 成员状态/容量闸/spawn 失败）只写「仅落邮箱（未唤醒，pull 兜底）」。v0.9.5（A4/V094-06）把它
+ * 成员状态/容量闸/spawn 失败）只写「已落邮箱、本次未唤醒（投递时刻的状态，pull 兜底）」。v0.9.5（A4/V094-06）把它
  * 提升到本模块供 {@link renderMessage} 复用——xc_relay 主消息路径旧文案
- * "delivered via mailbox" 会把「仅落邮箱」读成「已送达」，A4 判据（wake-skipped 场景
+ * "delivered via mailbox" 会被读成「已送达」，A4 判据（wake-skipped 场景
  * 禁出现已送达/已消费）据此收口。与 tools-team.ts 的同名函数措辞逐字一致（两处
  * 分属不同组装链；文案漂移由两侧定向测试逐字对拍锁定）。
  *
  * v0.9.6（V095-14）：wake 态增**启动两态**参数——`startConfirmed:false`（已发起但
  * 未见启动证据）不再与确认态混写同一句（adv3-F1 TC3：两态披露只进 note 散文）。
  * 缺省（undefined）保持 v0.9.4 措辞（旧调用方零行为变化）。
+ *
+ * v0.10.11：增可选第三参 `wake`（WakeReceiptState）——已见失败证据时输出失败措辞，
+ * 优先于「已发起唤醒」；与 tools-team.ts 的同名实现逐字一致。
  */
-export function renderDeliveryOutcome(delivered: "wake" | "mailbox", startConfirmed?: boolean): string {
-  return delivered === "wake"
-    ? startConfirmed === false
+export function renderDeliveryOutcome(
+  delivered: "wake" | "mailbox",
+  startConfirmed?: boolean,
+  wake?: WakeReceiptState,
+): string {
+  if (delivered === "wake") {
+    const failure = wakeReceiptFailurePhrase(wake);
+    if (failure !== undefined) return failure;
+    return startConfirmed === false
       ? "已发起唤醒但未见启动证据（wake，非送达确认）"
-      : "已发起唤醒（wake，非送达确认）"
-    : "仅落邮箱（未唤醒，pull 兜底）";
+      : "已发起唤醒（wake，非送达确认）";
+  }
+  return "已落邮箱、本次未唤醒（投递时刻的状态，pull 兜底）";
 }
 
 /**
@@ -326,7 +339,7 @@ export function steerReceiptPhrase(steer: SteerReceiptState | undefined): string
  *
  * v0.9.5（A4/V094-06）：**文案如实**——旧实现三态都写 "delivered via X"：
  * - `mailbox`（wake 关闭/分层闸/在途/容量闸/spawn 失败等一切未唤醒路径）实为
- *   「仅落邮箱（未唤醒）：消息未送达也未消费」，旧文案读成「已送达」= 对用户撒谎；
+ *   「已落邮箱、本次未唤醒（投递时刻的状态）」，旧文案读成「已送达」= 对用户撒谎；
  *   现按 {@link renderDeliveryOutcome} 分流，并透传 note（attemptWake 的降级原因，
  *   mailboxOnlyNote 族）到人可读行；
  * - `duplicate` 是去重命中（消息未重发），不是投递——旧文案 "delivered via duplicate"
@@ -358,8 +371,12 @@ export function renderMessage(
 ): string {
   const steerPhrase = steerReceiptPhrase(steer);
   if (delivered === "mailbox") {
+    const hasSnapshotNote = note?.includes(MAILBOX_RECEIPT_PHRASE) === true;
     const reason = note !== undefined && note.trim() !== "" ? `：${note}` : "";
-    return `Message ${shortId(messageId)} ${from} → ${to} ${renderDeliveryOutcome("mailbox")}${reason}`
+    const prefix = hasSnapshotNote
+      ? `Message ${shortId(messageId)} ${from} → ${to}`
+      : `Message ${shortId(messageId)} ${from} → ${to} ${renderDeliveryOutcome("mailbox")}`;
+    return `${prefix}${reason}`
       + (steerPhrase !== undefined ? `；${steerPhrase}` : "") + ".";
   }
   if (delivered === "duplicate") {

@@ -118,7 +118,7 @@ C6/C7 帧型同样只做通知/回执，**授权只认审批文件**（§11.2）
 | 态 | 说明 |
 |---|---|
 | `pending` | 待领；认领按优先级序建议（`priority`：high/normal/low，缺省 normal） |
-| `claimed` | 已认领，持一次性 `attemptId` |
+| `claimed` | 已认领，持一次性 `attemptId`；可转 in_progress、blocked、failed 或 cancelled |
 | `in_progress` | 执行中（report 推进） |
 | `blocked` | 暂停；入口=认领者 `xc_report(status:"blocked")` 且 `error`（阻塞原因）必填；attempt 保留；出口=`xc_team({action:"unblock"})`（成员已有 claimed/in_progress 执行单时默认恢复为 claimed 并排队，回执与通知带 `queuedBehind`；否则回 `preBlockedStatus`）/ 认领者自解 `report(in_progress)` / cancel |
 | `completed` | 终态；必须带 evidence（工作区内普通文件 + 现算 sha256 + 可选摘要） |
@@ -1180,8 +1180,8 @@ API：`xc_overview({ view: "status" })` 的「发出未读」行——`unread` �
 ```
 
 `note`（v0.9.5 A4/V094-06）：attemptWake 回执 note 的**原样透传**——mailbox 降级路径
-（wake 关闭/分层闸/在途/容量闸/spawn 失败）承载「仅落邮箱（未唤醒）：消息未送达也未
-消费」+ 降级原因；wake 态承载「已发起（非送达确认）」口径；duplicate 路径无 note
+（wake 关闭/分层闸/在途/容量闸/spawn 失败）承载「已落邮箱、本次未唤醒（投递时刻的状态）」
+与降级原因；wake 态承载「已发起（非送达确认）」口径；duplicate 路径无 note
 （不落键）。人可读行（`renderMessage`）按同一 note 分流渲染，不再写
 "delivered via mailbox"（与 `mailboxOnlyNote`/`renderDeliveryOutcome` 同一口径）。
 
@@ -1298,7 +1298,8 @@ degraded 样本只评 watermark——不虚报）；
 
 - `TeamMessage.consumedAt`：**消费确认**时刻，与 `deliveredAt`（投递盖章）分离。
   回写面 = 成员回合真实消费（hook 未读注入 / `xc_read` / `xc_claim` 读件），幂等
-  （已有值不被改写）。
+  （已有值不被改写）。hook 未读注入只给摘要生成时已在邮箱里的消息回写注入章；
+  摘要之后到达的消息不盖注入章。
 - **limbo 降级**：`deliveredAt` 已盖而 `consumedAt` 超 `XC_LIMBO_TIMEOUT_MS`（缺省
   10min）未回写 → 团队锁内打回可重新投递态（清 `deliveredAt`/`deliveryClaimedAt`，
   `readAt`/`consumedAt` 不动）+ engine 事件 `message-limbo` + urgent 告知 lead。
@@ -1608,7 +1609,7 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 {"deferred":{"reason":"busy","openTaskIds":["t-111"]}}
 ```
 
-人可读行同形携带「成员在途，已落邮箱，回合结束后补醒」。消息已在邮箱，pull 兜底不丢单；补醒由看门狗负责（§16.3）。
+人可读行同形携带「成员在途，已落邮箱、本次未唤醒（投递时刻的状态）」。消息已在邮箱，pull 兜底不丢单。
 
 **忙的定义不含 `blocked`**（v0.10.0 口径，写死）：`blocked` 是认领者显式申报的暂停、不是回合在跑，不计入上面两条判据（与 claim 侧 `already_has_open_task` 的收方侧投影对齐）——成员 blocked 中再派单照旧尝试唤醒。
 
@@ -1624,9 +1625,9 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 {"event":"report-urgent","teamId":"default","taskId":"t-121","from":"b","to":"lead","woke":true,"status":"in_progress"}
 ```
 
-`woke` = 本次是否真的发起了唤醒（被任何闸挡下时 `false`，原因见常规 `report` 事件的 `wakeBack`/`note` 与人可读行的「已落邮箱、未唤醒」）。
+`woke` = 本次是否真的发起了唤醒（被任何闸挡下时 `false`，原因见常规 `report` 事件的 `wakeBack`/`note` 与人可读行的「已落邮箱、本次未唤醒」）。
 
-**收件人回合进行中时不唤醒**（用户追加裁决）：判据 = 注册表 `liveness=running` ∧ `livenessTs` 可信 ∨ 有 15min 窗内新鲜未消费的在途 wake nonce（与 §15.2 的在途判据同源）。命中即**不调用 attemptWake**：回执消息照常 urgent 落邮箱排未读最前，content 的 task-receipt 帧打待补醒标记 `wakeDeferred:"recipient-turn-running"`，人可读行明说「已落邮箱、未唤醒：收方回合进行中，回合结束后送达」。
+**收件人回合进行中时不唤醒**（用户追加裁决）：判据 = 注册表 `liveness=running` ∧ `livenessTs` 可信 ∨ 有 15min 窗内新鲜未消费的在途 wake nonce（与 §15.2 的在途判据同源）。命中即**不调用 attemptWake**：回执消息照常 urgent 落邮箱排未读最前，content 的 task-receipt 帧打待补醒标记 `wakeDeferred:"recipient-turn-running"`，人可读行明说「已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）」。
 
 **engine 事件 `report-urgent-deferred`**（键集冻结，行级 `ts` 除外；`target` 仅 lead 通知被挡下时在场）：
 

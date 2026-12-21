@@ -368,7 +368,7 @@ describe("v0.9.8 S2：终止路径（优雅 / 优雅被拒→强杀 / 优雅超�
     expect(res.steer?.turn).toBeUndefined();
     expect(kills.map((k) => k.force)).toEqual([false, true]); // 优雅 + 强杀都试过
     expect(captured).toHaveLength(0); // 未发起新回合（避免同会话并发 --resume）
-    expect(res.note).toContain("仅落邮箱");
+    expect(res.note).toContain("已落邮箱、本次未唤醒");
     const failed = readEngineEvents().find((e) => e["event"] === "steer-stop-failed");
     expect(failed).toBeDefined();
     expect(failed!["pid"]).toBe(4242);

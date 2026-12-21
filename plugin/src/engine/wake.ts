@@ -4055,12 +4055,14 @@ async function readWakeRoster(stateRoot: string, teamId: string, excludeKey: str
  *
  * 为什么单独立一个函数：这些路径旧文案只给原因行（如 `wake-disabled: …`），调用方与
  * 运维容易把 `delivered:"mailbox"` 混读成「已投递」；A3 要求 wake-skipped 场景的
- * 回执/通知**禁止**出现「已送达/已消费」，改为显式的「仅落邮箱（未唤醒）」。wake
+ * 回执/通知**禁止**出现「已送达/已消费」，改为显式的「本次未唤醒」。wake
  * 成功路径（delivered:"wake"）的回执仍写「已发起」且明示非送达确认（attemptWake
  * 成功回执既有措辞）——「送达」只在唤醒成功后才可写。
  */
+export const MAILBOX_RECEIPT_PHRASE = "已落邮箱、本次未唤醒";
+
 export function mailboxOnlyNote(reason: string): string {
-  return `${reason}——仅落邮箱（未唤醒）：消息未送达也未消费，收方下回合或 xc_read({scope:"inbox"}) pull 兜底`;
+  return `${reason}——${MAILBOX_RECEIPT_PHRASE}（投递时刻的状态）：收方下回合或 xc_read({scope:"inbox"}) pull 兜底；之后是否取件以 xc_read({scope:"mail", id, statusOnly:true}) 的结果为准`;
 }
 
 /**
@@ -4157,7 +4159,7 @@ async function recordRecipientTurnDeferred(input: {
   event: 'wake-skipped' | 'wake-retry-skipped';
   scene?: string;
 }): Promise<string> {
-  const reason = "recipient-turn-running: 目标会话回合进行中，只落邮箱，交由 Stop 或看门狗补醒";
+  const reason = "recipient-turn-running: 目标会话回合进行中";
   await logEngineEvent(input.stateRoot, {
     event: input.event,
     reason,
@@ -4314,7 +4316,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 改派），不再只有一句「只入箱不唤醒」（R1 验收：failed 成员的 dispatch 给出明确
     // 原因/改派指引）。
     const guidance = gateState === "provisioning"
-      ? "目标成员供给中（resume 会与 app-server 持有并发，V5 未验证区），只入箱不唤醒；供给完成后投产唤醒（E-e）自动补投"
+      ? "目标成员供给中（resume 会与 app-server 持有并发，V5 未验证区），只入箱不唤醒"
       : gateState === "failed"
         ? "目标成员供给失败（state=failed），只入箱不唤醒——修复供给根因后用 xc_team({action:\"member-add\"}) 同名幂等重供给，或把任务改派/自领"
         : "目标成员已移除（state=removed），不再唤醒——请把任务改派其他成员，或重新 xc_team({action:\"member-add\"}) 建员后重发";
@@ -4322,7 +4324,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     await logEngineEvent(stateRoot, {
       event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey, memberState: gateState,
     });
-    // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
+    // v0.9.4（A3）：降级回执如实写「已落邮箱、本次未唤醒」——禁出现已送达/已消费。
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
   }
   // v0.10.1（G-26）：**压缩进行中 → 只入箱不唤醒**。lead 正经 xc_team({action:"compact"})
@@ -4344,8 +4346,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     const markAgeMs = now - compactMarkAt;
     const markFresh = markAgeMs > -60_000 && markAgeMs <= COMPACT_IN_PROGRESS_STALE_MS;
     if (markFresh) {
-      const reason = "member-compacting: lead 正在对该成员执行上下文压缩（xc_team compact，app-server 代写中），"
-        + "只入箱不唤醒——压缩结束后照常唤醒/由成员回合自行查收（pull 兜底不丢）";
+      const reason = "member-compacting: lead 正在对该成员执行上下文压缩（xc_team compact，app-server 代写中），只入箱不唤醒";
       await logEngineEvent(stateRoot, {
         event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
       });
@@ -4385,7 +4386,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         ...(gate.takenOver === true ? { takenOver: true } : {}),
         ...(gate.warning !== undefined ? { configWarning: gate.warning } : {}),
       });
-      // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
+      // v0.9.4（A3）：降级回执如实写「已落邮箱、本次未唤醒」——禁出现已送达/已消费。
       return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
     }
     await logEngineEvent(stateRoot, {
@@ -4396,7 +4397,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       ...(gate.takenOver === true ? { takenOver: true } : {}),
       ...(gate.warning !== undefined ? { configWarning: gate.warning } : {}),
     });
-    // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
+    // v0.9.4（A3）：降级回执如实写「已落邮箱、本次未唤醒」——禁出现已送达/已消费。
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(pre.reason) }, { skipReason: pre.reason });
   }
   // 入口比对只记录；分层闸的既有 wake-skipped 语义优先，放行后才放弃已换人的目标。
@@ -4498,7 +4499,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       // registry/wake/ 真源与唤醒 prompt，共享日志不给人可消费的令牌。
       inflightNonce: wakeNonceDigest(inflight.token),
     });
-    // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
+    // v0.9.4（A3）：降级回执如实写「已落邮箱、本次未唤醒」——禁出现已送达/已消费。
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(d.reason) }, { skipReason: d.reason });
   }
 
@@ -4516,7 +4517,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       await logEngineEvent(stateRoot, {
         event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
       });
-      // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
+      // v0.9.4（A3）：降级回执如实写「已落邮箱、本次未唤醒」——禁出现已送达/已消费。
       return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
     }
   }
@@ -4538,7 +4539,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     req.spawn,
   );
   if (capacityDeferral !== undefined) {
-    const reason = `capacity-red: 内存容量预警（${capacityDeferral.detail.join("；")}）——不 spawn 无头回合，消息留邮箱（pull 兜底），${Math.round(capacityDeferral.retryAfterMs / 1000)}s 后重新判定`;
+    const reason = `capacity-red: 内存容量预警（${capacityDeferral.detail.join("；")}）——不 spawn 无头回合，消息留邮箱，冷却 ${Math.round(capacityDeferral.retryAfterMs / 1000)}s`;
     await logEngineEvent(stateRoot, {
       event: "wake-deferred",
       reason: "capacity-red",
@@ -4561,7 +4562,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     return attachSteer(
       {
         delivered: "mailbox",
-        // v0.9.4（A3）：降级回执如实写「仅落邮箱（未唤醒）」——禁出现已送达/已消费。
+        // v0.9.4（A3）：降级回执如实写「已落邮箱、本次未唤醒」——禁出现已送达/已消费。
         note: mailboxOnlyNote(reason)
           + `（容量闸 v0.9.1 G-12-b；冷却 ${Math.round(capacityDeferral.cooldownMs / 1000)}s，env XC_MEM_WAKE_COOLDOWN_MS 可调，XC_MEM_WAKE_GATE=off 可关闸）`,
         wakeDeferred: capacityDeferral,
@@ -4622,7 +4623,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       nonceIssue = { kind: "issued", token: created.token };
     } else {
-      const reason = "inflight-nonce: 注册表锁竞争，疑似已有在途唤醒，不重复 --resume（消息留邮箱，pull 兜底）";
+      const reason = "inflight-nonce: 注册表锁竞争，疑似已有在途唤醒，不重复 --resume（消息留邮箱）";
       await logEngineEvent(stateRoot, {
         event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
       });
@@ -4659,7 +4660,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       ...(req.pidAliveProbe !== undefined ? { alive: req.pidAliveProbe } : {}),
     });
     if (!stop.stopped) {
-      const reason = `steer 终止失败（pid ${stop.pid} 仍在存活：${stop.error ?? "unknown"}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱（pull 兜底）`;
+      const reason = `steer 终止失败（pid ${stop.pid} 仍在存活：${stop.error ?? "unknown"}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
       await logEngineEvent(stateRoot, {
         event: "steer-stop-failed",
         pid: stop.pid,
@@ -4919,9 +4920,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         delivered: "mailbox",
         // v0.9.1 r3（V090-08）：降级路径的 note 同样携带畸形 config.json 的 WARNING
         // （与 wake 态 note、wake-skipped 原因行同一披露口径）。
-        // v0.9.4（A3）：同样带「仅落邮箱（未唤醒）」——spawn 失败也是没唤醒成功，
+        // v0.9.4（A3）：同样带「已落邮箱、本次未唤醒」——spawn 失败也是没唤醒成功，
         // 回执不得被读成已送达/已消费。
-        note: mailboxOnlyNote(`${spawnFailReason}（消息留邮箱，pull 兜底，租约到期可重试）`)
+        note: mailboxOnlyNote(`${spawnFailReason}（消息留邮箱）`)
           + (gate.warning !== undefined ? `；${gate.warning}` : ""),
         wakeLog: logFile,
         receiptIds: ids,
@@ -4930,7 +4931,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         result: "deferred-next-turn",
         reason: steerStopped !== undefined
           ? `已终止旧回合（pid ${steerStopped.pid}，${steerStopped.graceful ? "graceful" : "forced"}，等待 ${steerStopped.waitedMs}ms${steerTreeClause(steerStopped)}），但新回合 spawn 失败（${spawnFailReason}）——纠偏留在邮箱（pull 兜底）；旧回合未落盘进度可能丢失`
-          : `本次未发起唤醒：${spawnFailReason}（消息留邮箱，pull 兜底，租约到期可重试）`,
+          : `本次未发起唤醒：${spawnFailReason}（消息留邮箱）`,
         ...(steerStopped !== undefined ? { stopped: steerStopped } : {}),
       },
     );

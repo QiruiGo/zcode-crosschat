@@ -164,7 +164,7 @@ export const RelayShape = {
     )
     .optional()
     .describe("v0.9.1（G-10）文件引用（队内轴与 peer 轴均可）：每条 = 工作区内一个真实普通文件 + sha256（缺省现算）+ 可选 mime/note；三道硬闸复用 evidence 口径（evidence_path_outside_workspace / evidence_not_a_file / evidence_file_missing），sha256 声明值与现算值不符整单拒绝（evidence_checksum_mismatch）。接收面在信封内渲染「用 Read 打开该路径」提示，内容不内联、不做 base64"),
-  delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒（看门狗补醒照常）；不能与 urgent、steer、interrupt 同用"),
+  delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒；回执为投递时刻的状态；不能与 urgent、steer、interrupt 同用"),
   withdrawMessageIds: z.array(z.string().min(1)).min(1).optional().describe("撤回（v0.9 G-3，仅队内轴）：要撤回的 messageId 数组——只允许撤回**自己发给该目标且仍未读**的消息（整行删除 + 给收方投一条 withdrawal-notice 通知帧 + engine 事件）；含已读/非本人/不存在/已作废/通知帧（withdrawal-notice 自身不可撤——链式撤回会架空对账契约）件时整单拒绝并逐条报状态。撤回模式下 msg/urgent/interrupt/summary/source*/refs 一律不接受"),
 };
 
@@ -1264,7 +1264,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         } else if (args.delivery === "mailbox") {
           // v0.10.8（-01）：本次零唤醒尝试；未读派单/回执仍由看门狗按原谓词补醒。
           delivered = "mailbox";
-          sentNote = "delivery=mailbox：本次只落邮箱，不尝试唤醒；成员空闲且唤醒开启时看门狗仍会补醒";
+          sentNote = "delivery=mailbox：本次只落邮箱、不尝试唤醒；之后是否取件以 xc_read({scope:\"mail\", id, statusOnly:true}) 的结果为准";
         } else if (toolFrameType === "tool_request") {
           // v0.7（C6，§2.2 wake 投递禁令）：tool_request 一律不唤醒投递。实测事实：
           // wake prompt 的正文由调用方 ticket 原样携带（tools-relay.ts wake() 传
@@ -1361,7 +1361,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           });
         }
         // v0.9.5（A4/V094-06）：人可读行与 payload 都带 note——mailbox 态的行写
-        // 「仅落邮箱（未唤醒）」+ 降级原因（无「已送达/已消费」宣称），wake 态的行写
+        // 「已落邮箱、本次未唤醒」+ 降级原因（无「已送达/已消费」宣称），wake 态的行写
         // 「已发起唤醒（非送达确认）」；payload 的 `note` 字段承载 attemptWake 原文。
         // v0.9.7（W3/V096-24）：wake 态行再传 startConfirmed（未见启动证据两态）与
         // 失败第三态措辞（两轮唤醒全失败 → 不再写「已发起唤醒」）；payload 补四键。

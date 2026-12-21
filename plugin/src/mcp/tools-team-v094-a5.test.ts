@@ -30,7 +30,7 @@ import { withTeamLock } from "../core/lock.js";
 import type { SpawnResumeOptions, SpawnResumeResult } from "../engine/resume-cli.js";
 import type { ToolDeps } from "./core.js";
 import type { CapacitySample } from "../core/capacity.js";
-import { readWakeTierCounts, WAKE_TIER_EVENT_CHILD_ALIVE, WAKE_TIER_EVENT_CONSUMED, WAKE_TIER_EVENT_SPAWN_OK } from "../engine/wake.js";
+import { attemptWake, readWakeTierCounts, WAKE_TIER_EVENT_CHILD_ALIVE, WAKE_TIER_EVENT_CONSUMED, WAKE_TIER_EVENT_SPAWN_OK } from "../engine/wake.js";
 
 vi.mock("../engine/provision.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../engine/provision.js")>();
@@ -181,7 +181,7 @@ describe("v0.9.4 A5：member-add 供给唤醒计入三级（scene=post-provision
     expect(counts.consumed).toBe(1);
   });
 
-  it("回执文案如实（A3 同口径）：wake 态写「已发起唤醒」、无积压不写投递结果段", async () => {
+  it("回执文案如实（A3 同口径）：无积压不写投递结果段或邮箱降级措辞", async () => {
     await bindLead();
     await writeTeam(stateRoot, teamWith([
       { key: "ldr1", sessionId: "sess_ldr1", role: "worker", joinedAt: 1, lastSeen: 1, state: "ready" },
@@ -192,12 +192,32 @@ describe("v0.9.4 A5：member-add 供给唤醒计入三级（scene=post-provision
     expect(text).not.toContain("backlog");
     expect(text).not.toContain("已送达");
     expect(text).not.toContain("已消费");
+    expect(text).not.toContain("本次未唤醒");
+    expect(text).not.toContain("已落邮箱");
     expect(text).not.toContain("仅落邮箱");
     // 无积压也**不**造唤醒：三级计数零条（供给唤醒只对真实积压发起）。
     expect(readEngineEvents().filter((e) => e["event"] === WAKE_TIER_EVENT_SPAWN_OK)).toHaveLength(0);
   });
 
-  it("有积压且唤醒成功（对照 A3）：回执写「已发起唤醒（非送达确认）」而非已送达（v0.9.6 V095-14：措辞统一走 renderDeliveryOutcome）", async () => {
+  it("有积压且已见唤醒失败：backlog 写失败措辞而不写已发起", async () => {
+    await bindLead();
+    await writeTeam(stateRoot, teamWith([
+      { key: "ldr1", sessionId: "sess_ldr1", role: "worker", joinedAt: 1, lastSeen: 1, state: "ready" },
+    ]));
+    mkdirSync(join(stateRoot, "teams", "default", "inbox"), { recursive: true });
+    await appendMailbox(stateRoot, "default", "m3", createMessage("ldr1", "m3", "积压", {}));
+    vi.mocked(attemptWake).mockResolvedValueOnce({
+      delivered: "wake", startConfirmed: false,
+      wakeFailureSeen: true, failureEvidence: "sessionNotFound",
+    } as Awaited<ReturnType<typeof attemptWake>>);
+    const res = await memberCore().xc_member_add({ name: "m3" }, "conn-lead");
+    const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+    expect(text).toContain("backlog 1 message(s) → 唤醒失败");
+    expect(text).toContain("sessionNotFound");
+    expect(text).not.toContain("已发起唤醒");
+  });
+
+  it("有积压且唤醒成功（对照 A3）：回执写「已发起唤醒（非送达确认）」、不写邮箱降级措辞（v0.9.6 V095-14：措辞统一走 renderDeliveryOutcome）", async () => {
     await bindLead();
     await writeTeam(stateRoot, teamWith([
       { key: "ldr1", sessionId: "sess_ldr1", role: "worker", joinedAt: 1, lastSeen: 1, state: "ready" },
@@ -212,5 +232,7 @@ describe("v0.9.4 A5：member-add 供给唤醒计入三级（scene=post-provision
     expect(text).toContain("backlog 1 message(s) → 已发起唤醒（wake，非送达确认）");
     expect(text).not.toContain("已送达");
     expect(text).not.toContain("已消费");
+    expect(text).not.toContain("本次未唤醒");
+    expect(text).not.toContain("已落邮箱");
   });
 });

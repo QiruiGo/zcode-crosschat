@@ -93,8 +93,8 @@ ZC plugins list
           → 回报 taskId 与投递状态
 
 （会话 B） 继续            ← 随便说一句；B 的下一回合自动注入「有 1 条未读协作消息」
-          → B：xc_read({scope:"inbox"}) → xc_claim 拿 attemptId → 写文件
-               → xc_report(completed, evidence=[{path:"result-a2b.txt", sha256:<自算>, note:"结果 391"}])
+          → B：xc_read({scope:"inbox"}) → xc_claim 拿 attemptId → xc_report(in_progress) → 写文件
+               → xc_report(completed, result:"391", evidence=[{path:"result-a2b.txt", sha256:<自算>, note:"结果 391"}])
                  sha256 可省略（省略时由工具对文件现算）；带了就必须和文件内容一致，否则整单拒绝
 
 （会话 A） 继续            ← 回执已自动注入 A
@@ -171,21 +171,21 @@ ZC plugins list
 | 工具 | 作用 |
 |---|---|
 | `xc_identify(name, sessionId, …)` | 注册/重绑/改名/接管（队内 + 跨会话两轴合一；`sessionId` 取钩子注入值；`takeover:true` 显式接管崩溃成员；peer 轴附 `kind`/`modeClass`/`contextChars`；可选 `duty` = 一句话职能声明，≤120 字符，落 `team.json` 成员行、改名/接管不丢，`xc_overview` 与 handoff 花名册可见） |
-| `xc_dispatch(to, title, prompt, {acceptance, dependsOn, priority, delivery})` | 派发可检验任务；`priority`（high/normal/low）只影响取单顺序；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒（看门狗补醒照常）；dispatch 不接收 urgent/steer/interrupt，这些未知参数会被 schema 剥离，不触发互斥拒绝（互斥拒绝适用于 xc_relay）；同一张票重复派发幂等（见下） |
+| `xc_dispatch(to, title, prompt, {acceptance, dependsOn, priority, delivery})` | 派发可检验任务；`priority`（high/normal/low）只影响取单顺序；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒；回执是投递时刻的状态；回执是投递时刻的状态，之后某条有没有被取走，拿 payload 的 `messageId` 调 `xc_read({scope:"mail", id, statusOnly:true})` 查一次；dispatch 不接收 urgent/steer/interrupt，这些未知参数会被 schema 剥离，不触发互斥拒绝（互斥拒绝适用于 xc_relay）；同一张票重复派发幂等（见下） |
 | `xc_claim(taskId)` | 原子认领 pending 任务，返回一次性 attemptId 凭证；blocked 不占可执行槽，但已有 claimed/in_progress 在途仍不能双线；解除时成员已有执行单则恢复为 claimed 并排队，认领闸不变；history 有续接说明时提示先读 journal，payload 条件性带 `continuationCount` |
-| `xc_report(taskId, attemptId, status, {result, error, evidence, note, urgent})` | 回报 in_progress / completed（证据=工作区内普通文件 + 现算 sha256 + 可选摘要）/ failed / blocked（原因必填）/ continuation（stale 撤销 attempt 的原认领者补交一次非空续接说明，只写任务日志、零回执零唤醒）；`note` 随本条回执投递、不另发消息，不与 continuation 同用；`urgent:true` = 插队回单（重要发现半截就报：回执 urgent 置顶 + 对创建者一次 urgent 唤醒尝试，收方回合进行中则只落邮箱、不打断、回合一结束补醒；同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）；blocked 恒 urgent 回执且不占该额度 |
-| `xc_read(scope, {id, field, offset, limit, thread})` | 统一分页读：inbox / mail / task / peer / peer-msg / journal / **handoff**；inbox 可选 `thread`（taskId 或消息 id）只消费该线索未读，窗口外保持未读；回执 evidence 在 inbox 默认精简为条数/路径/sha256 摘要，任务当前（最近一次回报）的全文用 `xc_read({scope:"task", field:"evidence"})` 取，更早回执用 `scope=mail` 加消息 id 读 |
-| `xc_relay(to, msg, {urgent, interrupt, steer, delivery, summary, sourceTaskId, sourceAttemptId, replyTo, withdrawMessageIds, refs})` | 发消息 + 用户介入传导合一；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒（看门狗补醒照常），不能与 urgent/steer/interrupt 同用；`urgent` 插到所有未读之前并尽力唤醒；`interrupt` 发结构化软中断 INTERRUPT 信封（urgent 置顶不变；收方下一回合安全点消费并回确认，payload 如实回报）；`steer`（v0.9.8 起）是硬插队——仅对引擎成员、仅 lead/用户可发：终止对方当前回合（整棵进程树）并带着纠偏重开新回合，回执顶层 `preempted` 如实说明是否真的抢占，交互式会话降级为软中断；`withdrawMessageIds`（仅队内轴）撤回自己发给该目标且仍未读的消息（整单语义，含已读件整单拒绝并逐条报状态）；`replyTo`（可选，仅队内轴）回复既有消息 id，找不到整单拒绝；`refs`（可选）随消息带工作区内真实文件的 path+sha256（+可选 mime/note），接收面渲染「用 Read 打开该路径」提示——传引用不传内容，不内联、不 base64；非送达回执（dropped/held/…）在 payload `detail` 里附原因与恢复动作 |
+| `xc_report(taskId, attemptId, status, {result, error, evidence, note, urgent})` | 回报 in_progress / completed（证据=工作区内普通文件 + 现算 sha256 + 可选摘要）/ failed / blocked（原因必填）/ continuation（stale 撤销 attempt 的原认领者补交一次非空续接说明，只写任务日志、零回执零唤醒）；`note` 随本条回执投递、不另发消息，不与 continuation 同用；`urgent:true` = 插队回单（重要发现半截就报：回执 urgent 置顶 + 对创建者一次 urgent 唤醒尝试，收方回合进行中则只落邮箱、不打断、本次未唤醒；同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）；blocked 恒 urgent 回执且不占该额度 |
+| `xc_read(scope, {id, field, offset, limit, thread, statusOnly})` | 统一分页读：inbox / mail / task / peer / peer-msg / journal / **handoff**；inbox 可选 `thread`（taskId 或消息 id）只消费该线索未读，窗口外保持未读；`statusOnly` 按消息 id 返回一条的投递状态，不读正文；回执 evidence 在 inbox 默认精简为条数/路径/sha256 摘要，任务当前（最近一次回报）的全文用 `xc_read({scope:"task", field:"evidence"})` 取，更早回执用 `scope=mail` 加消息 id 读 |
+| `xc_relay(to, msg, {urgent, interrupt, steer, delivery, summary, sourceTaskId, sourceAttemptId, replyTo, withdrawMessageIds, refs})` | 发消息 + 用户介入传导合一；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒；回执是投递时刻的状态，不能与 urgent/steer/interrupt 同用；`urgent` 插到所有未读之前并尽力唤醒；`interrupt` 发结构化软中断 INTERRUPT 信封（urgent 置顶不变；收方下一回合安全点消费并回确认，payload 如实回报）；`steer`（v0.9.8 起）是硬插队——仅对引擎成员、仅 lead/用户可发：终止对方当前回合（整棵进程树）并带着纠偏重开新回合，回执顶层 `preempted` 如实说明是否真的抢占，交互式会话降级为软中断；`withdrawMessageIds`（仅队内轴）撤回自己发给该目标且仍未读的消息（整单语义，含已读件整单拒绝并逐条报状态）；`replyTo`（可选，仅队内轴）回复既有消息 id，找不到整单拒绝；`refs`（可选）随消息带工作区内真实文件的 path+sha256（+可选 mime/note），接收面渲染「用 Read 打开该路径」提示——传引用不传内容，不内联、不 base64；非送达回执（dropped/held/…）在 payload `detail` 里附原因与恢复动作 |
 | `xc_overview({view, history, offset, limit})` | 全景观测：任务板（team）/ peer 清单（peers）/ 面板（panel：成员+任务+容量+停滞+入站策略）/ 时间线（timeline：engine.jsonl 尾部事件，`limit` 缺省 20、上限 100）/ 紧凑状态（status：任务七态计数+stalled+容量色+离线成员+checkpoint 年龄+未读+发出未读——v0.10.6：我发出且对方未知情的 queued/delivered 消息按收件人最老升序列 8 个，只读零写入，一眼瞭望）；capacity 块附唤醒闸状态（阻塞条件/下次重判/本窗 wake-deferred 计数） |
 | `xc_team(action, …)` | 指挥族：init / transfer / release / member-add / member-stop / idle / cancel / unblock / **checkpoint**（服务端落盘一份交接检查点；`note`=写进检查点第 7 章的一句话）/ **compact**（v0.10.1，仅 lead：压缩一个空闲引擎成员的上下文，返回前后 token 数；无新检查点时默认先唤醒它去落检查点、不压，`force:true` 才强压）。member-add 默认约 20 秒返回（名义软预算 20000ms；宿主侧实测另加 9–26ms 传输开销）；供给未完成时返回 `state:"provisioning"`（后台同进程续跑），终态在 `xc_overview({view:"team"})` 同名成员行与创建者邮箱可见 |
 | `xc_review({action, axis, ids})` | 入站审阅（队内/跨会话两轴隔离区；`action` 增 approve/deny、`axis` 增 approval 用于转办审批，仅现任 lead 可批） |
 | `xc_doctor` | 只读体检：插件版本、运行时、zcode 路径探测线索、容量采样（水位/标红规则；免注册） |
 
-所有工具做硬校验而非仅靠提示词纪律：未注册连接拒绝、目标必须在册、任务状态机非法转移拒绝、过期凭证硬拒、completed 缺证据拒收、证据必须是工作区内真实存在的**普通文件**且 sha256 与工具现算值一致、保留名注册拒绝、花名严格文法（全角/同形/路径符等会被静默归一到碰撞键的写法一律拒绝）、派单仅限受领人认领（not_assignee）、重复派发幂等去重。协议纪律（派发必须写验收标准、等待让位不轮询、认领失败不重试）由 `crosschat` 技能承载，随安装自动进入会话。
+所有工具做硬校验而非仅靠提示词纪律：未注册连接拒绝、目标必须在册、任务状态机非法转移拒绝、过期凭证硬拒、completed 缺证据拒收、证据必须是工作区内真实存在的**普通文件**且 sha256 与工具现算值一致、保留名注册拒绝、花名严格文法（全角/同形/路径符等会被静默归一到碰撞键的写法一律拒绝）、派单指定了受领人时仅限该受领人认领（not_assignee）；回池任务的受领指定一并清除，进入共享待领池；重复派发幂等去重。协议纪律（派发必须写验收标准、等待让位不轮询、认领失败不重试）由 `crosschat` 技能承载，随安装自动进入会话。
 
 **证据门**（`xc_report` 的 `evidence`）：每条 = 工作区内一个真实普通文件 + 工具现算的 sha256 + 可选一句话摘要（`note`）。三道硬闸：路径越出工作区 → `evidence_path_outside_workspace`；不是普通文件（目录/设备文件）→ `evidence_not_a_file`；不存在/不可读 → `evidence_file_missing`。`sha256` 可省略（由工具现算后落库，回执随带）；**带了就必须与文件内容一致**（hex 大小写不敏感），否则整单拒绝 `evidence_checksum_mismatch`。`note` 可省略（按空串入库），控制字符入库前清洗为空格、长度钳 500 字符。
 
-**重复派发幂等**（`xc_dispatch`）：去重键 = `(收方成员键, 任务票文本)` ∧ 该派发信封**未被读过** ∧ 仍是现行信封——**不含发送方**。同一张票、同一个收方、还没被读走，就算重复派发：不建新单，返回既有 `taskId` 与 `delivered:"duplicate"`，并在 payload 披露 `duplicateKey`（`to=<收方>|ticket=<票面 sha256 前 16 hex>`）与 `originalCreatedBy`（首派方，可能是别人）。收方已读旧票、或票面（标题/内容/验收标准）不同 → 建新单。键的完整定义见 [docs/PROTOCOL.md](docs/PROTOCOL.md) §4。
+**重复派发幂等**（`xc_dispatch`）：去重键 = `(收方成员键, 任务票文本)` ∧ 该派发信封**未被读过** ∧ 仍是现行信封——**不含发送方**。同一张票、同一个收方、还没被读走，就算重复派发：不建新单，返回既有 `taskId` 与 `delivered:"duplicate"`，并在 payload 披露 `duplicateKey`（`to=<收方>|ticket=<票面 sha256 前 16 hex>`）与 `originalCreatedBy`（首派方，可能是别人）。收方已读旧票、或票面（标题/内容/验收标准）不同 → 过第一层；再看任务板上有没有同一张票的活任务（pending/claimed/in_progress，blocked 不计）：有则缺省拒绝 duplicate_active_task，确需第二张时带 force:true（只越这一层，不越未读信封层）。键的完整定义见 [docs/PROTOCOL.md](docs/PROTOCOL.md) §4。
 
 **派单目标生命周期闸**（`xc_dispatch`，v0.7.2 C8-B3）：`to` 指向已停机（`xc_team member-stop`，state=removed）成员时**显式拒绝** `member_removed`——不建单、不投递（否则任务永久搁浅：他人 `not_assignee`、停机成员无法认领、pending 不在僵尸清扫域、创建者无回执），文案指引改派活成员或 lead 的 `xc_team member-add` 幂等重供给，审计落 `dispatch-refused`。详见 [docs/PROTOCOL.md](docs/PROTOCOL.md) §4.3。
 

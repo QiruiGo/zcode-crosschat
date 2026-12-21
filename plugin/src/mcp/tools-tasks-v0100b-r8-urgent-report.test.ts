@@ -4,7 +4,7 @@
  * 需求（R8）：成员任务半截把重要信息当
  * 「插队回单」送出——回执消息 urgent（排到收件人未读最前）+ 对任务创建者一次 urgent
  * 唤醒尝试（创建者不是 lead 时 lead 邮箱落一份不唤醒的通知）+ 人可读行以【插队回单】
- * 开头；唤醒被任何闸挡下时回执明说「已落邮箱、未唤醒」及原因；防风暴：同一成员
+ * 开头；唤醒被任何闸挡下时回执明说「已落邮箱、本次未唤醒」及原因；防风暴：同一成员
  * 10 分钟内最多 5 次 urgent（XC_URGENT_REPORT_MAX 可调），超出的自动降级为普通
  * 回单并在回执写明。审计 report-urgent{taskId, from, to, woke}。不新增工具。
  *
@@ -133,16 +133,16 @@ describe("v0.10.0 R8：xc_report 插队回单（urgent）", () => {
     expect(urgentEvent!["leadNotified"]).toBeUndefined();
   });
 
-  it("唤醒被闸挡下（分层闸/交互会话默认不唤醒）→ 回执明说「已落邮箱、未唤醒」及原因", async () => {
+  it("唤醒被闸挡下（分层闸/交互会话默认不唤醒）→ 回执明说「已落邮箱、本次未唤醒」及原因", async () => {
     const { taskId, attemptId } = await dispatchAndClaim();
     attemptWakeMock.mockClear();
-    const gateNote = "wake-disabled: 交互式会话自动唤醒未开启（XC_WAKE_ENABLED 非 \"true\"）——仅落邮箱（未唤醒）：消息未送达也未消费，收方下回合或 xc_read({scope:\"inbox\"}) pull 兜底";
+    const gateNote = "wake-disabled: 交互式会话自动唤醒未开启（XC_WAKE_ENABLED 非 \"true\"）——已落邮箱、本次未唤醒（投递时刻的状态）：收方下回合或 xc_read({scope:\"inbox\"}) pull 兜底；之后是否取件以 xc_read({scope:\"mail\", id, statusOnly:true}) 的结果为准";
     attemptWakeMock.mockResolvedValue({ delivered: "mailbox", note: gateNote });
 
     const res = await core.xc_report({ taskId, attemptId, status: "in_progress", urgent: true }, "conn-b");
     const text = textOf(res);
     expect(text.startsWith("【插队回单】")).toBe(true);
-    expect(text).toContain("已落邮箱、未唤醒");
+    expect(text).toContain("已落邮箱、本次未唤醒");
     expect(text).toContain("wake-disabled"); // 原因（note 原文）进回执
     const payload = payloadOf(res);
     expect(payload["wakeBack"]).toBe("mailbox");

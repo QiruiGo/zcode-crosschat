@@ -252,6 +252,50 @@ describe('A5 crosschat skill：工具表与新小节', () => {
     expect(text).toContain('每 30min 最多一次');
   });
 
+  it('回执是投递时刻的状态，statusOnly 是只读查询入口', () => {
+    expect(text).toContain('回执是投递时刻的状态');
+    expect(text).toContain('statusOnly:true');
+    expect(text).toContain('statusOnly`');
+    expect(readRel('README.md')).toContain('回执是投递时刻的状态');
+    expect(readRel('README.md')).toContain('statusOnly');
+    expect(readRel('plugin/commands/xc-dispatch.md')).toContain('statusOnly:true');
+    expect(readRel('plugin/src/mcp/tools-read.ts')).toContain('statusOnly:true returns that one message');
+    expect(readRel('README.md').split('\n').length).toBeLessThanOrEqual(220);
+  });
+
+  it('首次协作示例、两层派单查重与 claimed 出口写清', () => {
+    const readme = readRel('README.md');
+    expect(readme).toContain('→ xc_claim 拿 attemptId → xc_report(in_progress) → 写文件');
+    expect(readme).toContain('xc_report(completed, result:"391", evidence=');
+    expect(readme).toContain('派单指定了受领人时仅限该受领人认领（not_assignee）；回池任务的受领指定一并清除，进入共享待领池');
+    expect(readme).toContain('duplicate_active_task');
+    expect(readme).toContain('force:true（只越这一层，不越未读信封层）');
+    const claimed = readRel('docs/PROTOCOL.md').split('\n').find((line) => line.startsWith('| `claimed` |'));
+    expect(claimed).toContain('可转 in_progress、blocked、failed 或 cancelled');
+  });
+
+  it('协议回执文案、通知查询边界与活任务口径对齐现行实现', () => {
+    const protocol = readRel('docs/PROTOCOL.md');
+    expect(protocol).toContain('已落邮箱、本次未唤醒（投递时刻的状态）');
+    expect(protocol).toContain('成员在途，已落邮箱、本次未唤醒（投递时刻的状态）');
+    expect(protocol).toContain('已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）');
+    expect(protocol).not.toContain('仅落邮箱（未唤醒）');
+    expect(protocol).not.toContain('回合一结束补醒');
+    expect(protocol).not.toContain('回合结束后送达');
+    expect(readRel('docs/LIMITATIONS.md')).toContain('本版只有派单与回报的结果带 `messageId`');
+    expect(readRel('README.md')).toContain('pending/claimed/in_progress，blocked 不计');
+    expect(readRel('plugin/src/mcp/tools-tasks.ts')).toContain('a repooled task has no assignee and enters the shared pending pool');
+  });
+
+  it('注入章只覆盖摘要生成时已在邮箱里的消息', () => {
+    for (const file of ['docs/PROTOCOL.md', 'docs/LIMITATIONS.md']) {
+      const text = readRel(file);
+      expect(text).toContain('只给摘要生成时已在邮箱里的消息回写注入章');
+      expect(text).toContain('摘要之后到达的消息不盖注入章');
+      expect(text).not.toContain('只盖摘要实际渲染的消息');
+    }
+  });
+
   it('接手三步 + truncated 披露 + 检查点文件不自动外发的权限边界都写进技能', () => {
     expect(text).toContain('≤3 次工具调用');
     expect(text).toContain('truncated');

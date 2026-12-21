@@ -586,7 +586,7 @@ describe("v0.10.0 A3/R5：member-dead 告警对 lead 只写邮箱不唤醒", () 
     expect(wakes).toHaveLength(1);
     expect(wakes[0]!["to"]).toBe("a");
     expect(wakes[0]!["delivered"]).toBe("mailbox");
-    expect(String(wakes[0]!["note"])).toContain("仅落邮箱");
+    expect(String(wakes[0]!["note"])).toContain("已落邮箱、本次未唤醒");
     expect(eventsOf("wake-skipped").length + eventsOf("wake-deferred").length).toBeGreaterThan(0);
     expect(eventsOf("wake-skipped").length + eventsOf("wake-deferred").length + eventsOf("wake").length).toBeGreaterThan(0);
   });

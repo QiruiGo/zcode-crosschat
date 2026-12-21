@@ -379,7 +379,7 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
       },
     }));
     expect(await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-retry-skipped"
-      && e["reason"] === "recipient-turn-running: 目标会话回合进行中，只落邮箱，交由 Stop 或看门狗补醒"))).toBe(true);
+      && e["reason"] === "recipient-turn-running: 目标会话回合进行中"))).toBe(true);
     expect(captured).toHaveLength(1);
     await expect.poll(
       async () => (await readMailbox(root, "default", "b")).find((message) => message.id === messageId)?.wakeDeferred,

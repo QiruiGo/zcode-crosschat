@@ -36,6 +36,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { z } from "zod";
 import { attemptWake } from "../engine/wake.js";
+import { wakeReceiptFailurePhrase, type WakeReceiptState } from "./render.js";
 import { bootstrapTimeoutFromEnv, provisionMember, ProvisionError, ProvisionSupersededError } from "../engine/provision.js";
 // v0.10.1（G-26）：主控代成员压缩的协议客户端（app-server 瞬态 keeper）。
 import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome } from "../engine/compact.js";
@@ -238,23 +239,33 @@ export function renderTeamInit(teamId: string, leadKey: string, alreadyLead: boo
 /**
  * v0.9.4（A3）：通知类回执的投递结果措辞——wake 成功才可写「已发起唤醒」（且仍非送达
  * 确认）；mailbox 降级（wake-skipped：分层闸/在途 nonce/成员状态/容量闸/spawn 失败）
- * 只写「仅落邮箱（未唤醒）」。旧文案统一写 "delivered to X via mailbox"——"delivered"
+ * 只写「已落邮箱、本次未唤醒」。旧文案统一写 "delivered to X via mailbox"——"delivered"
  * 会被读成「已送达」，A3 判据（wake-skipped 场景禁出现已送达/已消费）据此收口。
  *
  * v0.9.6（V095-14）：wake 态增**启动两态**参数——`startConfirmed:false`（已发起但
  * 未见启动证据）不再与确认态混写同一句。缺省（undefined）保持 v0.9.4 措辞（旧调用方
  * 零行为变化）；与 render.ts 的同名函数措辞逐字一致（两处组装链由定向测试对拍锁定）。
+ *
+ * v0.10.11：增可选第三参 `wake`（WakeReceiptState）——已见失败证据时输出失败措辞，
+ * 优先于「已发起唤醒」。
  */
-export function renderDeliveryOutcome(delivered: "wake" | "mailbox", startConfirmed?: boolean): string {
-  return delivered === "wake"
-    ? startConfirmed === false
+export function renderDeliveryOutcome(
+  delivered: "wake" | "mailbox",
+  startConfirmed?: boolean,
+  wake?: WakeReceiptState,
+): string {
+  if (delivered === "wake") {
+    const failure = wakeReceiptFailurePhrase(wake);
+    if (failure !== undefined) return failure;
+    return startConfirmed === false
       ? "已发起唤醒但未见启动证据（wake，非送达确认）"
-      : "已发起唤醒（wake，非送达确认）"
-    : "仅落邮箱（未唤醒，pull 兜底）";
+      : "已发起唤醒（wake，非送达确认）";
+  }
+  return "已落邮箱、本次未唤醒（投递时刻的状态，pull 兜底）";
 }
 
-export function renderIdle(from: string, to: string, delivered: "wake" | "mailbox", startConfirmed?: boolean): string {
-  return `Idle notification from ${from} to ${to}: ${renderDeliveryOutcome(delivered, startConfirmed)}.`;
+export function renderIdle(from: string, to: string, delivered: "wake" | "mailbox", startConfirmed?: boolean, wake?: WakeReceiptState): string {
+  return `Idle notification from ${from} to ${to}: ${renderDeliveryOutcome(delivered, startConfirmed, wake)}.`;
 }
 
 export function renderCancel(
@@ -263,8 +274,9 @@ export function renderCancel(
   receiptTo: string,
   delivered: "wake" | "mailbox",
   startConfirmed?: boolean,
+  wake?: WakeReceiptState,
 ): string {
-  return `Task ${taskId} cancelled by ${cancelledBy}; receipt sent to ${receiptTo}（${renderDeliveryOutcome(delivered, startConfirmed)}）.`;
+  return `Task ${taskId} cancelled by ${cancelledBy}; receipt sent to ${receiptTo}（${renderDeliveryOutcome(delivered, startConfirmed, wake)}）.`;
 }
 
 export function renderLeadTransfer(
@@ -273,9 +285,10 @@ export function renderLeadTransfer(
   delivered: "wake" | "mailbox",
   startConfirmed?: boolean,
   warnings: readonly string[] = [],
+  wake?: WakeReceiptState,
 ): string {
   const warningText = warnings.length > 0 ? ` Warnings: ${warnings.join('; ')}.` : '';
-  return `Lead role transferred from ${from} to ${to}. This is a metadata role: no tasks, mailboxes or registrations moved (new lead notice: ${renderDeliveryOutcome(delivered, startConfirmed)}).${warningText}`;
+  return `Lead role transferred from ${from} to ${to}. This is a metadata role: no tasks, mailboxes or registrations moved (new lead notice: ${renderDeliveryOutcome(delivered, startConfirmed, wake)}).${warningText}`;
 }
 
 export function renderLeadRelease(released: boolean, teamId: string): string {
@@ -938,12 +951,12 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
     // （如 lead server 曾中途死亡）——回执如实披露，调用方知道旧尝试的结局。
     const recoveredFromTimeout = plan.swept.includes(plan.key);
     // v0.9.4（A3）：backlog 投递结果的文案分流——wake 成功才可写「已发起唤醒」；
-    // 降级/未唤醒只写「仅落邮箱（未唤醒）」，禁出现已送达/已消费字样。
+    // 降级/未唤醒只写「已落邮箱、本次未唤醒」，禁出现已送达/已消费字样。
     // v0.9.6（V095-14）：wake 态文本追加启动两态（未见证据时不再只写「已发起」）。
     const backlogText = backlog.length > 0
       ? delivered === "wake"
-        ? `; backlog ${backlog.length} message(s) → ${renderDeliveryOutcome("wake", wakeStartConfirmed)}`
-        : `; backlog ${backlog.length} message(s) → mailbox（仅落邮箱，未唤醒）`
+        ? `; backlog ${backlog.length} message(s) → ${renderDeliveryOutcome("wake", wakeStartConfirmed, { startConfirmed: wakeStartConfirmed, wakeFailureSeen, failureEvidence })}`
+        : `; backlog ${backlog.length} message(s) → mailbox（已落邮箱、本次未唤醒）`
       : "";
     try {
       await provisionReceipt(deps, plan, "ready", { sessionId: result.sessionId });
@@ -1486,7 +1499,7 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
       // 无未认领单，与修复前逐字节一致）。
       `unclaimed tasks returned to the pending pool: ${out.repooledUnclaimed.map((r) => r.taskId).join(", ") || "none"}` +
       `${out.repoolError !== undefined ? ` (REPOOL FAILED: ${out.repoolError})` : ""}; ` +
-      `shutdown notice → ${delivered === "skipped" ? "skipped（未尝试唤醒）" : renderDeliveryOutcome(delivered, wakeStartConfirmed)}` +
+      `shutdown notice → ${delivered === "skipped" ? "skipped（未尝试唤醒）" : renderDeliveryOutcome(delivered, wakeStartConfirmed, { startConfirmed: wakeStartConfirmed, wakeFailureSeen, failureEvidence })}` +
       `${out.archive !== undefined ? `; archive → ${out.archive.dir}` : ""}` +
       `${out.archive?.skippedJournals !== undefined && out.archive.skippedJournals.length > 0
         ? `; archive journals skipped (link containment, V092R-07): ${out.archive.skippedJournals.join(", ")}`
@@ -1805,7 +1818,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           messageId: prepared.messageId,
           ...(wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
         });
-        return okResult(renderIdle(me.agentKey, prepared.to, delivered, wakeStartConfirmed), {
+        return okResult(renderIdle(me.agentKey, prepared.to, delivered, wakeStartConfirmed, { startConfirmed: wakeStartConfirmed, wakeFailureSeen, failureEvidence }), {
           to: prepared.to,
           delivered,
           ...(prepared.mailboxOnly ? { mailboxOnly: true } : {}),
@@ -2081,7 +2094,10 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             })),
           ];
           let wakeReceipt: Awaited<ReturnType<typeof attemptWake>> | undefined;
-          const wakeByTarget: Array<{ to: string; delivered: "wake" | "mailbox"; wakeDeferred?: string; note?: string }> = [];
+          const wakeByTarget: Array<{
+            to: string; delivered: "wake" | "mailbox"; wakeDeferred?: string; note?: string;
+            startConfirmed?: boolean; wakeFailureSeen?: boolean; failureEvidence?: string;
+          }> = [];
           const loggedAudits = new Set<string>();
           const groups = new Map<string, {
             to: string; sessionId: string; reason: string; receiptIds: string[];
@@ -2110,6 +2126,9 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
               to: group.to, delivered: sent.delivered,
               ...(sent.wakeDeferredReason !== undefined ? { wakeDeferred: sent.wakeDeferredReason } : {}),
               ...(sent.note !== undefined ? { note: sent.note } : {}),
+              ...(sent.startConfirmed !== undefined ? { startConfirmed: sent.startConfirmed } : {}),
+              ...(sent.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
+              ...(sent.failureEvidence !== undefined ? { failureEvidence: sent.failureEvidence } : {}),
             });
             for (const target of group.targets) {
               loggedAudits.add(target.taskId);
@@ -2132,15 +2151,18 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
               woke: false, wakeBack: "mailbox",
             });
           }
+          const reissuedFailure = (to: string): string | undefined => wakeReceiptFailurePhrase(
+            wakeByTarget.find((item) => item.to === to && item.delivered === "wake"),
+          );
           const ownLine = prepared.messageId !== null
-            ? `Task ${prepared.taskId} already cancelled (${prepared.kind}): cancel receipt re-issued to ${prepared.createdBy}.`
+            ? `Task ${prepared.taskId} already cancelled (${prepared.kind}): cancel receipt re-issued to ${prepared.createdBy}.${reissuedFailure(prepared.createdBy) !== undefined ? ` ${reissuedFailure(prepared.createdBy)}` : ""}`
             : `Task ${prepared.taskId} already cancelled (${prepared.kind}): cancel receipt already present, nothing appended.`;
           const cascadeLines = prepared.cascadeReceipts.map((item) => item.failed
             ? item.failureReason === "read"
               ? `Task ${item.taskId} already cancelled (${item.kind}): creator mailbox unreadable, cannot confirm whether the cancel receipt is already there.`
               : `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt not delivered to ${item.to}.`
             : item.reissued
-              ? `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt re-issued to ${item.to}.`
+              ? `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt re-issued to ${item.to}.${reissuedFailure(item.to) !== undefined ? ` ${reissuedFailure(item.to)}` : ""}`
               : `Task ${item.taskId} already cancelled (${item.kind}): cancel receipt already present, nothing appended.`);
           const anyReissued = prepared.ownReissued || prepared.cascadeReceipts.some((item) => item.reissued);
           const wakeBack = wakeReceipt?.delivered ?? "mailbox";
@@ -2150,7 +2172,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
             : undefined;
           const warnings = [...(incompleteWarning !== undefined ? [incompleteWarning] : []), ...prepared.warnings];
           const wakeNotes = wakeByTarget.filter((item) => item.delivered !== "wake")
-            .map((item) => `未唤醒：${item.to}${item.wakeDeferred !== undefined ? `（${item.wakeDeferred}）` : ""}${item.note !== undefined ? ` ${item.note}` : ""}`);
+            .map((item) => `本次未唤醒：${item.to}${item.wakeDeferred !== undefined ? `（${item.wakeDeferred}）` : ""}${item.note !== undefined ? ` ${item.note}` : ""}`);
           return okResult(
             `${[ownLine, ...cascadeLines].join(" ")}${wakeNotes.length > 0 ? ` ${wakeNotes.join("; ")}` : ""}${warnings.length > 0 ? ` ${warnings.join("; ")}` : ""}`,
             {
@@ -2226,7 +2248,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           delivered,
           ...(deadlockedCount > 0 ? { deadlocked: deadlockedCount } : {}),
         });
-        return okResult(`${renderCancel(prepared.taskId, me.agentKey, prepared.createdBy, delivered, wakeStartConfirmed)}${warnings.length > 0 ? ` ${warnings.join("; ")}` : ""}`, {
+        return okResult(`${renderCancel(prepared.taskId, me.agentKey, prepared.createdBy, delivered, wakeStartConfirmed, { startConfirmed: wakeStartConfirmed, wakeFailureSeen, failureEvidence })}${warnings.length > 0 ? ` ${warnings.join("; ")}` : ""}`, {
           taskId: prepared.taskId,
           status: "cancelled",
           cancelledBy: me.agentKey,
@@ -2359,7 +2381,7 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
           ...(reason === undefined ? {} : { reason }),
           messageId: prepared.noticeId,
         });
-        return okResult(renderLeadTransfer(me.agentKey, prepared.to, delivered, wakeStartConfirmed, warnings), {
+        return okResult(renderLeadTransfer(me.agentKey, prepared.to, delivered, wakeStartConfirmed, warnings, { startConfirmed: wakeStartConfirmed, wakeFailureSeen, failureEvidence }), {
           teamId: me.teamId,
           from: me.agentKey,
           to: prepared.to,
@@ -2831,7 +2853,7 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
     // 改变了单槽指针（openTaskId），快照不再等下一次查板才更新。
     await refreshSnapshotBestEffort(deps.stateRoot, me.teamId);
     // v0.9.6（O3/B2）+ v0.10.10：回执措辞按实际发生的事分流——wake → 启动两态措辞；
-    // mailbox → 仅落邮箱；skipped 按五种真实原因（no-notice/repooled/no-session-id/
+    // mailbox → 已落邮箱、本次未唤醒；skipped 按五种真实原因（no-notice/repooled/no-session-id/
     // member-state/turn-running）如实写，不许被读成「已投递」。
     const unblockNoticeText = delivered === "skipped"
       ? wakeSkipped === "repooled" || wakeSkipped === "no-notice"
@@ -2843,9 +2865,9 @@ export async function handleTeamUnblock(deps: ToolDeps, args: { taskId: string; 
             : wakeSkipped === "rebound"
               ? "已入箱（未尝试唤醒：该花名已换人）"
               : wakeSkipped === "turn-running"
-                ? "已入箱（未尝试唤醒：成员回合进行中，回合结束后由看门狗补醒）"
+                ? "已入箱（未尝试唤醒：成员回合进行中）"
                 : "已入箱（未尝试唤醒）"
-      : renderDeliveryOutcome(delivered, wakeStartConfirmed);
+      : renderDeliveryOutcome(delivered, wakeStartConfirmed, { startConfirmed: wakeStartConfirmed, wakeFailureSeen, failureEvidence });
     if (prepared.repooled === true) {
       return okResult(
         `Task ${prepared.taskId} had no valid restore target and was returned to the pending pool (assignee, attempt and recipient reservation cleared); no notice, no wake.`,

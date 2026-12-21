@@ -67,7 +67,7 @@ describe('v0.10.7-08 resumeIdleMembersOnce 忙闸审计', () => {
     const resumed = events.filter((event) => event['event'] === 'dispatch-resume');
     expect(resumed).toHaveLength(1);
     expect(resumed[0]).toMatchObject({ delivered: 'mailbox' });
-    expect(String(resumed[0]!['note'])).toContain('仅落邮箱（未唤醒）');
+    expect(String(resumed[0]!['note'])).toContain('已落邮箱、本次未唤醒');
     expect(resumed[0]!['wakeDeferredReason']).toBe('recipient-turn-running');
   });
 });

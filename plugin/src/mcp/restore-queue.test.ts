@@ -540,7 +540,8 @@ describe("v0.10.10-02：解除后的直接唤醒门", () => {
     expect(payload["delivered"]).toBe("skipped");
     expect(payload["wakeSkipped"]).toBe("turn-running");
     const line = (res.content.find((c) => c.type === "text")?.text) ?? "";
-    expect(line).toContain("成员回合进行中，回合结束后由看门狗补醒");
+    expect(line).toContain("已入箱（未尝试唤醒：成员回合进行中）");
+    expect(line).not.toContain("补醒");
     const rows = (await readMailbox(stateRoot, "default", "b")).filter((m) => m.content.includes("unblock-notice"));
     expect(rows.at(-1)!.readAt).toBeUndefined(); // 通知留箱未读
   });

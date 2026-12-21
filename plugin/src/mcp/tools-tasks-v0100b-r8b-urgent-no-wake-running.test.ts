@@ -11,7 +11,7 @@
  *    content 上打待补醒标记 `wakeDeferred:"recipient-turn-running"`；审计
  *    report-urgent 的 woke=false + reason=recipient-turn-running，另落
  *    report-urgent-deferred{taskId, from, to}；调用方回执明说
- *    「已落邮箱、未唤醒：收方回合进行中，回合结束后送达」。
+ *    「已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）」。
  * ② 收件人空闲时行为不变：立即 urgent 唤醒。
  * ③ 创建者不是 lead 时给 lead 的那份通知同样遵守①②（通知本来就不唤醒；进行中的
  *    lead 消息上打同一个待补醒标记 + 落一条 to=lead 的 report-urgent-deferred）。
@@ -138,10 +138,10 @@ describe("v0.10.0 R8 补充：紧急回单不拉进行中的主控", () => {
     const frame = JSON.parse(box[0]!.content) as Record<string, unknown>;
     expect(frame["type"]).toBe("task-receipt");
     expect(frame["wakeDeferred"]).toBe(RECIPIENT_TURN_RUNNING);
-    // ③ 调用方回执明说「已落邮箱、未唤醒：收方回合进行中，回合结束后送达」。
+    // ③ 调用方回执明说「已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）」。
     const text = textOf(res);
     expect(text.startsWith("【插队回单】")).toBe(true);
-    expect(text).toContain("已落邮箱、未唤醒：收方回合进行中，回合结束后送达");
+    expect(text).toContain("已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）");
     const payload = payloadOf(res);
     expect(payload["urgent"]).toBe(true);
     expect(payload["wakeBack"]).toBe("mailbox");
@@ -176,7 +176,7 @@ describe("v0.10.0 R8 补充：紧急回单不拉进行中的主控", () => {
     expect(attemptWakeMock).not.toHaveBeenCalled();
     const box = await readMailbox(stateRoot, DEFAULT_TEAM_ID, "a");
     expect(JSON.parse(box[0]!.content)["wakeDeferred"]).toBe(RECIPIENT_TURN_RUNNING);
-    expect(textOf(res)).toContain("收方回合进行中，回合结束后送达");
+    expect(textOf(res)).toContain("已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）");
     expect((await engineEvents()).some((e) => e["event"] === "report-urgent-deferred" && e["to"] === "a")).toBe(true);
   });
 
@@ -287,7 +287,7 @@ describe("v0.10.0 R8 补充：紧急回单不拉进行中的主控", () => {
     expect(box.length).toBe(1);
     expect(box[0]!.urgent).toBe(true);
     expect(JSON.parse(box[0]!.content)["wakeDeferred"]).toBe(RECIPIENT_TURN_RUNNING);
-    expect(textOf(res)).toContain("已落邮箱、未唤醒：收方回合进行中，回合结束后送达");
+    expect(textOf(res)).toContain("已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）");
     expect((await engineEvents()).some((e) => e["event"] === "report-urgent-deferred" && e["to"] === "a")).toBe(true);
   });
 });

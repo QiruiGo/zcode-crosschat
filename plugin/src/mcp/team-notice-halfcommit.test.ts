@@ -400,6 +400,92 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     expect(events("cancel-receipt-reissued")[0]).toMatchObject({ by: "ldr", woke: false, wakeBack: "mailbox", wakeDeferred: "recipient-turn-running" });
   });
 
+  it("N5b 补发已见唤醒失败：人可读行写失败措辞并保留逐目标失败字段", async () => {
+    const taskId = await dispatch("b", "n5-failed-wake");
+    failOn("a");
+    as("ldr");
+    await callTool(client, "xc_team", { action: "cancel", taskId });
+    appendFailure.enabled = false;
+    attemptWakeMock.mockResolvedValue({
+      delivered: "wake", startConfirmed: false,
+      wakeFailureSeen: true, failureEvidence: "sessionNotFound",
+    });
+    const reissue = await callTool(client, "xc_team", { action: "cancel", taskId });
+    const text = reissue.content[0]!.text;
+    expect(text).toContain("唤醒失败");
+    expect(text).toContain("sessionNotFound");
+    expect(text).not.toContain("已发起唤醒");
+    expect(toolPayload(reissue)["wakeByTarget"]).toEqual([
+      expect.objectContaining({ to: "a", delivered: "wake", wakeFailureSeen: true, failureEvidence: "sessionNotFound" }),
+    ]);
+  });
+
+  it("idle 入口已见唤醒失败：写失败措辞而不写已发起", async () => {
+    attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: false, wakeFailureSeen: true, failureEvidence: "sessionNotFound" });
+    as("b");
+    const result = await callTool(client, "xc_team", { action: "idle", summary: "当前无待办" });
+    expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
+    expect(result.content[0]!.text).toContain("唤醒失败");
+    expect(result.content[0]!.text).not.toContain("已发起唤醒");
+  });
+
+  it("cancel 入口已见唤醒失败：写失败措辞而不写已发起", async () => {
+    const taskId = await dispatch("b", "cancel-failed-wake");
+    attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: false, wakeFailureSeen: true, failureEvidence: "sessionNotFound" });
+    as("ldr");
+    const result = await callTool(client, "xc_team", { action: "cancel", taskId });
+    expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
+    expect(result.content[0]!.text).toContain("唤醒失败");
+    expect(result.content[0]!.text).not.toContain("已发起唤醒");
+  });
+
+  it("member-stop 入口已见唤醒失败：停机通知写失败措辞", async () => {
+    attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: false, wakeFailureSeen: true, failureEvidence: "sessionNotFound" });
+    as("ldr");
+    const result = await callTool(client, "xc_team", { action: "member-stop", name: "b" });
+    expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
+    expect(result.content[0]!.text).toContain("唤醒失败");
+    expect(result.content[0]!.text).not.toContain("已发起唤醒");
+  });
+
+  it("unblock 入口已见唤醒失败：解除通知写失败措辞", async () => {
+    const taskId = await dispatch("b", "unblock-failed-wake");
+    await claimAndBlock(taskId);
+    await writeSession(stateRoot, {
+      sessionId: "sess_b", cwd: root, startedAt: 1, lastSeen: Date.now(),
+      liveness: "idle", livenessTs: Date.now(),
+    });
+    attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: false, wakeFailureSeen: true, failureEvidence: "sessionNotFound" });
+    as("a");
+    const result = await callTool(client, "xc_team", { action: "unblock", taskId });
+    expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
+    expect(result.content[0]!.text).toContain("唤醒失败");
+    expect(result.content[0]!.text).not.toContain("已发起唤醒");
+  });
+
+  it("unblock 忙闸只陈述回合进行中，不承诺下一步补醒", async () => {
+    const taskId = await dispatch("b", "unblock-busy");
+    await claimAndBlock(taskId);
+    await writeSession(stateRoot, {
+      sessionId: "sess_b", cwd: root, startedAt: 1, lastSeen: Date.now(),
+      liveness: "running", livenessTs: Date.now(),
+    });
+    as("a");
+    const result = await callTool(client, "xc_team", { action: "unblock", taskId });
+    expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
+    expect(result.content[0]!.text).toContain("已入箱（未尝试唤醒：成员回合进行中）");
+    expect(result.content[0]!.text).not.toContain("补醒");
+  });
+
+  it("transfer 入口已见唤醒失败：移交通知写失败措辞", async () => {
+    attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: false, wakeFailureSeen: true, failureEvidence: "sessionNotFound" });
+    as("ldr");
+    const result = await callTool(client, "xc_team", { action: "transfer", to: "t" });
+    expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
+    expect(result.content[0]!.text).toContain("唤醒失败");
+    expect(result.content[0]!.text).not.toContain("已发起唤醒");
+  });
+
   it("N10 补发入口：其他终态与无权限成员仍被拒，创建者可补发", async () => {
     const evidencePath = join(root, "n10-evidence.txt");
     writeFileSync(evidencePath, "evidence");
@@ -736,10 +822,10 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
       : { delivered: "wake", startConfirmed: true });
     const retry = await callTool(client, "xc_team", { action: "cancel", taskId: upstream });
     expect(toolPayload(retry)["wakeByTarget"]).toEqual([
-      { to: "a", delivered: "wake" },
-      { to: "c", delivered: "mailbox", wakeDeferred: "recipient-turn-running", note: "c busy" },
+      { to: "a", delivered: "wake", startConfirmed: true },
+      { to: "c", delivered: "mailbox", wakeDeferred: "recipient-turn-running", note: "c busy", startConfirmed: false, wakeFailureSeen: true },
     ]);
-    expect(retry.content[0]!.text).toContain("未唤醒：c");
+    expect(retry.content[0]!.text).toContain("本次未唤醒：c");
     expect(retry.content[0]!.text).toContain("c busy");
   });
 

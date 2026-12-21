@@ -76,9 +76,9 @@ describe("v0.9.8 S5：renderMessage 的 steer 行", () => {
     expect(line).toContain("⛔ steer 抢占成功");
   });
 
-  it("【S5 锚点】mailbox + deferred（终止失败回退）→ 仅落邮箱行 + ⛔ 降级短语", () => {
+  it("【S5 锚点】mailbox + deferred（终止失败回退）→ 邮箱降级行 + ⛔ 降级短语", () => {
     const line = renderMessage("msg-1234567890", "z", "b", "mailbox", "steer 终止失败（pid 4242 仍在存活）——未发起新回合", undefined, undefined, deferred);
-    expect(line).toContain("仅落邮箱（未唤醒，pull 兜底）");
+    expect(line).toContain("已落邮箱、本次未唤醒（投递时刻的状态，pull 兜底）");
     expect(line).toContain("⛔ steer 降级（未抢占）");
     expect(line).toContain("steer 终止失败");
   });

@@ -184,10 +184,13 @@ describe("v0.9.6 V095-14：wake 回执三态披露 + payload 结构化键", () =
     expect(renderDeliveryOutcome("wake", true)).toBe("已发起唤醒（wake，非送达确认）");
     expect(renderDeliveryOutcome("wake", false)).toBe("已发起唤醒但未见启动证据（wake，非送达确认）");
     expect(renderDeliveryOutcome("wake")).toBe("已发起唤醒（wake，非送达确认）"); // 旧调用方零行为变化
-    expect(renderDeliveryOutcome("mailbox")).toBe("仅落邮箱（未唤醒，pull 兜底）");
+    expect(renderDeliveryOutcome("mailbox")).toBe("已落邮箱、本次未唤醒（投递时刻的状态，pull 兜底）");
     // 两处组装链逐字对拍（文案漂移锁定）
     expect(renderDeliveryOutcome("wake", false)).toBe(renderDeliveryOutcomeTeam("wake", false));
     expect(renderDeliveryOutcome("mailbox")).toBe(renderDeliveryOutcomeTeam("mailbox"));
+    const failed = { startConfirmed: false, wakeFailureSeen: true, failureEvidence: "sessionNotFound" };
+    expect(renderDeliveryOutcome("wake", false, failed)).toBe(renderDeliveryOutcomeTeam("wake", false, failed));
+    expect(renderDeliveryOutcome("wake", false, failed)).toContain("唤醒失败");
     // renderMessage：wake 分支渲染 note + startConfirmed（adv3-F1 TC3：两态进 text 行）
     const line = renderMessage("1a2b3c4d5e6f", "a", "b", "wake", "启动确认：已发起但未见启动证据", false);
     expect(line).toContain("已发起唤醒但未见启动证据");

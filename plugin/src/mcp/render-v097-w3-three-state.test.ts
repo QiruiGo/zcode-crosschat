@@ -111,7 +111,7 @@ describe("v0.9.7 W3：renderMessage 三态措辞（relay 面）", () => {
       "Message 1a2b3c4d a → b 未重发（已存在同文未读件，duplicate；pull 兜底可读）.",
     );
     expect(renderMessage("1a2b3c4d5e6f", "a", "b", "mailbox", "note-x")).toBe(
-      "Message 1a2b3c4d a → b 仅落邮箱（未唤醒，pull 兜底）：note-x.",
+      "Message 1a2b3c4d a → b 已落邮箱、本次未唤醒（投递时刻的状态，pull 兜底）：note-x.",
     );
     expect(renderMessage("1a2b3c4d5e6f", "a", "b", "wake", "note-y")).toBe(
       "Message 1a2b3c4d a → b 已发起唤醒（wake，非送达确认）：note-y.",

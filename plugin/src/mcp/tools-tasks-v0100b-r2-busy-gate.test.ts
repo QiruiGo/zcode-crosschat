@@ -44,7 +44,7 @@ function okWake() {
 function gatedWake() {
   return {
     delivered: "mailbox" as const,
-    note: "wake-disabled: 交互式会话自动唤醒未开启（XC_WAKE_ENABLED 非 \"true\"）——仅落邮箱（未唤醒）",
+    note: "wake-disabled: 交互式会话自动唤醒未开启（XC_WAKE_ENABLED 非 \"true\"）——已落邮箱、本次未唤醒（投递时刻的状态）",
   };
 }
 
@@ -129,9 +129,9 @@ describe("v0.10.0 R2：xc_dispatch 忙闲闸（G-28）", () => {
     expect(payload["deferred"]).toEqual({ reason: "busy", openTaskIds: [taskId] });
     expect(payload["startConfirmed"]).toBeUndefined();
     expect(payload["wakeFailureSeen"]).toBeUndefined();
-    // ③ 人可读行写明「成员在途，已落邮箱，回合结束后补醒」+ 在途任务 id。
+    // ③ 人可读行写明「成员在途，已落邮箱、本次未唤醒（投递时刻的状态）」+ 在途任务 id。
     const text = textOf(second);
-    expect(text).toContain("成员在途，已落邮箱，回合结束后补醒");
+    expect(text).toContain("成员在途，已落邮箱、本次未唤醒（投递时刻的状态）");
     expect(text).toContain(taskId);
     // ④ 消息仍落 b 的邮箱（不丢单：下个 prompt 读未读/可 pull）。
     const box = await readMailbox(stateRoot, DEFAULT_TEAM_ID, "b");

@@ -107,7 +107,7 @@ export const DispatchShape = {
   // （duplicate_active_task），传 true 才放行并落审计。**只**越过任务板查重这一层，
   // 不越过「未读信封幂等」（那一层不建新单，无需越权）。缺省 absent = 不放行。
   force: z.boolean().optional().describe("同一受领人已有同票活任务时强制建单（默认拒绝；审计留痕 dispatch-force-duplicate）"),
-  delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒（看门狗补醒照常）"),
+  delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒；回执为投递时刻的状态"),
 } as const;
 export const ClaimShape = { taskId: z.string().min(1).describe("要认领的任务 id") } as const;
 export const ReportShape = {
@@ -927,7 +927,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           if (mailboxOnly) {
             sent = {
               delivered: "mailbox",
-              note: "delivery=mailbox：本次只落邮箱，不尝试唤醒；成员空闲且唤醒开启时看门狗仍会补醒",
+              note: "delivery=mailbox：本次只落邮箱、不尝试唤醒；之后是否取件以 xc_read({scope:\"mail\", id, statusOnly:true}) 的结果为准",
             };
           } else if (prepared.busy) {
             // 无 sid 的忙成员沿用 wake() 助手的同款 note（「没有会话」是比「在途」
@@ -954,7 +954,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // v0.9.7（W3/V096-01）：人可读行与 payload 都带三态——两轮唤醒全失败时行内写
           // 失败措辞（不再 "dispatched via wake"），payload 给 startConfirmed/wakeTiers/
           // wakeFailureSeen/failureEvidence 四键。
-          // v0.10.0（R2）：忙闲闸降级时行内写「成员在途，已落邮箱，回合结束后补醒」+
+          // v0.10.0（R2）：忙闲闸降级时行内写「成员在途，已落邮箱、本次未唤醒（投递时刻的状态）」+
           // payload 给 deferred{reason:"busy", openTaskIds}（不忙时两键均缺席）。
           const deferred: DispatchDeferredState | undefined = prepared.busy
             ? { reason: "busy", openTaskIds: prepared.openTaskIds }
@@ -963,6 +963,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             taskId: prepared.taskId,
             status: prepared.status,
             delivered: sent.delivered,
+            messageId: prepared.messageId,
             ...(mailboxOnly ? { delivery: "mailbox" as const } : {}),
             ...(deferred !== undefined ? { deferred } : {}),
             ...(prepared.busy || sent.wakeDeferredReason !== undefined
@@ -1541,7 +1542,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               ? `cascade incomplete: downstream task(s) ${out.cascadeIncomplete.join(", ")} remain pending; no automatic retry`
               : undefined;
             return okResult(
-              `${line}${incompleteWarning !== undefined ? ` ${incompleteWarning}` : ""}${wakeDeferredReason !== undefined ? ` 未唤醒：${wakeDeferredReason}。` : ""}${wakeReceipt?.note ? ` ${wakeReceipt.note}` : ""}`,
+              `${line}${incompleteWarning !== undefined ? ` ${incompleteWarning}` : ""}${wakeDeferredReason !== undefined ? ` 本次未唤醒：${wakeDeferredReason}。` : ""}${wakeReceipt?.note ? ` ${wakeReceipt.note}` : ""}`,
               {
                 taskId: out.taskId, status: out.status, reportedAt: out.reportedAt,
                 receiptReissued: out.receiptReissued, receipt: out.receipt, wakeBack,
@@ -1623,7 +1624,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           });
           // v0.10.0（R8）：插队回单生效 → 专项审计 report-urgent{taskId, from, to, woke}
           // （woke = 本次是否真的发起了唤醒；被闸挡下时 false，原因见 report 事件的
-          // wakeBack/note 与人可读行的「已落邮箱、未唤醒」）。
+          // wakeBack/note 与人可读行的「已落邮箱、本次未唤醒」）。
           // 显式 blocked 回执保留专项审计与延迟标记；计数函数按
           // urgentSource:"blocked" 将其排除在普通 urgent 回报额度之外。
           if (urgentHonored) {
@@ -1672,7 +1673,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           // "wake back via wake"（V096-01 实测形态），改写失败措辞 + 邮箱兜底指引。
           // v0.10.0（R8）：插队回单人可读行以【插队回单】开头；被防风暴闸降级时行尾
           // 附降级条款（payload urgentDowngraded/urgentDowngradedReason）；被「收方
-          // 回合进行中」闸挡下时明说「已落邮箱、未唤醒：收方回合进行中，回合结束后送达」。
+          // 回合进行中」闸挡下时明说「已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）」。
           const urgentState: UrgentReportState | undefined = urgentRequested
             ? {
                 honored: urgentHonored,
@@ -1691,6 +1692,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               taskId: out.taskId,
               status: out.status,
               reportedAt: out.reportedAt,
+              ...(out.receipt !== null ? { messageId: out.receipt.messageId } : {}),
               wakeBack,
               ...(out.warnings.length > 0 ? { warnings: out.warnings } : {}),
               ...(out.remainingExecutingTasks !== undefined ? { remainingExecutingTasks: out.remainingExecutingTasks } : {}),
@@ -1804,7 +1806,7 @@ export function registerTaskTools(
   );
   reg(
     "xc_claim",
-    "Atomically claim a pending task; returns the attempt token required by xc_report. If the task history contains continuation notes, read them with xc_read({scope:\"journal\", id:taskId}) before starting. Only the member the task was dispatched to may claim it (not_assignee otherwise, same gate as xc_report). Refuses with rollback_conflict when the dispatcher's mailbox already holds a completed receipt for this task (team state was rolled back by a stale backup restore).",
+    "Atomically claim a pending task; returns the attempt token required by xc_report. If the task history contains continuation notes, read them with xc_read({scope:\"journal\", id:taskId}) before starting. When the task has an assignee, only that member may claim it (not_assignee otherwise, same gate as xc_report); a repooled task has no assignee and enters the shared pending pool. Refuses with rollback_conflict when the dispatcher's mailbox already holds a completed receipt for this task (team state was rolled back by a stale backup restore).",
     ClaimShape,
     async (args, extra) => taskCore.xc_claim(args as unknown as ClaimArgs, connectionKeyOf(extra)),
   );

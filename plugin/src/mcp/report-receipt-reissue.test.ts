@@ -382,6 +382,8 @@ describe("v0.10.10-05 完成回报回执重发", () => {
       receiptReissued: true, wakeBack: "mailbox", wakeDeferred: "recipient-turn-running",
       startConfirmed: false, wakeFailureSeen: true, failureEvidence: { tier: "gate" },
     });
+    expect(result.content[0]!.text).toContain("本次未唤醒：recipient-turn-running");
+    expect(result.content[0]!.text).not.toContain(" 未唤醒：recipient-turn-running");
     expect(result.content[0]!.text).toContain("recipient-turn-running");
     expect(result.content[0]!.text).toContain("turn running");
     expect(events("report-receipt-reissued")[0]).toMatchObject({ woke: false, wakeBack: "mailbox", wakeDeferred: "recipient-turn-running" });

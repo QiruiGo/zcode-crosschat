@@ -153,13 +153,16 @@ describe("v0.9.7 W3：xc_relay 队内轴回执三态", () => {
   it("mailbox 降级（wake-skipped）→ 无三态键、无 via wake 谎话", async () => {
     await seedTeam();
     attemptWakeMock.mockResolvedValue({ delivered: "mailbox", note: "wake-disabled: 交互式会话自动唤醒未开启" });
-    const res = await core().xc_message({ to: "b", msg: "仅落邮箱" }, "conn-a");
+    const res = await core().xc_message({ to: "b", msg: "唤醒关闭" }, "conn-a");
     const payload = payloadOf(res) as Record<string, unknown>;
     expect(payload["delivered"]).toBe("mailbox");
     expect(payload["startConfirmed"]).toBeUndefined();
     expect(payload["wakeFailureSeen"]).toBeUndefined();
-    expect(textOf(res)).toContain("仅落邮箱");
+    expect(textOf(res)).toContain("已落邮箱、本次未唤醒");
     expect(textOf(res)).not.toContain("已发起唤醒");
+    expect(textOf(res)).not.toContain("仅落邮箱");
+    expect(textOf(res)).not.toContain("已送达");
+    expect(textOf(res)).not.toContain("已消费");
   });
 
   it("撤回通知帧的唤醒回执同样带三态键 + 失败措辞", async () => {

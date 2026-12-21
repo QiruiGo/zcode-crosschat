@@ -285,7 +285,7 @@ describe('v0.10.4 L2：Client 调 xc_relay 走 interactive-lead 消息过滤（B
       taskId, attemptId, status: 'completed', result: '完成', evidence: [{ path: evidencePath }],
     } }) as ToolResult;
     const result = payloadOf(raw) as Record<string, unknown>;
-    expect(raw.content[0]).toEqual({ type: 'text', text: expect.stringContaining('已落邮箱、未唤醒：收方回合进行中，回合结束后送达') });
+    expect(raw.content[0]).toEqual({ type: 'text', text: expect.stringContaining('已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）') });
     expect(result['isError']).toBeUndefined();
     expect(result).toMatchObject({ status: 'completed', wakeBack: 'mailbox', wakeDeferred: 'recipient-turn-running' });
     expect(spawnCalls).toHaveLength(0);
