@@ -101,12 +101,21 @@ vi.mock("./shared.js", async () => {
   };
 });
 vi.mock("../core/peermsg.js", () => peerMocks);
+vi.mock("../mcp/peer-inbox.js", () => ({ recoverPeerInbox: vi.fn(async () => {}) }));
+vi.mock("../mcp/peer-inject.js", () => ({
+  drainPeerInjection: vi.fn(async () => ({ items: [], layout: { blocks: [], truncatedCount: 0, budgetTruncated: false, totalChars: 0 }, leftover: 0, malformed: 0, urgentCount: 0 })),
+  peerInjectionBudget: vi.fn(() => ({ item: 4_000, total: 16_000, scale: 1 })),
+}));
 vi.mock("../core/peerenvelope.js", () => envelopeMocks);
 vi.mock("../core/uservoice.js", () => uservoiceMocks);
 vi.mock("../core/checkpoint.js", () => checkpointMocks);
 vi.mock("../core/teamstate.js", () => teamstateMocks);
 vi.mock("../core/incidents.js", () => incidentMocks);
 vi.mock("../core/registry.js", () => registryMocks);
+
+vi.mock("../mcp/peer-inject-pending.js", () => ({
+  preparePeerInjection: vi.fn(async () => ({ items: [], layout: { blocks: [], truncatedCount: 0, budgetTruncated: false, totalChars: 0 }, leftover: 0, malformed: 0, urgentCount: 0, msgIds: new Set<string>() })),
+}));
 
 let writes: string[] = [];
 let spy: ReturnType<typeof vi.spyOn> | undefined;

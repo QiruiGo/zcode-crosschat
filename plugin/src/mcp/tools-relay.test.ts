@@ -354,7 +354,7 @@ describe('xc_relay peer 轴', () => {
       const payload = payloadOf_(result);
       expect(payload['urgent']).toBe(true);
       expect(payload['via']).toBe('file');
-      expect(payload['receipt']).toBe('delivered');
+      expect(payload['receipt']).toBe('pending');
       expect(payload['axis']).toBe('peer');
       // 退化 inbox 行携带 urgent（M3 排空面据此插队）。
       const inboxFile = peerInboxFile(peerRoot, targetSession);

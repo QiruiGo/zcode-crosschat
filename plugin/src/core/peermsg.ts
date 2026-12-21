@@ -9,16 +9,16 @@
  * | `queue/<sid>.jsonl` | delivery level (post-gate, model visible) | receiving MCP server | the three consumption faces |
  * | `held/<sid>/<msgId>.json` | hold quarantine | receiving MCP server | `xc_peer_review` |
  *
- * Drain protocol = rename swap-out (FEASIBILITY-V0.3 §4 T4, measured not to
- * lose messages), serialized with appenders by one cross-process per-file lock:
- * 1. `rename(queue/<sid>.jsonl -> queue/<sid>.drain-<ts>-<rand>.jsonl)` — while
- *    the lock is held, no appender can still target the swapped-out file;
- * 2. parse; the trailing half line (no terminating `\n`) is written BACK to
- *    `queue/<sid>.jsonl` (T4 F4: a half line that straddles two drains is not
- *    recoverable, so it must be handled here);
- * 3. delete the swapped-out file after a successful parse;
- * 4. a failed rename (ENOENT) means another consumer drained it — silent
- *    success.
+ * Drain protocol = locked read + atomic leftover replacement:
+ * 1. read the formal file while holding the per-file lock;
+ * 2. parse and select consumed items; the trailing half line stays at EOF;
+ * 3. atomically replace the formal file with leftovers, or remove it when empty.
+ * A crash before replacement leaves the original queue intact; a crash after
+ * replacement leaves a consistent queue. Tool faces consume in one lock; the
+ * hook face first persists selected lines to a `.pending-*` file, then replaces
+ * the queue, and removes confirmed pending ids only after output succeeds.
+ * Legacy `<file>.drain-*` swap files are merged by msgId under the same lock
+ * before any read/drain, then removed only after the merged file is committed.
  *
  * Admission gates (DESIGN-V0.3 §6.5, four gates; CC gate vocabulary @2954304
  * and the admission gate `D()` @34186804):
@@ -37,9 +37,9 @@
  * @module core/peermsg
  */
 import { randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, unlinkSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { closeSync, existsSync, mkdirSync, openSync, unlinkSync } from 'node:fs';
+import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { dirname, join, resolve, basename } from 'node:path';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
 import { appendJsonl } from './jsonl.js';
 import { withFileLock } from './lock.js';
@@ -47,6 +47,7 @@ import type { MessageRef } from './types.js';
 // v0.6（C1，M3）：urgent-first 呈现序的唯一实现在 core/mailbox.ts（peermsg 与
 // hooks/shared、peer-drain 共用同一函数，规则不分叉）。
 import { urgentFirst } from './mailbox.js';
+import { logPeerEvent } from './peerregistry.js';
 import {
   canonicalSocketDigest,
   peerHeldDir,
@@ -233,7 +234,7 @@ async function appendPeerQueueFile(file: string, item: PeerQueueItem): Promise<v
 }
 
 // ---------------------------------------------------------------------------
-// 排空（rename 换出 + 半行写回）
+// 排空（锁内读取 + 原子余项替换）
 // ---------------------------------------------------------------------------
 
 /** Outcome of one drain. */
@@ -256,60 +257,109 @@ export function isPeerQueueItem(value: unknown): value is PeerQueueItem {
     && Array.isArray(item['hopChain']);
 }
 
-/**
- * Write the leftovers back to the head of the target file.
- *
- * The leftovers are the complete lines that exceeded `limit` plus the trailing
- * half line. They logically precede anything a concurrent writer appended
- * after the swap-out, so they are PREPENDED. The per-file lock excludes
- * appenders until this read-modify-write completes. A fragment (no terminating
- * `\n`) gets a newline terminator so it can never merge with the line that
- * follows it — it then reads back as one malformed line (T4 F4 semantics)
- * instead of corrupting a good message.
- */
-async function writeBackLeftovers(file: string, leftoverLines: string[], fragment: string): Promise<void> {
-  const payload = leftoverLines.length > 0
-    ? `${leftoverLines.join('\n')}\n${fragment}`
-    : fragment;
-  if (payload === '') return;
-  let existing = '';
+/** Merge legacy rename-swap leftovers by msgId and commit before deleting them. */
+async function recoverPeerSwapFilesLocked(file: string, kind: 'drain' | 'pending'): Promise<void> {
+  const dir = dirname(file);
+  let entries: string[];
   try {
-    existing = await readFile(file, 'utf8');
-  } catch {
-    existing = '';
+    entries = await readdir(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
   }
-  const needsSeparator = existing !== '' && !payload.endsWith('\n');
-  const next = payload + (needsSeparator ? '\n' : '') + existing;
-  await mkdir(dirname(file), { recursive: true });
-  await writeFileAtomic(file, next);
+  const prefix = `${basename(file)}.${kind}-`;
+  const swaps = entries.filter((name) => name.startsWith(prefix) && !name.endsWith('.merged') && !name.endsWith('.delete-audited')).sort().map((name) => join(dir, name));
+  if (swaps.length === 0) return;
+  const unmerged = swaps.filter((swap) => !existsSync(`${swap}.merged`));
+  if (unmerged.length === 0) {
+    await removeMergedPeerSwaps(dirname(dirname(file)), swaps, kind);
+    return;
+  }
+
+  const raws: string[] = [];
+  try {
+    raws.push(await readFile(file, 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  for (const swap of unmerged) raws.push(await readFile(swap, 'utf8'));
+
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  const fragments: string[] = [];
+  for (const raw of raws) {
+    const lastNewline = raw.lastIndexOf('\n');
+    const complete = lastNewline >= 0 ? raw.slice(0, lastNewline) : '';
+    const fragment = lastNewline >= 0 ? raw.slice(lastNewline + 1) : raw;
+    for (const line of complete.split('\n')) {
+      if (stripLeadingBom(line).trim() === '') continue;
+      try {
+        const parsed = JSON.parse(stripLeadingBom(line)) as { msgId?: unknown };
+        if (isPeerQueueItem(parsed)) {
+          if (seen.has(parsed.msgId)) continue;
+          seen.add(parsed.msgId);
+        }
+      } catch {
+        // Preserve malformed complete lines; they are not valid message ids.
+      }
+      lines.push(line);
+    }
+    if (fragment !== '') fragments.push(fragment);
+  }
+  // Normally only one half line exists. Keep the first at EOF; preserve any
+  // additional fragments as separate malformed lines rather than merging them.
+  const trailing = fragments.shift() ?? '';
+  lines.push(...fragments);
+  const next = lines.length > 0 ? `${lines.join('\n')}\n${trailing}` : trailing;
+  if (next === '') await rm(file, { force: true });
+  else await writeFileAtomic(file, next);
+  for (const swap of unmerged) {
+    await writeFileAtomic(`${swap}.merged`, 'merged\n');
+  }
+  await removeMergedPeerSwaps(dirname(dirname(file)), swaps, kind);
+}
+
+/** Delete already-merged swap files best-effort; failures stay for the next round. */
+async function removeMergedPeerSwaps(root: string, swaps: readonly string[], kind: 'drain' | 'pending'): Promise<void> {
+  for (const swap of swaps) {
+    try {
+      await rm(swap, { force: true });
+      await rm(`${swap}.merged`, { force: true });
+      await rm(`${swap}.delete-audited`, { force: true });
+    } catch {
+      const auditMarker = `${swap}.delete-audited`;
+      if (!existsSync(auditMarker)) {
+        await logPeerEvent(root, { event: "peer-swap-delete-error", kind, file: swap });
+        await writeFileAtomic(auditMarker, 'audited\n').catch(() => undefined);
+      }
+    }
+  }
 }
 
 /**
- * Drain one JSONL peer file with the rename swap-out protocol.
+ * Drain one JSONL peer file by atomically replacing its leftovers.
  * @param file the inbox/queue file
  * @param limit maximum number of items to return; the rest stay in the file
  */
 export async function drainPeerFile(file: string, limit?: number): Promise<PeerDrainResult> {
   const { stateRoot, name } = peerMsgFileLock(file);
-  // 改名、读取、余项回写、删除必须是一个完整临界区；追加共用同一把锁。
-  return withFileLock(stateRoot, name, () => drainPeerFileLocked(file, limit), {
+  // Recovery, selection and leftover replacement share the appender lock.
+  const result = await withFileLock(stateRoot, name, () => drainPeerFileLocked(file, limit), {
     waitMs: PEERMSG_LOCK_WAIT_MS,
   });
+  return { items: result.items, malformed: result.malformed };
 }
 
-async function drainPeerFileLocked(file: string, limit?: number): Promise<PeerDrainResult> {
-  const swapped = `${file}.drain-${Date.now()}-${randomUUID().slice(0, 8)}`;
-  try {
-    await rename(file, swapped);
-  } catch (error) {
-    // ENOENT = another consumer drained it -> silent success.
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { items: [], malformed: 0 };
-    throw error;
-  }
-
+async function drainPeerFileLocked(
+  file: string,
+  limit?: number,
+  select?: (candidates: PeerQueueItem[]) => ReadonlySet<string>,
+  mode: 'consume' | 'pending' = 'consume',
+): Promise<PeerDrainResult & { selection?: ReadonlySet<string>; remaining?: number; pendingFile?: string }> {
+  await recoverPeerSwapFilesLocked(file, 'drain');
   let raw: string;
   try {
-    raw = await readFile(swapped, 'utf8');
+    raw = await readFile(file, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { items: [], malformed: 0 };
     throw error;
@@ -338,29 +388,278 @@ async function drainPeerFileLocked(file: string, limit?: number): Promise<PeerDr
     validLines.push({ line, item: parsed });
   }
 
-  // Complete but malformed lines are dropped (they are garbage); the trailing
-  // HALF line is written back below — only a half line can still be completed.
-  // v0.6（C1，DESIGN-V0.6.md §3.1 排空面 urgent-first）：开窗**之前**先按 urgent
-  // 排序（core/mailbox.ts urgentFirst 同一实现，经 item↔line 引用映射）——
-  // urgent 队列项插队进入本批窗口，窗口外的普通件按原到达序写回（类内相对序
-  // 不变，数据零丢失）。无 urgent 项时排序为 stable 恒等，行为与 v0.5 逐字节
-  // 一致。面 A（钩子）/面 B（工具间隙）/面 C（xc_peer_inbox）三个排空面经
-  // drainPeerQueue/drainPeerInbox 统一生效；readPeerQueue（窥视）同序，保证
-  // 面 C「窥视→开窗→排空」三步口径一致。
+  // urgent-first ordering is shared by all drain/read faces; unselected items
+  // retain their existing order when written back.
   const lineByItem = new Map(validLines.map((entry) => [entry.item, entry.line]));
   const ordered = urgentFirst(validLines.map((entry) => entry.item))
     .map((item) => ({ line: lineByItem.get(item)!, item }));
-  const take = limit === undefined ? ordered.length : Math.min(limit, ordered.length);
-  for (const entry of ordered.slice(0, take)) items.push(entry.item);
-  const leftoverLines = ordered.slice(take).map((entry) => entry.line);
-  await writeBackLeftovers(file, leftoverLines, fragment);
-  await rm(swapped, { force: true });
-  return { items, malformed };
+  const candidates = limit === undefined ? ordered : ordered.slice(0, Math.min(limit, ordered.length));
+  const selection = select?.(candidates.map((entry) => entry.item));
+  const selectedIds = selection === undefined ? undefined : new Set(selection);
+  const consumed = selectedIds === undefined
+    ? candidates
+    : candidates.filter((entry) => selectedIds.has(entry.item.msgId));
+  for (const entry of consumed) items.push(entry.item);
+  const consumedSet = new Set(consumed.map((entry) => entry.item));
+  const leftoverLines = ordered.filter((entry) => !consumedSet.has(entry.item)).map((entry) => entry.line);
+  const next = leftoverLines.length > 0 ? `${leftoverLines.join('\n')}\n${fragment}` : fragment;
+  let pendingFile: string | undefined;
+  if (mode === 'pending' && consumed.length > 0) {
+    pendingFile = `${file}.pending-${Date.now()}-${randomUUID().slice(0, 8)}.jsonl`;
+    await writeFileAtomic(pendingFile, `${consumed.map((entry) => entry.line).join('\n')}\n`);
+  }
+  if (next === '') await rm(file, { force: true });
+  else await writeFileAtomic(file, next);
+  return { items, malformed, selection, remaining: ordered.length - consumed.length, pendingFile };
+}
+
+/**
+ * Select and drain under one peer-file lock. The callback runs after parsing and
+ * urgent-first ordering, before any consumed line is removed; unselected items
+ * are written back in their existing order.
+ */
+export async function drainPeerQueueSelected(
+  root: string,
+  sessionId: string,
+  limit: number,
+  select: (candidates: PeerQueueItem[]) => ReadonlySet<string>,
+): Promise<PeerDrainResult & { selection: ReadonlySet<string>; remaining: number }> {
+  const file = peerQueueFile(root, sessionId);
+  const { stateRoot, name } = peerMsgFileLock(file);
+  const selected = await withFileLock(stateRoot, name, () => drainPeerFileLocked(file, limit, select), {
+    waitMs: PEERMSG_LOCK_WAIT_MS,
+  });
+  await recordConsumedInboxIds(root, sessionId, selected.items);
+  return { ...selected, selection: selected.selection ?? new Set<string>(), remaining: selected.remaining ?? 0 };
+}
+
+/** Hook-only: recover prior pending output, then durably stage this selection. */
+export async function preparePeerQueuePending(
+  root: string,
+  sessionId: string,
+  limit: number,
+  select: (candidates: PeerQueueItem[]) => ReadonlySet<string>,
+): Promise<PeerDrainResult & { selection: ReadonlySet<string>; remaining: number; pendingFile?: string }> {
+  const file = peerQueueFile(root, sessionId);
+  const { stateRoot, name } = peerMsgFileLock(file);
+  return withFileLock(stateRoot, name, async () => {
+    await recoverPeerSwapFilesLocked(file, 'drain');
+    await recoverPeerSwapFilesLocked(file, 'pending');
+    const result = await drainPeerFileLocked(file, limit, select, 'pending');
+    return { ...result, selection: result.selection ?? new Set<string>(), remaining: result.remaining ?? 0 };
+  }, { waitMs: PEERMSG_LOCK_WAIT_MS });
+}
+
+/** Confirm a hook output by deleting its durable pending file. */
+export async function confirmPeerQueuePending(
+  root: string,
+  sessionId: string,
+  pendingFile: string,
+  msgIds: ReadonlySet<string>,
+): Promise<void> {
+  const file = peerQueueFile(root, sessionId);
+  if (dirname(pendingFile) !== dirname(file) || !basename(pendingFile).startsWith(`${basename(file)}.pending-`)) {
+    throw new Error('invalid peer pending file');
+  }
+  const { stateRoot, name } = peerMsgFileLock(file);
+  await withFileLock(stateRoot, name, async () => {
+    let raw: string;
+    try {
+      raw = await readFile(pendingFile, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    const kept = raw.split('\n').filter((line) => {
+      if (line === '') return false;
+      try {
+        const parsed = JSON.parse(stripLeadingBom(line)) as { msgId?: unknown };
+        return typeof parsed.msgId !== 'string' || !msgIds.has(parsed.msgId);
+      } catch {
+        return true;
+      }
+    });
+    if (kept.length === 0) await rm(pendingFile, { force: true });
+    else await writeFileAtomic(pendingFile, `${kept.join('\n')}\n`);
+  }, { waitMs: PEERMSG_LOCK_WAIT_MS });
+}
+
+/** Best-effort ids already staged by a hook, used to keep inbox recovery one-shot. */
+export async function peerPendingMessageIds(root: string, sessionId: string): Promise<Set<string>> {
+  const file = peerQueueFile(root, sessionId);
+  const ids = new Set<string>();
+  try {
+    const entries = await readdir(dirname(file));
+    for (const name of entries.filter((entry) => entry.startsWith(`${basename(file)}.pending-`))) {
+      const raw = await readFile(join(dirname(file), name), 'utf8');
+      for (const line of raw.split('\n')) {
+        try {
+          const parsed = JSON.parse(stripLeadingBom(line)) as { msgId?: unknown };
+          if (typeof parsed.msgId === 'string') ids.add(parsed.msgId);
+        } catch {
+          // Ignore incomplete pending lines; the file itself remains authoritative.
+        }
+      }
+    }
+  } catch {
+    // Best effort only; admission must not fail on a pending-file read.
+  }
+  return ids;
+}
+
+/** Durable one-shot inbox verdict ledger (survives queue consumption). */
+function peerInboxProcessedFile(root: string, sessionId: string): string {
+  return `${peerInboxFile(root, sessionId)}.processed.jsonl`;
+}
+
+export async function readPeerInboxProcessedIds(root: string, sessionId: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  try {
+    const raw = await readFile(peerInboxProcessedFile(root, sessionId), 'utf8');
+    for (const line of raw.split('\n')) {
+      if (line.trim() === '') continue;
+      try {
+        const value: unknown = JSON.parse(line);
+        if (typeof value === 'string') ids.add(value);
+      } catch {
+        // Ignore a damaged ledger line; the inbox itself remains authoritative.
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ids;
+    await logPeerEvent(root, { event: "peer-inbox-ledger-error", operation: "read", message: error instanceof Error ? error.message : String(error) });
+    return ids;
+  }
+  return ids;
+}
+
+export async function markPeerInboxProcessed(root: string, sessionId: string, msgId: string): Promise<boolean> {
+  try {
+    await appendJsonl(peerInboxProcessedFile(root, sessionId), [JSON.stringify(msgId)]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A queued copy winning over an inbox copy must remain one-shot after consumption. */
+async function recordConsumedInboxIds(root: string, sessionId: string, items: readonly PeerQueueItem[]): Promise<void> {
+  if (items.length === 0) return;
+  try {
+    try {
+      await readFile(peerInboxFile(root, sessionId));
+    } catch {
+      return;
+    }
+    let failed = false;
+    for (const item of items) if (!(await markPeerInboxProcessed(root, sessionId, item.msgId))) failed = true;
+    if (failed) await logPeerEvent(root, { event: "peer-inbox-ledger-error", operation: "record-consumed", message: "one or more inbox verdict ids could not be recorded" });
+  } catch (error) {
+    await logPeerEvent(root, { event: "peer-inbox-ledger-error", operation: "record-consumed", message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/** Serialize snapshot -> admission -> inbox cleanup across recovery instances. */
+export async function withPeerInboxRecoveryLock<T>(root: string, sessionId: string, fn: () => Promise<T>): Promise<T> {
+  const { stateRoot, name } = peerMsgFileLock(peerInboxFile(root, sessionId));
+  return withFileLock(stateRoot, `${name}-inbox-recovery`, fn, { waitMs: PEERMSG_LOCK_WAIT_MS });
+}
+
+/** Whether the inbox has any content, including an unrecoverable tail. */
+export async function peerInboxHasContent(root: string, sessionId: string): Promise<boolean> {
+  try {
+    return (await readFile(peerInboxFile(root, sessionId), 'utf8')).trim() !== '';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+/** Read complete, valid transport inbox items without consuming the file. */
+export async function readPeerInbox(root: string, sessionId: string): Promise<PeerQueueItem[]> {
+  const file = peerInboxFile(root, sessionId);
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const lastNewline = raw.lastIndexOf('\n');
+  // A trailing fragment may still be in flight; it is not a recoverable item.
+  const complete = lastNewline >= 0 ? raw.slice(0, lastNewline) : '';
+  const items: PeerQueueItem[] = [];
+  for (const line of complete.split('\n')) {
+    if (stripLeadingBom(line).trim() === '') continue;
+    try {
+      const parsed: unknown = JSON.parse(stripLeadingBom(line));
+      if (isPeerQueueItem(parsed)) items.push(parsed);
+    } catch {
+      // Recovery discards malformed lines; later complete lines still recover.
+    }
+  }
+  return items;
+}
+
+/** Recovery removes every adjudicated inbox line, so old verdict ids are stale. */
+export async function prunePeerInboxProcessed(root: string, sessionId: string): Promise<void> {
+  try {
+    await rm(peerInboxProcessedFile(root, sessionId), { force: true });
+  } catch (error) {
+    await logPeerEvent(root, { event: "peer-inbox-ledger-error", operation: "prune", message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/** Remove adjudicated ids and unrecoverable lines under the inbox lock. */
+export async function discardPeerInboxMessages(
+  root: string,
+  sessionId: string,
+  msgIds: ReadonlySet<string>,
+): Promise<number> {
+  const file = peerInboxFile(root, sessionId);
+  const { stateRoot, name } = peerMsgFileLock(file);
+  return withFileLock(stateRoot, name, async () => {
+    let raw: string;
+    try {
+      raw = await readFile(file, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      throw error;
+    }
+    const lastNewline = raw.lastIndexOf('\n');
+    const fragment = lastNewline >= 0 ? raw.slice(lastNewline + 1) : raw;
+    const complete = lastNewline >= 0 ? raw.slice(0, lastNewline + 1) : '';
+    const kept: string[] = [];
+    let malformed = fragment === '' ? 0 : 1;
+    for (const line of complete.split('\n')) {
+      if (line === '') continue;
+      try {
+        const parsed = JSON.parse(stripLeadingBom(line)) as { msgId?: unknown };
+        if (!isPeerQueueItem(parsed)) {
+          malformed += 1;
+          continue;
+        }
+        if (msgIds.has(parsed.msgId)) continue;
+      } catch {
+        malformed += 1;
+        continue;
+      }
+      kept.push(line);
+    }
+    const next = kept.length > 0 ? `${kept.join('\n')}\n` : '';
+    if (next === '') await rm(file, { force: true });
+    else if (next !== raw) {
+      await mkdir(dirname(file), { recursive: true });
+      await writeFileAtomic(file, next);
+    }
+    return malformed;
+  }, { waitMs: PEERMSG_LOCK_WAIT_MS });
 }
 
 /** Drain the delivery-level queue of one session. */
 export async function drainPeerQueue(root: string, sessionId: string, limit?: number): Promise<PeerQueueItem[]> {
   const result = await drainPeerFile(peerQueueFile(root, sessionId), limit);
+  await recordConsumedInboxIds(root, sessionId, result.items);
   return result.items;
 }
 
@@ -374,7 +673,9 @@ export async function drainPeerQueue(root: string, sessionId: string, limit?: nu
  * 供 PeerServices.inbox → xc_read peer scope 披露（口径与 inbox 一致）。
  */
 export async function drainPeerQueueDetailed(root: string, sessionId: string, limit?: number): Promise<PeerDrainResult> {
-  return drainPeerFile(peerQueueFile(root, sessionId), limit);
+  const result = await drainPeerFile(peerQueueFile(root, sessionId), limit);
+  await recordConsumedInboxIds(root, sessionId, result.items);
+  return result;
 }
 
 /** Drain the transport-level inbox of one session. */
@@ -393,6 +694,12 @@ export async function drainPeerInboxDetailed(root: string, sessionId: string, li
  *  深度计数（peerQueueDepth）不受顺序影响。 */
 export async function readPeerQueue(root: string, sessionId: string): Promise<PeerQueueItem[]> {
   const file = peerQueueFile(root, sessionId);
+  const { stateRoot, name } = peerMsgFileLock(file);
+  try {
+    await withFileLock(stateRoot, name, () => recoverPeerSwapFilesLocked(file, 'drain'), { waitMs: PEERMSG_LOCK_WAIT_MS });
+  } catch {
+    // Observation/depth checks stay best-effort; consuming faces recover under lock.
+  }
   let raw: string;
   try {
     raw = await readFile(file, 'utf8');

@@ -138,11 +138,9 @@ function placeGroup(
   let remaining = budget.total;
   let truncatedCount = 0;
   let degradedCount = 0;
-  // v0.5.2（SCALE-3 修正）：三个消费面（A 钩子 / B 工具间隙 / C peer 排空面）
-  // 都是**先消费后排布**——排布时块对应的队列项已被取走。因此第一块（最新）
-  // 在 item 截断后仍装不下时，必须硬切到剩余预算 + 指针，**绝不许降级成
-  // 「已省略」占位摘要**：占位摘要 = 消费即省略（红队 #20 的根因形态）。
-  // 旧块（在第一块完整呈现之后）仍按 CC gca 语义降一行摘要。
+  // 保底一条：即使剩余预算不足以容纳 item 截断文，也给最新块硬切到
+  // 剩余预算 + 指针，绝不静默整条省略。调用方只消费实际有文本的下标；
+  // 未展示的旧件留在队列，后续读取仍可取回。
   let presentedFull = false;
   for (const { b, i } of order) {
     const { text, cut } = itemCut(b);
@@ -220,6 +218,27 @@ export function layoutInjectBlocks(
   const placed = placeGroup(blocks, budget, pointer);
   const ordered = placed.texts.filter((s): s is string => s !== undefined);
   return finishLayout(blocks.length, ordered, placed, budget.total - placed.remaining);
+}
+
+export interface DetailedLayoutResult {
+  layout: LayoutResult;
+  /** Input indexes rendered as full text, item-truncated text, hard cut or summary. */
+  shownIndices: number[];
+}
+
+/** Layout plus the exact input indexes that produced visible output. */
+export function layoutInjectBlocksDetailed(
+  blocks: readonly InjectBlock[],
+  budget: InjectBudget,
+  pointer: InjectPointer,
+): DetailedLayoutResult {
+  const placed = placeGroup(blocks, budget, pointer);
+  const ordered = placed.texts.filter((s): s is string => s !== undefined);
+  const shownIndices = placed.texts.flatMap((text, index) => text === undefined ? [] : [index]);
+  return {
+    layout: finishLayout(blocks.length, ordered, placed, budget.total - placed.remaining),
+    shownIndices,
+  };
 }
 
 /** 字段截断（status/snapshot 任务 result/error 与邮箱 payload content 共用，R-23）。 */

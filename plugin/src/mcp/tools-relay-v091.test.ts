@@ -844,11 +844,11 @@ describe('v0.9.1 G-10：peer 轴 refs 只随文件退化件（pipe 帧白名单�
         { stateRoot, workspace: workDir, env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: 'false' } },
         core(), { to: 'bob[peer]', msg: 'mailbox audit', delivery: 'mailbox' }, 'conn-a', false,
       );
-      expect(payloadOf_(result)).toMatchObject({ receipt: 'delivered', via: 'file', delivery: 'mailbox' });
+      expect(payloadOf_(result)).toMatchObject({ receipt: 'pending', via: 'file', delivery: 'mailbox' });
       const peerEvents = readFileSync(join(peerRoot, 'logs', 'peer.jsonl'), 'utf8').trim().split('\n')
         .map((line) => JSON.parse(line) as { event: Record<string, unknown> }).map((row) => row.event);
-      expect(peerEvents.find((event) => event['event'] === 'peer-sent')).toMatchObject({ delivery: 'mailbox', receipt: 'delivered', via: 'file' });
-      expect(engineEvents().find((event) => event['event'] === 'relay-peer')).toMatchObject({ delivery: 'mailbox', receipt: 'delivered', via: 'file' });
+      expect(peerEvents.find((event) => event['event'] === 'peer-sent')).toMatchObject({ delivery: 'mailbox', receipt: 'pending', via: 'file' });
+      expect(engineEvents().find((event) => event['event'] === 'relay-peer')).toMatchObject({ delivery: 'mailbox', receipt: 'pending', via: 'file' });
     } finally { child.kill(); }
   }, 20000);
 

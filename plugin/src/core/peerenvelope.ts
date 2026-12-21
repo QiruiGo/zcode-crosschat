@@ -194,8 +194,8 @@ export function renderMessageRefs(refs: readonly MessageRef[] | undefined): stri
   return lines;
 }
 
-/** The six receipt states (CC `Ae(e)` @36116756; DESIGN-V0.3 §7.4). */
-export type PeerReceiptState = 'held' | 'denied' | 'expired' | 'delivered' | 'refused' | 'dropped';
+/** Wire receipt states plus the send-side pending state for file degradation. */
+export type PeerReceiptState = 'held' | 'denied' | 'expired' | 'delivered' | 'refused' | 'dropped' | 'pending';
 
 /** One rendered envelope attribute set. */
 export interface PeerEnvelopeAttrs {
@@ -440,11 +440,12 @@ export function parsePeerEnvelope(text: string): { attrs: PeerEnvelopeAttrs; bod
 }
 
 /**
- * Render one receipt (six states, DESIGN-V0.3 §7.4 / CC `Ae(e)` @36116756).
+ * Render one receipt (wire states plus send-side pending for file degradation).
  */
 export function renderPeerReceipt(state: PeerReceiptState, detail?: string): string {
   const base: Record<PeerReceiptState, string> = {
     delivered: 'delivered：已入接收方投递队列（模型可见）。',
+    pending: 'pending：已落接收方传输收件箱、本次未唤醒。',
     held: 'held：收方暂存待人工放行（模型不可见）。',
     denied: 'denied：收方明确拒绝。',
     expired: 'expired：暂存过期未批准。',

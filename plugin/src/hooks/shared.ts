@@ -259,8 +259,24 @@ export async function auditStateRootResolution(ctx: HookContext, options: { skip
 }
 
 /** Emit the hook's context injection: exactly one strict-schema key. */
-export function emitAdditionalContext(text: string): void {
-  process.stdout.write(`${JSON.stringify({ additionalContext: text })}\n`);
+export function emitAdditionalContext(
+  text: string,
+  afterWrite?: () => Promise<void>,
+  onWriteError?: (error: Error) => void,
+): void {
+  const line = `${JSON.stringify({ additionalContext: text })}\n`;
+  if (afterWrite === undefined) {
+    process.stdout.write(line);
+    return;
+  }
+  // Confirmation is the first operation after a successful write callback.
+  process.stdout.write(line, (error) => {
+    if (error !== undefined && error !== null) {
+      onWriteError?.(error);
+      return;
+    }
+    void afterWrite().catch((ackError: unknown) => onWriteError?.(ackError instanceof Error ? ackError : new Error(String(ackError))));
+  });
 }
 
 /** Best-effort engine.jsonl audit line (log.ts already swallows IO errors). */

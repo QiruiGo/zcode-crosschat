@@ -129,7 +129,7 @@ describe("v0.10.7 N5：relay 可复制消歧与来源 attempt 自动补", () => 
     const peerCopy = message.match(/"b\[peer\]"/)![0].slice(1, -1);
     const peerResult = await callTool(client, "xc_relay", { to: peerCopy, msg: "peer-copy" });
     expect(peerResult.isError).toBeFalsy();
-    expect(payload(peerResult)["receipt"]).toBe("delivered");
+    expect(payload(peerResult)["receipt"]).toBe("pending");
     expect(existsSync(peerInboxFile(peerRoot, "sess-dual-peer"))).toBe(true);
   }, 20_000);
 
@@ -149,7 +149,7 @@ describe("v0.10.7 N5：relay 可复制消歧与来源 attempt 自动补", () => 
     const copy = message.match(/"dup \[[^"\]]+\]"/)![0].slice(1, -1);
     const resent = await callTool(client, "xc_relay", { to: copy, msg: "peer-copy" });
     expect(resent.isError).toBeFalsy();
-    expect(payload(resent)["receipt"]).toBe("delivered");
+    expect(payload(resent)["receipt"]).toBe("pending");
     const firstDelivered = existsSync(peerInboxFile(peerRoot, "sess-dup-one"));
     const secondDelivered = existsSync(peerInboxFile(peerRoot, "sess-dup-two"));
     expect([firstDelivered, secondDelivered].filter(Boolean)).toHaveLength(1);

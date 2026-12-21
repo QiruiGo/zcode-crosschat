@@ -23,7 +23,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     readFile: (async (path: unknown, options?: unknown) => {
       const gate = io.readGate;
-      if (gate !== undefined && pathText(path).startsWith(`${gate.target}.drain-`)) {
+      if (gate !== undefined && pathText(path) === gate.target) {
         io.readGate = undefined;
         gate.arrived();
         await gate.promise;
@@ -83,14 +83,14 @@ function delay(ms: number): Promise<'pending'> {
 }
 
 describe('peer queue drain/append mutual exclusion', () => {
-  it('blocks append while a drain has swapped out the queue', async () => {
+  it('blocks append while a drain reads the formal queue under lock', async () => {
     const file = join(dir, 'queue', 'sess_a.jsonl');
     await appendPeerQueue(dir, 'sess_a', item('m1'));
     const gate = gateFor(normalized(file));
     io.readGate = gate;
 
     const draining = drainPeerQueue(dir, 'sess_a');
-    // 等排空真正停在换出文件的读取点，追加不可能抢先取得锁。
+    // 等排空真正停在正式队列的读取点，追加不可能抢先取得锁。
     await vi.waitFor(() => expect(io.readGate).toBeUndefined());
     const appending = appendPeerQueue(dir, 'sess_a', item('m2'));
     const state = await Promise.race([appending.then(() => 'done'), delay(300)]);

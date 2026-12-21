@@ -56,15 +56,11 @@ import {
 // 「上一回合开始时刻」读自 registry 的会话记录（lastTurnTs，core/registry.ts 写）。
 import { readIncidentsSince, renderIncidentSummary } from '../core/incidents.js';
 import { readSession } from '../core/registry.js';
-import { drainPeerQueue } from '../core/peermsg.js';
-// 信封渲染的属主是 core/peerenvelope.ts（DESIGN-V0.3 §10.2）；W5 的 peermsg.ts
-// 目前只转出了 renderPeerReceipt，故这里直接向属主模块取 renderPeerEnvelope。
-// v0.5（§6.3-10）：队列项→InjectBlock 的装配属信封渲染域，面 A 与面 B/C 共用一份。
-import { queueItemToInjectBlock, renderPeerEnvelope } from '../core/peerenvelope.js';
-// v0.5（R-12）：盖章链第一步——钩子记录用户原始提示（属主 core/uservoice.ts，M4）。
+import { recoverPeerInbox } from '../mcp/peer-inbox.js';
+import { preparePeerInjection } from '../mcp/peer-inject-pending.js';
+import { peerInjectionBudget } from '../mcp/peer-inject.js';
+import { confirmPeerQueuePending } from '../core/peermsg.js';
 import { uservoiceWrite } from '../core/uservoice.js';
-// v0.5（R-23 面 A）：接收方注入预算与排布（属主 core/budget.ts，M1）。
-import { contextCharsFromEnv, layoutInjectBlocks, receiverInjectBudget } from '../core/budget.js';
 import { isInterruptOrSteer } from '../core/mailbox.js';
 // v0.9.1（G-14）：回合开始强提醒的「已完成未接力」判据（纯函数属主 core/teamstate.ts，M1）
 // 与任务板读取——M4 → M1 纪律不变（不碰 engine/MCP）。
@@ -124,6 +120,8 @@ async function main(): Promise<void> {
 
   const blocks: string[] = [];
   let interruptBanner: string | undefined;
+  let peerAck: (() => Promise<void>) | undefined;
+  let peerWriteError: ((error: Error) => void) | undefined;
 
   // --- v0.3：跨会话 peer 信封注入（面 A：保证路径）---
   try {
@@ -169,30 +167,32 @@ async function main(): Promise<void> {
     } catch (error) {
       await auditHookFailure(ctx.stateRoot, 'uservoice-write', error);
     }
-    const items = await drainPeerQueue(root, ctx.sessionId, 20);
-    if (items.length > 0) {
-      // v0.5（R-23 面 A）：渲染 → 预算排布（花费新→旧、输出保到达序）。
-      // store 已在接收入队时落盘（F-3，DESIGN-V0.5 §5.1），面内不落——注入面只渲染+排布。
-      const budget = receiverInjectBudget(contextCharsFromEnv(process.env), process.env);
-      const injectBlocks = items.map((item) => queueItemToInjectBlock(item, renderPeerEnvelope(item)));
-      const layout = layoutInjectBlocks(injectBlocks, budget, 'peer');
+    await recoverPeerInbox({ stateRoot: ctx.stateRoot, workspace: ctx.workspace, env: process.env }, root, ctx.sessionId);
+    const budget = peerInjectionBudget(process.env);
+    const injected = await preparePeerInjection(root, ctx.sessionId, 20, budget);
+    if (injected.items.length > 0) {
+      const { items, layout, leftover, pendingFile, msgIds } = injected;
       if (layout.blocks.length > 0) {
         blocks.push(layout.blocks.join('\n\n'));    // ★推入外层 string[]——emitAdditionalContext 的唯一出口
-        await logHookEvent(ctx.stateRoot, {
-          event: 'inject-budget',
-          face: 'A',
-          budget: budget.total,
-          truncatedCount: layout.truncatedCount,
-          totalChars: layout.totalChars,
-        });
+        peerAck = async () => {
+          if (pendingFile !== undefined) await confirmPeerQueuePending(root, ctx.sessionId!, pendingFile, msgIds);
+          await logHookEvent(ctx.stateRoot, {
+            event: 'inject-budget',
+            face: 'A',
+            budget: budget.total,
+            truncatedCount: layout.truncatedCount,
+            totalChars: layout.totalChars,
+          });
+          await logHookEvent(ctx.stateRoot, {
+            event: 'hook-peer-inbound',
+            sessionId: ctx.sessionId,
+            count: items.length,
+            from: items.map((i) => i.from),
+            leftover,
+          });
+        };
+        peerWriteError = (error) => { void auditHookFailure(ctx.stateRoot, 'prompt-submit-peer-write', error); };
       }
-      // 原 hook-peer-inbound 审计行保持（items/from 字段不变）。
-      await logHookEvent(ctx.stateRoot, {
-        event: 'hook-peer-inbound',
-        sessionId: ctx.sessionId,
-        count: items.length,
-        from: items.map((i) => i.from),
-      });
     }
   } catch (error) {
     await auditHookFailure(ctx.stateRoot, 'prompt-submit-peer-inbound', error);
@@ -407,7 +407,7 @@ async function main(): Promise<void> {
   // 旧实现零块时 stdout 为空串（连 JSON.parse 都失败），形状随内容有无而变；
   // 空串 additionalContext 对宿主是无注入语义（strict schema 认可该键的字符串值），
   // 形状却恒定可解析。stop 钩子「零 stdout」是另一事件的既有契约，不随本改动。
-  emitAdditionalContext(blocks.join("\n\n"));
+  emitAdditionalContext(blocks.join("\n\n"), peerAck, peerWriteError);
 }
 
 main().catch(async (error: unknown) => {

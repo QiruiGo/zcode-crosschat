@@ -15,8 +15,8 @@
  *
  * 三个消费面（DESIGN §7.1）共用同一渲染器：面 A = UserPromptSubmit 钩子（W7 交付，
  * hooks/prompt-submit.ts）、面 B = 本文件、面 C = `xc_peer_inbox`（peer-tools.ts）。
- * 「谁先排空谁拿走」——排空是 rename 换出（core/peermsg.ts 的 drainPeerQueue），
- * 原子性保证不重复注入。
+ * 「谁先排空谁拿走」——生产面在队列锁内完成选件与消费，互不重复；
+ * 注入后端仅供单元测试脚本化场景。
  *
  * @module mcp/peer-drain
  */
@@ -26,7 +26,8 @@ import { markSessionHeartbeat } from "../core/registry.js";
 import { identityStore } from "./identity.js";
 import { drainPeerQueue, renderPeerEnvelope, type PeerQueueItem } from "../core/peermsg.js";
 import { queueItemToInjectBlock } from "../core/peerenvelope.js";
-import { contextCharsFromEnv, layoutInjectBlocks, receiverInjectBudget } from "../core/budget.js";
+import { contextCharsFromEnv, layoutInjectBlocks, receiverInjectBudget, type LayoutResult } from "../core/budget.js";
+import { drainPeerInjection, peerInjectionBudget } from "./peer-inject.js";
 import type { ToolResult } from "./protocol.js";
 import type { ToolCore, ToolDeps } from "./core.js";
 
@@ -128,8 +129,51 @@ export async function appendPeerEnvelopes(
   const backend = deps.peerDrain ?? defaultBackend();
 
   let items: unknown[];
+  let layout: LayoutResult;
+  let leftover: number | undefined;
+  let urgentCount: number | undefined;
   try {
-    items = await backend.drain(root, context.sessionId, PEER_DRAIN_LIMIT);
+    if (deps.peerDrain === undefined) {
+      const { recoverPeerInbox } = await import('./peer-inbox.js');
+      await recoverPeerInbox(deps, root, context.sessionId);
+      const injected = await drainPeerInjection(
+        root, context.sessionId, PEER_DRAIN_LIMIT, peerInjectionBudget(deps.env), true,
+      );
+      items = injected.items;
+      layout = injected.layout;
+      leftover = injected.leftover;
+      urgentCount = injected.urgentCount;
+    } else {
+      items = await backend.drain(root, context.sessionId, PEER_DRAIN_LIMIT);
+      if (!Array.isArray(items) || items.length === 0) return result;
+      const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
+      const injectBlocks = items
+        .map((item) => queueItemToInjectBlock(item as PeerQueueItem, backend.render(item)))
+        .filter((b) => b.rendered !== "");
+      const isUrgent = (item: unknown): boolean => (item as PeerQueueItem | undefined)?.urgent === true;
+      const urgentItems = items.filter(isUrgent);
+      const normalItems = items.filter((item) => !isUrgent(item));
+      let urgentLayout: ReturnType<typeof layoutInjectBlocks> | undefined;
+      let normalBudget = budget;
+      if (urgentItems.length > 0) {
+        const urgentBlocks = urgentItems
+          .map((item) => queueItemToInjectBlock(item as PeerQueueItem, backend.render(item)))
+          .filter((b) => b.rendered !== "");
+        urgentLayout = layoutInjectBlocks(urgentBlocks, budget, "peer");
+        normalBudget = { ...budget, total: Math.max(0, budget.total - urgentLayout.totalChars) };
+      }
+      const normalBlocks = normalItems
+        .map((item) => queueItemToInjectBlock(item as PeerQueueItem, backend.render(item)))
+        .filter((b) => b.rendered !== "");
+      const normalLayout = layoutInjectBlocks(normalBlocks, normalBudget, "peer");
+      layout = {
+        blocks: [...(urgentLayout?.blocks ?? []), ...normalLayout.blocks],
+        truncatedCount: (urgentLayout?.truncatedCount ?? 0) + normalLayout.truncatedCount,
+        budgetTruncated: (urgentLayout?.budgetTruncated ?? false) || normalLayout.budgetTruncated,
+        totalChars: (urgentLayout?.totalChars ?? 0) + normalLayout.totalChars,
+      };
+      urgentCount = urgentItems.length;
+    }
   } catch (error) {
     // 排空失败不得影响队内工具的结果（钩子/工具永不阻断会话）。
     await logEngineEvent(deps.stateRoot, {
@@ -141,64 +185,19 @@ export async function appendPeerEnvelopes(
   }
   if (!Array.isArray(items) || items.length === 0) return result;
 
-  let block: string;
-  try {
-    const backend = deps.peerDrain ?? (await defaultBackend());
-    // v0.5（R-23 面 B）：渲染 → 预算排布（花费新→旧、输出保到达序）。
-    // store 已在接收入队时落盘（F-3，§5.1），面内不落——注入面只渲染+排布。
-    const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
-    const injectBlocks = items
-      .map((item) => queueItemToInjectBlock(item as PeerQueueItem, backend.render(item)))
-      // v0.4 行为兼容：空渲染结果（注入后端自定义 render 可能返回 ""）不进排布。
-      .filter((b) => b.rendered !== "");
-    // v0.6（C1，DESIGN-V0.6.md §3.1/§4.2-M3 面 B urgent-first）：urgent 块置首且
-    // 优先全文——两段式排布：第一段只用 urgent 块按**全量预算**排布，第二段用剩余
-    // 预算排布普通块（沿用 layoutInjectBlocks 原语，预算口径同源）。无 urgent 块时
-    // 退化为单次排布，与 v0.5 行为逐字节一致。预算总量不变——只是「谁先花」的
-    // 优先级翻转（urgent 优先全文，普通件维持现有降级形态）。
-    const isUrgent = (item: unknown): boolean => (item as PeerQueueItem | undefined)?.urgent === true;
-    const urgentItems = items.filter(isUrgent);
-    const normalItems = items.filter((item) => !isUrgent(item));
-    let urgentLayout: ReturnType<typeof layoutInjectBlocks> | undefined;
-    let normalBudget = budget;
-    if (urgentItems.length > 0) {
-      const urgentBlocks = urgentItems
-        .map((item) => queueItemToInjectBlock(item as PeerQueueItem, backend.render(item)))
-        .filter((b) => b.rendered !== "");
-      urgentLayout = layoutInjectBlocks(urgentBlocks, budget, "peer");
-      const urgentUsed = urgentLayout.totalChars;
-      normalBudget = { ...budget, total: Math.max(0, budget.total - urgentUsed) };
-    }
-    const normalBlocks = normalItems
-      .map((item) => queueItemToInjectBlock(item as PeerQueueItem, backend.render(item)))
-      .filter((b) => b.rendered !== "");
-    const normalLayout = layoutInjectBlocks(normalBlocks, normalBudget, "peer");
-    const layout = {
-      blocks: [...(urgentLayout?.blocks ?? []), ...normalLayout.blocks],
-      truncatedCount: (urgentLayout?.truncatedCount ?? 0) + normalLayout.truncatedCount,
-      budgetTruncated: (urgentLayout?.budgetTruncated ?? false) || normalLayout.budgetTruncated,
-      totalChars: (urgentLayout?.totalChars ?? 0) + normalLayout.totalChars,
-    };
-    block = layout.blocks.join("\n\n");
-    // budgetTruncated 时另记（R-24，对齐 CC budget_truncated @9950531）。
-    if (layout.budgetTruncated) {
-      await logEngineEvent(deps.stateRoot, {
-        event: "inject-budget",
-        face: "B",
-        budget: budget.total,
-        truncatedCount: layout.truncatedCount,
-        totalChars: layout.totalChars,
-        sessionId: context.sessionId,
-        ...(urgentLayout !== undefined ? { urgentCount: urgentItems.length } : {}),
-      });
-    }
-  } catch (error) {
+  const block = layout.blocks.join("\n\n");
+  const budget = peerInjectionBudget(deps.env);
+  // budgetTruncated 时另记（R-24，对齐 CC budget_truncated @9950531）。
+  if (layout.budgetTruncated) {
     await logEngineEvent(deps.stateRoot, {
-      event: "peer-drain-render-error",
+      event: "inject-budget",
+      face: "B",
+      budget: budget.total,
+      truncatedCount: layout.truncatedCount,
+      totalChars: layout.totalChars,
       sessionId: context.sessionId,
-      message: error instanceof Error ? error.message : String(error),
+      ...(urgentCount !== undefined && urgentCount > 0 ? { urgentCount } : {}),
     });
-    return result;
   }
   if (block === "") return result;
 
@@ -206,6 +205,7 @@ export async function appendPeerEnvelopes(
     event: "peer-drain-delivered",
     sessionId: context.sessionId,
     count: items.length,
+    ...(leftover !== undefined ? { leftover } : {}),
   });
 
   // 只追加：content[0]/content[1] 原样保留，既有解析方（payloadOf）不错位。

@@ -48,7 +48,7 @@ const sharedMocks = vi.hoisted(() => ({
   refreshPeerBaseRecord: vi.fn(async () => {}),
 }));
 
-const peerMocks = vi.hoisted(() => ({ drainPeerQueue: vi.fn(async (): Promise<unknown[]> => []) }));
+const peerMocks = vi.hoisted(() => ({ drainPeerQueue: vi.fn(async (_root: string, _sessionId: string, _limit: number): Promise<unknown[]> => []) }));
 
 const envelopeMocks = vi.hoisted(() => ({
   renderPeerEnvelope: vi.fn(
@@ -57,9 +57,9 @@ const envelopeMocks = vi.hoisted(() => ({
         (item as { text?: string }).text ?? "",
       )}\n</crosschat-peer-message>`,
   ),
-  queueItemToInjectBlock: vi.fn((item: unknown) => {
+  queueItemToInjectBlock: vi.fn((item: unknown, rendered?: string) => {
     const it = item as { msgId: string; from: string; ts: number; text?: string };
-    return { msgId: it.msgId, from: it.from, ts: it.ts, rendered: `<crosschat-peer-message>${it.text ?? ""}</crosschat-peer-message>`, summaryLine: `[已省略 ${it.from} 的消息 ${it.msgId}]` };
+    return { msgId: it.msgId, from: it.from, ts: it.ts, rendered: rendered ?? `<crosschat-peer-message>${it.text ?? ""}</crosschat-peer-message>`, summaryLine: `[已省略 ${it.from} 的消息 ${it.msgId}]` };
   }),
 }));
 
@@ -119,12 +119,35 @@ vi.mock("./shared.js", async () => {
   };
 });
 vi.mock("../core/peermsg.js", () => peerMocks);
+vi.mock("../mcp/peer-inbox.js", () => ({ recoverPeerInbox: vi.fn(async () => {}) }));
+vi.mock("../mcp/peer-inject.js", async () => {
+  const actual = await vi.importActual<typeof import("../core/budget.js")>("../core/budget.js");
+  return {
+    drainPeerInjection: vi.fn(async (root: string, sessionId: string, limit: number, budget: { item: number; total: number; scale: number }) => {
+      const items = await peerMocks.drainPeerQueue(root, sessionId, limit) as Array<Record<string, unknown>>;
+      const blocks = items.map((item) => envelopeMocks.queueItemToInjectBlock(item, envelopeMocks.renderPeerEnvelope(item)));
+      return { items, layout: actual.layoutInjectBlocks(blocks, budget, "peer"), leftover: 0, malformed: 0, urgentCount: 0 };
+    }),
+    peerInjectionBudget: vi.fn(() => ({ item: 4_000, total: 16_000, scale: 1 })),
+  };
+});
 vi.mock("../core/peerenvelope.js", () => envelopeMocks);
 vi.mock("../core/uservoice.js", () => uservoiceMocks);
 vi.mock("../core/checkpoint.js", () => checkpointMocks);
 vi.mock("../core/teamstate.js", () => teamstateMocks);
 vi.mock("../core/incidents.js", () => incidentMocks);
 vi.mock("../core/registry.js", () => registryMocks);
+
+vi.mock("../mcp/peer-inject-pending.js", async () => {
+  const actual = await vi.importActual<typeof import("../core/budget.js")>("../core/budget.js");
+  return {
+    preparePeerInjection: vi.fn(async (root: string, sessionId: string, limit: number, budget: { item: number; total: number; scale: number }) => {
+      const items = await peerMocks.drainPeerQueue(root, sessionId, limit) as Array<Record<string, unknown>>;
+      const blocks = items.map((item) => envelopeMocks.queueItemToInjectBlock(item, envelopeMocks.renderPeerEnvelope(item)));
+      return { items, layout: actual.layoutInjectBlocks(blocks, budget, "peer"), leftover: 0, malformed: 0, urgentCount: 0, msgIds: new Set<string>() };
+    }),
+  };
+});
 
 let writes: string[] = [];
 let spy: ReturnType<typeof vi.spyOn> | undefined;

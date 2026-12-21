@@ -76,7 +76,6 @@ import {
 } from "../core/peeraddr.js";
 import {
   discardHeldMessages,
-  holdPeerMessage,
   listHeldPeerMessages,
   listHeldPeerMessagesDetailed,
   readReceiverModeClass,
@@ -91,16 +90,10 @@ import {
 import {
   admitPeerMessage,
   appendPeerQueue,
-  createRateBuckets,
-  drainPeerQueueDetailed,
-  PEER_MAX_HOP_DEPTH,
-  PEER_RATE_LIMIT,
-  PEER_RATE_WINDOW_MS,
+  drainPeerQueueSelected,
   peerMaxQueueDepthFromEnv,
   peerQueueDepth,
-  readPeerQueue,
   type PeerQueueItem,
-  type RateBuckets,
 } from "../core/peermsg.js";
 import { queueItemToInjectBlock, renderPeerEnvelope } from "../core/peerenvelope.js";
 import {
@@ -112,7 +105,7 @@ import {
   receiverInjectBudget,
   type InjectBudget,
 } from "../core/budget.js";
-import { resolvePeerMessage, storedMessageCorruptFile, storePeerMessageFull } from "../core/msgstore.js";
+import { resolvePeerMessage, storedMessageCorruptFile } from "../core/msgstore.js";
 import { uservoiceMatchAndConsume, verifyUservoiceStampAuthority } from "../core/uservoice.js";
 import { identityStore } from "./identity.js";
 import { RESERVED_MEMBER_KEYS, TASK_STATUSES, type TaskStatus } from "../core/types.js";
@@ -125,6 +118,15 @@ import {
   validatePeerSocketPath,
   type MsgFrame,
 } from "../transport/pipe.js";
+import {
+  acceptPeerItem,
+  admissionDropDetail,
+  peerRateBucketsFor,
+  recoverPeerInbox,
+  storeAfterEnqueue,
+  type PeerStatusReceipt,
+} from "./peer-inbox.js";
+export { admissionDropDetail, recoverPeerInbox } from "./peer-inbox.js";
 import { setPeerSessionContext, type PeerDrainBackend } from "./peer-drain.js";
 import { errorResult, okResult, ToolError, type ToolPayload, type ToolResult } from "./protocol.js";
 import type { ToolDeps } from "./core.js";
@@ -160,8 +162,8 @@ export interface PeerRow extends AddressRow {
   socketPath?: string;
 }
 
-/** 回执六态（DESIGN §7.4；CC `Ae(e)` @36116756）。 */
-export type PeerReceipt = 'held' | 'denied' | 'expired' | 'delivered' | 'refused' | 'dropped';
+/** Wire receipts keep six states; file degradation adds send-side pending. */
+export type PeerReceipt = 'held' | 'denied' | 'expired' | 'delivered' | 'refused' | 'dropped' | 'pending';
 
 export interface PeerRegisterInput {
   name: string;
@@ -448,7 +450,7 @@ export function createDefaultPeerServices(deps: ToolDeps): PeerServices {
   async function sendReceipt(
     record: PeerRecord | undefined,
     msgId: string,
-    state: PeerReceipt,
+    state: PeerStatusReceipt,
     detail?: string,
   ): Promise<void> {
     if (record === undefined) return;
@@ -883,7 +885,8 @@ export function createDefaultPeerServices(deps: ToolDeps): PeerServices {
       }
 
       const reply = result.reply;
-      const receipt: PeerReceipt = reply?.type === "status" ? (reply.state as PeerReceipt) : "delivered";
+      const receipt: PeerReceipt = reply?.type === "status" ? (reply.state as PeerReceipt)
+        : result.via === "file" ? "pending" : "delivered";
       await logPeerEvent(r, {
         event: "peer-sent",
         to: resolved.row.name,
@@ -963,9 +966,8 @@ export function createDefaultPeerServices(deps: ToolDeps): PeerServices {
      * 「窗口外消息保持未读」（README L225）双双不符（红队实测 20 条一批只呈现
      * 9/11 个信封、其余 11 条已消费）。
      *
-     * 现在：先只读窥视队列（readPeerQueue 不消费）→ 按每条在预算下的注入成本
-     * （injectBlockCost，item 截断后长度）算到达序窗口（保底一条）→ 只 drain 窗口
-     * 内条目；窗口外消息**留在队列**，`remaining` 与摘要行的「再拉一次」指针
+     * 现在：在同一把队列锁内按每条在预算下的注入成本算到达序窗口（保底一条），
+     * 选择与消费一起完成；窗口外消息**留在队列**，`remaining` 与摘要行的「再拉一次」指针
      * 因此名副其实（内容全程可经 xc_read({scope:"peer-msg"}) 取回，store 在接收入队时已落盘）。
      *
      * @param budget 调用方的注入预算（缺省按本会话 env 现算；工具层传入以保持
@@ -983,28 +985,24 @@ export function createDefaultPeerServices(deps: ToolDeps): PeerServices {
         );
       }
       const effective = budget ?? receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
-      // 窥视（不消费）：候选 = 队列前 limit 条（到达序）。
-      const queued = await readPeerQueue(r, self.sessionId);
-      const candidates = queued.slice(0, Math.max(0, limit));
-      const rendered = candidates.map((item) => renderPeerEnvelope(item));
-      const costs = candidates.map((item, i) =>
-        injectBlockCost(queueItemToInjectBlock(item, rendered[i]!), effective, "peer"));
-      const windowCount = batchWindowCount(costs, effective.total);
-      // 只消费窗口内条目；窗口外留在队列文件里（drain 的 rename 换出 + 半行写回
-      // 语义不变，leftover 原样写回）。
-      // v0.7.1（故障注-4 修复）：改走带坏行计数的排空变体——坏行条数随结果返回，
-      // 读取面据此披露（与队内 inbox malformedLines、held corrupted 同口径）；
-      // 无坏行时不带 malformed 键（响应形状与 v0.7.0 逐字节一致）。
-      const drained = windowCount > 0
-        ? await drainPeerQueueDetailed(r, self.sessionId, windowCount)
-        : { items: [] as PeerQueueItem[], malformed: 0 };
-      const items = drained.items;
-      const shownRendered = items.map((item, i) =>
-        candidates[i]?.msgId === item.msgId ? rendered[i]! : renderPeerEnvelope(item));
-      // v0.5.1（P3 count 口径修复）：排空后的剩余深度随结果返回，调用面据此给
-      // 「再拉一次」指针（窗口外消息留在 queue 不丢）。
-      const remaining = await peerQueueDepth(r, self.sessionId);
-      return { items, rendered: shownRendered, remaining, ...(drained.malformed > 0 ? { malformed: drained.malformed } : {}) };
+      // File-degraded messages must pass the normal policy/admission chain before
+      // any consumption face can see them. Recovery is idempotent by msgId.
+      await recoverPeerInbox(deps, r, self.sessionId);
+      // Selection and consumption share one queue-file lock, so concurrent tool
+      // responses always receive disjoint batches.
+      const drained = await drainPeerQueueSelected(r, self.sessionId, Math.max(0, limit), (candidates) => {
+        const rendered = candidates.map((item) => renderPeerEnvelope(item));
+        const costs = candidates.map((item, i) =>
+          injectBlockCost(queueItemToInjectBlock(item, rendered[i]!), effective, "peer"));
+        const windowCount = batchWindowCount(costs, effective.total);
+        return new Set(candidates.slice(0, windowCount).map((item) => item.msgId));
+      });
+      return {
+        items: drained.items,
+        rendered: drained.items.map((item) => renderPeerEnvelope(item)),
+        remaining: drained.remaining,
+        ...(drained.malformed > 0 ? { malformed: drained.malformed } : {}),
+      };
     },
 
     async review(input: { action: 'list' | 'accept' | 'discard'; ids?: string[] }): Promise<PeerReviewResult> {
@@ -1070,7 +1068,7 @@ export function createDefaultPeerServices(deps: ToolDeps): PeerServices {
               queueDepth: await peerQueueDepth(r, self?.sessionId ?? ""),
               // v0.5.2（SCALE-2）：入队闸的队列上限可配（XC_PEER_MAX_QUEUE_DEPTH）。
               maxQueueDepth: peerMaxQueueDepthFromEnv(deps.env),
-              buckets: rateBucketsFor(r),
+              buckets: peerRateBucketsFor(r),
             });
             if (!admitted.ok) return { ok: false, reason: admitted.reason };
             const promoted = heldItemToQueueItem(message.item);
@@ -1520,7 +1518,7 @@ export async function receivePeerMessage(
     origin?: 'user' | 'agent';
     originSessionId?: string;
   },
-): Promise<{ type: 'status'; msgId: string; state: PeerReceipt; detail?: string }> {
+): Promise<{ type: 'status'; msgId: string; state: PeerStatusReceipt; detail?: string }> {
   const root = peerRootFromEnv(deps.env);
   const scanned = await scanPeers(root);
   const mine = scanned.active.find((record) => record.pid === process.pid);
@@ -1529,16 +1527,12 @@ export async function receivePeerMessage(
   }
 
   const receiver = await readReceiverModeClass(root, mine.sessionId);
-  const { decision, resolution } = await resolveInboundDecision({
-    workspace: deps.workspace,
-    sessionId: mine.sessionId,
-    env: deps.env,
-    ...(receiver.cls !== undefined ? { recvClass: receiver.cls } : {}),
-    ...(frame.senderMode !== undefined ? { senderClass: frame.senderMode } : {}),
-    selfSent: false,
-  });
+  const item = peerItemFromFrame(frame);
+  return acceptPeerItem(deps, root, mine.sessionId, item, receiver.cls);
+}
 
-  const item: PeerQueueItem = {
+function peerItemFromFrame(frame: MsgFrame): PeerQueueItem {
+  return {
     msgId: frame.msgId,
     from: frame.from,
     ...(frame.fromSessionId !== undefined ? { fromSessionId: frame.fromSessionId } : {}),
@@ -1553,129 +1547,6 @@ export async function receivePeerMessage(
     ts: Date.now(),
     via: "pipe",
   };
-
-  // v0.6（DESIGN-V0.6.md §2.2 行 3）：接收盖标（forged 检测）已随对抗件砍除；
-  // 嵌套信封标签的剥离发生在渲染面（renderPeerEnvelope 的渲染卫生）。
-
-  if (decision.policy === "refuse") {
-    await logPeerEvent(root, {
-      event: "peer-refused",
-      msgId: frame.msgId,
-      from: frame.from,
-      cause: decision.cause,
-    });
-    return { type: "status", msgId: frame.msgId, state: "refused", detail: decision.cause };
-  }
-
-  if (decision.policy === "hold") {
-    const held = await holdPeerMessage(root, mine.sessionId, item, decision.cause, {
-      workspace: deps.workspace,
-    });
-    await logPeerEvent(root, {
-      event: "peer-hold",
-      msgId: frame.msgId,
-      from: frame.from,
-      cause: decision.cause,
-      announced: held.announced,
-    });
-    return { type: "status", msgId: frame.msgId, state: "held", detail: decision.cause };
-  }
-
-  // accept → 入队闸（限速 / 去重 / 环路 / 队列上限）。
-  // v0.5.2（SCALE-2）：队列上限可配（XC_PEER_MAX_QUEUE_DEPTH，默认 1024）。
-  const admitted = admitPeerMessage({
-    now: Date.now(),
-    sender: frame.from,
-    msgId: frame.msgId,
-    hopChain: item.hopChain,
-    selfSent: false,
-    queueDepth: await peerQueueDepth(root, mine.sessionId),
-    maxQueueDepth: peerMaxQueueDepthFromEnv(deps.env),
-    buckets: rateBucketsFor(root),
-  });
-  if (!admitted.ok) {
-    await logPeerEvent(root, {
-      event: "peer-dropped",
-      msgId: frame.msgId,
-      from: frame.from,
-      reason: admitted.reason,
-    });
-    return {
-      type: "status",
-      msgId: frame.msgId,
-      state: "dropped",
-      // v0.5.2（SCALE-2）：丢弃原因对发方**可行动**。旧 detail 只有裸原因码
-      // （"queue-full"），发送方工具响应又是非错误的 `receipt:"dropped"`，模型
-      // 极易忽略——现在带上限值与恢复动作（队列满 → 让收方排空或稍后重试）。
-      detail: admissionDropDetail(admitted.reason, peerMaxQueueDepthFromEnv(deps.env)),
-    };
-  }
-
-  await appendPeerQueue(root, mine.sessionId, item);
-  // v0.5（F-3）：store 入队即落——排空即消费后 queue/inbox/held 皆空，xc_read peer-msg
-  // 与 forwardOf 必须仍能解析原文与 origin 元数据（P2）。幂等；失败不阻断投递。
-  // v0.5.2（SEC-5）：store 记录带收方 sessionId——机器全局 store 里 msgId 存在
-  // 不等于「本会话收到过」，forwardOf 的所有权校验依赖本字段。
-  await storeAfterEnqueue(root, item, mine.sessionId);
-  await logPeerEvent(root, {
-    event: "peer-delivered",
-    msgId: frame.msgId,
-    from: frame.from,
-    decidedBy: resolution.decidedBy,
-  });
-  return { type: "status", msgId: frame.msgId, state: "delivered" };
-}
-
-/**
- * v0.5（F-3）：把队列项全文 + 溯源元数据幂等落进 `peers/messages/<msgId>.json`。
- * 两个入队落点（pipe 接受 / held 晋升）共用；失败只审计（store 不是投递链的一环）。
- * v0.5.2（SEC-5）：`toSessionId` = 接收方会话 id——机器全局 store 的所有权字段，
- * forwardOf 的 requireOwnership 校验据此判定「本会话收到过」。
- */
-async function storeAfterEnqueue(root: string, item: PeerQueueItem, toSessionId: string): Promise<void> {
-  try {
-    await storePeerMessageFull(root, {
-      msgId: item.msgId,
-      text: item.text,
-      ...(item.from !== undefined ? { from: item.from } : {}),
-      ...(item.fromSessionId !== undefined ? { fromSessionId: item.fromSessionId } : {}),
-      ...(item.origin !== undefined ? { origin: item.origin } : {}),
-      ...(item.originSessionId !== undefined ? { originSessionId: item.originSessionId } : {}),
-      hopChain: item.hopChain,
-      toSessionId,
-    });
-  } catch (error) {
-    await logPeerEvent(root, {
-      event: "msgstore-write-error",
-      msgId: item.msgId,
-      message: error instanceof Error ? error.message : String(error),
-    });
-  }
-}
-
-/**
- * v0.5.2（SCALE-2 修复）：入队闸丢弃原因 → 发给发送方的**可行动** detail。
- *
- * 背景：`receipt:"dropped"` 在 `xc_relay` 里不是错误（isError=false），
- * 旧 detail 只有裸原因码（`queue-full` / `rate-limited`），红队实测「发送方
- * 工具响应成功但载荷 dropped，模型极易忽略」。现在把上限值与恢复动作写进
- * detail，并由 xc_relay 的摘要行透出（README 已知限制同步文档化）。
- */
-export function admissionDropDetail(reason: string | undefined, maxQueueDepth: number): string {
-  switch (reason) {
-    case 'queue-full':
-      return `queue-full: the receiver's pending peer queue is at its cap (${maxQueueDepth} messages) — `
-        + 'this message was NOT delivered; ask the receiver to drain with xc_read({scope:"peer"}), or retry later';
-    case 'rate-limited':
-      return `rate-limited: the receiver's per-sender inbound rate limit is ${PEER_RATE_LIMIT} messages / `
-        + `${PEER_RATE_WINDOW_MS / 1000}s — this message was NOT delivered; pace your sends (e.g. ~5s apart) and retry`;
-    case 'duplicate':
-      return 'duplicate: this msgId was already accepted by the receiver (de-duplication window) — nothing to retry';
-    case 'loop-depth':
-      return `loop-depth: the relay chain is deeper than ${PEER_MAX_HOP_DEPTH} hops — forwarding loops are dropped`;
-    default:
-      return reason ?? 'admission-gate';
-  }
 }
 
 /**
@@ -1766,23 +1637,6 @@ function heldItemToQueueItem(item: {
     via: item.via ?? 'pipe',
   };
 }
-
-/**
- * 进程级限速/去重桶（按接收端点一份）。
- *
- * 入队闸的状态必须**跨消息存活**（限速 30 条/10 s、去重窗口 256 条），
- * 每条消息新建桶会让限速形同虚设——故按 peer 根缓存一份。
- */
-const bucketCache = new Map<string, RateBuckets>();
-
-function rateBucketsFor(root: string): RateBuckets {
-  const cached = bucketCache.get(root);
-  if (cached !== undefined) return cached;
-  const buckets = createRateBuckets();
-  bucketCache.set(root, buckets);
-  return buckets;
-}
-
 
 // ---------------------------------------------------------------------------
 // v0.6：进程级单例装配 + 发送校验（工具家族共用一份 self 状态）

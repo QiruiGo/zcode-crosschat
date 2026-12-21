@@ -33,8 +33,9 @@ class FakeStdin extends EventEmitter {
 
 class FakeStdout {
   readonly lines: string[] = [];
-  write(text: string): boolean {
+  write(text: string, callback?: () => void): boolean {
     this.lines.push(text);
+    if (callback !== undefined) queueMicrotask(callback);
     return true;
   }
   once(): void {

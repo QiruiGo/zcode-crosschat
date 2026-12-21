@@ -7,7 +7,7 @@ import { appendPeerQueue, drainPeerQueue } from './peermsg.js';
 // v0.10.7 锁位置回归的注入面（参照 peermsg-lock.test.ts / tools-client-wake-v0104.test.ts
 // 的部分 mock 纪律：展开 actual，只包一层开关控制的包装）：
 // - node:fs 的 mkdirSync 在目标为旁置锁根 zcode-crosschat-peermsg 时抛 EACCES（兜底用例）；
-// - node:fs/promises 的 readFile 在读到换出文件（.drain- 后缀）时挂在屏障上（并发持锁观测用例）。
+// - node:fs/promises 的 readFile 在读到正式 queue 文件时挂在屏障上（并发持锁观测用例）。
 const io = vi.hoisted(() => ({
   lockRootDenied: false,
   lockLocksDenied: false,
@@ -46,8 +46,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     readFile: (async (path: unknown, options?: unknown) => {
       const gate = io.drainBarrier;
-      // 换出文件的读取点正是排空持锁的确定位置；屏障 promise 由用例手动放开。
-      if (gate !== undefined && normalized(path).includes('.drain-')) {
+      // 正式队列的读取点正是排空持锁的确定位置；屏障 promise 由用例手动放开。
+      if (gate !== undefined && (normalized(path).endsWith('/queue/sess_a.jsonl') || normalized(path).endsWith('/queue/sess_b.jsonl'))) {
         gate.arrived += 1;
         await gate.promise;
       }
@@ -148,7 +148,7 @@ describe('peermsg lock file location', () => {
     io.drainBarrier = { need: 2, arrived: 0, promise: hold };
     const drainingA = drainPeerQueue(a, 'sess_a');
     const drainingB = drainPeerQueue(b, 'sess_b');
-    // 两个排空都停在换出文件的读取点：两把锁同时持有中。
+    // 两个排空都停在正式队列的读取点：两把锁同时持有中。
     await vi.waitFor(() => expect(io.drainBarrier?.arrived).toBe(2));
 
     const locksDir = join(work, 'zcode-crosschat-peermsg', 'locks');

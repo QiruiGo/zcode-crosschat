@@ -49,7 +49,7 @@ const sharedMocks = vi.hoisted(() => ({
 }));
 
 const peerMocks = vi.hoisted(() => ({
-  drainPeerQueue: vi.fn(async () => [
+  drainPeerQueue: vi.fn(async (_root: string, _sessionId: string, _limit: number) => [
     {
       msgId: "m-1",
       from: "bob",
@@ -122,6 +122,34 @@ vi.mock("../core/peermsg.js", () => peerMocks);
 vi.mock("../core/peerenvelope.js", () => envelopeMocks);
 vi.mock("../core/uservoice.js", () => uservoiceMocks);
 vi.mock("../core/checkpoint.js", () => checkpointMocks);
+const injectMocks = vi.hoisted(() => ({
+  drainPeerInjection: vi.fn(),
+  peerInjectionBudget: vi.fn(() => ({ item: 4_000, total: 16_000, scale: 1 })),
+}));
+
+vi.mock("../mcp/peer-inbox.js", () => ({ recoverPeerInbox: vi.fn(async () => {}) }));
+vi.mock("../mcp/peer-inject.js", async () => {
+  const actual = await vi.importActual<typeof import("../core/budget.js")>("../core/budget.js");
+  return {
+    drainPeerInjection: vi.fn(async (root: string, sessionId: string, limit: number, budget: { item: number; total: number; scale: number }) => {
+      const items = await peerMocks.drainPeerQueue(root, sessionId, limit) as Array<Record<string, unknown>>;
+      const blocks = items.map((item) => envelopeMocks.queueItemToInjectBlock(item, envelopeMocks.renderPeerEnvelope(item)));
+      return { items, layout: actual.layoutInjectBlocks(blocks, budget, "peer"), leftover: 0, malformed: 0, urgentCount: 0 };
+    }),
+    peerInjectionBudget: injectMocks.peerInjectionBudget,
+  };
+});
+
+vi.mock("../mcp/peer-inject-pending.js", async () => {
+  const actual = await vi.importActual<typeof import("../core/budget.js")>("../core/budget.js");
+  return {
+    preparePeerInjection: vi.fn(async (root: string, sessionId: string, limit: number, budget: { item: number; total: number; scale: number }) => {
+      const items = await peerMocks.drainPeerQueue(root, sessionId, limit) as Array<Record<string, unknown>>;
+      const blocks = items.map((item) => envelopeMocks.queueItemToInjectBlock(item, envelopeMocks.renderPeerEnvelope(item)));
+      return { items, layout: actual.layoutInjectBlocks(blocks, budget, "peer"), leftover: 0, malformed: 0, urgentCount: 0, msgIds: new Set<string>() };
+    }),
+  };
+});
 
 let writes: string[] = [];
 let spy: ReturnType<typeof vi.spyOn> | undefined;
@@ -130,8 +158,12 @@ let spy: ReturnType<typeof vi.spyOn> | undefined;
 async function runHook(): Promise<string[]> {
   vi.resetModules();
   writes = [];
-  spy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
-    writes.push(String(chunk));
+  let writeCallbackDone = false;
+  spy = vi.spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
+    writes.push(String(args[0]));
+    const callback = args.find((arg) => typeof arg === "function") as (() => void) | undefined;
+    if (callback !== undefined) queueMicrotask(() => { callback(); writeCallbackDone = true; });
+    else queueMicrotask(() => { writeCallbackDone = true; });
     return true;
   });
   try {
@@ -140,7 +172,8 @@ async function runHook(): Promise<string[]> {
     for (let i = 0; i < 40 && writes.length === 0; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.waitFor(() => expect(writeCallbackDone).toBe(true));
+    await new Promise<void>((resolve) => setImmediate(resolve));
     return writes;
   } finally {
     spy?.mockRestore();
