@@ -281,7 +281,7 @@ function isPeerBaseRecord(value: unknown): value is PeerBaseRecord {
 
 /**
  * 写会话基记录（钩子 SessionStart / UserPromptSubmit 调用）。
- * 原子写（core/atomic.ts 的 tmp+rename，Windows EPERM 重试降级）。
+ * 默认严格原子写（core/atomic.ts 的 tmp+rename；替换失败时保留旧文件并抛错）。
  */
 export async function writePeerBaseRecord(root: string, record: PeerBaseRecord): Promise<void> {
   const file = peerBaseFile(root, record.sessionId);

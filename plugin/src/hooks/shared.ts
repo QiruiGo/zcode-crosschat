@@ -469,6 +469,8 @@ export function summarizeBoundUnread(
  *
  * 纪律：团队锁 2s 预算（HOOK_LOCK_WAIT_MS）——锁忙即跳过（丢失一次回写无害：下回合
  * 再写；消息仍在未读态，钩子每回合重复提醒，不会丢）；无未读/全部已回写 → 不碰盘。
+ * injectedIds 只取摘要输入集合（summary.groups 全部分组的消息）；锁内与当前未读再取交集，
+ * 避免摘要生成之后新到、且不在摘要输入里的邮件被提前盖章。
  * readAt 不动（消费动作仍归 xc_read；本回写只证明「会话活着且被知会」）。
  *
  * @returns 本次回写的消息 id 数（0 = 无需回写或锁忙跳过）。
@@ -476,9 +478,12 @@ export function summarizeBoundUnread(
 export async function markInjectedConsumed(
   stateRoot: string,
   agentKey: string,
+  injectedIds: readonly string[],
   now: number = Date.now(),
 ): Promise<number> {
   try {
+    const requestedIds = new Set(injectedIds);
+    if (requestedIds.size === 0) return 0;
     let marked = 0;
     await withTeamLock(
       stateRoot,
@@ -487,7 +492,7 @@ export async function markInjectedConsumed(
         const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
         if (team === undefined) return;
         const ids = (await readUnreadMailbox(stateRoot, DEFAULT_TEAM_ID, agentKey))
-          .filter((m) => m.consumedAt === undefined)
+          .filter((m) => m.consumedAt === undefined && requestedIds.has(m.id))
           .map((m) => m.id);
         if (ids.length === 0) return;
         await markMailboxConsumed(stateRoot, DEFAULT_TEAM_ID, agentKey, ids, now);

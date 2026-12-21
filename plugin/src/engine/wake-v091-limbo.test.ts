@@ -304,7 +304,7 @@ describe("v0.9.1 组A：limbo 降级（G-12v3 机制 B）", () => {
       spawn: fakeSpawn(4245),
     }));
     // 钩子侧真实实现（hooks/shared.ts）：团队锁内回写 consumedAt
-    const marked = await markInjectedConsumed(root, "b");
+    const marked = await markInjectedConsumed(root, "b", [messageId]);
     expect(marked).toBe(1);
     const after = await readMailbox(root, "default", "b");
     expect(after[0]!.consumedAt).toBeDefined();

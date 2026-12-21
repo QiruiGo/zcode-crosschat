@@ -38,7 +38,7 @@ import {
   type WakeReceiptState,
 } from "./render.js";
 import { withRegistryLock, withTeamLock, withSessionTurnLock, SessionTurnBusyError } from "../core/lock.js";
-import { attemptWake } from "../engine/wake.js";
+import { attemptWake, type WakeDeferral } from "../engine/wake.js";
 import { identityStore } from "./identity.js";
 import { requireCurrentMember } from "./member-binding.js";
 import { sanitizeKey } from "../core/sanitize.js";
@@ -508,6 +508,7 @@ interface WakeReceipt extends WakeReceiptState {
   wakeLog?: string;
   note?: string;
   wakeDeferredReason?: "recipient-turn-running";
+  wakeDeferred?: WakeDeferral;
   wakeSuppressedCooldownMs?: number;
 }
 
@@ -964,7 +965,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             delivered: sent.delivered,
             ...(mailboxOnly ? { delivery: "mailbox" as const } : {}),
             ...(deferred !== undefined ? { deferred } : {}),
-            ...(prepared.busy ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
+            ...(prepared.busy || sent.wakeDeferredReason !== undefined
+              ? { wakeDeferred: sent.wakeDeferredReason ?? RECIPIENT_TURN_RUNNING }
+              : sent.wakeDeferred !== undefined ? { wakeDeferred: sent.wakeDeferred } : {}),
             ...(args.priority !== undefined ? { priority: args.priority } : {}),
             ...(prepared.teamResetWarning !== undefined ? { teamResetWarning: prepared.teamResetWarning } : {}),
             ...(sent.wakeLog ? { wakeLog: sent.wakeLog } : {}),
@@ -1511,20 +1514,22 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
 
           if ("reissued" in out && out.reissued) {
             let wakeBack: "wake" | "mailbox" = "mailbox";
-            let wakeDeferred: string | undefined;
+            let wakeDeferred: WakeDeferral | undefined;
+            let wakeDeferredReason: "recipient-turn-running" | undefined;
             let wakeReceipt: WakeReceiptState | undefined;
             if (out.receiptReissued && out.toSessionId !== null) {
               const sent = await wake(out.receipt.to, out.toSessionId, "report", [out.receipt.messageId!],
                 `收到 CrossChat 补发回执：task ${out.taskId} = ${out.status}`);
               wakeBack = sent.delivered;
-              wakeDeferred = sent.wakeDeferredReason;
+              wakeDeferredReason = sent.wakeDeferredReason;
+              wakeDeferred = sent.wakeDeferred;
               wakeReceipt = sent;
             }
             if (out.receiptReissued) {
               await logEngineEvent(stateRoot, {
                 event: "report-receipt-reissued", teamId: me.teamId, taskId: out.taskId,
                 from: me.agentKey, to: out.receipt.to, woke: wakeBack === "wake", wakeBack,
-                ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+                ...(wakeDeferredReason !== undefined ? { wakeDeferred: wakeDeferredReason } : {}),
                 ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
                 ...(wakeReceipt?.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
               });
@@ -1536,12 +1541,14 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               ? `cascade incomplete: downstream task(s) ${out.cascadeIncomplete.join(", ")} remain pending; no automatic retry`
               : undefined;
             return okResult(
-              `${line}${incompleteWarning !== undefined ? ` ${incompleteWarning}` : ""}${wakeDeferred !== undefined ? ` 未唤醒：${wakeDeferred}。` : ""}${wakeReceipt?.note ? ` ${wakeReceipt.note}` : ""}`,
+              `${line}${incompleteWarning !== undefined ? ` ${incompleteWarning}` : ""}${wakeDeferredReason !== undefined ? ` 未唤醒：${wakeDeferredReason}。` : ""}${wakeReceipt?.note ? ` ${wakeReceipt.note}` : ""}`,
               {
                 taskId: out.taskId, status: out.status, reportedAt: out.reportedAt,
                 receiptReissued: out.receiptReissued, receipt: out.receipt, wakeBack,
                 ...(out.cascadeIncomplete.length > 0 ? { cascadeIncomplete: out.cascadeIncomplete, warnings: [incompleteWarning!] } : {}),
-                ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+                ...(wakeDeferredReason !== undefined
+                  ? { wakeDeferred: wakeDeferredReason }
+                  : wakeDeferred !== undefined ? { wakeDeferred } : {}),
                 ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
                 ...(wakeReceipt?.wakeTiers !== undefined ? { wakeTiers: wakeReceipt.wakeTiers } : {}),
                 ...(wakeReceipt?.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),
@@ -1564,7 +1571,8 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           let wakeBack: "wake" | "mailbox" = "mailbox";
           // v0.10.6（复审 R1）：普通终态也以 wake() 的实际返回为准披露忙闸延后，
           // urgent/blocked 仍沿用锁内预判（它们跳过 wake()，分支行为不变）。
-          let wakeDeferred = out.recipientTurnRunning ? RECIPIENT_TURN_RUNNING : undefined;
+          let wakeDeferredReason: "recipient-turn-running" | undefined = out.recipientTurnRunning ? RECIPIENT_TURN_RUNNING : undefined;
+          let wakeDeferred: WakeDeferral | undefined;
           // v0.9.7（W3/V096-01）：回执唤醒的三态键（与 dispatch 面同口径；旧实现丢掉）。
           let wakeReceipt: WakeReceiptState | undefined;
           // v0.10.0（R8 补充）：收方回合进行中 → **不调用 attemptWake**（用户追加裁决：
@@ -1583,7 +1591,8 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             );
             wakeBack = sent.delivered;
             wakeReceipt = sent;
-            wakeDeferred = sent.wakeDeferredReason;
+            wakeDeferredReason = sent.wakeDeferredReason;
+            wakeDeferred = sent.wakeDeferred;
           }
           if (out.leadNotified && out.leadKey !== null && out.leadMessageId !== null
             && out.leadSessionId !== null && !out.leadDeferred) {
@@ -1609,8 +1618,8 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               ? { urgentDowngraded: true, urgentDowngradedReason }
               : {}),
             // v0.10.0（R8 补充）：唤醒被「收方回合进行中」挡下（未发起）——与容量闸的
-            // wakeBack=mailbox 同结果不同因，审计面上必须可分辨。
-            ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+            // wakeBack=mailbox 同结果不同因，审计面上必须可分辨；审计只记字符串原因。
+            ...(wakeDeferredReason !== undefined ? { wakeDeferred: wakeDeferredReason } : {}),
           });
           // v0.10.0（R8）：插队回单生效 → 专项审计 report-urgent{taskId, from, to, woke}
           // （woke = 本次是否真的发起了唤醒；被闸挡下时 false，原因见 report 事件的
@@ -1685,7 +1694,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               wakeBack,
               ...(out.warnings.length > 0 ? { warnings: out.warnings } : {}),
               ...(out.remainingExecutingTasks !== undefined ? { remainingExecutingTasks: out.remainingExecutingTasks } : {}),
-              ...(wakeDeferred !== undefined ? { wakeDeferred } : {}),
+              ...(wakeDeferredReason !== undefined
+                ? { wakeDeferred: wakeDeferredReason }
+                : wakeDeferred !== undefined ? { wakeDeferred } : {}),
               ...(urgentHonored ? { urgent: true } : {}),
               ...(urgentDowngradedReason !== undefined
                 ? { urgentDowngraded: true, urgentDowngradedReason }
@@ -1744,6 +1755,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
       wakeLog: res.wakeLog,
       note: res.note,
       ...(res.wakeDeferredReason !== undefined ? { wakeDeferredReason: res.wakeDeferredReason } : {}),
+      ...(res.wakeDeferred !== undefined ? { wakeDeferred: res.wakeDeferred } : {}),
       ...(res.wakeSuppressedCooldownMs !== undefined ? { wakeSuppressedCooldownMs: res.wakeSuppressedCooldownMs } : {}),
       ...(res.startConfirmed !== undefined ? { startConfirmed: res.startConfirmed } : {}),
       ...(res.wakeTiers !== undefined ? { wakeTiers: res.wakeTiers } : {}),

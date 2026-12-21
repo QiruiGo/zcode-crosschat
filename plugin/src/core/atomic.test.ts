@@ -1,12 +1,42 @@
 import { mkdtempSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeFileAtomic, writeFileExclusive } from './atomic.js';
+
+const io = vi.hoisted(() => ({ enabled: false, target: '', renames: 0, directWrites: 0, codes: [] as string[] }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      if (io.enabled && String(args[1]) === io.target) {
+        io.renames += 1;
+        const code = io.codes.shift() ?? 'EBUSY';
+        if (code === 'OK') return actual.rename(...args);
+        throw Object.assign(new Error(`injected ${code}`), { code });
+      }
+      return actual.rename(...args);
+    },
+    writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
+      if (io.enabled && String(args[0]) === io.target) {
+        io.directWrites += 1;
+        await actual.writeFile(...args);
+        return;
+      }
+      return actual.writeFile(...args);
+    },
+  };
+});
 
 let dir: string;
 
 beforeEach(() => {
+  io.enabled = false;
+  io.target = '';
+  io.renames = 0;
+  io.directWrites = 0;
+  io.codes = [];
   dir = mkdtempSync(join(tmpdir(), 'xc-atomic-'));
 });
 afterEach(() => {
@@ -32,6 +62,44 @@ describe('writeFileAtomic', () => {
     for (let i = 0; i < 3; i++) await writeFileAtomic(file, `{"i":${i}}`);
     expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
     expect(readFileSync(file, 'utf8')).toBe('{"i":2}');
+  });
+
+  it('keeps the source file and surfaces the final rename error when retries are exhausted', async () => {
+    const file = join(dir, 'source.jsonl');
+    writeFileSync(file, 'old-source\n', 'utf8');
+    io.enabled = true;
+    io.target = file;
+    io.codes = ['EACCES', 'EBUSY'];
+    await expect(writeFileAtomic(file, 'new-source\n', { retries: 1, retryDelayMs: 0 })).rejects.toMatchObject({ code: 'EBUSY' });
+    expect(io.renames).toBe(2);
+    expect(io.directWrites).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe('old-source\n');
+    expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('retries a transient rename failure and succeeds without direct overwrite', async () => {
+    const file = join(dir, 'source.jsonl');
+    writeFileSync(file, 'old-source\n', 'utf8');
+    io.enabled = true;
+    io.target = file;
+    io.codes = ['EBUSY', 'OK'];
+    await writeFileAtomic(file, 'new-source\n', { retries: 1, retryDelayMs: 0 });
+    expect(io.renames).toBe(2);
+    expect(io.directWrites).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe('new-source\n');
+    expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('allows an explicitly derived file to keep the direct-overwrite fallback', async () => {
+    const file = join(dir, 'snapshot.json');
+    writeFileSync(file, 'old-derived', 'utf8');
+    io.enabled = true;
+    io.target = file;
+    await writeFileAtomic(file, 'new-derived', { derived: true, retries: 0 });
+    expect(io.renames).toBe(1);
+    expect(io.directWrites).toBe(1);
+    expect(readFileSync(file, 'utf8')).toBe('new-derived');
+    expect(readdirSync(dir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
 
   it('is usable as the whole-file writer for registry/team files (roundtrip)', async () => {

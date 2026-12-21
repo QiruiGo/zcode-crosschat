@@ -387,6 +387,21 @@ describe("v0.10.10-05 完成回报回执重发", () => {
     expect(events("report-receipt-reissued")[0]).toMatchObject({ woke: false, wakeBack: "mailbox", wakeDeferred: "recipient-turn-running" });
   });
 
+  it("补发回执保留容量延后对象，审计仍不写该对象", async () => {
+    const flow = await reportFlow("failed");
+    const wakeDeferred = {
+      reason: "capacity-red", detail: ["free-below-watermark"], watermark: 0.089,
+      freeBytes: 2790000000, cooldownMs: 120000, retryAfterMs: 90000, cooldownActive: false,
+    };
+    attemptWakeMock.mockResolvedValue({ delivered: "mailbox", wakeDeferred });
+    const result = await retry(flow);
+    expect(toolPayload(result)).toMatchObject({ receiptReissued: true, wakeBack: "mailbox", wakeDeferred });
+    expect(toolPayload(result)["wakeDeferred"]).toEqual(wakeDeferred);
+    const event = events("report-receipt-reissued")[0];
+    expect(event).toMatchObject({ woke: false, wakeBack: "mailbox" });
+    expect(event).not.toHaveProperty("wakeDeferred");
+  });
+
   it("W1 completed 上游带 pending 下游：原样重报不误报 cascadeIncomplete", async () => {
     const upstream = await dispatch("a", "b", "completed-downstream");
     const downstream = await dispatch("a", "c", "completed-child", [upstream]);

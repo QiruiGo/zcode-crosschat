@@ -287,7 +287,7 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
   let renderedChat = 0;
   let omittedChat = 0;
   const chatSenders = new Set<string>();
-  const renderedIds = new Set<string>();
+  const renderedMessageIds = new Set<string>();
   const omitChat = (message: TeamMessage): void => {
     omittedChat += 1;
     chatSenders.add(message.from);
@@ -298,7 +298,7 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
     return true;
   };
   for (const group of groups) {
-    const remainingChat = unique.some((message) => !mustProcessMessage(message) && !renderedIds.has(message.id));
+    const remainingChat = unique.some((message) => !mustProcessMessage(message) && !renderedMessageIds.has(message.id));
     if (!group.messages.some(mustProcessMessage) && remainingChat
       && contentLines.length >= SUMMARY_MAX_LINES - 2) break;
     const label = group.kind === 'task'
@@ -316,12 +316,12 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
       if (!addLine(renderMessageLine(message, input.team, history))) {
         if (!mustProcessMessage(message)) omitChat(message);
       } else {
-        renderedIds.add(message.id);
+        renderedMessageIds.add(message.id);
         if (!mustProcessMessage(message)) renderedChat += 1;
       }
     }
   }
-  const unrenderedChat = unique.filter((message) => !mustProcessMessage(message) && !renderedIds.has(message.id));
+  const unrenderedChat = unique.filter((message) => !mustProcessMessage(message) && !renderedMessageIds.has(message.id));
   if (unrenderedChat.length > 0) {
     omittedChat = unrenderedChat.length;
     chatSenders.clear();

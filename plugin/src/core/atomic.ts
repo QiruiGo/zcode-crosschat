@@ -6,25 +6,27 @@
  * `rename` over an existing target throws EPERM (or EACCES/EBUSY variants)
  * while any other process keeps the target open without FILE_SHARE_DELETE
  * (editors, indexers, antivirus). Retry the rename a few times (transient
- * locks clear quickly), then degrade to a direct overwrite — content-equivalent
- * because the payload is already fully written at that point.
+ * locks clear quickly). If replacement still fails, preserve the old file and
+ * surface the rename error. Only explicitly rebuildable files may opt into the
+ * legacy direct-overwrite fallback.
  *
  * Only used for whole files (team.json, names.json, sessions/*.json, wake
- * nonces, snapshot.json). JSONL append paths go through jsonl.ts instead.
+ * nonces, snapshot.json, mailbox JSONL rewrites). JSONL append paths go through
+ * jsonl.ts instead.
  *
  * @module core/atomic
  */
 import { randomUUID } from 'node:crypto';
 import { link, rename, rm, writeFile } from 'node:fs/promises';
 
-/** Rename attempts before falling back to a direct overwrite. */
+/** Rename attempts before preserving the old file and surfacing the error. */
 export const ATOMIC_RENAME_RETRIES = 3;
 /** Pause between rename attempts, giving a briefly-locking owner time to finish. */
 export const ATOMIC_RENAME_RETRY_DELAY_MS = 50;
 
 /**
- * Rename error codes worth retrying before the direct-write fallback.
- * EEXIST/ENOTEMPTY cover other "target busy" edge shapes.
+ * Rename error codes worth retrying before preserving the old file and
+ * surfacing the error. EEXIST/ENOTEMPTY cover other "target busy" edge shapes.
  */
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EEXIST', 'ENOTEMPTY']);
 
@@ -38,18 +40,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Options for whole-file replacement; direct overwrite requires explicit derived:true. */
+export interface AtomicWriteOptions {
+  retries?: number;
+  retryDelayMs?: number;
+  derived?: boolean;
+}
+
 /**
  * Replace `file` with `content`, preferring an atomic same-directory rename of
- * an already-written temp file, degrading to a direct overwrite when the
- * rename cannot proceed. Every path removes the temp file; when both the
- * atomic rename and the direct write fail, the combined error surfaces as an
- * AggregateError.
+ * an already-written temp file. By default, exhausted retries remove only the
+ * temp file and rethrow the final rename error, leaving the old file untouched.
+ * An explicitly derived file may retain the legacy direct-overwrite fallback;
+ * if that write also fails, the combined error surfaces as an AggregateError.
  */
 export async function replaceFileAtomicOrDirect(
   temporary: string,
   file: string,
   content: string,
-  options: { retries?: number; retryDelayMs?: number } = {},
+  options: AtomicWriteOptions = {},
 ): Promise<void> {
   const retries = options.retries ?? ATOMIC_RENAME_RETRIES;
   const retryDelayMs = options.retryDelayMs ?? ATOMIC_RENAME_RETRY_DELAY_MS;
@@ -61,6 +70,10 @@ export async function replaceFileAtomicOrDirect(
       if (isRetryableRenameError(error) && attempt < retries) {
         await sleep(retryDelayMs);
         continue;
+      }
+      if (options.derived !== true) {
+        await rm(temporary, { force: true }).catch(() => undefined);
+        throw error;
       }
       let fallbackError: unknown;
       try {
@@ -85,7 +98,7 @@ export async function replaceFileAtomicOrDirect(
  * The temp file is `${file}.${pid}.${uuid}.tmp`, written with flag 'wx' so a
  * concurrent writer of the same name can never interleave.
  */
-export async function writeFileAtomic(file: string, content: string): Promise<void> {
+export async function writeFileAtomic(file: string, content: string, options: AtomicWriteOptions = {}): Promise<void> {
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, content, { encoding: 'utf8', flag: 'wx' });
@@ -93,7 +106,7 @@ export async function writeFileAtomic(file: string, content: string): Promise<vo
     await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
   }
-  await replaceFileAtomicOrDirect(temporary, file, content);
+  await replaceFileAtomicOrDirect(temporary, file, content, options);
 }
 
 /** Remove the optional UTF-8 BOM some editors prepend to JSON text. */

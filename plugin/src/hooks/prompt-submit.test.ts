@@ -21,7 +21,7 @@ const sharedMocks = vi.hoisted(() => ({
     event: "UserPromptSubmit",
   })),
   logHookEvent: vi.fn(async (_stateRoot: string, _event: unknown) => {}),
-  auditHookFailure: vi.fn(async () => {}),
+  auditHookFailure: vi.fn(async (_stateRoot: string, _reason: string, _error: unknown) => {}),
   boundNamesForSession: vi.fn(async () => ["alice"]),
   unreadSummary: vi.fn(async () => ({
     count: 1,
@@ -166,6 +166,35 @@ describe("UserPromptSubmit 钩子：stdout 契约（§11.3 硬约束 1）", () =
     const captured = await runHook();
     const parsed = JSON.parse(captured[0]!) as { additionalContext: string };
     expect(parsed.additionalContext).toContain("未读");
+  });
+
+  it("peer 基记录写入失败只审计，排空与注入照常进行", async () => {
+    sharedMocks.auditHookFailure.mockClear();
+    sharedMocks.logHookEvent.mockClear();
+    sharedMocks.refreshPeerBaseRecord.mockRejectedValueOnce(new Error("EBUSY"));
+    sharedMocks.unreadSummary.mockResolvedValue({ count: 1, senders: ["bob"], messages: [] });
+    peerMocks.drainPeerQueue.mockResolvedValueOnce([{
+      msgId: "m-1",
+      from: "bob",
+      fromSessionId: "sess-bob",
+      hopChain: ["bob"],
+      text: "peer hi",
+      ts: 1,
+      via: "pipe" as const,
+    }]);
+
+    const captured = await runHook();
+    expect(peerMocks.drainPeerQueue).toHaveBeenCalledWith("/peers", "sess-a", 20);
+    const parsed = JSON.parse(captured[0]!) as { additionalContext: string };
+    expect(parsed.additionalContext).toContain("<crosschat-peer-message");
+    expect(parsed.additionalContext).toContain("未读");
+    const baseRefreshAudits = sharedMocks.auditHookFailure.mock.calls
+      .filter((call) => call[1] === "prompt-submit-peer-base-refresh");
+    expect(baseRefreshAudits).toHaveLength(1);
+    expect(baseRefreshAudits[0]).toEqual(["<stateRoot>", "prompt-submit-peer-base-refresh", expect.any(Error)]);
+    expect(sharedMocks.auditHookFailure).not.toHaveBeenCalledWith(
+      "<stateRoot>", "prompt-submit-peer-inbound", expect.anything(),
+    );
   });
 
   it("peer 信封块与队内提示合并成**一次** emit（§11.3）", async () => {
@@ -516,7 +545,7 @@ describe("UserPromptSubmit 钩子：未读注入的 consumedAt 回写接线", ()
     peerMocks.drainPeerQueue.mockResolvedValue([]);
     await runHook();
     expect(sharedMocks.markInjectedConsumed).toHaveBeenCalledTimes(1);
-    expect(sharedMocks.markInjectedConsumed).toHaveBeenCalledWith("<stateRoot>", "alice");
+    expect(sharedMocks.markInjectedConsumed).toHaveBeenCalledWith("<stateRoot>", "alice", ["mock-0"]);
   });
 
   it("零未读 → 不回写（无需证明）", async () => {

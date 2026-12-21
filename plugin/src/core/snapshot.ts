@@ -288,7 +288,7 @@ export async function refreshSnapshot(stateRoot: string, teamId: string = DEFAUL
   const snapshot = await buildSnapshot(stateRoot, team);
   const file = snapshotFile(stateRoot, teamId);
   await mkdir(dirname(file), { recursive: true });
-  await writeFileAtomic(file, JSON.stringify(snapshot, null, 2));
+  await writeFileAtomic(file, JSON.stringify(snapshot, null, 2), { derived: true });
   await logEngineEvent(stateRoot, {
     event: "snapshot-refresh",
     teamId,

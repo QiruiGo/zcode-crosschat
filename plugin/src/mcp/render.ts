@@ -597,5 +597,5 @@ function unreadText(snapshot: StatusSnapshot, key: string): string {
 export async function writeSnapshot(stateRoot: string, teamId: string, snapshot: StatusSnapshot): Promise<void> {
   const file = snapshotFile(stateRoot, teamId);
   await mkdir(dirname(file), { recursive: true });
-  await writeFileAtomic(file, JSON.stringify(snapshot, null, 2));
+  await writeFileAtomic(file, JSON.stringify(snapshot, null, 2), { derived: true });
 }

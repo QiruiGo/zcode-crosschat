@@ -134,19 +134,24 @@ async function main(): Promise<void> {
     // 本回合解析根（既有锚有效则合并不动；失效才重钉到回落发现的结果）。第一个
     // 看到失效锚的钩子先落 state-root-anchor-stale 再重钉，之后的钩子看到有效锚，
     // 一个失效期每会话只有一条。审计只读，重钉走既有的基记录写入原语。
-    if (ctx.stateRootAnchorStale === true) {
-      await auditStateRootAnchorStale(ctx, async () => {
-        await refreshPeerBaseRecord(root, ctx.sessionId!, {
-          ...(mode !== undefined ? { permissionMode: mode } : {}),
-          lastSeen: Date.now(),
-          stateRoot: ctx.stateRoot,
+    try {
+      if (ctx.stateRootAnchorStale === true) {
+        await auditStateRootAnchorStale(ctx, async () => {
+          await refreshPeerBaseRecord(root, ctx.sessionId!, {
+            ...(mode !== undefined ? { permissionMode: mode } : {}),
+            lastSeen: Date.now(),
+            stateRoot: ctx.stateRoot,
+          });
         });
-      });
-    } else if (mode !== undefined) {
-      await refreshPeerBaseRecord(root, ctx.sessionId, {
-        permissionMode: mode,
-        lastSeen: Date.now(),
-      });
+      } else if (mode !== undefined) {
+        await refreshPeerBaseRecord(root, ctx.sessionId, {
+          permissionMode: mode,
+          lastSeen: Date.now(),
+        });
+      }
+    } catch (error) {
+      // 基记录刷新只是尽力而为的活性/档类元数据，失败不阻断后续排空与注入。
+      await auditHookFailure(ctx.stateRoot, 'prompt-submit-peer-base-refresh', error);
     }
     // v0.5（R-12）：记录本轮用户原始提示（盖章链第一步；失败只审计不阻断）。
     // V-4 未确认项：载荷中用户提示文本的键名现有代码未读取过——首项实验落键名审计，取不到不写记录。
@@ -213,7 +218,8 @@ async function main(): Promise<void> {
           if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
         }
         names = ownedNames;
-        for (const name of ownedNames) await markInjectedConsumed(ctx.stateRoot, name);
+        const summaryIds = summary.groups.flatMap((group) => group.messages.map((message) => message.id));
+        for (const name of ownedNames) await markInjectedConsumed(ctx.stateRoot, name, summaryIds);
         const handoff = unrelayed.length > 0
           ? `\n另有 ${unrelayed.length} 个已完成任务尚未被你接力：${unrelayed.map((task) => `${task.id}「${task.title}」`).join('、')}。`
           : '';

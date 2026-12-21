@@ -1010,7 +1010,8 @@ export function applyReport(task: Task, input: ReportInput, reporter: string, no
  * 解除目标态记入 preBlockedStatus（∈ {claimed, in_progress}），unblock 据此复位。
  */
 export function applyReportBlocked(task: Task, reason: string, now: number): void {
-  task.preBlockedStatus = task.status;
+  // 重复申报只刷新原因与历史；恢复目标必须保留首次进入 blocked 前的状态。
+  if (task.status !== 'blocked') task.preBlockedStatus = task.status;
   task.status = 'blocked';
   task.blockedReason = reason;
   task.blockedAt = now;

@@ -1096,5 +1096,5 @@ function coerceMemberTrees(value: unknown): MemberTreeSample[] | undefined {
 
 async function writeSampleCache(cacheFile: string, sample: CapacitySample): Promise<void> {
   await mkdir(dirname(cacheFile), { recursive: true });
-  await writeFileAtomic(cacheFile, `${JSON.stringify(sample, null, 2)}\n`);
+  await writeFileAtomic(cacheFile, `${JSON.stringify(sample, null, 2)}\n`, { derived: true });
 }

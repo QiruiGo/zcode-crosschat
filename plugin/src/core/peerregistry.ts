@@ -23,11 +23,12 @@
  *   bridge, no such negotiation bit).
  *
  * Discipline that MUST survive into production (FEASIBILITY-V0.3 §5.4):
- * 1. every write is atomic (core/atomic.ts tmp+rename with the Windows
- *    EPERM/EBUSY/EEXIST retry + direct-write degradation) — a non-atomic
+ * 1. every write uses atomic tmp+rename with Windows EPERM/EBUSY/EEXIST
+ *    retries; exhausted retries preserve the old file and throw, while only
+ *    explicitly derived files may opt into direct overwrite — a non-atomic
  *    overwrite was observed to be read as half JSON;
- * 2. a failed write NEVER crashes the caller (the R2 run had a heartbeat
- *    process die on an unhandled rename EPERM);
+ * 2. callers must catch or propagate a failed write deliberately (the R2 run
+ *    had a heartbeat process die on an unhandled rename EPERM);
  * 3. name-occupancy checks filter dead pids, otherwise a dead peer keeps its
  *    name forever and a revived peer can never register (T5 E7);
  * 4. two scanners may sweep the same batch — ENOENT must be tolerated.
