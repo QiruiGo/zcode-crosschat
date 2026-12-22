@@ -36,9 +36,11 @@
 ④ 自包含冒测：在**无 node_modules** 的树上跑 dist import（IMPORT_OK）+ MCP stdio 握手
    `tools/list` 恰 10——零件箱缺失即打包失败；
 ⑤ CRLF 全树兜底扫描；⑥ `tar czf` + SHA256（`<hex>  <文件名>`，sha256sum -c 兼容）。
+打包后不带 `--numeric-owner` 再读 tar 清单，确认头部没有用户名与组名、所有条目属主与组均为 0/0；冒测在系统临时目录的独立场景中运行，场景根若含 `.crosschat` 段会直接失败，失败也会先清理场景再非零退出。
 `--keep-stage` 仅用于失败排障；正常发布不传。硬指标：包 ≤8 MB、文件数 ≤300、README ≤220 行（步骤 4 实测）。）
 
 ## 4. 本地验证（上传前）
+tar 属主自检要求不带 `--numeric-owner` 的清单仍显示 0/0（bsdtar 为 0 0）；打包冒测使用临时目录内的独立场景与显式最小环境，正常或失败退出都会清理场景目录。
 - `tar -tzf .scratch-release/zcode-crosschat-<VERNUM>-prebuilt-slim.tar.gz | head`
   → 顶层 `zcode-crosschat-<VERNUM>/`，含 `marketplace.json` 与 `plugin/dist/mcp/server.mjs`
 - 瘦身后形态（v0.9.4 B1/B2，逐条实测记入验收证据）：

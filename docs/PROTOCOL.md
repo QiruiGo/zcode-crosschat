@@ -1195,7 +1195,7 @@ resolved 引用条目的键序冻结为 `path` / `sha256` / `mime`（仅声明�
 （「文件引用只在文件退化路径生效……或改走队内轴」），`via=file` 时 `refsCarried:true`：
 
 ```json
-{"msgId":"<msgId>","to":"<peer 名>","receipt":"delivered","via":"file","axis":"peer","refs":[{"path":"<path>","sha256":"<hex>","note":""}],"refsCarried":true}
+{"msgId":"<msgId>","to":"<peer 名>","receipt":"pending","via":"file","axis":"peer","refs":[{"path":"<path>","sha256":"<hex>","note":""}],"refsCarried":true}
 ```
 
 **去重口径（v0.9.1 V090-12 同族增量）**：`findDuplicateMail` 命中后，若本次显式带了
@@ -1298,8 +1298,10 @@ degraded 样本只评 watermark——不虚报）；
 
 - `TeamMessage.consumedAt`：**消费确认**时刻，与 `deliveredAt`（投递盖章）分离。
   回写面 = 成员回合真实消费（hook 未读注入 / `xc_read` / `xc_claim` 读件），幂等
-  （已有值不被改写）。hook 未读注入只给摘要生成时已在邮箱里的消息回写注入章；
-  摘要之后到达的消息不盖注入章。
+  （已有值不被改写）。队内邮箱注入章只盖摘要输入集合（摘要生成时已在邮箱里的消息）：队内邮箱注入章在输出前回写，
+  钩子先用摘要输入集合调用 `markInjectedConsumed` 写 `consumedAt`，再生成 stdout；
+  因此它不证明 stdout 已写出。摘要之后到达的消息不盖注入章。peer pending 的
+  「输出写出成功后才按消息号确认」是另一条路径，见 §22.2。
 - **limbo 降级**：`deliveredAt` 已盖而 `consumedAt` 超 `XC_LIMBO_TIMEOUT_MS`（缺省
   10min）未回写 → 团队锁内打回可重新投递态（清 `deliveredAt`/`deliveryClaimedAt`，
   `readAt`/`consumedAt` 不动）+ engine 事件 `message-limbo` + urgent 告知 lead。
@@ -1908,6 +1910,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 ### 21.2 恢复排队、直接唤醒与清扫（02）
 
 - `xc_team({action:"unblock"})` 检查成员名下是否另有 claimed/in_progress 执行单：有则恢复目标固定为 claimed，回执与 `unblock-notice` 带 `queuedBehind`；无则回 `preBlockedStatus`。执行顺序为 in_progress 在前（组内保持任务板数组序），claimed 按最近一次进入已认领（`claimed` 或 `unblocked->claimed`）时间升序，同刻按任务号字典序。两张都显式报为 in_progress 后仍按板面数组序，不按进入 in_progress 的时刻重排。
+- 重复申报 blocked 只刷新原因与历史，`preBlockedStatus` 保留首次进入 blocked 前的状态，不被后续申报覆盖。恢复目标缺失或非法时任务回池并清属主、尝试号与指定受领；升级前已经坏掉的恢复目标同样在解除时回池，不在本版重建。
 - 单执行槽不再对恢复与显式启动设防：成员可对排队任务显式 `xc_report(in_progress)` 并行推进，插件不做冲突检测；`xc_claim` 的认领闸与成员自解行为不变。`preBlockedStatus` 缺失或非法时按回池字段口径清属主、尝试号与指定受领，回执 `repooled:true`、`status:"pending"`，不写通知、不唤醒；任务历史记 `unblocked-repool`（任务历史事件，不是 engine 审计事件）。
 - `xc_report` 的 completed/failed/blocked 回执在名下仍有执行任务时带 `remainingExecutingTasks`；in_progress 与唯一执行单完成时不带。两个快照写入者都取同一执行序的首张作为 `openTaskId`：解除后刷新快照，self 接手包任务列表按「in_progress、claimed、blocked」排列，`executionOrder` 与建议同步；执行任务不少于两张时，建议先给一行执行顺序，不被基础帽截掉。
 - 解除通知入箱后直接尝试唤醒：回池/无通知/无会话号/成员状态挡唤醒/回合进行中/目标已换人分别返回 `wakeSkipped:"repooled"|"no-notice"|"no-session-id"|"member-state"|"turn-running"|"rebound"`；只有其余情况才调 `attemptWake`。成员行缺失或 removed 都归 `member-state`，文案分别说明已不在板上或已移除；看门狗只承诺条件满足时尝试补醒。
@@ -1954,3 +1957,36 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 | 05 | 旧进程的失败派单可能留下孤儿信封而序号没有落盘；新版随后的派单会拿到同一个号，旧票正文与新票一起送达成员，需要按任务板现状甄别 | 新版跳过的序号对旧进程无害 | 旧进程失败派单留下的孤儿信封，同样会被新版的下一次派单撞号 | 旧版本升级前留下的孤儿信封不会被清理，对应任务号一经派单就一起送达 | 新版预留后中断的号不会被任何版本复用（预留已落盘、序号已加一）；已写出的孤儿信封因任务不存在，读箱时按陈旧丢弃 |
 
 每个会话一个长驻的服务进程；所有参与同一状态根的旧进程退出以后，才能依赖本版的新约束。
+
+## 22. v0.10.11 增量：恢复目标、注入记账、收件找回与发布安全
+
+本版不新增工具、命令、必填配置或环境变量；下列变化都在既有工具、钩子与发布脚本内收口。
+
+### 22.1 使用者可见变化
+
+| 面 | v0.10.11 口径 |
+|---|---|
+| blocked 恢复 | 重复申报只刷新原因与历史，恢复目标保留首次进入 blocked 前的状态；目标缺失或非法时回池并清属主、尝试号与指定受领。 |
+| 注入章 | 队内邮箱注入章只盖摘要输入集合（摘要生成时已在邮箱里的消息）；摘要之后到达的消息不盖注入章。 |
+| 派单与回报 | 实际追加回执时条件性带 `messageId`，供 `xc_read({scope:"mail", id, statusOnly:true})` 查询；duplicate、skipped、回池与无回执结果不补该键，其他工具的结果也不补 `messageId`。 |
+| 容量延期 | 顶层 `wakeDeferred` 保持联合类型：忙碌目标为字符串 `recipient-turn-running`，容量闸为 `WakeDeferral` 对象，透传 `reason`、`watermark`、`freeBytes`、`detail`、`cooldownMs`、`retryAfterMs`、`cooldownActive`。 |
+| 原子写 | 默认严格替换；rename 重试耗尽即失败并保留旧文件，只有显式 `derived:true` 的可重建文件保留直接写回退。 |
+| 回执 | 邮箱降级统一说明「已落邮箱、本次未唤醒」；回执是投递时刻的状态，不承诺之后已被取走或补醒一定成功，终局按需用 `statusOnly` 查询。通知类回执在唤醒已发起但失败时如实说明；机器判断请用结构化字段，不要匹配 note 原文。 |
+| 首次协作示例 | README 首次协作示例补上认领后的 `in_progress` 回报与完成回报的 `result`；派单的受领指定、回池与同票活任务三处口径写准。 |
+| 跨会话收件 | 文件降级件可找回；工具读取与工具间隙在锁内消费，提交钩子按消息号落盘确认，输出写出成功才确认，写失败不确认并在下一次提交重新出示。 |
+| 发布脚本 | 冒测使用深场景根与显式最小环境，不继承会话锚；发布包 tar 头属主与组固定为数字 0，并逐条自检。 |
+
+### 22.2 跨会话收件的最终设计
+
+- **inbox 恢复**：`xc_read({scope:"peer"})`、提交钩子与工具间隙在窥视或排空 queue 前，先恢复本会话的传输收件箱。恢复不先排空 inbox，而是逐条走与管道帧相同的入站策略和四道接入闸（限速、去重、环路、队列上限），再持锁按消息号清理已裁决行；崩溃落在入队与清理之间时，下次凭 queue 中的消息号去重。refuse、hold、drop 各落既有审计。接入限速是**每个发送方 30 条/10 秒**，不是一次恢复合计 30 件；超限件留待下一次恢复。
+- **文件降级回执**：`via:"file"` 时发送方收到 `receipt:"pending"`，表示已落对方传输收件箱、待对方下次收件接入，不报 `delivered`；线上六态状态帧不变。
+- **工具读取与工具间隙**：两者都在同一把 peer 文件锁内完成「读取候选 → 渲染排布 → 只移除已展示条目」；未进入版面的消息原序留队，`remaining`/`leftover` 如实披露。`xc_read({scope:"peer"})` 的窗口读取同样只消费窗口内条目。
+- **提交钩子确认**：待出示消息先写入 `<queue>.pending-*` 持久记录，按消息号跟踪；只有摘要输出写出成功后才按消息号确认删除。写失败不确认，下一次提交重新出示；若进程在输出已写出而确认尚未完成时被杀，最坏重复展示一次。此处是 peer 队列的提交确认，不涉及队内邮箱的注入章；队内邮箱注入章只覆盖摘要输入集合（摘要生成时已在邮箱里的消息）。
+- **排空崩溃恢复**：正式队列不再先换名。持锁读正式文件、渲染排布，把余项写入同目录临时文件后原子替换；替换前正式文件始终完整可读。锁内遇到旧版遗留的 `<sid>.drain-*.jsonl` 时，按消息号合并去重写回正式队列，再删交换文件。
+- **升级窗口**：升级后首次收件会接入历史文件降级件，这是找回而非新投递；新旧进程并存时，旧版仍可能写出交换文件，由新版的兼容恢复接管。新版的 `.tmp` 后缀文件不被旧版当成队列。
+
+### 22.3 发布脚本隔离与归档属主
+
+- import 探针与 MCP stdio 握手冒测共用系统临时目录下的独立场景根，工作目录再向下 14 层，确保即使临时目录位于活状态根祖先之上，也超出状态根向上发现上限；场景根路径若含 `.crosschat` 段则直接失败并提示更换 TEMP，避免目录建在活状态根之内。
+- 两个子进程都不继承执行者环境：显式提供运行所需系统变量，并把 `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`HOMEDRIVE`、`HOMEPATH`、`TEMP`、`TMP`、`XC_MESSAGING_DIR` 与 `ZCODE_PLUGIN_DATA` 指向场景根；不提供 `CLAUDE_SESSION_ID`、`ZCODE_PROJECT_DIR`、`CLAUDE_PROJECT_DIR`。
+- tar 在 Windows 上直接调用 Git for Windows 的 GNU tar，绕过 cmd 对系统 bsdtar 的解析；归档参数固定 `--owner=0 --group=0 --numeric-owner`。打包后以不带 `--numeric-owner` 的 `tar -tvzf` 再读清单，任何条目未显示数字属主与组 0/0（或 0 0）即失败，以确认头部没有用户名与组名。

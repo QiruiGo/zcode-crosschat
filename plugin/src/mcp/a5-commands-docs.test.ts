@@ -287,13 +287,22 @@ describe('A5 crosschat skill：工具表与新小节', () => {
     expect(readRel('plugin/src/mcp/tools-tasks.ts')).toContain('a repooled task has no assignee and enters the shared pending pool');
   });
 
-  it('注入章只覆盖摘要生成时已在邮箱里的消息', () => {
+  it('队内注入章与 peer pending 确认时点分开，且只覆盖摘要生成时已有消息', () => {
+    const protocol = readRel('docs/PROTOCOL.md');
+    const teamSection = protocol.split('### 15.3')[1]?.split('### 15.4')[0] ?? '';
+    expect(teamSection).toContain('队内邮箱注入章在输出前回写');
+    expect(teamSection).not.toContain('摘要输出写出成功后按号确认');
+    const line21 = readRel('docs/LIMITATIONS.md').split(/\r?\n/).find((line) => line.startsWith('21. **')) ?? '';
+    expect(line21).toContain('队内邮箱注入章在输出前回写');
+    expect(line21).not.toContain('摘要输出写出成功后按号确认');
     for (const file of ['docs/PROTOCOL.md', 'docs/LIMITATIONS.md']) {
       const text = readRel(file);
-      expect(text).toContain('只给摘要生成时已在邮箱里的消息回写注入章');
+      expect(text).toContain('只盖摘要输入集合（摘要生成时已在邮箱里的消息）');
+      expect(text).not.toContain('注入章只盖摘要实际覆盖的消息');
       expect(text).toContain('摘要之后到达的消息不盖注入章');
       expect(text).not.toContain('只盖摘要实际渲染的消息');
     }
+    expect(protocol).toContain('只有摘要输出写出成功后才按消息号确认删除');
   });
 
   it('接手三步 + truncated 披露 + 检查点文件不自动外发的权限边界都写进技能', () => {
@@ -387,15 +396,15 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 // 的存在本身由本 it 守着，文档 lane 落笔前它不许消失）。
 // ---------------------------------------------------------------------------
 
-describe('A5 版本号一致性（四处版本文件 = 0.10.10；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
-  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.10', () => {
-    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.10');
-    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.10');
-    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.10');
-    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.10"');
+describe('A5 版本号一致性（四处版本文件 = 0.10.11；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
+  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.11', () => {
+    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.11');
+    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.11');
+    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.11');
+    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.11"');
     const lock = JSON.parse(readRel('plugin/package-lock.json')) as { version?: string; packages?: Record<string, { version?: string }> };
-    expect(lock.version).toBe('0.10.10');
-    expect(lock.packages?.['']?.version).toBe('0.10.10');
+    expect(lock.version).toBe('0.10.11');
+    expect(lock.packages?.['']?.version).toBe('0.10.11');
   });
 
   it('v0107-changelog-protocol-releasing-and-public-docs-gates：2026-12-09 条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {
@@ -478,5 +487,40 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.10；README 自 v0.9
     expect(changelog).toContain('**v0.9.9**（2026-11-22，steer 进程树击杀');
     expect(changelog).toContain('**v0.9.8**（2026-11-22，steer 硬插队');
     expect(changelog).toContain('**v0.9.7**（2026-11-22，v0.9.6 真实复测残留 R1/R2');
+  });
+
+  it('v0.10.11 只有一条合并条目，按使用者可见后果撰写且不含内部标识', () => {
+    const changelog = readRel('CHANGELOG.md');
+    const headers = changelog.split(/\r?\n/).filter((line) => /^-\s*\*\*v0\.10\.11/.test(line));
+    expect(headers).toHaveLength(1);
+    const entry = headers[0]!;
+    expect(entry).toContain('2026-12-22');
+    for (const text of ['首次', '摘要生成时', 'messageId', 'wakeDeferred', '旧文件', '投递时刻', '找回', 'tar']) {
+      expect(entry).toContain(text);
+    }
+    expect(entry).not.toMatch(/v0\.10\.11-\d|B\d+|[A-Za-z]:[\\/]/);
+  });
+
+  it('v0.10.11 文档冻结最终收件设计、限制措辞与 README 行数', () => {
+    const protocol = readRel('docs/PROTOCOL.md');
+    expect(protocol).toContain('## 22. v0.10.11 增量');
+    expect(protocol).toContain('工具读取与工具间隙在锁内消费');
+    expect(protocol).toContain('输出写出成功后才按消息号确认');
+    expect(protocol).toContain('写失败不确认');
+    expect(protocol).toContain('下一次提交重新出示');
+
+    const limitations = readRel('docs/LIMITATIONS.md');
+    expect(limitations.match(/^\d+\. \*\*/gm)).toHaveLength(40);
+    expect(limitations).toContain('每个发送方 30 条/10 秒接入');
+    expect(limitations).toContain('工具回执是投递时刻的状态');
+    expect(limitations).toContain('恢复目标保留首次');
+    expect(limitations).toContain('rename 重试耗尽');
+    expect(limitations).toContain('重复展示一次');
+
+    const readme = readRel('README.md');
+    expect((readme.match(/\n/g) ?? []).length).toBeLessThanOrEqual(220);
+    expect(readme).toContain('输出写出成功后才按消息号确认');
+    expect(readme).toContain('写失败不确认');
+    expect(readme.match(/回执是投递时刻的状态/g)).toHaveLength(2);
   });
 });

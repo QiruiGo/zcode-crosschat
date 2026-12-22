@@ -21,9 +21,9 @@
 import { spawnSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { archiveArgs, createSmokeWorkspace, resolveTarCommand, runIsolatedSmoke, tarOwnersAreZero, tarProcessEnv } from "./pack-release-lib.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -68,12 +68,13 @@ function listFiles(root) {
  * 故「无零件箱仍能完整应答」就是每次发布的机器护栏；import 失败或工具数≠10 即打包失败。
  * 协议版本取 SDK DEFAULT_NEGOTIATED_PROTOCOL_VERSION（2025-03-26，在 SUPPORTED 列表内）。
  */
-async function stdioToolsList(serverPath, timeoutMs = 30_000) {
+async function stdioToolsList(serverPath, workspace, timeoutMs = 30_000) {
   const child = spawn(process.execPath, [serverPath], {
     stdio: ["pipe", "pipe", "pipe"],
-    // 状态根落系统临时目录：冒测只握手不落协作状态，也不污染仓库工作区。
-    cwd: tmpdir(),
-    env: { ...process.env },
+    // 深场景根 + 显式最小环境：没有会话锚，也不会向上发现执行者的活状态根；
+  //  场景根路径若含 .crosschat 段，建场景时直接失败并清理。
+    cwd: workspace.cwd,
+    env: workspace.env,
   });
   let stderrText = "";
   child.stderr.on("data", (d) => { stderrText += String(d); });
@@ -174,8 +175,8 @@ run("npm", ["prune", "--omit=dev"], { cwd: join(stage, "plugin") });
 //    B2：src/**/*.test.ts 与 vitest.config.ts 移走——运行时只加载 dist/skills/commands/hooks，
 //        测试文件进包从不被加载（v0.9.4 方案 §一实测：131 个 / 45k 行）；src 生产文件、
 //        scripts/build.mjs、tsconfig.json 保留（源码安装路径 npm install && npm run build 需要）。
-//    裁法用「stage 内删除」而非 tar --exclude：不依赖 tar 实现的 glob 语义
-//    （win32 shell:true 可能命中 System32 bsdtar；删除后 tar 无从收录，确定性等价且更强）。
+//    裁法用「stage 内删除」而非 tar --exclude：不依赖 tar 实现的 glob 语义，
+//    删除后 tar 无从收录，确定性等价且更强。
 check(existsSync(join(stage, "plugin", "node_modules")), "裁包前未见到 plugin/node_modules（npm ci/prune 未生效？）");
 rmSync(join(stage, "plugin", "node_modules"), { recursive: true, force: true });
 let testFileCount = 0;
@@ -216,16 +217,28 @@ check(!repkg.scripts.test.includes("vitest run"), "包内 scripts.test 仍指向
 console.log(`pack-release: 裁包完成 —— node_modules 已移走，${testFileCount} 个测试文件 + vitest.config.ts 已移走，包内 scripts.test 已改写为如实提示语`);
 
 // 5. 自包含冒测（recon/02 §2.3 口径：依赖图完整即 IMPORT_OK；v0.9.4 B1 追加 tools/list 恰 10）
-const probe = spawnSync(process.execPath, ["--input-type=module", "-e",
-  `await import(${JSON.stringify(pathToFileURL(join(stage, "plugin/dist/mcp/server.mjs")).href)}); console.log("IMPORT_OK");`,
-], { encoding: "utf8", timeout: 30000 });
-check(probe.status === 0 && (probe.stdout ?? "").includes("IMPORT_OK"), `dist import 冒测失败: ${probe.stderr}`);
-const toolNames = await stdioToolsList(join(stage, "plugin/dist/mcp/server.mjs"));
-check(toolNames.length === 10, `tools/list = ${toolNames.length} ≠ 10（工具面冻结恰 10；实得: ${toolNames.join(", ")}）`);
-console.log(`pack-release: 自包含冒测通过（无 node_modules）—— IMPORT_OK + tools/list 恰 10`);
+const smoke = createSmokeWorkspace();
+try {
+  await runIsolatedSmoke(smoke, async () => {
+    const probe = spawnSync(process.execPath, ["--input-type=module", "-e",
+      `await import(${JSON.stringify(pathToFileURL(join(stage, "plugin/dist/mcp/server.mjs")).href)}); console.log("IMPORT_OK");`,
+    ], { encoding: "utf8", timeout: 30000, cwd: smoke.cwd, env: smoke.env });
+    if (probe.status !== 0 || !(probe.stdout ?? "").includes("IMPORT_OK")) {
+      throw new Error(`dist import 冒测失败: ${probe.stderr}`);
+    }
+    const toolNames = await stdioToolsList(join(stage, "plugin/dist/mcp/server.mjs"), smoke);
+    if (toolNames.length !== 10) {
+      throw new Error(`tools/list = ${toolNames.length} ≠ 10（工具面冻结恰 10；实得: ${toolNames.join(", ")}）`);
+    }
+  });
+} catch (error) {
+  console.error(`pack-release: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
+console.log(`pack-release: 自包含冒测通过（无 node_modules）—— IMPORT_OK + tools/list 恰 10；隔离场景已清理`);
 
-// 6. 打包（win32 下 shell:true 经 cmd 按 PATH 解析，可能命中 System32 的 bsdtar 而非 Git Bash 的
-//    GNU tar 1.35——两者对本文用到的 -czf/-C 形态语义等价（复核轮记录）；如需固定实现可显式传 tar 绝对路径）
+// 6. 打包（Windows 直接调用 Git for Windows 的 GNU tar，不经 cmd 解析到 System32 bsdtar；
+//    顶层目录相对 outDir，避免盘符路径被 GNU tar 解释为远端主机）
 // 6.0 行尾兜底扫描（不变式：包内无 CRLF；步骤 1 已用 autocrlf=false 检出，这里防 dist 构建
 //     或其他环节意外带入）。仓库无二进制文件，\r\n 即 CRLF 签名。
 const crlfOffenders = [];
@@ -234,8 +247,24 @@ for (const f of listFiles(stage)) {
 }
 check(crlfOffenders.length === 0, `stage 含 CRLF 文件 ${crlfOffenders.length} 个（包内无 CRLF 不变式）: ${crlfOffenders.slice(0, 5).join(", ")}`);
 const assetName = `zcode-crosschat-${ver}-prebuilt-slim.tar.gz`;
+const topDir = `zcode-crosschat-${ver}`;
 rmSync(join(outDir, assetName), { force: true });
-run("tar", ["-czf", assetName, "-C", outDir, `zcode-crosschat-${ver}`], { cwd: outDir });
+const tarCommand = resolveTarCommand();
+const tarEnv = tarProcessEnv();
+const packed = spawnSync(tarCommand, ["-czf", assetName, ...archiveArgs(assetName, topDir)], {
+  cwd: outDir,
+  encoding: "utf8",
+  env: tarEnv,
+});
+check(packed.status === 0, `tar 打包失败（exit=${packed.status}）: ${packed.stderr}`);
+const tarListing = spawnSync(tarCommand, ["-tvzf", assetName], {
+  cwd: outDir,
+  encoding: "utf8",
+  env: tarEnv,
+});
+check(tarListing.status === 0, `tar 清单读取失败（exit=${tarListing.status}）: ${tarListing.stderr}`);
+check(tarOwnersAreZero(tarListing.stdout ?? ""), "tar 清单无法确认属主为 0/0");
+console.log(`pack-release: tar 属主自检通过（所有条目 0/0）\n${tarListing.stdout}`);
 
 // 7. SHA256（node crypto，免外部依赖；`<hex>  <文件名>` 两个空格，sha256sum -c 兼容）
 const tgzPath = join(outDir, assetName);
