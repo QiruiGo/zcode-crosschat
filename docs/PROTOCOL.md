@@ -185,11 +185,11 @@ duplicateKey = (to 成员键, 任务票文本) ∧ 该派发信封未被读过(r
 
 **v0.10.3 软预算与后台续跑**：可选高级 env `XC_MEMBER_ADD_SOFT_BUDGET_MS` 缺省 20000ms，从工具入口开始计时（包含 team 锁等待）；非数字或小于 1000 回落缺省，不设上限。默认约 20 秒返回，宿主侧实测另加 9–26ms 传输开销。它只控制工具返回，不取消供给、不缩短上面的 300 秒欢迎回合上限，也不改 15 分钟 wake nonce 在途窗；设得接近或超过宿主工具时限会使超时问题重现。供给已完成则返回既有最终结果，否则返回 `ok:true` 的 `{name,state:"provisioning",startedAt,deadline,resultLocation}`（deadline 是 Phase 1 的 `provisionDeadlineAt`，不是软预算截止时刻）；锁等待耗尽仍按既有 busy 回执返回。Phase 2–4 与失败收尾由同 MCP server 进程内的后台 runner 执行，不绑定本次工具调用生命周期；server 进程被杀后仍由 provisioning 超时清扫兜底。供给中的同名 member-add 返回当前状态并带 `alreadyProvisioning:true`，不启动第二次供给。被取代的供给回合收尾不投递 failed 回执、不回池，只记审计。欢迎票据携带 `provisionAttemptId`；注册路径在 registry→team 锁内复核成员仍为 provisioning 且 attempt 一致，被取代的供给回合晚到的注册会被拒绝。
 
-## 6. 跨会话投递回执六态
+## 6. 跨会话投递回执
 
-**v0.10.3 member-add 终态回执**：Phase 1 为每次供给生成 `provisionAttemptId` 落在成员行。后台 runner 在 Phase 3 写回前复核该 attempt id；若已被超时清扫或同名新供给取代，只落 `member-add-superseded{sessionId,attemptId,currentAttemptId}`，不写 ready、不翻平、不回池，也不投递 failed 回执。每次尝试的成功、失败两种结局各给创建者邮箱投递恰一条 `from:"engine"` 的普通消息（不 urgent、不带投递租约、不唤醒、不插队；创建者无法确定时不投），正文是可解析 JSON：`{type:"member-provision-receipt",teamId,name,state:"ready"|"failed",at,sessionId?|error?}`。它是邮箱通知，不是新增协议帧。`xc_overview({view:"team"})` 的文本与 `payload.members[]` 同步显示同名成员的 `provisioning → ready|failed`，failed 带 error；`resultLocation` 指向该成员行与创建者邮箱。
+**v0.10.3 member-add 终态回执**：Phase 1 为每次供给生成 `provisionAttemptId` 落在成员行。后台 runner 在 Phase 3 写回前复核该 attempt id；若已被超时清扫或同名新进程取代，只落 `member-add-superseded{sessionId,attemptId,currentAttemptId}`，不写 ready、不翻平、不回池，也不投递 failed 回执。每次尝试的成功、失败两种结局各给创建者邮箱投递恰一条 `from:"engine"` 的普通消息（不 urgent、不带投递租约、不唤醒、不插队；创建者无法确定时不投），正文是可解析 JSON：`{type:"member-provision-receipt",teamId,name,state:"ready"|"failed",at,sessionId?|error?}`。它是邮箱通知，不是新增协议帧。`xc_overview({view:"team"})` 的文本与 `payload.members[]` 同步显示同名成员的 `provisioning → ready|failed`，failed 带 error；`resultLocation` 指向该成员行与创建者邮箱。
 
-`xc_relay` 对 peer 轴的投递回执（`PeerReceipt`）：`delivered | held | denied | refused | dropped | expired`。
+`xc_relay` 对 peer 轴的线上状态帧回执（`PeerStatusReceipt`）：`delivered | held | denied | refused | dropped | expired`。发送侧另有 `pending`（文件降级，见 §22.2）：表示已落接收方传输收件箱、本次未唤醒，待收方下次收件按入站策略接入，不是 `delivered`。
 非送达终态（dropped/expired/refused/denied）在摘要行如实改口为「未投递」并附原因与恢复动作——不自称「已投递」。
 `held` 件进隔离区待 `xc_review({axis:"peer"})` 放行；`expired` 为 hold 超 `XC_HOLD_TTL_MS`（缺省 12h）到期。
 
@@ -1968,8 +1968,8 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 |---|---|
 | blocked 恢复 | 重复申报只刷新原因与历史，恢复目标保留首次进入 blocked 前的状态；目标缺失或非法时回池并清属主、尝试号与指定受领。 |
 | 注入章 | 队内邮箱注入章只盖摘要输入集合（摘要生成时已在邮箱里的消息）；摘要之后到达的消息不盖注入章。 |
-| 派单与回报 | 实际追加回执时条件性带 `messageId`，供 `xc_read({scope:"mail", id, statusOnly:true})` 查询；duplicate、skipped、回池与无回执结果不补该键，其他工具的结果也不补 `messageId`。 |
-| 容量延期 | 顶层 `wakeDeferred` 保持联合类型：忙碌目标为字符串 `recipient-turn-running`，容量闸为 `WakeDeferral` 对象，透传 `reason`、`watermark`、`freeBytes`、`detail`、`cooldownMs`、`retryAfterMs`、`cooldownActive`。 |
+| 派单与回报 | 实际追加回执时条件性带 `messageId`，供 `xc_read({scope:"mail", id, statusOnly:true})` 查询；duplicate、skipped、回池与无回执结果不补该键，其他工具的结果也不补 `messageId`。`xc_idle` 与 `xc_team cancel` 的 `payload.note` 可指向 `statusOnly` 查询，但 payload 不带消息号。 |
+| 容量延期 | `xc_dispatch`/`xc_report` 本版补齐容量闸对象透传：忙碌目标为字符串 `recipient-turn-running`，容量闸为 `WakeDeferral` 对象，透传 `reason`、`watermark`、`freeBytes`、`detail`、`cooldownMs`、`retryAfterMs`、`cooldownActive`；`xc_relay` 已使用同一联合类型。 |
 | 原子写 | 默认严格替换；rename 重试耗尽即失败并保留旧文件，只有显式 `derived:true` 的可重建文件保留直接写回退。 |
 | 回执 | 邮箱降级统一说明「已落邮箱、本次未唤醒」；回执是投递时刻的状态，不承诺之后已被取走或补醒一定成功，终局按需用 `statusOnly` 查询。通知类回执在唤醒已发起但失败时如实说明；机器判断请用结构化字段，不要匹配 note 原文。 |
 | 首次协作示例 | README 首次协作示例补上认领后的 `in_progress` 回报与完成回报的 `result`；派单的受领指定、回池与同票活任务三处口径写准。 |
@@ -1978,12 +1978,12 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 
 ### 22.2 跨会话收件的最终设计
 
-- **inbox 恢复**：`xc_read({scope:"peer"})`、提交钩子与工具间隙在窥视或排空 queue 前，先恢复本会话的传输收件箱。恢复不先排空 inbox，而是逐条走与管道帧相同的入站策略和四道接入闸（限速、去重、环路、队列上限），再持锁按消息号清理已裁决行；崩溃落在入队与清理之间时，下次凭 queue 中的消息号去重。refuse、hold、drop 各落既有审计。接入限速是**每个发送方 30 条/10 秒**，不是一次恢复合计 30 件；超限件留待下一次恢复。
+- **inbox 恢复**：`xc_read({scope:"peer"})`、提交钩子与工具间隙在窥视或排空 queue 前，先恢复本会话的传输收件箱。恢复不先排空 inbox，而是逐条走与管道帧相同的入站策略和四道接入闸（限速、去重、环路、队列上限），再持锁按消息号清理已裁决行；崩溃落在入队与清理之间时，下次凭 queue 中的消息号去重。refuse、hold、drop 各落既有审计。MCP 服务进程内按**每个发送方 30 条/10 秒**接入；提交钩子每次运行都是新进程，实际是**每次运行每发送方至多 30 条**。超限件留待下一次恢复，不是一次恢复合计 30 件。发送侧文件降级追加与清理共用 inbox 文件锁；清理在删除或替换前再读一次 inbox，若内容已变则放弃本轮清理，下一轮再试。升级窗口内仍在无锁追加的旧版发送方，若追加恰好落在复读与替换之间，这一行仍会丢失（毫秒级窗口），所有进程都升到本版后不再出现。收件箱文件锁被占用超过 5 秒时，发送方的文件降级会显式失败（锁忙），不会报成已落收件箱。
 - **文件降级回执**：`via:"file"` 时发送方收到 `receipt:"pending"`，表示已落对方传输收件箱、待对方下次收件接入，不报 `delivered`；线上六态状态帧不变。
 - **工具读取与工具间隙**：两者都在同一把 peer 文件锁内完成「读取候选 → 渲染排布 → 只移除已展示条目」；未进入版面的消息原序留队，`remaining`/`leftover` 如实披露。`xc_read({scope:"peer"})` 的窗口读取同样只消费窗口内条目。
-- **提交钩子确认**：待出示消息先写入 `<queue>.pending-*` 持久记录，按消息号跟踪；只有摘要输出写出成功后才按消息号确认删除。写失败不确认，下一次提交重新出示；若进程在输出已写出而确认尚未完成时被杀，最坏重复展示一次。此处是 peer 队列的提交确认，不涉及队内邮箱的注入章；队内邮箱注入章只覆盖摘要输入集合（摘要生成时已在邮箱里的消息）。
-- **排空崩溃恢复**：正式队列不再先换名。持锁读正式文件、渲染排布，把余项写入同目录临时文件后原子替换；替换前正式文件始终完整可读。锁内遇到旧版遗留的 `<sid>.drain-*.jsonl` 时，按消息号合并去重写回正式队列，再删交换文件。
-- **升级窗口**：升级后首次收件会接入历史文件降级件，这是找回而非新投递；新旧进程并存时，旧版仍可能写出交换文件，由新版的兼容恢复接管。新版的 `.tmp` 后缀文件不被旧版当成队列。
+- **提交钩子确认**：待出示消息先写入 `<queue>.pending-<ts>-<rand>.jsonl` 持久记录，并附 `<pending>.owner.json` 记录属主进程号、进程起始时刻与提交标记；只有摘要输出写出成功后才按消息号确认删除。正式队列提交成功后尽力写入 `committed:true`；若该标记写入中断，恢复按「选中消息号是否已原子离开正式队列」推断提交结果。属主仍存活的在途 pending 仍计入已知消息号，但不被后一个重叠钩子重新出示。属主已死或超过 120 秒宽限期且尚未确认提交的 pending，若其消息号仍全部在正式队列，判定为提交前崩溃并删除这份无效暂存；工具面在消费队列证据前先做该判别，避免工具取件后证据消失。写失败或正式队列提交失败不确认，下一次提交重新出示；提交失败会尽力删除刚写的 pending 与属主记录。若进程在输出已写出而确认尚未完成时被杀，最坏重复展示一次。此处是 peer 队列的提交确认，不涉及队内邮箱的注入章；队内邮箱注入章只覆盖摘要输入集合（摘要生成时已在邮箱里的消息）。
+- **排空崩溃恢复**：正式队列不再先换名。持锁读正式文件、渲染排布，把余项写入同目录临时文件后原子替换；替换前正式文件始终完整可读。锁内遇到旧版遗留的 `<sid>.jsonl.drain-<ts>-<rand>` 时，按消息号合并去重写回正式队列，再删交换文件。
+- **升级窗口**：升级后首次收件会接入历史文件降级件，这是找回而非新投递；新旧进程并存时，旧版仍可能写出交换文件，由新版的兼容恢复接管。新版的 `<queue>.pending-*.jsonl` 不是旧版队列文件；原子写的 `<file>.<pid>.<uuid>.tmp` 也不会被旧版当成队列。
 
 ### 22.3 发布脚本隔离与归档属主
 

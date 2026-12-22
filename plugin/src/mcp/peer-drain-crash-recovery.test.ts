@@ -11,6 +11,7 @@ import { getPeerServices, resetPeerServicesForTests } from './peer-services.js';
 import { clearPeerSessionContext, setPeerSessionContext } from './peer-drain.js';
 import { handleRead } from './tools-read.js';
 import { payloadOf } from './protocol.js';
+import { stopPeerEndpoint } from '../transport/pipe.js';
 
 const fault = vi.hoisted(() => ({ failCommit: false, failSwapDelete: false, target: '' }));
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -36,12 +37,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 const dirs: string[] = [];
 const children: ReturnType<typeof spawn>[] = [];
-afterEach(() => {
+afterEach(async () => {
   fault.failCommit = false;
   fault.failSwapDelete = false;
   for (const child of children.splice(0)) child.kill();
   clearPeerSessionContext();
   resetPeerServicesForTests();
+  await stopPeerEndpoint();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 

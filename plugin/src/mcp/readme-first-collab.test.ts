@@ -15,7 +15,7 @@ let client: Awaited<ReturnType<typeof connectToolClient>>["client"];
 let closeClient: (() => Promise<void>) | undefined;
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "xc-v01011-06-"));
+  root = await mkdtemp(join(tmpdir(), "xc-readme-collab-"));
   stateRoot = join(root, ".crosschat");
   const now = Date.now();
   const team = newTeamState({ teamId: "default", founderKey: "a", now });

@@ -32,6 +32,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, connect, type Server, type Socket } from 'node:net';
 import { appendJsonl } from '../core/jsonl.js';
+import { appendPeerInboxLine } from '../core/peermsg.js';
 import { peerAuditLogFile as buildPeerAuditLogFile } from '../core/peerdir.js';
 import { readPeerRecord, removePeerRecord, touchPeerRecord } from '../core/peerregistry.js';
 import {
@@ -727,7 +728,7 @@ export async function sendPeerFrame(options: SendPeerFrameOptions): Promise<Send
     options.frame.type === 'msg'
   ) {
     try {
-      await appendJsonl(options.fallback.file, [options.fallback.line]);
+      await appendPeerInboxLine(options.fallback.file, options.fallback.line);
       return { ok: true, via: 'file', bytes: Buffer.byteLength(encoded, 'utf8') };
     } catch (error) {
       return {

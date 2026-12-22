@@ -50,7 +50,7 @@ describe('v0.10.11-08 发布冒测隔离', () => {
     }
   });
 
-  it('场景根路径含 .crosschat 段时在建目录前失败并提示更换 TEMP', async () => {
+  it('场景根路径含 .crosschat 段时在建子目录前失败并清理', async () => {
     const lib = await releaseLib();
     workspace = lib.createSmokeWorkspace();
     const parent = join(workspace.root, '.crosschat', 'tmp');

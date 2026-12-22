@@ -37,12 +37,12 @@
  * @module core/peermsg
  */
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, unlinkSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve, basename } from 'node:path';
 import { writeFileAtomic, stripLeadingBom } from './atomic.js';
 import { appendJsonl } from './jsonl.js';
-import { withFileLock } from './lock.js';
+import { withFileLock, pidAlive } from './lock.js';
 import type { MessageRef } from './types.js';
 // v0.6（C1，M3）：urgent-first 呈现序的唯一实现在 core/mailbox.ts（peermsg 与
 // hooks/shared、peer-drain 共用同一函数，规则不分叉）。
@@ -156,8 +156,11 @@ export const PEER_HOLD_TTL_MS = 12 * 60 * 60 * 1000;
 // 写入
 // ---------------------------------------------------------------------------
 
-/** 单文件排空/追加共用锁的等待上限；耗尽后由 lock.ts 抛 LockBusyError。 */
+/** Single-file drain/append lock wait limit. */
 const PEERMSG_LOCK_WAIT_MS = 5_000;
+
+/** A fresh pending record is not recovered while its owner may still be alive. */
+export const PEER_PENDING_GRACE_MS = 120_000;
 
 /**
  * v0.10.7：peermsg 跨进程锁的集中锁根目录名——建在 peer 根的**父目录**下。
@@ -219,6 +222,15 @@ export async function appendPeerInbox(root: string, sessionId: string, item: Pee
   await appendPeerQueueFile(peerInboxFile(root, sessionId), item);
 }
 
+/** Append one pre-encoded inbox line under the same lock used by cleanup. */
+export async function appendPeerInboxLine(file: string, line: string): Promise<void> {
+  await mkdir(dirname(file), { recursive: true });
+  const { stateRoot, name } = peerMsgFileLock(file);
+  await withFileLock(stateRoot, name, () => appendJsonl(file, [line]), {
+    waitMs: PEERMSG_LOCK_WAIT_MS,
+  });
+}
+
 /** Append one item to the delivery-level queue (post-gate, model visible). */
 export async function appendPeerQueue(root: string, sessionId: string, item: PeerQueueItem): Promise<void> {
   await appendPeerQueueFile(peerQueueFile(root, sessionId), item);
@@ -257,6 +269,115 @@ export function isPeerQueueItem(value: unknown): value is PeerQueueItem {
     && Array.isArray(item['hopChain']);
 }
 
+interface PeerPendingOwner {
+  pid: number;
+  startedAt: number;
+  committed?: boolean;
+}
+
+function pendingOwnerFile(pendingFile: string): string {
+  return `${pendingFile}.owner.json`;
+}
+
+async function peerMsgIds(file: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ids;
+    throw error;
+  }
+  for (const line of raw.split('\n')) {
+    try {
+      const parsed: unknown = JSON.parse(stripLeadingBom(line));
+      if (isPeerQueueItem(parsed)) ids.add(parsed.msgId);
+    } catch {
+      // Ignore damaged lines; valid ids still describe the atomic commit.
+    }
+  }
+  return ids;
+}
+
+/**
+ * Decide whether a pending batch is still owned, safely recoverable, or proof
+ * of a crash before the formal queue commit. The queue commit is atomic under
+ * this same lock: if every pending id is still queued, that commit did not
+ * happen, so the duplicate pending copy has no value.
+ */
+async function pendingRecoveryAction(
+  pendingFile: string,
+  queueFile: string,
+): Promise<'keep' | 'recover' | 'discard'> {
+  let owner: Partial<PeerPendingOwner>;
+  try {
+    owner = JSON.parse(readFileSync(pendingOwnerFile(pendingFile), 'utf8')) as Partial<PeerPendingOwner>;
+  } catch {
+    // Legacy or partially-written pending records have no live-owner proof.
+    return 'recover';
+  }
+  if (typeof owner.pid !== 'number' || typeof owner.startedAt !== 'number') return 'recover';
+  const liveOwner = Date.now() - owner.startedAt <= PEER_PENDING_GRACE_MS && pidAlive(owner.pid);
+  if (owner.committed === true) return liveOwner ? 'keep' : 'recover';
+  let pendingIds: Set<string>;
+  let queueIds: Set<string>;
+  try {
+    pendingIds = await peerMsgIds(pendingFile);
+    queueIds = await peerMsgIds(queueFile);
+  } catch {
+    return 'recover';
+  }
+  // We hold the queue lock, so a live owner cannot be between pending write
+  // and queue commit here. Still-queued ids therefore prove no commit happened.
+  if (pendingIds.size === 0 || [...pendingIds].every((id) => queueIds.has(id))) return 'discard';
+  return liveOwner ? 'keep' : 'recover';
+}
+
+async function discardUncommittedPeerPending(pendingFile: string): Promise<void> {
+  await rm(pendingFile, { force: true }).catch(() => undefined);
+  await rm(pendingOwnerFile(pendingFile), { force: true }).catch(() => undefined);
+  await rm(`${pendingFile}.merged`, { force: true }).catch(() => undefined);
+  await rm(`${pendingFile}.delete-audited`, { force: true }).catch(() => undefined);
+}
+
+/** Tool faces drop provably uncommitted pending copies before consuming queue evidence. */
+async function discardUncommittedPeerPendingLocked(queueFile: string): Promise<void> {
+  const dir = dirname(queueFile);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const prefix = `${basename(queueFile)}.pending-`;
+  for (const name of entries.filter((entry) => entry.startsWith(prefix) && entry.endsWith('.jsonl')).sort()) {
+    const pendingFile = join(dir, name);
+    if (await pendingRecoveryAction(pendingFile, queueFile) === 'discard') {
+      await discardUncommittedPeerPending(pendingFile);
+    }
+  }
+}
+
+/** Best-effort cleanup of crash leftovers; active atomic writes are far younger. */
+function sweepPeerMsgTempFilesLocked(file: string, entries: readonly string[]): void {
+  const dir = dirname(file);
+  const prefix = basename(file);
+  for (const name of entries) {
+    const temp = name.startsWith(prefix) && name.endsWith('.tmp');
+    const orphanMarker = (name.includes('.drain-') || name.includes('.pending-'))
+      && (name.endsWith('.merged') || name.endsWith('.delete-audited'))
+      && !existsSync(join(dir, name.replace(/\.(merged|delete-audited)$/, '')));
+    if (!temp && !orphanMarker) continue;
+    try {
+      if (Date.now() - statSync(join(dir, name)).mtimeMs <= PEER_PENDING_GRACE_MS) continue;
+      unlinkSync(join(dir, name));
+    } catch {
+      // Temp cleanup is best-effort and never blocks message recovery.
+    }
+  }
+}
+
 /** Merge legacy rename-swap leftovers by msgId and commit before deleting them. */
 async function recoverPeerSwapFilesLocked(file: string, kind: 'drain' | 'pending'): Promise<void> {
   const dir = dirname(file);
@@ -268,7 +389,20 @@ async function recoverPeerSwapFilesLocked(file: string, kind: 'drain' | 'pending
     throw error;
   }
   const prefix = `${basename(file)}.${kind}-`;
-  const swaps = entries.filter((name) => name.startsWith(prefix) && !name.endsWith('.merged') && !name.endsWith('.delete-audited')).sort().map((name) => join(dir, name));
+  sweepPeerMsgTempFilesLocked(file, entries);
+  const allSwaps = entries.filter((name) => name.startsWith(prefix)
+    && !name.endsWith('.merged') && !name.endsWith('.delete-audited')
+    && (kind !== 'pending' || name.endsWith('.jsonl'))).sort().map((name) => join(dir, name));
+  const swaps: string[] = [];
+  for (const swap of allSwaps) {
+    if (kind !== 'pending') {
+      swaps.push(swap);
+      continue;
+    }
+    const action = await pendingRecoveryAction(swap, file);
+    if (action === 'discard') await discardUncommittedPeerPending(swap);
+    else if (action === 'recover') swaps.push(swap);
+  }
   if (swaps.length === 0) return;
   const unmerged = swaps.filter((swap) => !existsSync(`${swap}.merged`));
   if (unmerged.length === 0) {
@@ -326,6 +460,7 @@ async function removeMergedPeerSwaps(root: string, swaps: readonly string[], kin
       await rm(swap, { force: true });
       await rm(`${swap}.merged`, { force: true });
       await rm(`${swap}.delete-audited`, { force: true });
+      await rm(pendingOwnerFile(swap), { force: true }).catch(() => undefined);
     } catch {
       const auditMarker = `${swap}.delete-audited`;
       if (!existsSync(auditMarker)) {
@@ -357,6 +492,7 @@ async function drainPeerFileLocked(
   mode: 'consume' | 'pending' = 'consume',
 ): Promise<PeerDrainResult & { selection?: ReadonlySet<string>; remaining?: number; pendingFile?: string }> {
   await recoverPeerSwapFilesLocked(file, 'drain');
+  if (mode === 'consume') await discardUncommittedPeerPendingLocked(file);
   let raw: string;
   try {
     raw = await readFile(file, 'utf8');
@@ -404,12 +540,38 @@ async function drainPeerFileLocked(
   const leftoverLines = ordered.filter((entry) => !consumedSet.has(entry.item)).map((entry) => entry.line);
   const next = leftoverLines.length > 0 ? `${leftoverLines.join('\n')}\n${fragment}` : fragment;
   let pendingFile: string | undefined;
+  let pendingOwner: string | undefined;
+  let pendingOwnerRecord: PeerPendingOwner | undefined;
   if (mode === 'pending' && consumed.length > 0) {
     pendingFile = `${file}.pending-${Date.now()}-${randomUUID().slice(0, 8)}.jsonl`;
-    await writeFileAtomic(pendingFile, `${consumed.map((entry) => entry.line).join('\n')}\n`);
+    pendingOwner = pendingOwnerFile(pendingFile);
+    pendingOwnerRecord = {
+      pid: process.pid,
+      startedAt: Math.round(Date.now() - process.uptime() * 1000),
+      committed: false,
+    };
+    await writeFileAtomic(pendingOwner, `${JSON.stringify(pendingOwnerRecord)}\n`);
+    try {
+      await writeFileAtomic(pendingFile, `${consumed.map((entry) => entry.line).join('\n')}\n`);
+    } catch (error) {
+      await rm(pendingOwner, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
-  if (next === '') await rm(file, { force: true });
-  else await writeFileAtomic(file, next);
+  try {
+    if (next === '') await rm(file, { force: true });
+    else await writeFileAtomic(file, next);
+  } catch (error) {
+    if (pendingFile !== undefined) await rm(pendingFile, { force: true }).catch(() => undefined);
+    if (pendingOwner !== undefined) await rm(pendingOwner, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  if (pendingOwner !== undefined && pendingOwnerRecord !== undefined) {
+    // If this marker write is interrupted, recovery infers the committed state
+    // from the selected ids having left the formal queue atomically.
+    await writeFileAtomic(pendingOwner, `${JSON.stringify({ ...pendingOwnerRecord, committed: true })}\n`)
+      .catch(() => undefined);
+  }
   return { items, malformed, selection, remaining: ordered.length - consumed.length, pendingFile };
 }
 
@@ -479,8 +641,10 @@ export async function confirmPeerQueuePending(
         return true;
       }
     });
-    if (kept.length === 0) await rm(pendingFile, { force: true });
-    else await writeFileAtomic(pendingFile, `${kept.join('\n')}\n`);
+    if (kept.length === 0) {
+      await rm(pendingFile, { force: true });
+      await rm(pendingOwnerFile(pendingFile), { force: true }).catch(() => undefined);
+    } else await writeFileAtomic(pendingFile, `${kept.join('\n')}\n`);
   }, { waitMs: PEERMSG_LOCK_WAIT_MS });
 }
 
@@ -490,15 +654,19 @@ export async function peerPendingMessageIds(root: string, sessionId: string): Pr
   const ids = new Set<string>();
   try {
     const entries = await readdir(dirname(file));
-    for (const name of entries.filter((entry) => entry.startsWith(`${basename(file)}.pending-`))) {
-      const raw = await readFile(join(dirname(file), name), 'utf8');
-      for (const line of raw.split('\n')) {
-        try {
-          const parsed = JSON.parse(stripLeadingBom(line)) as { msgId?: unknown };
-          if (typeof parsed.msgId === 'string') ids.add(parsed.msgId);
-        } catch {
-          // Ignore incomplete pending lines; the file itself remains authoritative.
+    for (const name of entries.filter((entry) => entry.startsWith(`${basename(file)}.pending-`) && entry.endsWith('.jsonl'))) {
+      try {
+        const raw = await readFile(join(dirname(file), name), 'utf8');
+        for (const line of raw.split('\n')) {
+          try {
+            const parsed = JSON.parse(stripLeadingBom(line)) as { msgId?: unknown };
+            if (typeof parsed.msgId === 'string') ids.add(parsed.msgId);
+          } catch {
+            // Ignore incomplete pending lines; the file itself remains authoritative.
+          }
         }
+      } catch {
+        // A concurrent confirmation may remove one pending file; keep other ids.
       }
     }
   } catch {
@@ -615,7 +783,7 @@ export async function discardPeerInboxMessages(
   root: string,
   sessionId: string,
   msgIds: ReadonlySet<string>,
-): Promise<number> {
+): Promise<number | undefined> {
   const file = peerInboxFile(root, sessionId);
   const { stateRoot, name } = peerMsgFileLock(file);
   return withFileLock(stateRoot, name, async () => {
@@ -647,6 +815,17 @@ export async function discardPeerInboxMessages(
       kept.push(line);
     }
     const next = kept.length > 0 ? `${kept.join('\n')}\n` : '';
+    // Older senders do not take this lock. If one appended after our first
+    // snapshot, leave the inbox intact for the next recovery instead of
+    // replacing or deleting that newly appended line.
+    let latest: string;
+    try {
+      latest = await readFile(file, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      throw error;
+    }
+    if (latest !== raw) return undefined;
     if (next === '') await rm(file, { force: true });
     else if (next !== raw) {
       await mkdir(dirname(file), { recursive: true });

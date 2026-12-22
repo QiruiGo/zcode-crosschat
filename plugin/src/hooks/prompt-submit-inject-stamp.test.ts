@@ -39,11 +39,6 @@ vi.mock('./shared.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../core/peermsg.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../core/peermsg.js')>()),
-  drainPeerQueue: async () => [],
-}));
-
 import { bindName, writeSession } from '../core/registry.js';
 import { appendMailboxLocked, createMessage, limboCandidateMessages, mutateMailbox, readMailbox } from '../core/mailbox.js';
 import { withTeamLock } from '../core/lock.js';
@@ -53,7 +48,7 @@ let root: string;
 let stateRoot: string;
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), 'xc-v01011-02-'));
+  root = await mkdtemp(join(tmpdir(), 'xc-inject-stamp-'));
   stateRoot = join(root, '.crosschat');
   hookState.stateRoot = stateRoot;
   hookState.workspace = root;
@@ -87,7 +82,7 @@ async function runHook(): Promise<string> {
   try {
     vi.resetModules();
     await import('./prompt-submit.js');
-    for (let i = 0; i < 100 && writes.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
   } finally {
     spy.mockRestore();
   }

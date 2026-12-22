@@ -40,7 +40,7 @@ async function fixture() {
   };
   const queueFile = peerQueueFile(peerRoot, sid);
   const pendingFiles = () => existsSync(dirname(queueFile))
-    ? readdirSync(dirname(queueFile)).filter((name) => name.includes('.pending-'))
+    ? readdirSync(dirname(queueFile)).filter((name) => name.includes('.pending-') && name.endsWith('.jsonl'))
     : [];
   const inboundAudits = () => {
     const file = join(stateRoot, 'logs', 'engine.jsonl');

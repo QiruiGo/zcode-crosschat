@@ -40,7 +40,6 @@
 `--keep-stage` 仅用于失败排障；正常发布不传。硬指标：包 ≤8 MB、文件数 ≤300、README ≤220 行（步骤 4 实测）。）
 
 ## 4. 本地验证（上传前）
-tar 属主自检要求不带 `--numeric-owner` 的清单仍显示 0/0（bsdtar 为 0 0）；打包冒测使用临时目录内的独立场景与显式最小环境，正常或失败退出都会清理场景目录。
 - `tar -tzf .scratch-release/zcode-crosschat-<VERNUM>-prebuilt-slim.tar.gz | head`
   → 顶层 `zcode-crosschat-<VERNUM>/`，含 `marketplace.json` 与 `plugin/dist/mcp/server.mjs`
 - 瘦身后形态（v0.9.4 B1/B2，逐条实测记入验收证据）：
@@ -50,7 +49,7 @@ tar 属主自检要求不带 `--numeric-owner` 的清单仍显示 0/0（bsdtar �
   - README ≤220 行：解包后 `wc -l README.md`（v0.9.3 树为搬迁前旧文；v0.9.4 起 ≤220）
   - 包内无 CRLF：`grep -rl $'\r' <解包目录>` 为空
   - 生产文件在场：`plugin/dist/{mcp/server.mjs,mcp/wake-helper.mjs,hooks/*.mjs}`、`plugin/hooks/hooks.json`、
-    `plugin/skills/`（2）、`plugin/commands/`（8）、`docs/`、`plugin/src` 生产文件（70）、`README.md`、`LICENSE`
+    `plugin/skills/`（2）、`plugin/commands/`（8）、`docs/`、`plugin/src` 生产文件（85）、`README.md`、`LICENSE`
 - 隔离装一次：预构建包**不需要 npm install**（dist 自包含，零件箱已裁）。必须在临时空目录中同时重写
   Windows 的 `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`（POSIX 只需 `HOME`），再调用宿主 CLI；
   这些变量要在同一条命令链中生效，不能只改其中一个。通用 Bash 示例（`<解包目录>` 换成实际绝对路径）：

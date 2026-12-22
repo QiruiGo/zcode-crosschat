@@ -37,7 +37,7 @@ let client: Client;
 let closeClient: (() => Promise<void>) | undefined;
 
 async function openFixture(): Promise<void> {
-  root = await mkdtemp(join(tmpdir(), "xc-v01011-05-"));
+  root = await mkdtemp(join(tmpdir(), "xc-receipt-snapshot-"));
   roots.push(root);
   stateRoot = join(root, ".crosschat");
   const now = Date.now();

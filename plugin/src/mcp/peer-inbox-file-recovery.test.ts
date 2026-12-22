@@ -13,12 +13,14 @@ import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { writePeerKeyFile, writePeerRecord } from '../core/peerregistry.js';
 import { appendPeerInbox, appendPeerQueue, drainPeerQueue, readPeerQueue } from '../core/peermsg.js';
 import { localPidDomain, peerAuditLogFile, peerInboxFile, peerRecordFile, writePeerBaseRecord } from '../core/peerdir.js';
+import { stopPeerEndpoint } from '../transport/pipe.js';
 
 const dirs: string[] = [];
 const children: ReturnType<typeof spawn>[] = [];
-afterEach(() => {
+afterEach(async () => {
   clearPeerSessionContext(); resetPeerServicesForTests();
   for (const child of children.splice(0)) child.kill();
+  await stopPeerEndpoint();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 

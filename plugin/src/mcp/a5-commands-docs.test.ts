@@ -511,7 +511,8 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.11；README 自 v0.9
 
     const limitations = readRel('docs/LIMITATIONS.md');
     expect(limitations.match(/^\d+\. \*\*/gm)).toHaveLength(40);
-    expect(limitations).toContain('每个发送方 30 条/10 秒接入');
+    expect(limitations).toContain('MCP 服务进程内按每个发送方 30 条/10 秒接入');
+    expect(limitations).toContain('每次运行每发送方至多 30 条');
     expect(limitations).toContain('工具回执是投递时刻的状态');
     expect(limitations).toContain('恢复目标保留首次');
     expect(limitations).toContain('rename 重试耗尽');

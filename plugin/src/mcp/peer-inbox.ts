@@ -166,8 +166,10 @@ export async function recoverPeerInbox(deps: ToolDeps, root: string, sessionId: 
     const receiver = items.length > 0 ? await readReceiverModeClass(root, sessionId) : undefined;
     const processed = await readPeerInboxProcessedIds(root, sessionId);
     const processedIds = new Set<string>();
+    const blockedSenders = new Set<string>();
     let ledgerFailed = false;
     for (const item of items) {
+      if (blockedSenders.has(item.from)) continue;
       if (processed.has(item.msgId)) {
         processedIds.add(item.msgId);
         continue;
@@ -180,18 +182,21 @@ export async function recoverPeerInbox(deps: ToolDeps, root: string, sessionId: 
       if (!knownIds.has(item.msgId)) {
         const result = await acceptPeerItem(deps, root, sessionId, item, receiver?.cls, undefined, true);
         if (result.state === 'dropped'
-          && (result.detail?.startsWith('rate-limited:') || result.detail?.startsWith('queue-full:'))) continue;
+          && (result.detail?.startsWith('rate-limited:') || result.detail?.startsWith('queue-full:'))) {
+          blockedSenders.add(item.from);
+          continue;
+        }
       }
       if (!(await markPeerInboxProcessed(root, sessionId, item.msgId))) ledgerFailed = true;
       processed.add(item.msgId);
       processedIds.add(item.msgId);
     }
-    let malformed = 0;
+    let malformed: number | undefined = 0;
     let discarded = false;
     try {
       malformed = await discardPeerInboxMessages(root, sessionId, processedIds);
-      discarded = true;
-      if (malformed > 0) await logPeerEvent(root, { event: "peer-inbox-malformed", malformed });
+      discarded = malformed !== undefined;
+      if (malformed !== undefined && malformed > 0) await logPeerEvent(root, { event: "peer-inbox-malformed", malformed });
     } catch (error) {
       // Verdicts are durable; an occupied inbox can be cleaned up next time.
       await logPeerEvent(root, { event: "peer-inbox-discard-error", message: error instanceof Error ? error.message : String(error) });

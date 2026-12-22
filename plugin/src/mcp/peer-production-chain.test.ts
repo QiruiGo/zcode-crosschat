@@ -16,6 +16,7 @@ import { createToolCore } from './core.js';
 import { withPeerDrain } from './peer-drain.js';
 import { getPeerServices, resetPeerServicesForTests } from './peer-services.js';
 import { clearPeerSessionContext, setPeerSessionContext } from './peer-drain.js';
+import { stopPeerEndpoint } from '../transport/pipe.js';
 
 const ledgerFault = vi.hoisted(() => ({ write: false, read: false }));
 const inboxFault = vi.hoisted(() => ({ remove: false }));
@@ -45,12 +46,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 });
 
 const dirs: string[] = [];
-afterEach(() => {
+afterEach(async () => {
   ledgerFault.write = false;
   ledgerFault.read = false;
   inboxFault.remove = false;
   clearPeerSessionContext();
   resetPeerServicesForTests();
+  await stopPeerEndpoint();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
