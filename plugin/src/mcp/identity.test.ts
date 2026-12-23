@@ -136,6 +136,12 @@ describe("identity: hook 路径（§2.3-1/3）", () => {
 
 describe("identity: wakeToken 路径（§2.3-4）", () => {
   it("nonce 命中 → 绑定 + 服务端代写 sessions/<sid>.json + nonce 标记 used", async () => {
+    const now = Date.now();
+    await writeTeam(stateRoot, {
+      teamId: "default", name: "default", founderKey: "a", leadKey: "a", phase: "open",
+      members: [{ key: "a", sessionId: "sess-w", role: "peer", joinedAt: now, lastSeen: now }],
+      tasks: [], seq: 0, createdAt: now,
+    } as TeamState);
     const { token } = await createWakeNonce(stateRoot, { teamId: "default", agentKey: "a", sid: "sess-w" });
     const conn = nextConn();
     const out = await xcRegister(stateRoot, { name: "a", sessionId: "sess-w", wakeToken: token }, conn);
@@ -150,6 +156,12 @@ describe("identity: wakeToken 路径（§2.3-4）", () => {
   });
 
   it("已用 nonce → invalid_params；不匹配的 sid → invalid_params；未知 token → invalid_params", async () => {
+    const now = Date.now();
+    await writeTeam(stateRoot, {
+      teamId: "default", name: "default", founderKey: "a", leadKey: "a", phase: "open",
+      members: [{ key: "a", sessionId: "sess-w", role: "peer", joinedAt: now, lastSeen: now }],
+      tasks: [], seq: 0, createdAt: now,
+    } as TeamState);
     const { token } = await createWakeNonce(stateRoot, { teamId: "default", agentKey: "a", sid: "sess-w" });
     await xcRegister(stateRoot, { name: "a", sessionId: "sess-w", wakeToken: token }, nextConn());
 
@@ -229,14 +241,17 @@ describe("identity: removed 成员注册拒绝（v0.2 §7.4-I5）", () => {
     expect(nonce?.used).toBeUndefined(); // 未消费
   });
 
-  it("provisioning / 无 state（v0.1.0 旧记录）→ 注册照常通过（重供给与 peer 兼容不破门）", async () => {
+  it("provisioning without a current welcome ticket is refused; legacy rows remain compatible", async () => {
     await writeSession(stateRoot, { sessionId: "sess-a", cwd: workDir, startedAt: 1, lastSeen: Date.now() });
     await xcRegister(stateRoot, { name: "a", sessionId: "sess-a" }, nextConn());
 
     await setMemberState(stateRoot, "a", "provisioning");
-    const conn = nextConn();
-    const ok1 = await xcRegister(stateRoot, { name: "a", sessionId: "sess-a" }, conn);
-    expect(ok1.via).toBe("hook");
+    const rejected = await errorPayload(() =>
+      xcRegister(stateRoot, { name: "a", sessionId: "sess-a" }, nextConn()),
+    );
+    expect(rejected.error).toBe("name_taken");
+    expect((await readTeam(stateRoot, "default"))!.members.find((m) => m.key === "a"))
+      .toMatchObject({ sessionId: "sess-a", state: "provisioning" });
 
     // 回到 legacy（无 state）：手工写回 team.json，去掉 state 字段。
     const raw = JSON.parse(await readFile(join(stateRoot, "teams", "default", "team.json"), "utf8")) as {

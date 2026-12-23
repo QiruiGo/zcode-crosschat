@@ -160,6 +160,7 @@ describe("v0.9.7 I1（V096-15）：wake 路径同样合并写", () => {
   it("wakeToken 路径注册成功后 pid 不被盖章抹掉（同一盖章代码面）", async () => {
     await seedSessionRecord("sess-i1-wk");
     await seedBaseRecord("sess-i1-wk");
+    await xcRegister(stateRoot, { name: "m", sessionId: "sess-i1-wk" }, nextConn(), { peerRoot });
     const { token: wake } = await createWakeNonce(stateRoot, { teamId: "default", agentKey: "m", sid: "sess-i1-wk" });
 
     const pidBefore = (await readPeerBaseRecord(peerRoot, "sess-i1-wk"))?.pid;

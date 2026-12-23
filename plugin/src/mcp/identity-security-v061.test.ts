@@ -200,6 +200,8 @@ describe("安全对-1（P0）：队内轴注册校验 sessionId 归属与活性�
   });
 
   it("wake 路径不受 sid 闸影响（一次性 nonce 已是归属证明；无头回合可与交互会话同 sid）", async () => {
+    await anchorSession("sess-w1");
+    await xcRegister(stateRoot, { name: "w1", sessionId: "sess-w1" }, nextConn(), { peerRoot });
     const { token } = await createWakeNonce(stateRoot, { teamId: "default", agentKey: "w1", sid: "sess-w1" });
     const livePid = await startSleeper();
     await writePeerRecord(peerRoot, peerRecord(livePid, "w1", "sess-w1"));

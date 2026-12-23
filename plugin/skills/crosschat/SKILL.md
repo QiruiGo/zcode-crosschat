@@ -20,7 +20,8 @@ description: 跨独立 zcode 会话的团队协作协议：队长（lead）拆�
 - 每条 MCP 连接必须先 `xc_identify` 绑定身份，之后所有需要身份的工具都**不需要也不能传 from/caller 参数**——身份一律取当前连接的绑定身份。
 - 交互会话的正常路径：SessionStart / UserPromptSubmit 钩子已把你的 sessionId 写入注册表并注入上下文。注册用 `xc_identify({ "name": "<花名>", "sessionId": "<注入给你的 sid>" })`。**sessionId 取钩子注入值，不要编造**。
 - 花名用短小写英文（如 `a`、`b`、`builder`）；**`lead` 和 `default` 是保留名，不可使用**；同名或同 sid 已被绑定会被拒绝（`name_taken`），换一个名字重试即可。
-- 被 `--resume` 无头唤醒的回合：唤醒 prompt 里会**显式给出你的 sid 与一次性 wakeToken**，注册时一并带上 `wakeToken`（每个被驱动的回合都要重新注册——这是正常现象，不是故障）。
+- 被 `--resume` 无头唤醒的回合：唤醒 prompt 里会**显式给出你的 sid 与一次性 wakeToken**，注册时一并带上 `wakeToken`（每个被驱动的回合都要重新注册——这是正常现象，不是故障）。票据必须对应当前成员行；欢迎票还要求当前 provisioning 与相同供给代次，旧票或 provisioning 行的普通票会被拒绝且不消费。
+- 改名与占用：`names.json` 缺项不会释放已占用成员；无票注册不能夺取 provisioning 行。任一方向仍有 pending/approved 在途转办时不要直接改名，先完成或等待请求终态；花名易主后旧请求不自动接续。停员后不要用同名 `xc_identify` 重注册，收尾只读取明确指定的消息。
 - **职能声明 `duty`**（v0.10.0 起，可选）：注册时用 `duty:"<一句话：这个会话负责什么>"` 说清自己的职能（≤120 字符，控制字符清掉；缺省 = 不声明，一切照常）。它落进 `team.json` 成员行，改名/takeover/重新供给都不丢，`xc_overview` 成员行与 `xc_read({scope:"handoff"})` 花名册可见——换主控时，新主控看花名册即可知道谁负责什么（lead 换代或记忆丢失，团队「谁负责什么」的知识不清零）。lead 建员时同样可给（`xc_team({action:"member-add", duty:"…"})`）。
 - `xc_overview` / `xc_doctor` 无需注册即可调用（只读观测）。
 

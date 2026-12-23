@@ -31,7 +31,7 @@ describe("v0.10.3 late welcome registration guard", () => {
   it("allows the current provisioning attempt to register normally", async () => {
     const team = {
       teamId: "default", name: "default", founderKey: "ldr", leadKey: "ldr", phase: "open",
-      members: [{ key: "m", sessionId: "", role: "worker", state: "provisioning", provisionAttemptId: "attempt-1", joinedAt: 1, lastSeen: 1 }],
+      members: [{ key: "m", sessionId: "sess_current", role: "worker", state: "provisioning", provisionAttemptId: "attempt-1", joinedAt: 1, lastSeen: 1 }],
       tasks: [], seq: 0, createdAt: 1,
     } as TeamState;
     await writeTeam(stateRoot, team);

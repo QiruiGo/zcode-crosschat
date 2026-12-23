@@ -33,6 +33,7 @@ const sharedMocks = vi.hoisted(() => ({
   logHookEvent: vi.fn(async (_stateRoot: string, _event: unknown) => {}),
   auditHookFailure: vi.fn(async () => {}),
   boundNamesForSession: vi.fn(async () => ["alice"]),
+  boundNameStillOwned: vi.fn(async () => true),
   unreadSummary: vi.fn(async () => ({
     count: 0,
     senders: [] as string[],
