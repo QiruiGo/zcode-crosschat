@@ -40,7 +40,7 @@ import { logEngineEvent } from "../core/log.js";
 import { readNames, readSession, unbindName, bindName, findInflightWakeNonce, WAKE_INFLIGHT_MS } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
 import { DEFAULT_TEAM_ID, TERMINAL_TASK_STATUSES, sanitizeDuty } from "../core/types.js";
-import type { MemberRole } from "../core/types.js";
+import type { MemberRole, TeamState } from "../core/types.js";
 import { memberOpenTasks, readTeam, setMemberDuty, writeTeam } from "../core/teamstate.js";
 import { revokeAttempt } from "../core/graph.js";
 import { peerRootFromEnv } from "../core/peerdir.js";
@@ -363,22 +363,27 @@ async function takeoverGates(
     }
   }
 }
-/** 接管执行（调用方已持组合锁）：名下 OPEN 任务回池 + 创建者回执。 */
+/** 接管执行（调用方已持组合锁）：内存撤销；与成员换绑共用同一次团队写板，回执只准备。 */
 async function takeoverRevokeTasksLocked(
-  stateRoot: string,
+  team: TeamState | undefined,
   agentKey: string,
   by: string,
   now: number,
-): Promise<Array<{ taskId: string; title: string; previousStatus: string }>> {
+): Promise<{
+  revoked: Array<{ taskId: string; title: string; previousStatus: string }>;
+  receipts: Array<{ to: string; message: ReturnType<typeof createMessage> }>;
+  team: TeamState | undefined;
+}> {
   const revoked: Array<{ taskId: string; title: string; previousStatus: string }> = [];
-  const team = await readTeam(stateRoot, TEAM_ID);
-  if (team === undefined) return [];
+  const receipts: Array<{ to: string; message: ReturnType<typeof createMessage> }> = [];
+  if (team === undefined) return { revoked, receipts, team };
   for (const task of memberOpenTasks(team.tasks, agentKey)) {
     const previousStatus = task.status;
     revokeAttempt(task, { event: "revoked-rebind-takeover", by, now });
     revoked.push({ taskId: task.id, title: task.title, previousStatus });
     // 创建者回执（复用僵尸清扫/成员停止的回执形态；不带 sourceAttemptId——
     // 收回后任务无当前 attempt，携带旧 token 会被 isCurrentMail 判陈旧）。
+    // v0.10.12-09：先预分配消息，写板成功且注册换绑完成后才追加。
     const receipt = createMessage(
       agentKey,
       task.createdBy,
@@ -392,7 +397,7 @@ async function takeoverRevokeTasksLocked(
       }),
       { taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: task.status, deliveryClaimedAt: now },
     );
-    await appendMailboxLocked(stateRoot, TEAM_ID, task.createdBy, receipt);
+    receipts.push({ to: task.createdBy, message: receipt });
   }
   // 被接管名 == leadKey：追加 leadHistory（reason=member-rebind-takeover，L-n2）。
   if (team.leadKey === agentKey) {
@@ -404,9 +409,7 @@ async function takeoverRevokeTasksLocked(
       reason: "member-rebind-takeover",
     });
   }
-  await writeTeam(stateRoot, team);
-
-  return revoked;
+  return { revoked, receipts, team };
 }
 
 /**
@@ -833,11 +836,35 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
           });
         }
         await takeoverGates(deps, newKey, rawArgs.sessionId, rosterMember.sessionId, now, false);
-        revoked = await takeoverRevokeTasksLocked(deps.stateRoot, newKey, `takeover-by:${rawArgs.sessionId}`, now);
+        const previousBinding = lockedNames[newKey]!;
+        const takeover = await takeoverRevokeTasksLocked(lockedTeam, newKey, `takeover-by:${rawArgs.sessionId}`, now);
+        revoked = takeover.revoked;
         await unbindName(deps.stateRoot, newKey, rosterMember.sessionId);
-        return xcRegisterLocked(deps.stateRoot, {
-          name: rawArgs.name, sessionId: rawArgs.sessionId, role: rawArgs.role,
-        }, connectionKey, { peerRoot: peerRootFromEnv(deps.env), allowMemberRebind: true }, true);
+        let outcome: Awaited<ReturnType<typeof xcRegisterLocked>>;
+        try {
+          outcome = await xcRegisterLocked(deps.stateRoot, {
+            name: rawArgs.name, sessionId: rawArgs.sessionId, role: rawArgs.role,
+          }, connectionKey, {
+            peerRoot: peerRootFromEnv(deps.env), allowMemberRebind: true, preparedTeam: takeover.team,
+          }, true);
+        } catch (error) {
+          // The single team write did not commit: restore the pre-takeover name
+          // binding as well, so a failed member rebind leaves the old holder usable.
+          try {
+            await bindName(deps.stateRoot, newKey, previousBinding);
+          } catch (rollbackError) {
+            await logEngineEvent(deps.stateRoot, {
+              event: "takeover-name-rollback-failed", teamId: TEAM_ID, agentKey: newKey,
+              sessionId: rawArgs.sessionId, error: String(rollbackError),
+            });
+          }
+          throw error;
+        }
+        // 任务回池与成员换绑已在同一次写板中提交；成功后才允许追加回执。
+        for (const receipt of takeover.receipts) {
+          await appendMailboxLocked(deps.stateRoot, TEAM_ID, receipt.to, receipt.message);
+        }
+        return outcome;
       });
       // v0.10.0（组 D / G-25）：接管可同时（重）声明职能；未声明则既有 duty 随
       // 成员行原样保留（joinTeam 的 upsert spread）——「换代不丢知识」。

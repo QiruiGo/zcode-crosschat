@@ -493,7 +493,7 @@ export async function xcRegisterLocked(
   stateRoot: string,
   args: RegisterArgs,
   connectionKey: string,
-  options: { peerRoot?: string; allowMemberRebind?: boolean } = {},
+  options: { peerRoot?: string; allowMemberRebind?: boolean; preparedTeam?: TeamState } = {},
   locksHeld = false,
 ): Promise<RegisterOutcome> {
   const name = args.name.trim();
@@ -537,7 +537,7 @@ export async function xcRegisterLocked(
     // xc_team member-add 幂等重供给——供给流程会先把 roster state 置回 provisioning
     // 再发欢迎 prompt（W2 契约 §6.4），故正常的重供给注册不受此门影响。
     // 先于 wake/hook 分支：不给 removed 会话消费任何一次性 nonce 的机会。
-    const teamNow = await readTeam(stateRoot, teamId);
+    const teamNow = options.preparedTeam ?? await readTeam(stateRoot, teamId);
     if (teamNow !== undefined) {
       const stopped = teamNow.members.find((m) => m.key === agentKey && memberState(m) === "removed");
       if (stopped !== undefined) {
@@ -795,7 +795,7 @@ export async function xcRegisterLocked(
     let team: TeamState;
     let join: Awaited<ReturnType<typeof joinTeam>>;
     try {
-      join = await joinTeam(stateRoot, teamId, agentKey, sessionId, role, now, warnings);
+      join = await joinTeam(stateRoot, teamId, agentKey, sessionId, role, now, warnings, options.preparedTeam);
       team = join.team;
     } catch (err) {
       await unbindName(stateRoot, agentKey, sessionId); // 条件回滚：仍指向本 sid 才删
@@ -973,8 +973,9 @@ async function joinTeam(
   role: MemberRole,
   now: number,
   warnings: string[],
+  prepared?: TeamState,
 ): Promise<{ team: TeamState; created: boolean; memberExisted: boolean; previousSessionId?: string }> {
-  const found = await readTeam(stateRoot, teamId);
+  const found = prepared ?? await readTeam(stateRoot, teamId);
   if (found === undefined) {
     const resetWarning = await noteTeamReset(stateRoot, teamId);
     if (resetWarning !== undefined) warnings.push(resetWarning);
