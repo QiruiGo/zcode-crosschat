@@ -1,5 +1,5 @@
 {
-  "nodePath": "C:/Program Files/nodejs/node.exe",
+  "nodePath": "node",
   "counts": { "tools": 10, "commands": 8, "hooks": 3, "skills": 2 },
   "derivedWhitelist": [
     "core/capacity.ts:cacheFile",
@@ -17,7 +17,15 @@
   "testMappings": {
     "A01": ["core/types.test.ts", "core/teamstate.test.ts"],
     "A03": ["mcp/tools-v01012-07.test.ts"],
-    "A04": ["mcp/tools.test.ts"],
+    "A04": [
+      "mcp/tools.test.ts",
+      "mcp/write-overlap.test.ts",
+      "mcp/dispatch-id-reservation.test.ts",
+      "mcp/tools-overview-wake-summary.test.ts",
+      "mcp/server-interrupt-v0106.test.ts",
+      "core/policy.test.ts",
+      "core/snapshot.test.ts"
+    ],
     "A05": ["mcp/identity-v01012-occupancy.test.ts", "hooks/session-start-v01012-ticket.test.ts"],
     "A07": ["mcp/tools-review-boundaries.test.ts", "mcp/lane-e-v01012.test.ts"],
     "A09": ["mcp/request-observation-v01012.test.ts"],
@@ -69,8 +77,7 @@
       "target": "plugin/src/mcp/server.ts",
       "anchor": "  decorateToolCallsWithPendingInterruptNotice(server, deps);",
       "replacement": "  // 变异：不注册插队提示装饰器",
-      "tests": ["mcp/server-v098-j3.test.ts"],
-      "knownGap": true
+      "tests": ["mcp/server-v098-j3.test.ts", "mcp/server-interrupt-v0106.test.ts"]
     },
     {
       "id": "M07",

@@ -66,7 +66,8 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.10（05 复审后修订）：级联写板失败披露、多收件人补发、通知审计与唤醒门增量，xc_team 描述 duty 行号 3273→3399，内容断言不变。
  *  v0.10.10（05 收口修订）：审计字段恢复、warnings 合并与多目标唤醒增量，xc_report urgent 参数 137→138、工具描述 1793→1799、xc_team 描述 duty 3399→3484，内容断言不变。
  *  v0.10.10（05 收口补丁）：completed 重报条件与下游读失败文案增量，xc_team 描述 duty 3484→3504，内容断言不变。v0.10.11 容量延后对象透传并拆分审计字段，xc_report 工具描述 1801→1813，内容断言不变。v0.10.11 派单回报新增 messageId，xc_report 工具描述 1813→1815，内容断言不变。v0.10.11 通知类失败第三态与回执文案增量，xc_team 描述 duty 行号 3548→3558，内容断言不变。v0.10.11 取消补发失败字段与通知接线用例增量，xc_team 描述 duty 行号 3558→3570，内容断言不变。
- *  v0.10.13：01 派单声明写入资源使 xc_report 相关行号变为 142/1832，02 交接工作树事实使 xc_team 描述 duty 行号变为 3701；03 交叠修订使 xc_overview 两处描述行号变为 1593/1597；内容断言不变。 */
+ *  v0.10.13：01 派单声明写入资源使 xc_report 相关行号变为 142/1832，02 交接工作树事实使 xc_team 描述 duty 行号变为 3701；03 交叠修订使 xc_overview 两处描述行号变为 1593/1597；内容断言不变。
+ *  v0.10.13 第二代：参数描述补全与 policyRaw 清洗未改变六处锚点行号（142/1951/3714/1007/1603/1607）；内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 142, what: "xc_report urgent 参数 describe" },
   { file: "plugin/src/mcp/tools-tasks.ts", line: 1951, what: "xc_report 工具描述" },

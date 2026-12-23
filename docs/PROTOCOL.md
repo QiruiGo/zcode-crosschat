@@ -163,11 +163,11 @@ duplicateKey = (to 成员键, 任务票文本) ∧ 该派发信封未被读过(r
 
 ### 4.4 写入资源声明（writeKeys，v0.10.13）
 
-`xc_dispatch` 的可选 `writeKeys` 是字符串数组：最多 32 项，每项去除首尾空白后 1–160 字符，拒控制字符，按去重后的原键保存；空数组按未提供，非法数组整单拒绝 `invalid_write_keys`。声明只用于提示，不拦派单、不加锁、不授权。
+`xc_dispatch` 的可选 `writeKeys` 是字符串数组：最多 32 项，每项去除首尾空白后 1–160 字符，拒控制字符与根键（`/`、`\`），按去重后的原键保存；空数组按未提供。两层错误契约：schema 只拦非字符串；项数超限、空串、控制字符与根键由业务校验整单拒绝 `invalid_write_keys`，两种拒绝均零任务板写入。声明只用于提示，不拦派单、不加锁、不授权。
 
 参与比较的开放状态为 `pending` / `claimed` / `in_progress` / `blocked`；终态不参与。比较键按路径段归一化：忽略大小写、统一斜杠、忽略末尾斜杠，且必须整段相等（`a/b` 不匹配 `a/bc`）；目录声明覆盖其下文件，如 `docs` 覆盖 `docs/index.md`。两任务间存在直接或传递依赖时记 `ordered`，否则记 `overlap`。
 
-派单回执以 `writeOverlap:[{key,withTask,relation}]` 披露本次任务与其他开放任务的交叠；同一收方、同一票文本的重复派发若声明不同，返回既有任务并披露 `declarationMismatch:true`，不建新单、不覆盖原声明。团队视图输出 `writeConflicts:[{key,taskIds,relation}]` 与 `undeclaredCount`，两者只统计开放状态；`undeclaredCount` 是缺声明或声明损坏的开放任务数。旧数据与损坏声明一律按未声明，不猜补、不迁移。
+派单回执以 `writeOverlap:[{key,withTask,relation}]` 披露本次任务与其他开放任务的交叠，最多 32 条，超出计 `writeOverlapOmitted`；未声明派单不扫描、不计算，任务板写入优先于交叠预算。同一收方、同一票文本的重复派发若声明不同，返回既有任务并披露 `declarationMismatch:true`，不建新单、不覆盖原声明。团队视图输出 `writeConflicts:[{key,relation,taskIds,taskIdsOmitted,pairs,pairsOmitted}]` 与 `undeclaredCount`，两者只统计开放状态；`pairs` 保留真实任务对，`taskIds` 最多 8、`pairs` 最多 64，组内任务号不代表两两交叠，两个省略数分别披露。`undeclaredCount` 是缺声明或声明损坏的开放任务数。旧数据与损坏声明一律按未声明，不猜补、不迁移。
 
 ## 5. 停滞检测（C5）与容量水位（C3）
 
@@ -372,7 +372,7 @@ total = clamp(16000 × scale, 4000, 64000)，且 total ≥ item  # 批次基准�
 | `XC_MEMBER_REASONING` | `member_reasoning` | 空（=不指定档位） | 成员推理档位（**v0.9.6 R2 起缺省值由 `max` 改为空**）：缺省留空 = **不指定档位**，由模型自身声明的档位表取生效档——v0.9.7 W1 起按 app-server 真实形状（`ref.{providerId,modelId}` + `reasoning.levels[].value`，兼容旧扁平形状）解析，模型声明的 `defaultLevel` 优先、否则取支持表末位（最高声明档）；模型既未自报缺省档、也未声明档位表时回落 `max`。**降级**：显式所配档位不被该模型支持 → 按 **high → medium → 省略** 有界降级（审计 `member-reasoning-fallback{from,to}`，回执如实披露实际生效档位）；显式非法档位名（不是 `minimal/low/medium/high/xhigh/max` 之一）→ **显式报错，不静默降级**。生效口径同其余 env：由 manifest 从用户设置注入，**进程级单独设该 env 会被注入值覆盖**（留空=注入空串=不指定档位）。旧缺省 `max` 在不支持 max 的模型（如只声明 low/high 的 step-5-preview）上首试 setModel 即失败，是 v0.9.6 R1（孤儿唤醒票）/R2（档位不兼容）根因——详见 docs/LIMITATIONS.md 第 25 条 |
 | `XC_MEMBER_BOOTSTRAP_TIMEOUT_MS` | `member_bootstrap_timeout_ms` | `300000` | 建员等待欢迎回合上限（ms）；超时判据随 provisioning 记录落盘（`provisionDeadlineAt`=本值+60s 宽限），lead server 中途死亡也由后续 member-add/钩子清扫为 failed——见 §5.1 |
 | `XC_MEMBER_ADD_SOFT_BUDGET_MS` | 无（仅高级 env） | `20000` | member-add 工具软预算，从入口计时含锁等待；非数字或 <1000 回落缺省，不设上限。默认约 20 秒返回，宿主侧实测另加 9–26ms 传输开销。只控制返回，不取消后台供给；接近/超过宿主工具时限会使超时重现——见 §5.1 |
-| `XC_INBOUND_MODE` | `inbound_mode` | `accept` | 队内自由消息入站裁决：accept/hold/refuse（协议帧不受影响） |
+| `XC_INBOUND_MODE` | `inbound_mode` | `accept` | 队内自由消息入站裁决：accept/hold/refuse（协议帧不受影响）；仅未设置时默认 accept，非法值或策略文件损坏一律隔离并审计，见 §24.2 |
 | `XC_STALE_TASK_MINUTES` | `stale_task_minutes` | `30` | 僵尸任务清扫阈值（分钟；blocked 不在清扫域）。**`0`/负数/非数字一律回落缺省 30**（v0.7.1 边界-10 显式化）：既不是「立即清扫」（那会让所有在途任务瞬间回池），也不是「关闭清扫」（sweeper 照常按 30min 跑）——与 `XC_PEER_MAX_QUEUE_DEPTH` 的「0=内置值」同口径 |
 | `XC_CROSSCHAT_INBOUND` | `cross_session_inbound` | 空 | peer 入站用户层：accept/hold/refuse；与项目层/会话层取最严，三显式层都未设走 mode-parity 自动档，非法值按 hold |
 | `XC_PEER_RECEIVE` | `peer_receive` | `on` | peer 接收 kill-switch；`off` 一律拒收 |
@@ -904,6 +904,8 @@ API：`xc_team({ action: "checkpoint", note?: "<一句话>" })`——只复用�
 前置：team.json 不存在 → `no_team`（与 §4 的读面同族）；成员不在花名册仍可写，「身份」章如实记 `state: (not on roster)`（检查点的价值是落盘，不阻断）。
 副作用面：**只写 `<root>/checkpoints/<me>/`**——不写 team.json、不进邮箱、不唤醒、不碰锁、不改任务状态机；容量采样完整执行但不写 `capacity/sample.json`，冷缓存不建目录、过期缓存不改字节与 mtime。
 
+**采样与提交顺序（v0.10.13）**：工作树、邮箱与容量等可能较慢的采样全部前置到身份校验与提交段之前；进入提交段后先重读任务板复验成员身份与 SID，再立即构建并写入检查点，不在锁内做慢采样。git 工作区成功时追加 `## 8. 工作树`，持久文件不列具体路径；非 git、无 git、超时与失败不追加该章。compact 对检查点归属的独立核验仍是已知边界（见 LIMITATIONS 第 42 条）。
+
 **改名时随花名搬迁**（v0.8.1 C2-B3）：`xc_identify` 改名成功（两轴都落地）后，`checkpoints/<旧名>/` 整目录搬去
 `checkpoints/<新名>/`（含 `.nudge` 节流标记；best-effort——搬失败只在改名回执披露旧路径，不阻断改名、不谎报成功）。
 改名守卫保证板面干净、邮箱无未读，检查点目录是该成员仅存的每名状态——搬过去，默认 self 接手包的「最近检查点」
@@ -927,7 +929,7 @@ API：`xc_team({ action: "checkpoint", note?: "<一句话>" })`——只复用�
 （= 时间升序）、删除最旧的 `len-20` 个。`.nudge` 与非 `.md` 文件不在删除域；`archive/<name>/` 完全不受影响。
 删除失败**不阻断已成功的写入**：审计 `checkpoint-prune-failed`，payload 附 `pruned: 0` 与 `pruneError`（写盘成功这一事实不被删除失败抹掉）。
 
-**文件格式（冻结：front-matter + 7 章）**——单文件、UTF-8、以 `\n` 结尾（`archive.ts` 同款原子写纪律）：
+**文件格式（冻结：front-matter + 7 章；git 工作区可追加第 8 章）**——单文件、UTF-8、以 `\n` 结尾（`archive.ts` 同款原子写纪律）：
 
 ```md
 ---
@@ -1113,6 +1115,8 @@ v0.8.0 冻结链缺后三键，dispatch/message/tool-approval/tool-executed 等�
 `tailWindowBytes` + `olderEventsOmitted: true`（v0.8.0 只在「窗口内事件 < limit+offset」的远 offset 末页披露，默认首页看不到）——不假装看全历史。
 文本视图对日志派生字段做控制字符清洗（C0/C1 折空格，v0.8.1 C3-B4）；JSON payload 保持原值（`JSON.stringify` 正常转义）。
 
+**唤醒失败摘要（v0.10.13）**：`xc_overview({view:"timeline", summary:"wake"})` 在同一只读尾窗上附加 `wakeSummary`，不写 snapshot、不发消息、不唤醒。按目标与稳定原因代码归并，同组同 nonce 去重，缺 nonce 按事件计并披露 `counting:"nonce-or-event"` 与 `uncorrelatedEvents`。原因分 `auth`、`quota`、`rate-limit`、`transport`、`capacity`、`busy`、`disabled` 七类，未收录代码归 `unknown`；每组含 `to`、`reason`、`class`、`count`、`lastAt` 与可选 `retryAfterMs`，最多 20 组，超出计 `omittedGroups`。`observedFrom`/`observedTo` 标明观测窗，`olderEventsOmitted` 与 `skippedEvents` 沿用尾窗披露；日志不可读时 `available:false`，不伪装成零失败。
+
 **v0.9.0 新事件族冻结（集成道收口，替换并行期占位段）**：组 A（活性与清扫）的会话活性事件族
 `session-running` / `session-idle` → family `liveness`（§12.4 冻结，迁移键 `prev`/`state`；v0.10.2 起 `session-idle` 增可选键 `reason`，见 §12.4）——已并入上方
 family 表与 `TIMELINE_FAMILY_BY_EVENT`（core/timeline.ts）。组 B（配置/唤醒/送达）新增事件
@@ -1161,7 +1165,7 @@ API：`xc_overview({ view: "status" })` 的「发出未读」行——`unread` �
 
 `xc_read({scope:"handoff"})` 与 `xc_team({action:"checkpoint"})` 可只读采集当前工作区的 git 事实：分支、短提交号、已暂存/未暂存/未跟踪计数、stash 计数与主要路径（最多 8 条，超出另计）。JSON 字段为 `worktree`；文本不输出文件内容。采样使用 `git --no-optional-locks status --porcelain=v2 -z --branch` 与 `git stash list`，共用 3 秒总预算，stash 单读失败为 `null`，不阻断其余事实。
 
-检查点仅在成功识别 git 工作区时追加 `## 8. 工作树`；非 git、无 git、超时与失败不追加该章，payload 仍可按 `kind` 保留降级结果。交接包把工作树行插在第 6 章之后、第 7 章「建议下一步」之前；预算不足时先去路径与 stash 明细、只留计数，再略去工作树行并在 `truncated.droppedSections` 记 `worktree`，JSON 的 `worktree` 不因文本裁切而删除。此后继续既有 pool → unread → tasks → suggestions → 正文硬截的降级序。
+检查点仅在成功识别 git 工作区时追加 `## 8. 工作树`，且不落具体路径；非 git、无 git、超时与失败不追加该章，payload 仍可按 `kind` 保留降级结果。交接包把工作树行插在第 6 章之后、第 7 章「建议下一步」之前；未提交统计限定当前目录，分支、提交与 stash 为整仓口径；总数按状态条目独立累计，staged/unstaged/untracked 三类可重叠。预算不足时先去路径与 stash 明细、只留计数，再略去工作树行并在 `truncated.droppedSections` 记 `worktree`，JSON 的 `worktree` 不因文本裁切而删除。此后继续既有 pool → unread → tasks → suggestions → 正文硬截的降级序。
 
 ## 15. v0.9.1 增量：文件引用（G-10）/ spawn 前容量闸（G-12-b）/ 消费确认（G-12v3）
 
@@ -1974,7 +1978,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 
 ### 21.5 派单与完成回报的半提交（05）
 
-- `xc_dispatch` 在团队锁内按「查重 → 持久化预留序号 → 建任务 → 写信封 → 写完整任务板」落盘，任务号可能跳号。保证范围仅是同一份任务板延续内已发出的任务号不复用；主文件损坏后从备份恢复可能退回序号，新旧版本并存时旧进程仍先写信封后写板，追加被中断可能留下半行，均在该保证之外。
+- `xc_dispatch` 在团队锁内按「查重 → 建任务并一次提交带 `dispatchDelivery:"pending"` 的任务板 → 追加派单信封 → 补写 `dispatchDelivery:"sent"`」落盘，可选唤醒在锁外。写板失败零邮箱写入；信封失败返回 `receipt_delivery_failed{taskId,status,committed:true,to,message}` 并审计 `dispatch-delivery-failed`，任务已提交但不建新单。同票重派命中该 pending 任务时复用原任务补落信封；原信封仍存在且未读时复用它，已读则只修投递状态、不再唤醒，成功补落返回 `recovered:true`、`envelopeReused`。信封已落而状态补写失败时保留 `deliveryState:"pending"` 并把失败写入 warnings，同票重派只修状态、不重复追加信封。没有自动补落入口；`xc_claim` 对投递待落任务返回 `dispatch_delivery_pending`。任务号在同一份任务板延续内不复用；主文件损坏后从备份恢复可能退回序号，不在该保证内。
 - completed/failed 的同终态原样重报须同时满足：状态相同；attemptId 非空且等于当前尝试；回报者是当前属主且会籍校验通过。`result`/`error` 省略表示沿用板面，提供时逐字相等（含 null 与空串区别）；`evidence` 省略表示沿用板面，提供时条数、顺序、path 相同，说明经 `sanitizeEvidenceNote` 规范化后相同；显式 sha256 去首尾空白、转小写后非空时须与板面保存值相同。不重读历史证据文件、不重算哈希。内容或证据不同仍 `illegal_transition`，attemptId 不同走既有 `stale_attempt`。`note` 与 `urgent` 在重报时不生效。
 - 回执查重键为消息顶层 `from`/`to` 与正文帧的 `type:"task-receipt"`、`taskId`、`status`、`attemptId`；`readAt`/`discardedAt` 不参与已有判定。已有回执时 `receiptReissued:false`、零追加、零唤醒、零新审计；回执缺失时补一条普通回执并带 `receiptReissued:true`，随后像首次回执一样唤醒创建者，出锁唤醒后写 `report-receipt-reissued{teamId,taskId,from,to,woke,wakeBack,wakeDeferred?,startConfirmed?,wakeFailureSeen?}`。不重跑的是清扫、依赖解除、级联取消、下游通知与快照刷新，这些边沿动作自带的唤醒也不做；写板之后、返回之前被杀时边沿动作不执行，也没有重试入口。
 - 首次回报的创建者回执追加失败返回 `receipt_delivery_failed{taskId,status,committed:true,to,message}`，审计 `report-receipt-failed{teamId,taskId,from,to,status,error}`；任务板已提交，边沿动作照常。重报查重读取或补发追加失败返回同形错误并带 `receiptReissued:false`，外层据此短路；非终态回执失败会说明再次回报按普通路径再记一笔历史。给主控的通知追加失败单独进 `warnings`，不误报成创建者回执未送达。
@@ -1992,7 +1996,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 | 02 | 旧进程的解除恢复原状态，不带顺序信息 | 排队成的已认领任务在旧进程下按普通已认领处理，没有顺序提示 | 两种解除结果都合法 | 存量的两张执行单不自动拆 | 排队任务失去顺序提示 |
 | 03 | 旧进程仍无锁追加，可被新进程的改写吞掉 | 同左 | 同左 | 无 | 无 |
 | 04 | 旧进程不校验绑定，旧连接照常操作 | 旧票据在旧进程仍可覆盖绑定 | 同左 | 无 | 新版拒绝过的旧连接恢复可用 |
-| 05 | 旧进程的失败派单可能留下孤儿信封而序号没有落盘；新版随后的派单会拿到同一个号，旧票正文与新票一起送达成员，需要按任务板现状甄别 | 新版跳过的序号对旧进程无害 | 旧进程失败派单留下的孤儿信封，同样会被新版的下一次派单撞号 | 旧版本升级前留下的孤儿信封不会被清理，对应任务号一经派单就一起送达 | 新版预留后中断的号不会被任何版本复用（预留已落盘、序号已加一）；已写出的孤儿信封因任务不存在，读箱时按陈旧丢弃 |
+| 05 | 旧进程仍先写信封后写板，失败可能留下孤儿信封且序号未落盘；新版重派可能复用同一任务号，旧票正文与新票一起送达，须按任务板现状甄别 | 新版先提交 pending 任务板，旧进程可读到任务；后续信封与 sent 状态不是旧版保证 | 旧进程仍可能写出孤儿信封，新版的下一次派单也可能撞号 | 旧版本升级前留下的孤儿信封不会被清理，对应任务号一经派单就一起送达 | 新版已提交的 pending 任务不因回退而回滚；旧版不识别新投递状态，不承诺补落或状态修复语义 |
 | 06 | 旧进程先发通知再写停员板面，中断后可能没有恢复证据 | 旧进程会抹去未知的 `stopNotices`，随后新版只能返回 unknown | 旧写者抹键后丧失自动补发依据 | 升级前已停但无证据的成员不自动修复 | 回退后新版停员证据被旧写者丢弃，不承诺跨版本恰一次 |
 
 每个会话一个长驻的服务进程；所有参与同一状态根的旧进程退出以后，才能依赖本版的新约束。
@@ -2079,8 +2083,15 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 
 ### 24.1 体检的 hooks 一节
 
-`xc_doctor` 缺省输出新增只读 `hooks` 块：`serverVersion` 为服务进程的共享插件版本；`sessionsByPluginVersion` 为活会话登记的版本分布；`staleSessions` 为严格早于服务版本的登记数；`staleSessionsUnknown` 为缺版本、版本损坏或不可比较的登记数。`liveness:"dead"` 不计入活登记，其他活登记（含旧记录未写活性字段）计入；登记目录读不到时这些版本计数为 `null`，不是零。
+`xc_doctor` 缺省输出新增只读 `hooks` 块：`serverVersion` 为服务进程的共享插件版本；`sessionsByPluginVersion` 为活会话登记的版本分布；`staleSessions` 为严格早于服务版本的登记数；`staleSessionsUnknown` 为缺版本、版本损坏或不可比较的登记数。版本按构建标识逐段严格校验，数值段超出安全整数即不可比较并归 unknown。`liveness:"dead"` 不计入活登记，其他活登记（含旧记录未写活性字段）计入；登记目录读不到时这些版本计数为 `null`，不是零。
 
 `recentHookActivity` 只统计日志尾窗内最近 60 分钟的 `hook-session-start` 与 `hook-stop-probe`，字段为 `{count,windowMinutes,skippedEvents?,olderEventsOmitted?,note?}`。尾窗读不到日志时 `count:null` 并附 `note`；窗口内坏行跳过并计入 `skippedEvents`，旧事件因尾窗上限省略时以 `olderEventsOmitted` 披露。不可读登记文件跳过并以 `skippedUnreadable` 披露；所有字段只出计数，不带会话号或路径。
 
 自本版起 SessionStart 登记开始写入 `pluginVersion`，更早记录缺该字段，按 unknown 统计。MCP handshake 与发版校验共用 `plugin/src/core/version.ts` 的 `PLUGIN_VERSION`，`server.ts` 只引用该常量，不再另写版本真源。
+
+### 24.2 队内入站策略 fail-closed（v0.10.13）
+
+- 未设判定：环境值缺省、空串、纯空白、`unset`（忽略大小写与首尾空白）或未展开的 `${user_config.*}` 模板均视为未设置；仅在未设置时走默认 `accept`。合法值仍为大小写敏感的 `accept` / `hold` / `refuse`。
+- 合法 `policy.json` 优先于环境值；文件不存在才读环境值。非法环境值一律 `hold` 并审计 `policy-invalid{source:"env",reason:"not-an-enum-value",raw}`；若合法策略文件覆盖它，仍写同事件并带 `shadowedBy:"policy"`。损坏、非模式记录或不可读的策略文件一律 `hold` 并审计 `policy-invalid{source:"policy",reason:"not-a-mode-record"|"unreadable"}`，不回落合法环境值。
+- 隔离回执带 `policyReason`、`policyRaw` 与修复指引；`policyRaw` 的控制字符折空格后再截断，最多 200 字符。快照与运行时读取同一策略解析器（`inboundSource` 标明来源），避免展示面与裁决面分叉。
+- **升级提示**：若升级后发现队内自由消息被隔离，把配置值改成 `accept` / `hold` / `refuse` 之一即可；已隔离消息可在 `xc_review` 查看并处置。协议帧不受自由消息入站模式影响。

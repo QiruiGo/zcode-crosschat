@@ -85,6 +85,11 @@ function classifyInboundEnv(raw: string | undefined | null): InboundEnvValue {
   return isInboundMode(raw) ? { state: 'valid', mode: raw } : { state: 'invalid', raw };
 }
 
+/** 回执与审计只保留可单行展示的原值；控制字符折空格后再截断。 */
+function policyRaw(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 200);
+}
+
 /** 环境变量未设时用缺省值；显式非法值隔离，绝不静默放行。 */
 export function inboundModeFromEnv(raw: string | undefined | null): InboundMode {
   const classified = classifyInboundEnv(raw);
@@ -129,7 +134,7 @@ export async function readInboundPolicy(
       teamId,
       source: 'env',
       reason: 'not-an-enum-value',
-      raw: envValue.raw.slice(0, 200),
+      raw: policyRaw(envValue.raw),
       ...(shadowedBy === undefined ? {} : { shadowedBy }),
     });
   };
@@ -148,7 +153,7 @@ export async function readInboundPolicy(
     if (envValue.state === 'unset') return { mode: DEFAULT_INBOUND_MODE, source: 'default' };
     if (envValue.state === 'invalid') {
       await auditInvalidEnv();
-      return { mode: 'hold', source: 'env', reason: 'not-an-enum-value', raw: envValue.raw.slice(0, 200) };
+      return { mode: 'hold', source: 'env', reason: 'not-an-enum-value', raw: policyRaw(envValue.raw) };
     }
     return {
       mode: envValue.mode,
@@ -166,7 +171,7 @@ export async function readInboundPolicy(
     /* 损坏文件统一走下方审计与隔离分支 */
   }
   await logEngineEvent(stateRoot, {
-    event: 'policy-invalid', teamId, source: 'policy', reason: 'not-a-mode-record', raw: raw.slice(0, 200),
+    event: 'policy-invalid', teamId, source: 'policy', reason: 'not-a-mode-record', raw: policyRaw(raw),
   });
   return { mode: 'hold', source: 'policy', reason: 'not-a-mode-record' };
 }

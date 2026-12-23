@@ -113,7 +113,7 @@ export function blocksWake(provisionState: MemberState): boolean {
 export const IDLE_REASONS = ["no-claimable-task", "inbox-empty", "blocked-only"] as const;
 
 export const TeamShape = {
-  action: z.enum(["init", "transfer", "release", "member-add", "member-stop", "idle", "cancel", "unblock", "checkpoint", "compact"]),
+  action: z.enum(["init", "transfer", "release", "member-add", "member-stop", "idle", "cancel", "unblock", "checkpoint", "compact"]).describe("要执行的团队动作：建队/移交/释放/建员/停员/报空闲/取消或解除任务/落检查点/压缩成员上下文"),
   takeover: z.boolean().optional().describe("仅 action=init：接管现任 lead（用户明确指令时；R-1/F-4）"),
   to: z.string().min(1).optional().describe("action=transfer：移交目标"),
   name: z.string().min(1).optional().describe("action=member-add/member-stop/compact：成员名；compact 在锁内按 key+sessionId 复验原对象，同名换会话返回 compact_target_changed，不压新行"),

@@ -87,6 +87,27 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     ]);
   });
 
+  it("env 原值的控制字符在回执与审计中折空格，200 字符上限不变", async () => {
+    const raw = "bad\n\tvalue";
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: raw })).toEqual({
+      mode: "hold", source: "env", reason: "not-an-enum-value", raw: "bad  value",
+    });
+    expect(policyAudits()).toEqual([
+      expect.objectContaining({ source: "env", raw: "bad  value" }),
+    ]);
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "x".repeat(250) }))
+      .toMatchObject({ raw: "x".repeat(200) });
+  });
+
+  it("损坏策略原值的控制字符在审计中折空格", async () => {
+    mkdirSync(join(dir, "teams", "default"), { recursive: true });
+    writeFileSync(policyFile(dir, "default"), '{\r\n"mode":\t"bad"}', "utf8");
+    expect(await readInboundPolicy(dir, "default", {})).toMatchObject({ mode: "hold", source: "policy" });
+    expect(policyAudits()).toEqual([
+      expect.objectContaining({ source: "policy", raw: '{  "mode": "bad"}' }),
+    ]);
+  });
+
   it("policy.json 非法 JSON → hold + 恰好一条审计，不回落合法 env", async () => {
     await writeInboundPolicy(dir, "default", "accept");
     writeFileSync(policyFile(dir, "default"), "not json{", "utf8");

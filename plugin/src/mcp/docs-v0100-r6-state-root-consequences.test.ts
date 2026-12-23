@@ -75,15 +75,15 @@ describe("v0.10.0 集成员·R6：状态根向上归并的两条后果已进用�
   // 最大条目号与 README 计数同步为 38；连续性、条目内容与行数断言不动。
   // v0.10.8 文档定稿后再同步：LIMITATIONS 续增第 39–40 条（evidence 分页按码元切分的边界、
   // 唤醒传输降级审计按失败证据形状判定），计数同步为 40。
-  // v0.10.13 再同步：新增第 41–43 条（写入资源声明、工作树事实与钩子版本观测），计数同步为 43。
-  it("README 的条数与 LIMITATIONS 实际条数一致（43），且行数不越 219 红线", () => {
+  // v0.10.13 再同步：新增第 41–45 条（写入资源声明、工作树事实、钩子版本观测、派单补偿与唤醒摘要），计数同步为 45。
+  it("README 的条数与 LIMITATIONS 实际条数一致（45），且行数不越 219 红线", () => {
     const items = limitationItems(LIMITATIONS);
     const max = Math.max(...items.map((i) => i.n));
-    expect(max, "LIMITATIONS 最大条目号").toBe(43);
+    expect(max, "LIMITATIONS 最大条目号").toBe(45);
     // 条目连续（无跳号）
     const nums = items.map((i) => i.n).sort((a, b) => a - b);
     expect(nums[nums.length - 1]).toBe(nums.length);
-    expect(README).toContain("43 条已知限制");
+    expect(README).toContain("45 条已知限制");
     expect(README).toContain("第 33–40 条覆盖");
     expect(README).not.toContain("32 条已知限制");
     expect(README).not.toContain("27–30 四条边界");

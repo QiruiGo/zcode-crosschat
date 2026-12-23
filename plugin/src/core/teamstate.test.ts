@@ -80,6 +80,14 @@ describe('unsatisfiedDependencies / memberOpenTasks', () => {
     expect(unsatisfiedDependencies(team.tasks, t2.dependsOn)).toEqual(['ghost']);
   });
 
+  it.each(["cancelled", "failed"] as const)("keeps a %s upstream unsatisfied instead of treating it as completed", (status) => {
+    const team = setup();
+    const upstream = makeTask(team, { title: "upstream", prompt: "p", createdBy: "a" });
+    const downstream = makeTask(team, { title: "downstream", prompt: "p", createdBy: "a", dependsOn: [upstream.id] });
+    upstream.status = status;
+    expect(unsatisfiedDependencies(team.tasks, downstream.dependsOn)).toEqual([upstream.id]);
+  });
+
   it('counts only claimed/in_progress as open (one-open-task rule input)', () => {
     const team = setup();
     const t1 = makeTask(team, { title: 'one', prompt: 'p', createdBy: 'a' });

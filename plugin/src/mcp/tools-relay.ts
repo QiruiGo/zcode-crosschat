@@ -169,7 +169,7 @@ export const RelayShape = {
   steer: z.boolean().optional().describe("硬插队（v0.9.8 组 S）：仅对引擎供给成员且存在活唤醒回合时执行「终止旧回合 → --resume 新回合，纠偏作新回合首条指令」；目标空闲降级为普通唤醒；交互式会话降级为软中断（回执 unsupported，请人工 Esc）。仅 lead 或用户（origin=user）可用，写入口锁内复验原依据；成员互发一律拒绝（只允许软 interrupt）；peer 轴拒绝。不传 = 不触发任何终止（soft-interrupt/urgent 语义不变）"),
   summary: z.string().optional().describe("一句话摘要（peer 轴帧携带；队内轴进审计）"),
   sourceTaskId: z.string().optional().describe("来源任务；可单独提供并从任务板补当前 attempt（过期自动作废）"),
-  sourceAttemptId: z.string().optional(),
+  sourceAttemptId: z.string().optional().describe("来源任务的尝试号；须与 sourceTaskId 同用，省略时取该任务当前 attemptId"),
   replyTo: z.string().min(1).optional().describe("可选：回复的既有消息 id；只校验消息存在，不校验链是否有环；找不到整单拒绝"),
   // v0.9.1（G-10）：文件引用——「传引用不传内容」：图片/二进制/大文件一律以工作区内
   // 真实文件的 path+sha256 随消息传递，接收面渲染「用 Read 打开该路径」提示；消息通道
