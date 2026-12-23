@@ -24,6 +24,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { DOCTOR_ACTION_SHAPE, main } from "./server.js";
 import { registerDoctorTool, type CapacitySamplerFn } from "./doctor-tool.js";
 import { capacityCacheFile, type CapacitySample } from "../core/capacity.js";
+import { PLUGIN_VERSION } from "../core/version.js";
 import { namesFile, sessionFile, witnessFile } from "../core/paths.js";
 import { writeSession, writeSessionWitness } from "../core/registry.js";
 import type { SessionRecord } from "../core/types.js";
@@ -373,6 +374,7 @@ describe("v0.10.9 审查后修订（F3）：经真实 main() 的 xc_doctor prune
     try {
       await main({ transport: serverTransport, interruptRecovery: { loadSqlite: async () => undefined, stderr: () => {} } });
       await connection.connect(clientTransport);
+      expect(connection.getServerVersion()?.version).toBe(PLUGIN_VERSION);
 
       const result = (await connection.callTool({
         name: "xc_doctor", arguments: { action: "prune-preview" },

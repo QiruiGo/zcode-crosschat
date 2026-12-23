@@ -330,6 +330,26 @@ async function readTail(file: string): Promise<TailRead | null> {
   }
 }
 
+/** Full normalized tail window (no page cap); null means the log is unavailable. */
+export async function readTimelineTailWindow(file: string): Promise<{
+  events: TimelineEvent[]; skippedEvents: number; olderEventsOmitted: boolean;
+} | null> {
+  try {
+    const tail = await readTail(file);
+    if (tail === null) return null;
+    const text = tail.windowed ? tail.text.slice(tail.text.indexOf('\n') + 1) : tail.text;
+    const { values, malformed } = parseJsonl(text);
+    const events = values.map(normalizeTimelineEvent).filter((event): event is TimelineEvent => event !== undefined);
+    return {
+      events,
+      skippedEvents: malformed.length + values.length - events.length,
+      olderEventsOmitted: tail.windowed,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 读时间线（ts 降序；offset 自最新往回跳过；limit 钳 100；预算开窗 + 截断披露）。
  * 文件不存在 → 空结果（total 0）。坏行/形状不符行跳过并计数披露（skippedEvents）；

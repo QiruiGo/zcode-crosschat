@@ -29,6 +29,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PLUGIN_VERSION } from "../core/version.js";
 
 const h = vi.hoisted(() => ({
   peerRoot: "",
@@ -173,6 +174,7 @@ describe("v0.10.0 组 C（C1/R1）：三种启动方式归并到同一主根，�
 
     expect(sessionRecord(main)).toBeDefined();
     expect(sessionRecord(main)!["sessionId"]).toBe(h.sessionId);
+    expect(sessionRecord(main)!["pluginVersion"]).toBe(PLUGIN_VERSION);
     // 正常路径：无 state-root-resolved / state-root-drift
     expect(eventsNamed(main, "state-root-resolved")).toHaveLength(0);
     expect(eventsNamed(main, "state-root-drift")).toHaveLength(0);

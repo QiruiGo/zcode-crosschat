@@ -159,8 +159,12 @@ for (const [where, got] of [
   ["plugin/package-lock.json(packages\"\")", lock.packages?.[""]?.version],
 ]) check(got === ver, `版本冻结不一致: ${where}=${got} ≠ ${ver}`);
 check(
-  readFileSync(join(stage, "plugin/src/mcp/server.ts"), "utf8").includes(`const SERVER_VERSION = "${ver}";`),
-  "server.ts SERVER_VERSION 与版本不符",
+  readFileSync(join(stage, "plugin/src/core/version.ts"), "utf8").includes(`export const PLUGIN_VERSION = "${ver}";`),
+  "core/version.ts PLUGIN_VERSION 与版本不符",
+);
+check(
+  readFileSync(join(stage, "plugin/src/mcp/server.ts"), "utf8").includes("const SERVER_VERSION = PLUGIN_VERSION;"),
+  "server.ts SERVER_VERSION 未引用共享版本常量",
 );
 
 // 3. 构建（实测序列，见文件头）

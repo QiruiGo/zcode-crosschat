@@ -322,7 +322,7 @@ export async function refreshSessionRegistration(
   stateRoot: string,
   sessionId: string,
   cwd: string,
-  options: { ensureRegToken?: boolean; pid?: number } = {},
+  options: { ensureRegToken?: boolean; pid?: number; pluginVersion?: string } = {},
 ): Promise<SessionRecord | undefined> {
   let upserted: SessionRecord | undefined;
   await withRegistryLock(
@@ -332,6 +332,7 @@ export async function refreshSessionRegistration(
         cwd,
         ensureRegToken: options.ensureRegToken,
         ...(options.pid !== undefined ? { pid: options.pid } : {}),
+        ...(options.pluginVersion !== undefined ? { pluginVersion: options.pluginVersion } : {}),
       });
     },
     { waitMs: HOOK_LOCK_WAIT_MS },

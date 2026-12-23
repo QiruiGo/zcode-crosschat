@@ -48,11 +48,13 @@ import { startStaleSweeper } from "./task-edges.js";
 import { startInterruptRecovery, type InterruptRecoveryOptions } from "../engine/interrupt-recovery.js";
 import { stopPeerEndpoint } from "../transport/pipe.js";
 import { GuardedStdioTransport } from "../transport/mcpstdio.js";
+import { PLUGIN_VERSION } from "../core/version.js";
 
 const SERVER_NAME = "zcode-crosschat";
 // 版本号只在发布窗口统一改动（docs/RELEASING.md §2）；
 // 未发布状态由 CHANGELOG 顶部条目承载。
-const SERVER_VERSION = "0.10.12";
+const SERVER_VERSION = PLUGIN_VERSION;
+
 
 // v0.8.1（29 红队 M01 修复）：xc_doctor 的 action 形状在**入口模块**构建——本模块是
 // bundle 入口（模块体最后求值），此处用 zod 无初始化次序风险；而 doctor-tool.ts 若自建
@@ -310,10 +312,10 @@ export async function main(options: MainOptions = {}): Promise<void> {
   // v0.10.9-02：`action:"prune-preview"` = 清理只读预览（与注册面同一 handler 形状）。
   registry.set("xc_doctor", {
     description:
-      "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules). Does not require registration. The default call writes nothing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
+      "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
     shape: DOCTOR_ACTION_SHAPE,
     handler: async (args: Record<string, unknown>) => {
-      const { buildDoctorReport, sampleDoctorCapacity, doctorToolResult, runTeamRepair, teamRepairToolResult, runPrunePreview, prunePreviewToolResult } =
+      const { buildDoctorReport, sampleDoctorCapacity, doctorToolResult, inspectDoctorHooks, runTeamRepair, teamRepairToolResult, runPrunePreview, prunePreviewToolResult } =
         await import("./doctor-tool.js");
       if (args["action"] === "repair-team") {
         return teamRepairToolResult(await runTeamRepair(deps.stateRoot));
@@ -326,6 +328,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
       const capacity = await sampleDoctorCapacity({ env: process.env, stateRoot: deps.stateRoot });
       return doctorToolResult(buildDoctorReport({
         version: SERVER_VERSION, env: process.env, cwd: process.cwd(), capacity,
+        hooks: await inspectDoctorHooks(deps.stateRoot, SERVER_VERSION),
       }));
     },
   });

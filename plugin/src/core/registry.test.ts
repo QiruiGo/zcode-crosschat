@@ -47,6 +47,15 @@ describe('sessions/<sessionId>.json', () => {
     expect(refreshed.boundName).toBe('a');
   });
 
+  it('keeps the registration hook version and accepts legacy records without it', async () => {
+    await refreshSessionLastSeen(dir, 'sess_version', { now: 1, pluginVersion: '0.10.12' });
+    expect((await readSession(dir, 'sess_version'))?.pluginVersion).toBe('0.10.12');
+    await writeSession(dir, { sessionId: 'sess_legacy', cwd: '', startedAt: 1, lastSeen: 1 });
+    expect(await readSession(dir, 'sess_legacy')).toEqual({ sessionId: 'sess_legacy', cwd: '', startedAt: 1, lastSeen: 1 });
+    await refreshSessionLastSeen(dir, 'sess_legacy', { now: 2, pluginVersion: '0.10.12' });
+    expect((await readSession(dir, 'sess_legacy'))?.pluginVersion).toBe('0.10.12');
+  });
+
   it('reads a corrupt session file as undefined (hooks must not crash)', async () => {
     const { sessionFile, sessionsDir } = await import('./paths.js');
     mkdirSync(sessionsDir(dir), { recursive: true });

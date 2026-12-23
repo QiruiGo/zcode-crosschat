@@ -110,7 +110,7 @@ export async function writeSession(stateRoot: string, record: SessionRecord): Pr
 export async function refreshSessionLastSeen(
   stateRoot: string,
   sessionId: string,
-  options: { cwd?: string; now?: number; ensureRegToken?: boolean; liveness?: StoredLiveness | 'none'; pid?: number } = {},
+  options: { cwd?: string; now?: number; ensureRegToken?: boolean; liveness?: StoredLiveness | 'none'; pid?: number; pluginVersion?: string } = {},
 ): Promise<SessionRecord> {
   const now = options.now ?? Date.now();
   const existing = await readSession(stateRoot, sessionId);
@@ -119,6 +119,7 @@ export async function refreshSessionLastSeen(
     : { ...existing, lastSeen: now, ...(options.cwd !== undefined && existing.cwd === '' ? { cwd: options.cwd } : {}) };
   // v0.9.4（A1）：pid 证据读改写同点落盘（与 lastEventTs 同一原子写）。
   if (options.pid !== undefined) base.pid = options.pid;
+  if (options.pluginVersion !== undefined) base.pluginVersion = options.pluginVersion;
   const liveness = options.liveness ?? 'running';
   const applied = liveness === 'none'
     ? { record: { ...base, lastEventTs: now }, transition: null }

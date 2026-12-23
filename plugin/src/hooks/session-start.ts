@@ -99,6 +99,7 @@ import { DEFAULT_TEAM_ID } from '../core/types.js';
 import { readPeerStateRootAnchorSync, upsertPeerBaseRecord } from '../core/peerdir.js';
 import { logEngineEvent } from '../core/log.js';
 import { isUsableStateRootAnchor } from '../core/paths.js';
+import { PLUGIN_VERSION } from '../core/version.js';
 
 /**
  * v0.9.4（A1）：本会话的**宿主进程 pid**（写进会话记录/基记录的 pid 证据）。
@@ -644,6 +645,7 @@ export async function runSessionStartHook(): Promise<void> {
   try {
     const upserted = await refreshSessionRegistration(ctx.stateRoot, ctx.sessionId, ctx.workspace, {
       ensureRegToken: true,
+      pluginVersion: PLUGIN_VERSION,
       ...(pid !== undefined ? { pid } : {}),
     });
     regToken = upserted?.regToken;

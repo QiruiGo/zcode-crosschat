@@ -467,6 +467,8 @@ export interface SessionRecord {
   cwd: string;
   startedAt: number;
   lastSeen: number;
+  /** Version of the SessionStart hook that last registered this session; absent = legacy/unknown. */
+  pluginVersion?: string;
   /** Set once the session has bound a name via xc_register. */
   boundName?: string;
   /**
@@ -1235,6 +1237,7 @@ export function coerceSessionRecord(value: unknown, expectedSessionId: string, n
   const boundName = optionalString(value['boundName']);
   // v0.5.3（a6）：regToken 可选透传——旧格式记录（升级前锚定）缺该字段照常解析。
   const regToken = optionalString(value['regToken']);
+  const pluginVersion = optionalString(value['pluginVersion']);
   // v0.9（G-9）：活性三字段宽容增量（§11.1 纪律）——旧记录缺省照读；在场时取值
   // 非法（liveness 枚举外 / 时间戳非有限数）整字段丢弃，绝不整文件拒绝。
   // v0.10.0（组 A / R6）：枚举收 `dead`——看门狗判亡后注册表翻转的落盘值
@@ -1295,6 +1298,7 @@ export function coerceSessionRecord(value: unknown, expectedSessionId: string, n
       lastSeen,
       ...(boundName === undefined ? {} : { boundName }),
       ...(regToken === undefined ? {} : { regToken }),
+      ...(pluginVersion === undefined ? {} : { pluginVersion }),
       ...(liveness === undefined ? {} : { liveness }),
       ...(livenessTs === undefined ? {} : { livenessTs }),
       ...(lastEventTs === undefined ? {} : { lastEventTs }),

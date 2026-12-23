@@ -1,11 +1,11 @@
 /**
  * v0.8.0 A5 回归（命令与文档面；DESIGN-V0.8.md §7 / 方案 §2 A5 / ACCEPT15-1 文档走查项）：
  *
- * 本组（G3）只拥有「命令模板 + 两个 skill + README/PROTOCOL + 五处版本」，不碰
+ * 本组（G3）只拥有「命令模板 + 两个 skill + README/PROTOCOL + 版本字段」，不碰
  * G1 的 core/checkpoint.ts、hooks/prompt-submit.ts、tools-team.ts，也不碰 G2 的
  * core/handoff.ts、core/timeline.ts、tools-read.ts、tools-overview.ts。
  * 因此本文件的断言**只读本组拥有的文件**（plugin/commands 下的命令 markdown、
- * plugin/skills 下的两个 SKILL.md、README.md、docs/PROTOCOL.md 与五处版本号），
+ * plugin/skills 下的两个 SKILL.md、README.md、docs/PROTOCOL.md 与版本字段），
  * 不 import 任何 src 模块——这样三组可并行开发、本组测试的绿/红不被同事的进度左右。
  *
  * 覆盖：
@@ -16,7 +16,7 @@
  * 5. crosschat：工具表补 handoff/checkpoint/timeline/status + 「交接与压缩防护」小节；
  * 6. 平台缺口如实声明（README/PROTOCOL/skill 含「无 PreCompact，故用提醒+一键」；
  *    且 PreCompact / 压缩钩子只以否定句式出现——不宣称自动压缩钩子）；
- * 7. 版本号一致性（AC6 的静态面）：四处版本文件 = 0.10.0；README 安装段自 v0.9.10 起
+ * 7. 版本号一致性（AC6 的静态面）：元数据与共享版本常量一致；README 安装段自 v0.9.10 起
  *    不写死版本号（资产名/目录名/安装回显统一 `<版本号>` 占位），没有「第五处」可钉——见 §8 注。
  */
 import { describe, expect, it } from 'vitest';
@@ -384,7 +384,8 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 //
 // v0.9.10 起新约定：**只有四处版本文件可钉**（marketplace.json /
 // plugin/.zcode-plugin/plugin.json / plugin/package.json /
-// plugin/src/mcp/server.ts 的 SERVER_VERSION；package-lock.json 两处 version 一并主动改钉）。
+// plugin/src/core/version.ts 的共享常量 PLUGIN_VERSION；package-lock.json 两处 version 一并主动改钉）。
+// MCP 握手的 SERVER_VERSION 只引用共享常量，不再保留独立版本字面量。
 // README 安装段自 v0.9.10 起**不再写死版本号**（资产名 / 解包目录名 / 安装回显统一 `<版本号>`
 // 占位，Release 页面显示什么就填什么）——所以没有「第五处」可钉：下方第二个 it 由「README
 // 指向某个写死版本 + CHANGELOG 最新条目」改钉为「README 不含 zcode-crosschat-0.x.y 形式的
@@ -396,15 +397,23 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 // 的存在本身由本 it 守着，文档 lane 落笔前它不许消失）。
 // ---------------------------------------------------------------------------
 
-describe('A5 版本号一致性（四处版本文件 = 0.10.12；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
-  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.12', () => {
+describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.12；README 自 v0.9.10 起不写死版本，没有额外资产版本可钉）', () => {
+  it('package.json / plugin.json / marketplace.json / 共享版本常量 = 0.10.12', () => {
     expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.12');
     expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.12');
     expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.12');
-    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.12"');
+    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = PLUGIN_VERSION');
+    expect(readRel('plugin/src/core/version.ts')).toContain('export const PLUGIN_VERSION = "0.10.12"');
     const lock = JSON.parse(readRel('plugin/package-lock.json')) as { version?: string; packages?: Record<string, { version?: string }> };
     expect(lock.version).toBe('0.10.12');
     expect(lock.packages?.['']?.version).toBe('0.10.12');
+  });
+
+  it('pack-release 校验共享版本常量及 server.ts 引用', () => {
+    const pack = readRel('scripts/pack-release.mjs');
+    expect(pack).toContain('readFileSync(join(stage, "plugin/src/core/version.ts"), "utf8").includes(`export const PLUGIN_VERSION = "${ver}";`)');
+    expect(pack).toContain('readFileSync(join(stage, "plugin/src/mcp/server.ts"), "utf8").includes("const SERVER_VERSION = PLUGIN_VERSION;")');
+    expect(pack).not.toContain('const SERVER_VERSION = "${ver}";');
   });
 
   it('v0107-changelog-protocol-releasing-and-public-docs-gates：2026-12-09 条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {

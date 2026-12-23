@@ -12,6 +12,7 @@
  * 「不挂载」，体检其余面不受影响。
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { readdir } from "node:fs/promises";
 // v0.8.1（M01 修复）：zod **只作类型**导入（编译期擦除，不进 bundle）。
 // 刻意不在本模块 import zod 运行时：doctor-tool 是 server.ts 静态导入链的末端，新增
 // zod 主入口的运行时依赖边会翻转 esbuild 的模块初始化次序，使 SDK types.js 的模块体
@@ -19,6 +20,9 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 // server 起不来）。action 的 zod shape 由入口模块 server.ts 构建后经参数传入。
 import type { z } from "zod";
 import { locateZcodePair, type LocateAttempt } from "../engine/zcode-locate.js";
+import { engineLogFile, sessionsDir } from "../core/paths.js";
+import { readSession } from "../core/registry.js";
+import { readTimelineTailWindow } from "../core/timeline.js";
 import { DEFAULT_TEAM_ID } from "../core/types.js";
 import {
   capacityCacheFile,
@@ -49,6 +53,128 @@ export interface DoctorCapacity {
   memWarnWatermarkFallback?: boolean;
 }
 
+export interface DoctorHooks {
+  serverVersion: string;
+  /** Live registrations only (running/idle/legacy absent); records marked dead are excluded. */
+  sessionsByPluginVersion: Record<string, number> | null;
+  staleSessions: number | null;
+  staleSessionsUnknown: number | null;
+  recentHookActivity: {
+    count: number | null;
+    windowMinutes: number;
+    skippedEvents?: number;
+    olderEventsOmitted?: boolean;
+    note?: string;
+  };
+  skippedUnreadable?: number;
+  summary: string;
+}
+
+function parseVersion(version: string): Array<number | string> | undefined {
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+  if (match === null) return undefined;
+  const pre = match[4];
+  if (pre !== undefined && pre.split(".").some((part) =>
+    !/^[0-9A-Za-z-]+$/.test(part) || (/^\d+$/.test(part) && part.length > 1 && part.startsWith("0")))) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3]), ...(pre === undefined ? [1] : [
+    0, ...pre.split(".").map((part) => /^\d+$/.test(part) ? Number(part) : part),
+  ])];
+}
+
+/** Registration versions are bounded plain semver strings, never opaque object keys. */
+function validPluginVersion(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 32
+    && /^\d/.test(value) && parseVersion(value) !== undefined;
+}
+
+/** Semantic-version precedence; -1/0/1, or undefined when either side is not comparable. */
+export function comparePluginVersions(left: string, right: string): -1 | 0 | 1 | undefined {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  if (a === undefined || b === undefined) return undefined;
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+    if (typeof x === "number" && typeof y === "number") {
+      if (x !== y) return x < y ? -1 : 1;
+    } else if (x !== y) {
+      // Numeric prerelease identifiers sort before alphanumeric identifiers.
+      const xn = typeof x === "number";
+      const yn = typeof y === "number";
+      if (xn !== yn) return xn ? -1 : 1;
+      return String(x) < String(y) ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/** Read-only hook/version view. All failures degrade to unavailable rather than breaking doctor. */
+export async function inspectDoctorHooks(stateRoot: string, serverVersion: string, now = Date.now()): Promise<DoctorHooks> {
+  let entries: string[] = [];
+  let sessionsUnavailable = false;
+  try {
+    entries = await readdir(sessionsDir(stateRoot));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") sessionsUnavailable = true;
+  }
+  const sessionsByPluginVersion = new Map<string, number>();
+  let staleSessions = 0;
+  let staleSessionsUnknown = 0;
+  let skippedUnreadable = 0;
+  const sessionFiles = entries.filter((entry) => entry.endsWith(".json"));
+  // Bound pending reads; version keys are sorted below for deterministic text/JSON output.
+  for (let offset = 0; offset < sessionFiles.length; offset += 32) {
+    await Promise.all(sessionFiles.slice(offset, offset + 32).map(async (entry) => {
+      try {
+        const record = await readSession(stateRoot, entry.slice(0, -5));
+        if (record === undefined) {
+          skippedUnreadable += 1;
+          return;
+        }
+        if (record.liveness === "dead") return;
+        const version = validPluginVersion(record.pluginVersion) ? record.pluginVersion : "unknown";
+        sessionsByPluginVersion.set(version, (sessionsByPluginVersion.get(version) ?? 0) + 1);
+        const order = version === "unknown" ? undefined : comparePluginVersions(version, serverVersion);
+        if (order === undefined) staleSessionsUnknown += 1;
+        else if (order < 0) staleSessions += 1;
+      } catch {
+        skippedUnreadable += 1;
+      }
+    }));
+  }
+  const tail = await readTimelineTailWindow(engineLogFile(stateRoot));
+  const activity = tail === null
+    ? { count: null, windowMinutes: 60, note: "engine log unavailable" }
+    : {
+      count: tail.events.filter((event) =>
+        (event.event === "hook-session-start" || event.event === "hook-stop-probe")
+        && event.ts >= now - 3_600_000 && event.ts <= now).length,
+      windowMinutes: 60,
+      ...(tail.skippedEvents > 0 ? { skippedEvents: tail.skippedEvents } : {}),
+      ...(tail.olderEventsOmitted ? { olderEventsOmitted: true } : {}),
+    };
+  const versions = sessionsUnavailable ? null : Object.fromEntries(
+    [...sessionsByPluginVersion].sort(([left], [right]) =>
+      left === "unknown" ? 1 : right === "unknown" ? -1 : comparePluginVersions(left, right) ?? left.localeCompare(right)),
+  );
+  const total = [...sessionsByPluginVersion.values()].reduce((sum, count) => sum + count, 0);
+  const summary = sessionsUnavailable
+    ? `MCP 服务 ${serverVersion}；部分会话登记不可读，版本统计不完整。`
+    : `MCP 服务 ${serverVersion}；登记会话 ${total} 个，其中 ${staleSessions} 个由旧版钩子登记，`
+      + `${staleSessionsUnknown} 个版本未知；旧版登记可能尚未随升级生效，重启宿主后生效。`
+      + (skippedUnreadable > 0 ? `另有 ${skippedUnreadable} 个登记文件不可读，已跳过。` : "");
+  return {
+    serverVersion,
+    sessionsByPluginVersion: versions,
+    staleSessions: sessionsUnavailable ? null : staleSessions,
+    staleSessionsUnknown: sessionsUnavailable ? null : staleSessionsUnknown,
+    ...(skippedUnreadable > 0 ? { skippedUnreadable } : {}),
+    recentHookActivity: activity,
+    summary,
+  };
+}
+
 export interface DoctorReport {
   plugin: { name: string; version: string };
   runtime: { node: string; execPath: string; platform: string; cwd: string };
@@ -67,6 +193,8 @@ export interface DoctorReport {
    * absent——按 overview 同纪律「不挂载、不报错」。
    */
   capacity?: DoctorCapacity;
+  /** Default read-only hook/version view; absent only for state-root-less unit construction. */
+  hooks?: DoctorHooks;
   guidance: string;
 }
 
@@ -121,6 +249,7 @@ export function buildDoctorReport(input: {
   cwd: string;
   /** v0.7.2（C9-B6）：已采样的容量块（由 sampleDoctorCapacity 产出）；absent=不挂载。 */
   capacity?: DoctorCapacity | null;
+  hooks?: DoctorHooks;
 }): DoctorReport {
   const exeSet = (input.env["XC_ZCODE_EXE"] ?? "").trim() !== "";
   const cjsSet = (input.env["XC_ZCODE_CJS"] ?? "").trim() !== "";
@@ -143,6 +272,7 @@ export function buildDoctorReport(input: {
       },
     },
     ...(input.capacity != null ? { capacity: input.capacity } : {}),
+    ...(input.hooks !== undefined ? { hooks: input.hooks } : {}),
     guidance: outcome.guidance,
   };
 }
@@ -184,6 +314,22 @@ export function renderDoctorText(report: DoctorReport): string {
     lines.push(...formatCapacityLines(sample, verdict));
     // v0.8.1（C4-O1）：水位预警线越界回落披露（与 xc_overview 的 capacityMount 同句）。
     if (cap.memWarnWatermarkFallback === true) lines.push(MEM_WATERMARK_FALLBACK_WARNING);
+  }
+  if (report.hooks !== undefined) {
+    const hooks = report.hooks;
+    lines.push(
+      "hooks:",
+      `- serverVersion: ${hooks.serverVersion}`,
+      `- sessionsByPluginVersion: ${hooks.sessionsByPluginVersion === null ? "unavailable" : JSON.stringify(hooks.sessionsByPluginVersion)} (live registrations; dead excluded)`,
+      `- staleSessions: ${hooks.staleSessions ?? "unknown"} (below serverVersion)`,
+      `- staleSessionsUnknown: ${hooks.staleSessionsUnknown ?? "unknown"}`
+        + (hooks.skippedUnreadable !== undefined ? `; skippedUnreadable=${hooks.skippedUnreadable}` : ""),
+      `- recentHookActivity: ${hooks.recentHookActivity.count ?? "unknown"} (last 60m; hook-session-start + hook-stop-probe)`
+        + (hooks.recentHookActivity.skippedEvents !== undefined ? `; skippedEvents=${hooks.recentHookActivity.skippedEvents}` : "")
+        + (hooks.recentHookActivity.olderEventsOmitted === true ? "; olderEventsOmitted=true" : "")
+        + (hooks.recentHookActivity.note !== undefined ? `; ${hooks.recentHookActivity.note}` : ""),
+      `- ${hooks.summary}`,
+    );
   }
   return lines.join("\n");
 }
@@ -348,7 +494,7 @@ export function registerDoctorTool(server: McpServer, input: {
   const shape = input.actionShape ?? {};
   server.tool(
     "xc_doctor",
-    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules). Does not require registration. The default call writes nothing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
+    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
     shape,
     async (args: { action?: "repair-team" | "prune-preview" }) => {
       if (args.action === "repair-team") {
@@ -382,11 +528,15 @@ export function registerDoctorTool(server: McpServer, input: {
           ...(input.capacitySampler !== undefined ? { capacitySampler: input.capacitySampler } : {}),
         })
         : null;
+      const hooks = input.stateRoot !== undefined
+        ? await inspectDoctorHooks(input.stateRoot, input.version)
+        : undefined;
       return doctorToolResult(buildDoctorReport({
         version: input.version,
         env: input.env,
         cwd: input.cwd,
         capacity,
+        hooks,
       }));
     },
   );
