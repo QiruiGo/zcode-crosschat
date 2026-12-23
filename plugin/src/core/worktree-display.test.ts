@@ -4,7 +4,7 @@ import { buildCheckpointMarkdown, type CheckpointData } from './checkpoint.js';
 import type { WorktreeFacts } from './worktree.js';
 const NOW = 1_800_000_000_000;
 const gitFacts: WorktreeFacts = {
-  kind: 'git', branch: 'feat-x', head: '00bb898c', staged: 2, unstaged: 7, untracked: 3, stashCount: 2,
+  kind: 'git', branch: 'feat-x', head: '00bb898c', total: 12, staged: 2, unstaged: 7, untracked: 3, stashCount: 2,
   paths: ['src/a.ts', 'src/b.ts', 'docs/c.md'], truncated: 2,
 };
 function handoff(worktree?: WorktreeFacts): HandoffInput {
@@ -34,12 +34,14 @@ describe('worktree display integration', () => {
   });
   it('git facts render between checkpoint and suggestions, in JSON, and as checkpoint chapter 8', () => {
     const h = assembleHandoff(handoff(gitFacts));
-    expect(h.text).toContain('\n\n- 工作树：feat-x @ 00bb898c');
-    expect(h.text.indexOf('工作树：feat-x @ 00bb898c')).toBeGreaterThan(h.text.indexOf('## 6. 最近检查点'));
-    expect(h.text.indexOf('工作树：feat-x @ 00bb898c')).toBeLessThan(h.text.indexOf('## 7. 建议下一步'));
+    expect(h.text).toContain('\n\n- 工作树：feat-x @ 00bb898c（整仓）；本目录未提交 12 处');
+    expect(h.text.indexOf('工作树：feat-x @ 00bb898c（整仓）')).toBeGreaterThan(h.text.indexOf('## 6. 最近检查点'));
+    expect(h.text.indexOf('工作树：feat-x @ 00bb898c（整仓）')).toBeLessThan(h.text.indexOf('## 7. 建议下一步'));
     expect(h.payload.worktree).toEqual(gitFacts);
     const md = buildCheckpointMarkdown(checkpoint(gitFacts));
-    expect(md).toContain('## 8. 工作树\n- 工作树：feat-x @ 00bb898c；未提交 12 处（已暂存 2 / 未暂存 7 / 未跟踪 3）；stash 2 条；主要：src/a.ts、src/b.ts、docs/c.md 等 2 处');
+    expect(md).toContain('## 8. 工作树\n- 工作树：feat-x @ 00bb898c（整仓）；本目录未提交 12 处（已暂存 2 / 未暂存 7 / 未跟踪 3）；stash 2 条（整仓）');
+    expect(md).not.toContain('主要：');
+    expect(md).not.toContain('src/a.ts');
   });
   it('non-git facts render one degraded handoff line but no checkpoint chapter', () => {
     const facts: WorktreeFacts = { kind: 'not-git' };
@@ -58,7 +60,7 @@ describe('worktree display integration', () => {
     input.unread = { count: 1, urgentCount: 0, top: [{ msgId: 'm12345678', from: 'bob', subject: 'keep unread', urgent: false }] };
     const { text } = assembleHandoff(input);
     expect(text.length).toBeLessThanOrEqual(HANDOFF_BUDGET_CHARS);
-    expect(text).toContain('工作树：feat-x @ 00bb898c；未提交 12 处（已暂存 2 / 未暂存 7 / 未跟踪 3）');
+    expect(text).toContain('工作树：feat-x @ 00bb898c（整仓）；本目录未提交 12 处（已暂存 2 / 未暂存 7 / 未跟踪 3）');
     expect(text).not.toContain('主要：');
     expect(text).not.toContain('stash');
     expect(text).toContain('keep unread');
@@ -67,7 +69,7 @@ describe('worktree display integration', () => {
     const input = handoff({ ...gitFacts, paths: Array.from({ length: 8 }, (_, i) => `${'p'.repeat(120)}-${i}.txt`) });
     input.checkpoint!.path = 'c'.repeat(3500);
     const compact = assembleHandoff(input);
-    expect(compact.text).toContain('工作树：feat-x @ 00bb898c；未提交 12 处');
+    expect(compact.text).toContain('工作树：feat-x @ 00bb898c（整仓）；本目录未提交 12 处');
     expect(compact.text).not.toContain('主要：');
     input.checkpoint!.path = 'c'.repeat(3900);
     const omitted = assembleHandoff(input);

@@ -21,7 +21,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -56,15 +57,20 @@ const TEXT_SNIFF_BYTES = 8192;
 /** 回退遍历排除的目录名（硬编码，不读 .gitignore）。 */
 const FALLBACK_EXCLUDED_DIRS = new Set(['node_modules', 'dist', '.git', 'coverage', '.crosschat', '.cache', '.vitest']);
 
-/** 文本判定：前 8 KiB 出现 NUL 字节视为二进制跳过；否则按 UTF-8 解码。 */
+/** 文本判定：先读前 8 KiB；识别 UTF-16 BOM 后按对应编码解码，其余含 NUL 即跳过，确定是文本后才读全文。 */
 function readTextIfTextual(abs: string): string | null {
-  const buf = readFileSync(abs);
-  if (buf.subarray(0, TEXT_SNIFF_BYTES).includes(0)) return null;
-  return buf.toString('utf8');
-}
-
-function isTextualRel(rel: string): boolean {
-  return readTextIfTextual(join(REPO_ROOT, rel)) !== null;
+  const fd = openSync(abs, 'r');
+  try {
+    const head = Buffer.alloc(TEXT_SNIFF_BYTES);
+    const bytes = readSync(fd, head, 0, TEXT_SNIFF_BYTES, 0);
+    const sniff = head.subarray(0, bytes);
+    if (sniff[0] === 0xff && sniff[1] === 0xfe) return readFileSync(abs).toString('utf16le');
+    if (sniff[0] === 0xfe && sniff[1] === 0xff) return Buffer.from(readFileSync(abs)).swap16().toString('utf16le');
+    if (sniff.includes(0)) return null;
+    return readFileSync(abs, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function walkTextFiles(absDir: string, relDir = ''): string[] {
@@ -74,7 +80,7 @@ function walkTextFiles(absDir: string, relDir = ''): string[] {
     if (entry.isDirectory()) {
       if (FALLBACK_EXCLUDED_DIRS.has(entry.name)) continue;
       out.push(...walkTextFiles(join(absDir, entry.name), rel));
-    } else if (entry.isFile() && isTextualRel(rel)) {
+    } else if (entry.isFile() && readTextIfTextual(join(absDir, entry.name)) !== null) {
       out.push(rel);
     }
   }
@@ -89,7 +95,7 @@ function gitTrackedTextFiles(): string[] | null {
     });
     const tracked = out.split('\0').filter((rel) => rel !== '');
     if (tracked.length === 0) return null;
-    return tracked.filter(isTextualRel);
+    return tracked.filter((rel) => readTextIfTextual(join(REPO_ROOT, rel)) !== null);
   } catch {
     return null;
   }
@@ -305,6 +311,13 @@ describe('A5 crosschat skill：工具表与新小节', () => {
     expect(text).toContain('XC_CHECKPOINT_NUDGE=0');
     expect(text).toContain('距上次检查点 >30min');
     expect(text).toContain('每 30min 最多一次');
+  });
+
+  it('派发纪律要求工作树与分支，但把版本控制限制交给项目任务单', () => {
+    expect(text).toContain('派代码类任务时写明工作树与分支');
+    expect(text).toContain('未经授权不覆盖别人的工作');
+    expect(text).toContain('由使用方项目决定并写进任务单');
+    expect(text).not.toContain('禁止 `stash` / `checkout` / `reset --hard` / `clean`');
   });
 
   it('回执是投递时刻的状态，statusOnly 是只读查询入口', () => {
@@ -622,12 +635,26 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.13；REA
 
   it('公开清单禁词与工具/命令/钩子数量门保持', () => {
     // 扫描范围 = 全部受控文本文件（原六份公开文档 + 源码注释/技能/清单等），豁免清单按路径剔除。
-    // 口径自检：仓库内运行时，回退遍历必须覆盖 git ls-files 的全部文本文件（防两套口径漂移）。
-    const gitFiles = gitTrackedTextFiles();
-    if (gitFiles !== null) {
-      const walked = new Set(walkTextFiles(REPO_ROOT));
-      const missing = gitFiles.filter((rel) => !walked.has(rel));
-      expect(missing, `回退遍历漏掉 git ls-files 文本文件：${missing.join(', ')}`).toEqual([]);
+    // 回退遍历只在系统 TEMP 的小型导出夹具上自检，不递归扫描真实仓库。
+    const fixture = mkdtempSync(join(tmpdir(), 'xc-a5-fallback-'));
+    try {
+      mkdirSync(join(fixture, 'nested'));
+      mkdirSync(join(fixture, 'node_modules'));
+      writeFileSync(join(fixture, 'root.txt'), 'root');
+      writeFileSync(join(fixture, 'nested', 'note.txt'), 'note');
+      writeFileSync(join(fixture, 'utf16.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('note', 'utf16le')]));
+      writeFileSync(join(fixture, 'nested', 'binary.bin'), Buffer.from([0, 1, 2]));
+      writeFileSync(join(fixture, 'node_modules', 'ignored.txt'), 'ignored');
+      const linked = join(fixture, 'linked');
+      symlinkSync(join(fixture, 'nested'), linked, process.platform === 'win32' ? 'junction' : 'dir');
+      try {
+        expect([...walkTextFiles(fixture)].sort()).toEqual(['nested/note.txt', 'root.txt', 'utf16.txt']);
+      } finally {
+        if (process.platform === 'win32') execFileSync('cmd', ['/c', 'rmdir', linked], { windowsHide: true, stdio: 'ignore' });
+        else rmSync(linked, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
     }
     const exempt = new Set(Object.keys(BANNED_WORD_EXEMPTIONS));
     const files = trackedTextFiles().filter((rel) => !exempt.has(rel));

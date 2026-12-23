@@ -2510,20 +2510,22 @@ export type TeamActionArgs = {
  * 每个成员只能写自己的 `<root>/checkpoints/<自己>/` 目录，没有越权面。
  * 前置：team.json 不存在 → `no_team`（tools-read.ts 同族）；成员不在花名册 → 仍可写，
  * 「身份」章如实记 `(not on roster)`（不阻断——检查点的价值是落盘）。
- * 副作用面：**只写 `checkpoints/<me>/`**——不写 team.json、不进邮箱、不唤醒、不碰锁、
- * 不改任务状态机。读路径无锁（§2.7-5 纪律）。
+ * 副作用面：**只写 `checkpoints/<me>/`**——不写 team.json、不进邮箱、不唤醒、
+ * 不改任务状态机；仅在提交段持团队锁复验身份与写盘。读路径无锁（§2.7-5 纪律）。
  * 容量采样失败 → payload `capacity: null` + front-matter `level: UNKNOWN`（不谎报水位）。
  */
 export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string }, connectionKey: string): Promise<ToolResult> {
   return runTeamTool(async () => {
+    // 绑定查找只用于路由采样目录；真正授权推迟到团队锁内的提交段。
     const me = identityStore.require(connectionKey);
-    const team = await readTeam(deps.stateRoot, me.teamId);
-    if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
-    requireCurrentMemberRead(team, me, "team-axis");
     const now = Date.now();
-    const member = team.members.find((m) => m.key === me.agentKey);
-    const openTasks = memberOpenTasks(team.tasks, me.agentKey);
-    const pool = sortTasksForBoard(team.tasks.filter((t) => t.status === "pending"));
+    const team = await readTeam(deps.stateRoot, me.teamId);
+    const member = team?.members.find((m) => m.key === me.agentKey);
+    const openTasks = memberOpenTasks(team?.tasks ?? [], me.agentKey);
+    const pool = sortTasksForBoard((team?.tasks ?? []).filter((t) => t.status === "pending"));
+    // 所有可能慢的采样都在身份校验之前完成，且不持锁。检查点因此是近似快照：
+    // 宁可未读与容量稍旧，也不能让身份校验与写盘之间再出现慢操作。
+    const worktree = await readWorktreeFacts(worktreeWorkspace(deps.stateRoot, deps.workspace));
     // 未读读取失败 → 第 5 章如实记「（未读读取失败）」+ payload warnings[]（§3.6），
     // 不让邮箱读取问题毁掉整份检查点。
     const warnings: string[] = [];
@@ -2534,7 +2536,7 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
       // isCurrentMail，core/checkpoint.ts currentUnreadMessages 单一真源）——旧实现
       // readUnreadMailbox 不过新鲜度裁决，checkpoint 会发布与 panel/status/板面
       // 矛盾的未读数（V097-21：观测四面 0、checkpoint 2）。
-      unreadMessages = urgentFirst(currentUnreadMessages(team, await readMailbox(deps.stateRoot, me.teamId, me.agentKey)));
+      unreadMessages = team === undefined ? [] : urgentFirst(currentUnreadMessages(team, await readMailbox(deps.stateRoot, me.teamId, me.agentKey)));
     } catch (err) {
       unreadMessages = [];
       unreadError = err instanceof Error ? err.message : String(err);
@@ -2550,37 +2552,48 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
       capacity = null;
     }
     const stallMs = stallThresholdMs(deps.env, staleThresholdMsFromEnv(deps.env)).ms;
-    const worktree = await readWorktreeFacts(worktreeWorkspace(deps.stateRoot, deps.workspace));
 
     let result: CheckpointWriteResult;
+    let writeFailure: { cause: unknown } | undefined;
     try {
-      result = await writeCheckpoint(deps.stateRoot, {
-        agentKey: me.agentKey,
-        teamId: me.teamId,
-        // v0.8.1（29 红队 M05 修复）：lead 渲染跨面同源——team.leadKey 缺省时 founder
-        // 读作 lead（core/teamstate.ts leadKeyOf；types.ts 的 TeamState.leadKey 注释
-        // 与 DESIGN-V0.2 §6.1 的公开口径）。此前直读 team.leadKey ?? null，无显式 lead
-        // 时 front-matter/身份章渲染 `(none)`，而 status/team 视图展示 founder——
-        // 同一团队两个答案（且 handoff 同时 isLead:true 自相矛盾）。
-        leadKey: leadKeyOf(team) ?? null,
-        member: member === undefined
-          ? null
-          : { role: member.role, state: memberState(member), sessionId: member.sessionId, lastSeen: member.lastSeen },
-        openTasks,
-        allTasks: team.tasks,
-        pool,
-        unread,
-        unreadTotal: unread.length,
-        ...(unreadError !== undefined ? { unreadError } : {}),
-        capacity,
-        stallThresholdMs: stallMs,
-        ...(args.note !== undefined ? { note: args.note } : {}),
-        now,
-        worktree,
+      result = await withTeamLock(deps.stateRoot, me.teamId, async () => {
+        // 提交段只做锁内重读、当前持有者校验与写盘；采样数据有意保留为校验前的近似快照。
+        const currentTeam = await readTeam(deps.stateRoot, me.teamId);
+        if (currentTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+        requireCurrentMemberRead(currentTeam, me, "team-axis");
+        try {
+          return await writeCheckpoint(deps.stateRoot, {
+            agentKey: me.agentKey,
+            teamId: me.teamId,
+            // v0.8.1（29 红队 M05 修复）：lead 渲染跨面同源——team.leadKey 缺省时 founder
+            // 读作 lead（core/teamstate.ts leadKeyOf；types.ts 的 TeamState.leadKey 注释
+            // 与 DESIGN-V0.2 §6.1 的公开口径）。此前直读 team.leadKey ?? null，无显式 lead
+            // 时 front-matter/身份章渲染 `(none)`，而 status/team 视图展示 founder——
+            // 同一团队两个答案（且 handoff 同时 isLead:true 自相矛盾）。
+            leadKey: team === undefined ? null : leadKeyOf(team) ?? null,
+            member: member === undefined
+              ? null
+              : { role: member.role, state: memberState(member), sessionId: member.sessionId, lastSeen: member.lastSeen },
+            openTasks,
+            allTasks: team?.tasks ?? [],
+            pool,
+            unread,
+            unreadTotal: unread.length,
+            ...(unreadError !== undefined ? { unreadError } : {}),
+            capacity,
+            stallThresholdMs: stallMs,
+            ...(args.note !== undefined ? { note: args.note } : {}),
+            now,
+            worktree,
+          });
+        } catch (cause) {
+          writeFailure = { cause };
+          throw cause;
+        }
       });
     } catch (err) {
-      // 写盘失败不得假装成功（§3.6）：结构化错误 + 审计，payload 附 path 与首因错误。
-      const message = err instanceof Error ? err.message : String(err);
+      if (writeFailure === undefined) throw err; // 身份/锁错误保持原语义，不改写成检查点写失败。
+      const message = writeFailure.cause instanceof Error ? writeFailure.cause.message : String(writeFailure.cause);
       let path: string | undefined;
       try {
         path = checkpointFile(deps.stateRoot, me.agentKey, checkpointStamp(now));

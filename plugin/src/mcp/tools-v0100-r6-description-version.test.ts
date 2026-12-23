@@ -70,7 +70,7 @@ const REPO_ROOT = join(SRC, "..", "..");
 const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 142, what: "xc_report urgent 参数 describe" },
   { file: "plugin/src/mcp/tools-tasks.ts", line: 1832, what: "xc_report 工具描述" },
-  { file: "plugin/src/mcp/tools-team.ts", line: 3701, what: "xc_team 描述 duty" },
+  { file: "plugin/src/mcp/tools-team.ts", line: 3714, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 1007, what: "xc_identify duty 参数 describe" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1602, what: "xc_overview 描述 duty/headlessTurn（两处）" },
   { file: "plugin/src/mcp/tools-overview.ts", line: 1606, what: "xc_overview status 视图描述" },
@@ -178,7 +178,7 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
     const expected: Array<[string, number, number]> = [
       ["plugin/src/mcp/tools-tasks.ts", 142, 1],
       ["plugin/src/mcp/tools-tasks.ts", 1832, 1],
-      ["plugin/src/mcp/tools-team.ts", 3701, 1],
+      ["plugin/src/mcp/tools-team.ts", 3714, 1],
       ["plugin/src/mcp/tools-identify.ts", 1007, 1],
       ["plugin/src/mcp/tools-overview.ts", 1602, 2],
       ["plugin/src/mcp/tools-overview.ts", 1606, 1],

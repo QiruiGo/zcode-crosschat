@@ -15,7 +15,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { payloadOf } from "./protocol.js";
 import { handleTeam, registerTeamTools, TeamShape, type ToolDepsLike } from "./tools-team.js";
@@ -25,6 +25,11 @@ import { engineLogFile } from "../core/paths.js";
 import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
 import type { Task, TeamMember, TeamState } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
+import * as worktree from "../core/worktree.js";
+import * as mailbox from "../core/mailbox.js";
+import * as capacity from "../core/capacity.js";
+import * as checkpoint from "../core/checkpoint.js";
+import * as memberBinding from "./member-binding.js";
 
 let workDir: string;
 let stateRoot: string;
@@ -48,6 +53,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   identityStore.bind("__discard__", bindIdentity("ghost", "sess-ghost")); // 防 require 泄漏到断言外
   await rm(workDir, { recursive: true, force: true });
 });
@@ -207,6 +213,41 @@ describe("xc_team action=checkpoint：服务端落盘（临时 stateRoot 端到�
     expect(payload.worktree).toMatchObject({ kind: "git", branch: "feat-x", staged: 0, unstaged: 1, untracked: 0, paths: ["tracked.txt"] });
     const md = await readFile(payload.path, "utf8");
     expect(md).toContain("## 8. 工作树\n- 工作树：feat-x @");
+    expect(md).toContain("本目录未提交 1 处");
+    expect(md).toContain("stash 0 条（整仓）");
+    expect(md).not.toContain("主要：");
+    expect(md).not.toContain("tracked.txt");
+  });
+
+  it("all slow sampling precedes validation and the commit segment writes immediately", async () => {
+    await seedTeam();
+    const order: string[] = [];
+    vi.spyOn(worktree, "readWorktreeFacts").mockImplementation(async () => {
+      order.push("git");
+      return { kind: "not-git" };
+    });
+    vi.spyOn(mailbox, "readMailbox").mockImplementation(async () => {
+      order.push("mailbox");
+      return [];
+    });
+    vi.spyOn(capacity, "sampleCapacityWithoutCache").mockImplementation(async (_env, _cache, now) => {
+      order.push("capacity");
+      return { sampledAt: now, totalBytes: 32, freeBytes: 24, watermark: 0.75, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null };
+    });
+    const validate = memberBinding.requireCurrentMemberRead;
+    vi.spyOn(memberBinding, "requireCurrentMemberRead").mockImplementation((...args) => {
+      order.push("validate");
+      return validate(...args);
+    });
+    const write = checkpoint.writeCheckpoint;
+    vi.spyOn(checkpoint, "writeCheckpoint").mockImplementation(async (root, data) => {
+      order.push("write");
+      return write(root, data);
+    });
+    const res = await handleTeam(deps, { action: "checkpoint" }, "conn-alice");
+    expect(res.isError).toBeUndefined();
+    expect(order).toEqual(["git", "mailbox", "capacity", "validate", "write"]);
+    expect(order.slice(order.indexOf("validate") + 1)).toEqual(["write"]);
   });
 
   it("每 agent 保留最近 20 份：连写 21 次后恰 20 份、最旧被删", async () => {

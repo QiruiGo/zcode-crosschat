@@ -62,6 +62,13 @@ describe("doctor hooks and versions", () => {
     expect(comparePluginVersions("0.10.12-rc.10", "0.10.12-rc.2")).toBe(1);
     expect(comparePluginVersions("0.10.12-rc.1", "0.10.12-alpha")).toBe(1);
     expect(comparePluginVersions("broken", "0.10.12")).toBeUndefined();
+    expect(comparePluginVersions("0.10.12+.", "0.10.12")).toBeUndefined();
+    expect(comparePluginVersions("0.10.12+a..b", "0.10.12")).toBeUndefined();
+    expect(comparePluginVersions("9007199254740992.0.0", "0.10.12")).toBeUndefined();
+    expect(comparePluginVersions("0.10.12-rc.9007199254740992", "0.10.12")).toBeUndefined();
+    expect(comparePluginVersions("0.10.12+9007199254740992", "0.10.12")).toBeUndefined();
+    expect(comparePluginVersions("0.10.12+001", "0.10.12")).toBe(0);
+    expect(comparePluginVersions("0.10.12+a-b", "0.10.12")).toBe(0);
   });
 
   it("counts new, old and unknown live registrations; excludes dead and exposes no session ids", async () => {
@@ -88,12 +95,31 @@ describe("doctor hooks and versions", () => {
     await seed(stateRoot, "private-session-empty", "");
     await seed(stateRoot, "private-session-leading-zero", "0.10.12-rc.01");
     await seed(stateRoot, "private-session-build", "0.10.12+build.7");
+    await seed(stateRoot, "private-session-build-empty", "0.10.12+.");
+    await seed(stateRoot, "private-session-build-empty-part", "0.10.12+a..b");
+    await seed(stateRoot, "private-session-build-illegal", "0.10.12+bad!part");
     const hooks = await inspectDoctorHooks(stateRoot, VERSION, NOW);
-    expect(hooks.sessionsByPluginVersion).toEqual({ "0.10.12+build.7": 1, unknown: 3 });
-    expect(hooks.staleSessionsUnknown).toBe(3);
+    expect(hooks.sessionsByPluginVersion).toEqual({ "0.10.12+build.7": 1, unknown: 6 });
+    expect(hooks.staleSessionsUnknown).toBe(6);
     const text = renderDoctorText(buildDoctorReport({ version: VERSION, env: {}, cwd: stateRoot, hooks }));
     expect(JSON.stringify(hooks) + text).not.toContain(injected);
-    expect(text).toContain('"unknown":3');
+    expect(text).toContain('"unknown":6');
+  });
+
+  it("counts unsafe numeric version identifiers as unknown without exposing them", async () => {
+    const stateRoot = root();
+    const core = "9007199254740992.0.0";
+    const pre = "0.10.12-rc.9007199254740992";
+    const build = "0.10.12+9007199254740992";
+    await seed(stateRoot, "private-session-unsafe-core", core);
+    await seed(stateRoot, "private-session-unsafe-pre", pre);
+    await seed(stateRoot, "private-session-unsafe-build", build);
+    const hooks = await inspectDoctorHooks(stateRoot, VERSION, NOW);
+    expect(hooks.sessionsByPluginVersion).toEqual({ unknown: 3 });
+    expect(hooks.staleSessionsUnknown).toBe(3);
+    expect(JSON.stringify(hooks)).not.toContain(core);
+    expect(JSON.stringify(hooks)).not.toContain(pre);
+    expect(JSON.stringify(hooks)).not.toContain(build);
   });
 
   it("counts prototype-like version keys without corrupting totals or summary", async () => {

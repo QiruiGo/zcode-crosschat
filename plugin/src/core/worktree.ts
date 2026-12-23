@@ -1,15 +1,16 @@
 /**
  * 交接包与检查点的只读工作树事实。
  *
- * 状态事实只来自一个 `git status --porcelain=v2 -z --branch` 子进程，
- * stash 计数来自并行的 `git stash list` 子进程，两者共用总超时预算。
+ * 状态事实只来自一个限定当前目录的 `git status --porcelain=v2 -z --branch -- .`
+ * 子进程；仓库前缀与 stash 计数来自另两个并行子进程，各自使用同一 3 秒启动超时预算。
  * `--no-optional-locks` 防止 Git 刷新 `.git/index`。不输出文件内容，
  * 但 Git 为判定变更可能读取并哈希已修改文件；失败均安静降级并给出稳定判别。
  */
 import { spawn } from 'node:child_process';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+// git 事实的 total 独立按状态条目累计；staged/unstaged/untracked 三类可重叠，不以三类求和代替 total。
 export type WorktreeFacts =
-  | { kind: 'git'; branch: string | null; head: string; staged: number; unstaged: number; untracked: number; stashCount: number | null; paths: string[]; truncated: number }
+  | { kind: 'git'; branch: string | null; head: string; total: number; staged: number; unstaged: number; untracked: number; stashCount: number | null; paths: string[]; truncated: number; pathError?: string }
   | { kind: 'not-git' }
   | { kind: 'no-git' }
   | { kind: 'timeout' }
@@ -41,6 +42,12 @@ function positiveInt(value: number | undefined, fallback: number): number {
 function cleanPath(path: string): string {
   return path.replace(/[\u0000-\u001f\u007f]+/g, ' ');
 }
+/** porcelain 路径相对仓库根；限定工作区后去掉前缀，只展示当前目录内路径。 */
+function workspacePath(path: string, prefix: string): string | null {
+  if (prefix === '') return path;
+  if (!path.startsWith(prefix)) return null;
+  return path.slice(prefix.length);
+}
 export function classifyGitStatusError(stderr: string): WorktreeFacts {
   const text = stderr.toLowerCase();
   if (text.includes('not a git repository')) return { kind: 'not-git' };
@@ -49,11 +56,12 @@ export function classifyGitStatusError(stderr: string): WorktreeFacts {
   }
   return { kind: 'error', code: 'git-status-failed' };
 }
-/** 解析 v2 -z 记录，路径字段保留内部空格。 */
-export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS): Extract<WorktreeFacts, { kind: 'git' }> {
+/** 解析 v2 -z 记录；分类计数可重叠，total 独立按状态条目累计。 */
+export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS, prefix = ''): Extract<WorktreeFacts, { kind: 'git' }> {
   const records = output.split('\0');
   let branch: string | null = null;
   let head = '';
+  let total = 0;
   let staged = 0;
   let unstaged = 0;
   let untracked = 0;
@@ -75,8 +83,11 @@ export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS
     }
     if (record.startsWith('#') || record.startsWith('!')) continue;
     if (record.startsWith('? ')) {
+      const path = workspacePath(cleanPath(record.slice(2)), prefix);
+      if (path === null) continue;
+      total += 1;
       untracked += 1;
-      untrackedPaths.push(cleanPath(record.slice(2)));
+      untrackedPaths.push(path);
       continue;
     }
     let xy: string;
@@ -91,9 +102,12 @@ export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS
       xy = fields[1] ?? '';
       const pathIndex = /^[0-9a-f]{40}$/.test(fields[9] ?? '') ? 10 : 9;
       path = fields.slice(pathIndex).join(' ');
+      const scopedPath = workspacePath(cleanPath(path), prefix);
+      if (scopedPath === null) continue;
+      total += 1;
       staged += 1;
       unstaged += 1;
-      stagedPaths.push(cleanPath(path));
+      stagedPaths.push(scopedPath);
       continue;
     } else if (record.startsWith('1 ')) {
       const fields = record.split(' ');
@@ -106,11 +120,13 @@ export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS
     const y = xy[1] ?? ' ';
     const changedX = x !== ' ' && x !== '.' && x !== '?' && x !== '!';
     const changedY = y !== ' ' && y !== '.' && y !== '?' && y !== '!';
-    path = cleanPath(path);
+    const scopedPath = workspacePath(cleanPath(path), prefix);
+    if (scopedPath === null) continue;
+    total += 1;
     if (changedX) staged += 1;
     if (changedY) unstaged += 1;
-    if (changedX) stagedPaths.push(path);
-    else if (changedY) unstagedPaths.push(path);
+    if (changedX) stagedPaths.push(scopedPath);
+    else if (changedY) unstagedPaths.push(scopedPath);
   }
   const ordered = [...stagedPaths, ...unstagedPaths, ...untrackedPaths];
   const unique = [...new Set(ordered)];
@@ -119,6 +135,7 @@ export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS
     kind: 'git',
     branch,
     head,
+    total,
     staged,
     unstaged,
     untracked,
@@ -147,6 +164,25 @@ function readStashCount(workspace: string, env: NodeJS.ProcessEnv, timeoutMs: nu
     });
   });
 }
+function readWorkspacePrefix(workspace: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn('git', ['--no-optional-locks', '-C', workspace, 'rev-parse', '--show-prefix'],
+        { windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'], env });
+    } catch { resolve(null); return; }
+    const chunks: Buffer[] = []; let bytes = 0; let failed = false;
+    child.stdout!.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > 4096) { failed = true; chunks.length = 0; child.kill('SIGKILL'); }
+      else if (!failed) chunks.push(chunk);
+    });
+    child.once('error', () => resolve(null));
+    child.once('close', (code) => resolve(!failed && code === 0
+      ? Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '').replaceAll('\\', '/')
+      : null));
+  });
+}
 /** 只读一次工作树事实；所有降级路径均不抛错。 */
 export async function readWorktreeFacts(
   workspace: string,
@@ -157,9 +193,19 @@ export async function readWorktreeFacts(
   const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[key];
   const stashCount = readStashCount(workspace, env, timeoutMs, maxOutputBytes);
+  const workspacePrefix = readWorkspacePrefix(workspace, env, timeoutMs);
   return new Promise((resolve) => {
     const finish = (facts: WorktreeFacts) => {
-      void stashCount.then((count) => resolve(facts.kind === 'git' ? { ...facts, stashCount: count } : facts));
+      void Promise.all([stashCount, workspacePrefix]).then(() => resolve(facts));
+    };
+    const finishStatus = (output: string) => {
+      void Promise.all([stashCount, workspacePrefix]).then(([count, prefix]) => {
+        // 计数与路径必须用同一前缀解析；前缀失败时保留已采到的计数，只放弃路径展示。
+        const facts = parseWorktreeStatus(output, options.maxPaths, prefix ?? '');
+        resolve(prefix === null
+          ? { ...facts, stashCount: count, paths: [], truncated: 0, pathError: 'git-prefix-failed' }
+          : { ...facts, stashCount: count });
+      });
     };
     let child: ReturnType<typeof spawn>;
     try {
@@ -167,7 +213,7 @@ export async function readWorktreeFacts(
         'git',
         [
           '--no-optional-locks', '-C', workspace, 'status', '--porcelain=v2', '-z',
-          '--branch', '--untracked-files=normal',
+          '--branch', '--untracked-files=normal', '--', '.',
         ],
         { windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'], env },
       );
@@ -213,23 +259,23 @@ export async function readWorktreeFacts(
         finish({ kind: 'error', code: 'git-status-failed' });
         return;
       }
-      finish(parseWorktreeStatus(Buffer.concat(chunks).toString('utf8'), options.maxPaths));
+      finishStatus(Buffer.concat(chunks).toString('utf8'));
     });
   });
 }
 /** 交接包与检查点共用的单行展示；绝不包含文件内容。 */
-export function formatWorktreeLine(facts: WorktreeFacts, includePaths = true): string {
+export function formatWorktreeLine(facts: WorktreeFacts, includePaths = true, includeStash = includePaths): string {
   if (facts.kind === 'not-git') return '工作树：非 git 工作区';
   if (facts.kind === 'no-git') return '工作树：未安装 git';
   if (facts.kind === 'timeout') return '工作树：读取超时';
   if (facts.kind === 'error') return '工作树：读取失败';
   const where = facts.branch ?? '游离 HEAD';
   const at = facts.head === '' ? '尚无提交' : `@ ${facts.head}`;
-  const total = facts.staged + facts.unstaged + facts.untracked; // 计数为 porcelain 状态条目；normal 模式未跟踪目录计一条
-  const counts = `未提交 ${total} 处（已暂存 ${facts.staged} / 未暂存 ${facts.unstaged} / 未跟踪 ${facts.untracked}）`;
-  const stash = includePaths && facts.stashCount !== null ? `；stash ${facts.stashCount} 条` : '';
+  // total 独立按状态条目累计；三类分类计数可能重叠（如同一文件 MM）。
+  const counts = `本目录未提交 ${facts.total} 处（已暂存 ${facts.staged} / 未暂存 ${facts.unstaged} / 未跟踪 ${facts.untracked}）`;
+  const stash = includeStash && facts.stashCount !== null ? `；stash ${facts.stashCount} 条（整仓）` : '';
   const paths = includePaths && facts.paths.length > 0
     ? `；主要：${facts.paths.join('、')}${facts.truncated > 0 ? ` 等 ${facts.truncated} 处` : ''}`
     : '';
-  return `工作树：${where} ${at}；${counts}${stash}${paths}`;
+  return `工作树：${where} ${at}（整仓）；${counts}${stash}${paths}`;
 }

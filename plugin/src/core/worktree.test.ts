@@ -1,10 +1,17 @@
+import * as childProcess from 'node:child_process';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { classifyGitStatusError, parseWorktreeStatus, readWorktreeFacts, worktreeWorkspace } from './worktree.js';
+import { classifyGitStatusError, formatWorktreeLine, parseWorktreeStatus, readWorktreeFacts, worktreeWorkspace } from './worktree.js';
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 const dirs: string[] = [];
 function temp(): string {
   const dir = mkdtempSync(join(tmpdir(), 'xc-worktree-'));
@@ -37,7 +44,12 @@ function indexFacts(dir: string): { mtimeMs: number; hash: string } {
   const path = join(dir, '.git', 'index');
   return { mtimeMs: statSync(path).mtimeMs, hash: createHash('sha256').update(readFileSync(path)).digest('hex') };
 }
-afterEach(() => { vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+afterEach(async () => {
+  const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+  vi.mocked(childProcess.spawn).mockReset().mockImplementation(actual.spawn);
+  vi.unstubAllEnvs();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 describe('worktree facts: v2 status parsing and read-only behavior', () => {
   it('counts staged, unstaged, untracked and rename; preserves spaces/Chinese; index unchanged', async () => {
     const dir = repo();
@@ -51,7 +63,7 @@ describe('worktree facts: v2 status parsing and read-only behavior', () => {
     const facts = await readWorktreeFacts(dir);
     expect(facts).toEqual({
       kind: 'git', branch: 'feat-x', head: git(dir, ['rev-parse', 'HEAD']).slice(0, 8),
-      staged: 2, unstaged: 1, untracked: 2, stashCount: 0,
+      staged: 2, unstaged: 1, untracked: 2, total: 4, stashCount: 0,
       paths: ['a.txt', 'renamed 文件.txt', 'new file.txt', '中文 文件.txt'], truncated: 0,
     });
     expect(indexFacts(dir)).toEqual(before);
@@ -65,7 +77,7 @@ describe('worktree facts: v2 status parsing and read-only behavior', () => {
     const head = git(dir, ['rev-parse', 'HEAD']).slice(0, 8);
     git(dir, ['checkout', '--detach']);
     expect(await readWorktreeFacts(dir)).toEqual({
-      kind: 'git', branch: null, head, staged: 0, unstaged: 0, untracked: 0, stashCount: 0, paths: [], truncated: 0,
+      kind: 'git', branch: null, head, total: 0, staged: 0, unstaged: 0, untracked: 0, stashCount: 0, paths: [], truncated: 0,
     });
   });
   it('counts two stash entries and returns null when stash listing fails', async () => {
@@ -140,6 +152,80 @@ describe('worktree facts: v2 status parsing and read-only behavior', () => {
       // 预期合并冲突
     }
     const facts = await readWorktreeFacts(dir);
-    expect(facts).toMatchObject({ kind: 'git', staged: 1, unstaged: 1, paths: ['src/a b.txt'] });
+    expect(facts).toMatchObject({ kind: 'git', staged: 1, unstaged: 1, total: 1, paths: ['src/a b.txt'] });
+  });
+  it('limits status to a nested workspace and displays paths relative to it', async () => {
+    const dir = repo();
+    const nested = join(dir, 'packages', '中文 空格', 'app');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, 'inside.txt'), 'base\n');
+    git(dir, ['add', '.']); git(dir, ['commit', '-m', 'nested workspace']);
+    writeFileSync(join(nested, 'inside.txt'), 'staged\n');
+    git(dir, ['add', 'packages/中文 空格/app/inside.txt']);
+    writeFileSync(join(nested, 'inside.txt'), 'staged then unstaged\n');
+    writeFileSync(join(nested, 'new.txt'), 'new\n');
+    writeFileSync(join(dir, 'a.txt'), 'outside\n');
+    writeFileSync(join(dir, 'outside-new.txt'), 'outside\n');
+    const facts = await readWorktreeFacts(nested);
+    expect(facts).toMatchObject({
+      kind: 'git', branch: 'feat-x', total: 2, staged: 1, unstaged: 1, untracked: 1,
+      paths: ['inside.txt', 'new.txt'], truncated: 0,
+    });
+    const line = formatWorktreeLine(facts);
+    expect(line).toContain('本目录未提交 2 处');
+    expect(line).toContain('主要：inside.txt、new.txt');
+    expect(line).not.toContain('packages/中文 空格/app/');
+    expect(line).not.toContain('outside');
+  });
+  it('keeps counts and marks a distinct path error when prefix sampling fails', async () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'a.txt'), 'changed\n');
+    const spawn = vi.mocked(childProcess.spawn);
+    const realSpawn = spawn.getMockImplementation()!;
+    spawn.mockImplementation(((command: string, args: string[], options: childProcess.SpawnOptions) => {
+      if (args.includes('--show-prefix')) {
+        const child = new EventEmitter() as childProcess.ChildProcess;
+        child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => true;
+        queueMicrotask(() => child.emit('close', 1, null));
+        return child;
+      }
+      return realSpawn(command, args, options);
+    }) as typeof childProcess.spawn);
+    const facts = await readWorktreeFacts(dir);
+    expect(facts).toMatchObject({
+      kind: 'git', branch: 'feat-x', total: 1, staged: 0, unstaged: 1, untracked: 0,
+      stashCount: 0, paths: [], truncated: 0, pathError: 'git-prefix-failed',
+    });
+  });
+  it('counts a rename leaving the workspace as one deletion without exposing the destination', async () => {
+    const dir = repo();
+    const nested = join(dir, 'nested');
+    mkdirSync(nested);
+    writeFileSync(join(nested, 'inside.txt'), 'base\n');
+    git(dir, ['add', '.']); git(dir, ['commit', '-m', 'nested rename']);
+    git(dir, ['mv', 'nested/inside.txt', 'outside.txt']);
+    expect(await readWorktreeFacts(nested)).toMatchObject({
+      kind: 'git', total: 1, staged: 1, unstaged: 0, paths: ['inside.txt'], truncated: 0,
+    });
+  });
+  it('starts all three git probes with the same timeout and degrades a hung status to timeout', async () => {
+    const spawn = vi.mocked(childProcess.spawn);
+    const timeouts: number[] = [];
+    spawn.mockImplementation(((_command: string, _args: string[], options: childProcess.SpawnOptions) => {
+      timeouts.push(options.timeout!);
+      const child = new EventEmitter() as childProcess.ChildProcess;
+      child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => true;
+      setTimeout(() => child.emit('close', null, 'SIGKILL'), options.timeout);
+      return child;
+    }) as typeof childProcess.spawn);
+    const started = Date.now();
+    expect(await readWorktreeFacts(temp(), { timeoutMs: 20 })).toEqual({ kind: 'timeout' });
+    expect(timeouts).toEqual([20, 20, 20]);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+  it('counts one MM record once in the displayed uncommitted total', () => {
+    const facts = parseWorktreeStatus('1 MM N... 100644 100644 100644 h1 h2 src/a.ts\0');
+    expect(facts).toMatchObject({ total: 1, staged: 1, unstaged: 1 });
+    expect(formatWorktreeLine(facts, false)).toContain('本目录未提交 1 处（已暂存 1 / 未暂存 1 / 未跟踪 0）');
   });
 });

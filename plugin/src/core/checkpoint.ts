@@ -547,7 +547,8 @@ export function buildCheckpointMarkdown(data: CheckpointData): string {
   if (data.worktree?.kind === 'git') {
     out.push('');
     out.push('## 8. 工作树');
-    out.push(`- ${formatWorktreeLine(data.worktree)}`);
+    // 持久检查点只留整仓分支/提交与当前目录计数，不落具体路径；交接包按需展示路径。
+    out.push(`- ${formatWorktreeLine(data.worktree, false, true)}`);
   }
 
   return `${out.join('\n')}\n`;

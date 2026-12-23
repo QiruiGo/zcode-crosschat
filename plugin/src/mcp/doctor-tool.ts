@@ -70,13 +70,22 @@ export interface DoctorHooks {
   summary: string;
 }
 
+function validIdentifiers(value: string, forbidNumericLeadingZero: boolean): boolean {
+  return value.split(".").every((part) =>
+    /^[0-9A-Za-z-]+$/.test(part)
+    && (!forbidNumericLeadingZero || !/^\d+$/.test(part) || part.length === 1 || !part.startsWith("0")));
+}
 function parseVersion(version: string): Array<number | string> | undefined {
-  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(version);
   if (match === null) return undefined;
+  const core = [match[1]!, match[2]!, match[3]!].map(Number);
+  if (core.some((part) => !Number.isSafeInteger(part))) return undefined;
   const pre = match[4];
-  if (pre !== undefined && pre.split(".").some((part) =>
-    !/^[0-9A-Za-z-]+$/.test(part) || (/^\d+$/.test(part) && part.length > 1 && part.startsWith("0")))) return undefined;
-  return [Number(match[1]), Number(match[2]), Number(match[3]), ...(pre === undefined ? [1] : [
+  const build = match[5];
+  if ((pre !== undefined && !validIdentifiers(pre, true)) || (build !== undefined && !validIdentifiers(build, false))) return undefined;
+  if ([pre, build].some((ids) => ids?.split(".").some((part) =>
+    /^\d+$/.test(part) && !Number.isSafeInteger(Number(part))))) return undefined;
+  return [...core, ...(pre === undefined ? [1] : [
     0, ...pre.split(".").map((part) => /^\d+$/.test(part) ? Number(part) : part),
   ])];
 }
