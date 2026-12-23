@@ -113,7 +113,7 @@ describe('v0.10.4 relay/read threading', () => {
     expect(stored?.replyTo).toBe(root.id);
     expect(stored).toMatchObject({ replyToFrom: 'a', replyToExcerpt: 'root first line' });
     expect(stored?.replyToExcerpt).not.toContain('SECOND-LINE-MUST-NOT-LEAK');
-    expect(renderMailSummary({ messages: [stored!] }).text).toContain('回复 a的root first line');
+    expect(renderMailSummary({ messages: [stored!] }).text).toContain('回复 a的[历史回复摘录已遮蔽]；reply body');
     const audit = () => existsSync(engineLogFile(stateRoot)) ? readFileSync(engineLogFile(stateRoot), 'utf8') : '';
     const auditBefore = audit();
     const before = await readMailbox(stateRoot, 'default', 'b');

@@ -283,9 +283,32 @@ export function stripNestedEnvelope(body: string, tag: string): string {
   return current;
 }
 
+/** Remove complete canonical peer wrappers, retaining only their bodies and outside prose. */
+function stripRenderedPeerEnvelopes(text: string): string {
+  const open = `<${PEER_ENVELOPE_TAG}(?:\\s[^>\\n]*)?>`;
+  const close = `</${PEER_ENVELOPE_TAG}>`;
+  const headers = [PEER_HEADER_PROMPT, PEER_HEADER_WORKING].map(escapeRegExp);
+  const attribution = [PEER_FOOTER_ATTRIBUTION, PEER_FOOTER_USER_ORIGIN].map(escapeRegExp);
+  const footer = attribution.map((value) => [
+    value,
+    escapeRegExp(PEER_FOOTER_AUTHORITY),
+    escapeRegExp(PEER_FOOTER_PEER_SCOPE),
+    'After completing your current task, decide whether/how to respond: reply with `xc_relay\\(\\{to: "[^"\\n]+"\\}\\)`, copying the `from` attribute above\\.',
+  ].join('\\n\\n')).join('|');
+  const complete = new RegExp(
+    `(^|\\n)(?:${headers.join('|')})\\n\\n${open}\\n([\\s\\S]*?)\\n${close}\\n\\n(?:${footer})(?=\\n|$)`,
+    'g',
+  );
+  return text.replace(complete, (_match, boundary: string, body: string) => `${boundary}${body}`);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /** Remove already-present peer-envelope tags from a body (CC `hUt()` @3372402). */
 export function stripNestedPeerEnvelope(body: string): string {
-  return stripNestedEnvelope(body, PEER_ENVELOPE_TAG);
+  return stripNestedEnvelope(stripRenderedPeerEnvelopes(body), PEER_ENVELOPE_TAG);
 }
 
 /**
@@ -348,9 +371,9 @@ export function renderPeerReplyInstruction(from: string | undefined): string {
  * Render one peer message into the full injected form:
  * header (outside) + envelope (tags) + attribution footer (outside).
  *
- * Idempotency: a payload that already carries a rendered envelope + footer is
- * returned unchanged (CC `fQt` semantics) — the same message is never wrapped
- * twice.
+ * Complete forwarded envelopes are unwrapped before rebuilding. Sender, origin
+ * and footer authority always come from current queue metadata; prose outside
+ * complete wrappers is retained.
  * v0.6（DESIGN-V0.6.md §2.2 行 3/4）：伪造检测（forged/verified）与 hop-chain
  * 属性已砍除；正文夹带的嵌套信封标签仍被剥离（渲染卫生不变）。
  * v0.5（R-14）：origin==="user" 时第 1 段页脚换 PEER_FOOTER_USER_ORIGIN（2/3 段不变）。
@@ -358,8 +381,6 @@ export function renderPeerReplyInstruction(from: string | undefined): string {
  */
 export function renderPeerEnvelope(item: PeerQueueItem, options: PeerEnvelopeOptions = {}): string {
   const raw = typeof item.text === 'string' ? item.text : '';
-  if (isPeerEnvelopeRendered(raw)) return raw;
-
   const body = stripNestedPeerEnvelope(raw);
   const header = options.header === 'working' ? PEER_HEADER_WORKING : PEER_HEADER_PROMPT;
   const attrs: PeerEnvelopeAttrs = {

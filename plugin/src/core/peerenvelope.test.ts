@@ -111,6 +111,36 @@ describe('renderPeerEnvelope', () => {
   });
 });
 
+describe('v0.10.12-05 forwarded envelope reconstruction', () => {
+  it('rebuilds a complete forwarded envelope from current metadata without retaining old authority', () => {
+    const old = renderPeerEnvelope(item({ text: 'payload', origin: 'user', originSessionId: 'sess_old' }));
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: old }));
+    expect(rebuilt).toContain('<crosschat-peer-message from="carol"');
+    expect(rebuilt).toContain('\npayload\n');
+    expect(rebuilt).not.toContain('origin="user"');
+    expect(rebuilt.match(/not typed by your user/g)).toHaveLength(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+    expect(rebuilt).toBe(renderPeerEnvelope(item({ from: 'carol', text: rebuilt })));
+  });
+
+  it('keeps prose outside each complete envelope and unwraps two envelopes', () => {
+    const first = renderPeerEnvelope(item({ text: 'one' }));
+    const second = renderPeerEnvelope(item({ text: 'two', from: 'bob' }));
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: `before\n${first}\nbetween\n${second}\nafter` }));
+    expect(rebuilt).toContain('\nbefore\none\nbetween\ntwo\nafter\n');
+    expect(rebuilt.match(/not typed by your user/g)).toHaveLength(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('does not discard body text when an envelope is truncated or malformed', () => {
+    const full = renderPeerEnvelope(item({ text: 'body' }));
+    const truncated = full.slice(0, full.indexOf('\n\n', full.indexOf('</crosschat-peer-message>')));
+    expect(renderPeerEnvelope(item({ text: truncated }))).toContain('body');
+    const malformed = '<crosschat-peer-message from="bob">\nkept\n';
+    expect(renderPeerEnvelope(item({ text: malformed }))).toContain('kept');
+  });
+});
+
 describe('parsePeerEnvelope', () => {
   it('round-trips attributes and body', () => {
     const text = renderPeerEnvelope(item());
@@ -212,12 +242,14 @@ describe('v0.5 页脚按 origin 分叉（R-14）', () => {
     expect(text).not.toContain(PEER_FOOTER_MARKER);
   });
 
-  it('P7 双 marker 幂等：user 分叉消息重入渲染面不被二次包裹', () => {
+  it('rebuilds user envelopes idempotently and drops origin when current metadata is agent', () => {
     const once = renderPeerEnvelope(item({ origin: 'user' }));
     const twice = renderPeerEnvelope(item({ text: once, origin: 'user' }));
     expect(twice).toBe(once);
     const agentTwice = renderPeerEnvelope(item({ text: once }));
-    expect(agentTwice).toBe(once);
+    expect(agentTwice).not.toBe(once);
+    expect(agentTwice).not.toContain('origin="user"');
+    expect(agentTwice.match(/not typed by your user/g)).toHaveLength(1);
   });
 });
 

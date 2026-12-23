@@ -5,6 +5,15 @@ export const SUMMARY_MAX_LINES = 10;
 export const SUMMARY_MAX_LINE_CHARS = 160;
 export const SUMMARY_MAX_CHARS = 2500;
 export const THREAD_MAX_DEPTH = 32;
+/** Fixed observation text for approval-gated requests; never derived from their body. */
+export const TOOL_REQUEST_OBSERVATION_PLACEHOLDER = '[tool_request 审批门控帧]（审批前正文不可见）';
+/** Persisted excerpts cannot prove which frame they came from; do not replay them. */
+export const HISTORICAL_REPLY_EXCERPT_PLACEHOLDER = '[历史回复摘录已遮蔽]';
+
+/** Recognize request frames before any title, preview or reply excerpt is clipped. */
+export function toolRequestObservationMask(content: string): string | undefined {
+  return frameOf(content)?.['type'] === 'tool_request' ? TOOL_REQUEST_OBSERVATION_PLACEHOLDER : undefined;
+}
 
 export interface SummaryPeer {
   name: string;
@@ -173,7 +182,7 @@ export function groupMailByThread(
     return {
       key,
       kind: taskContext ? 'task' as const : 'thread' as const,
-      title: task !== undefined ? task.title : firstLine(root.content),
+      title: task !== undefined ? task.title : toolRequestObservationMask(root.content) ?? firstLine(root.content),
       messages: entries,
       mustProcess: entries.filter(mustProcessMessage).length,
     };
@@ -202,7 +211,7 @@ export function compactReceiptContent(content: string): string {
 function excerptOf(message: TeamMessage): string {
   const frame = frameOf(message);
   if (frame?.['type'] === 'tool_request') {
-    return `[tool_request 审批门控帧] requestId=${String(frame['requestId'] ?? '?')}（审批前正文不可见）`;
+    return TOOL_REQUEST_OBSERVATION_PLACEHOLDER;
   }
   if (frame?.['type'] === 'task-receipt') {
     const detail = frame['error'] ?? frame['result'] ?? '';
@@ -228,7 +237,7 @@ function renderMessageLine(message: TeamMessage, team?: TeamState, history: read
   const reply = parent !== undefined
     ? `回复 ${parent.from}的${clip(firstLine(parentExcerpt ?? ''), 40)}；`
     : message.replyToFrom !== undefined
-      ? `回复 ${message.replyToFrom}的${clip(firstLine(message.replyToExcerpt ?? ''), 40)}；`
+      ? `回复 ${message.replyToFrom}的${clip(HISTORICAL_REPLY_EXCERPT_PLACEHOLDER, 40)}；`
       : '';
   const recipient = message.to !== '' ? `→${message.to} ` : '';
   const flag = mustProcessMessage(message) ? '[须处理] ' : '';
