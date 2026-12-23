@@ -96,6 +96,7 @@ C6/C7 帧型同样只做通知/回执，**授权只认审批文件**（§11.2）
 - 尾注族：归因尾注（谁发的）、权限域尾注（peer 不是你的 worker）、`not typed by your user` 标记；
   命中盖章链时改写为用户原话尾注（`origin="user"`，`由发送端 harness 盖章`）。
 - `origin` 只由发送端 harness 按字节匹配写入：正文为钩子记录的用户原话全文或其中 ≥8 字符连续片段才盖 `user`；工具无 origin 参数、正文自称无效、无记录回落 `agent`。
+- 完整 peer 信封转发时先结构化剥离旧包装（固定头、闭标签、归因/权限尾注与回信指引），保留块外说明，再按当前队列元数据重建；旧 `origin`、发送者与重复尾注不继承。截断或畸形包装不猜补，只走既有标签剥离降级；文件降级 hold 放行保留 urgent/refs。
 - v0.9（G-2 软中断信封，冻结形态）：`xc_relay({interrupt:true})` 的队内消息带 `interrupt:true` 元数据落箱（正文保持原话，盖章字节匹配不受影响），队内信封开标签追加 `interrupt="true"` 属性并在正文前渲染 INTERRUPT 横幅（`peerenvelope.ts` `TEAM_INTERRUPT_BANNER`，逐字节冻结）：
 
   ```
@@ -505,6 +506,7 @@ v0.7 修掉该原文旁路：
   无文件或文件非法则沿用历史理由继续遮蔽（fail-closed 不变）。自批守卫按成员键归一化
   （`approvedBy:"REQB"` 与 `reqb` 同等拒绝，`core/sanitize.ts` 同一条清洗链）。
 - 门只对 `type:"tool_request"` 生效；其他帧/chat 早返回原路径（零影响）。
+- 审批前的请求观察面统一遮蔽：线程组标题、Stop/提交摘要、停员留档预览与两处回复摘录都在截断前识别请求帧并返回固定占位 `[tool_request 审批门控帧]（审批前正文不可见）`；`xc_read` 对持久 `replyToExcerpt` 一律使用该历史回退占位，不把旧摘录当作已安全证据。获批全文仍只由门后正文读取，不生成动态标题；既有留档不重写。
 
 ### 11.4 预算、审计与清理
 
@@ -1783,7 +1785,7 @@ v0.10.10 起，`xc_team({action:"unblock"})` 在 `unblock-notice` 入箱后直�
 - 摘要优先级为 interrupt/steer > urgent > 回执（failed/blocked/cancelled/pending > in_progress > completed）> 通知/告警 > 普通聊天；组头与消息行最多 10 行、每行 160 字符、全文 2500 字符。任务上下文优先使用信封元数据 taskId/sourceTaskId，否则沿 replyTo 追根（最多 32 层），坏链降级独立线索；正文 JSON 中的 taskId 不作为任务上下文真源。来源索引列完整 sessionId 或「系统（无会话）」「会话不可用」，不呈现任何令牌。
 - 唤醒判定为 config.json `wake_enabled` > env `XC_WAKE_ENABLED` > 默认；仅主控且前两层都未设时默认 true，来源 `interactive-lead`，且只放行本次须处理消息。引擎供给成员恒 true。`attemptWake` 统一用 `sessionTurnInProgress` 忙闸：进行中只落邮箱并标记结构化 `wakeDeferred:"recipient-turn-running"`，不写 nonce。Stop 钩子宿主时限为 10s，唤醒侧 turn 锁等待上限为 12s；只有等待超时仍拿不到锁才延后。显式 steer 先取锁确认目标确实忙才抢占；若取锁时已空闲，则降级普通唤醒并立即复过忙闸，复检变忙仍落 `wakeDeferred`。Stop 的读邮箱→判定→标 idle 与忙闸取同一会话 turn 锁，取锁后重新读取活性，关闭交接漏醒窗口。
 - blocked 回报不论 urgent 都给任务创建者 urgent 回执并尝试唤醒，不占也不受 `XC_URGENT_REPORT_MAX` 约束；审计 `urgentSource:"blocked"`。三类主控通知（urgent 回执 lead 通知、看门狗告警、唤醒失败/容量告警）空闲时尝试唤醒，忙时只落邮箱。report/告警/notify 唤醒正文首位携带同一摘要要点，行动提示保留，总长 ≤4000。
-- `xc_relay` 可选 `replyTo:string`（仅队内轴）：只校验目标存在于队内邮箱历史，找不到整单拒绝且零写入，不在此处检查环；消息落盘 replyTo。`xc_read({scope:"inbox",thread})` 可选 `thread:string`（taskId 或消息 id）：按同一线索键只取该组未读（含 replyTo 链），保持原排序/审批门/窗口，窗口外不消费，payload `thread{key,matched,returned,group}` 标明组头。
+- `xc_relay` 可选 `replyTo:string`（仅队内轴）：只校验目标存在于队内邮箱历史，找不到整单拒绝且零写入，不在此处检查环；消息落盘 replyTo。请求帧作为父件时摘录固定遮蔽，普通父件仍取首行；`xc_read({scope:"inbox",thread})` 可选 `thread:string`（taskId 或消息 id）：按同一线索键只取该组未读（含 replyTo 链），保持原排序/审批门/窗口，窗口外不消费，payload `thread{key,matched,returned,group}` 标明组头。
 - v0.10.10 恢复排队与直接唤醒：成员名下已有 claimed/in_progress 执行单时，解除默认恢复为 claimed 并排在执行单之后（`queuedBehind`），成员可显式 `xc_report(in_progress)` 并行；终态与暂停回执条件性带 `remainingExecutingTasks`，快照 `openTaskId` 与 self 接手包按同一执行顺序取首张，解除后刷新快照。直接唤醒的六种跳过原因与提示分流见 §16.3、§21.2。
 - 边界：插件没有已证实的外部回合中注入/排队通道；空闲唤醒是另起无头回合；Stop 连续拦截上限以宿主为准（3 次）；跨 app-server 并发保护未核实。详见 LIMITATIONS 第 3/31/32 条。
 

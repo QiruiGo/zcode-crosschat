@@ -21,6 +21,40 @@ const team = {
   tasks: [{ id: 't1', title: '这是一个超过三十个字符的任务标题用于验证截断行为', prompt: '', status: 'in_progress', createdBy: 'lead', assignee: 'alice', attemptId: 'a', result: null, error: null, evidence: [], history: [], createdAt: 1, updatedAt: 1 }],
 } as unknown as TeamState;
 
+describe('v0.10.12-02 request observation masking', () => {
+  const secret = 'REQUEST-ARG-MUST-NOT-LEAK';
+  const request = (): TeamMessage => msg({
+    id: 'request', from: 'alice', to: 'bob',
+    content: JSON.stringify({ type: 'tool_request', requestId: 'req-1', tool: 'probe', args: { secret }, reason: secret }),
+  });
+  const placeholder = '[tool_request 审批门控帧]（审批前正文不可见）';
+
+  it('masks request titles before clipping and keeps request groups fixed beside readable replies', () => {
+    const parent = request();
+    const reply = msg({ id: 'reply', from: 'bob', to: 'alice', replyTo: parent.id, content: 'reply is readable' });
+    const summary = renderMailSummary({ messages: [parent, reply] });
+    expect(summary.groups[0]?.title).toBe(placeholder);
+    expect(summary.text).toContain(placeholder);
+    expect(summary.text).toContain('reply is readable');
+    expect(summary.text).not.toContain(secret);
+    expect(summary.mustProcessCount).toBe(0);
+  });
+
+  it('uses the fixed placeholder for both live and persisted reply excerpts', () => {
+    const parent = request();
+    const live = msg({ replyTo: parent.id, content: 'live reply' });
+    const persisted = msg({ replyTo: 'missing', replyToFrom: 'alice', replyToExcerpt: secret, content: 'persisted reply' });
+    const summary = renderMailSummary({ messages: [live, persisted], history: [parent] });
+    expect(summary.text).toContain(placeholder);
+    expect(summary.text).toContain('[历史回复摘录已遮蔽]');
+    expect(summary.text).not.toContain(secret);
+  });
+
+  it('does not change ordinary message titles', () => {
+    expect(renderMailSummary({ messages: [msg({ content: 'ordinary title\nbody' })] }).groups[0]?.title).toBe('ordinary title');
+  });
+});
+
 describe('v0.10.4 shared mail summary', () => {
   it('mail-summary-priority-budget-and-groups', () => {
     const messages = [
@@ -160,7 +194,7 @@ describe('v0.10.4 shared mail summary', () => {
     expect(mustProcessMessage(request)).toBe(false);
     expect(summary.mustProcessCount).toBe(0);
     expect(summary.text).toContain('[tool_request 审批门控帧]');
-    expect(summary.text).toContain('req-1');
+    expect(summary.text).not.toContain('req-1');
     expect(summary.text).not.toContain('SECRET-COMMAND');
     expect(summary.text).not.toContain('SECRET-REASON');
     expect(summary.text).toContain('回复 alice的[tool_request 审批门控帧]');

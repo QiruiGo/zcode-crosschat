@@ -27,7 +27,7 @@ import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { getTask, leadKeyOf, memberOpenTasks, orderedExecutingTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
-import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority } from "../core/mail-summary.js";
+import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority, HISTORICAL_REPLY_EXCERPT_PLACEHOLDER } from "../core/mail-summary.js";
 // v0.9.6（A8/V095-21）：死亡成员名下任务的「待回池 + 回池时刻」面——判死判据与
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
 import { memberLivenessView } from "../core/liveness.js";
@@ -169,6 +169,9 @@ function inboxEntry(
   const renderCut = renderSource === source ? cut : truncateField(renderSource, budgetItem, sha256Of);
   const entry: Record<string, unknown> = {
     ...m,
+    // Persisted excerpts predate request masking and cannot prove their parent was
+    // safe. Keep a fixed historical fallback rather than replaying stored text.
+    ...(m.replyToExcerpt !== undefined ? { replyToExcerpt: HISTORICAL_REPLY_EXCERPT_PLACEHOLDER } : {}),
     content: cut.text,
     ...(cut.truncated
       ? {

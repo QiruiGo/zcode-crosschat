@@ -96,6 +96,7 @@ import {
   type PeerQueueItem,
 } from "../core/peermsg.js";
 import { queueItemToInjectBlock, renderPeerEnvelope } from "../core/peerenvelope.js";
+import type { MessageRef } from "../core/types.js";
 import {
   batchWindowCount,
   contextCharsFromEnv,
@@ -1619,6 +1620,8 @@ function heldItemToQueueItem(item: {
   via?: 'pipe' | 'file';
   origin?: 'user' | 'agent';
   originSessionId?: string;
+  urgent?: boolean;
+  refs?: MessageRef[];
 }): PeerQueueItem {
   return {
     msgId: item.msgId,
@@ -1633,6 +1636,8 @@ function heldItemToQueueItem(item: {
     ...(item.origin === 'user' && item.originSessionId !== undefined
       ? { originSessionId: item.originSessionId }
       : {}),
+    ...(item.urgent !== undefined ? { urgent: item.urgent } : {}),
+    ...(item.refs !== undefined ? { refs: item.refs } : {}),
     ts: item.ts,
     via: item.via ?? 'pipe',
   };
