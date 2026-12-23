@@ -1058,9 +1058,25 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
   const { stateRoot } = deps;
   const empty = { expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 };
   try {
-    // 锁内过期：跨进程只有一个赢家能迁移并拿到回投清单（B-02）。
-    const expiredList = await withTeamLock(stateRoot, DEFAULT_TEAM_ID, () => expireToolRequests(stateRoot, now));
-    for (const ledger of expiredList) {
+    const outcome = await withTeamLock(stateRoot, DEFAULT_TEAM_ID, async () => {
+      // v0.10.12-03: state transitions, refused-result closure and artifact cleanup
+      // share the team lock. Notification appends stay outside this critical section.
+      const expiredList = await expireToolRequests(stateRoot, now);
+      const closed: ToolRequestLedger[] = [];
+      for (const ledger of await listToolRequests(stateRoot)) {
+        if (ledger.approvalNotifiedAt === undefined || ledger.approvalClosedAt !== undefined) continue;
+        if (ledger.state !== "refused" && ledger.state !== "denied") continue;
+        if (now < ledger.expiresAt) continue;
+        const next = await transitionToolRequest(stateRoot, ledger.requestId, ["refused", "denied"], (l) => ({
+          ...l,
+          approvalClosedAt: now,
+        }));
+        if (next !== undefined) closed.push(next);
+      }
+      const cleaned = await cleanupToolArtifacts(stateRoot, now);
+      return { expiredList, closed, cleaned };
+    });
+    for (const ledger of outcome.expiredList) {
       const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
       const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
       try {
@@ -1089,17 +1105,10 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
       }
     }
     // §11.4（C7-B5）：通知过但停在拒绝态、窗口已关闭 → 收尾（不迁移台账）。
-    for (const ledger of await listToolRequests(stateRoot)) {
-      if (ledger.approvalNotifiedAt === undefined || ledger.approvalClosedAt !== undefined) continue;
-      if (ledger.state !== "refused" && ledger.state !== "denied") continue;
-      if (now < ledger.expiresAt) continue;
-      const closed = await transitionToolRequest(stateRoot, ledger.requestId, ["refused", "denied"], (l) => ({
-        ...l,
-        approvalClosedAt: now,
-      }));
-      if (closed !== undefined) await closeLeadApprovalRequest(stateRoot, closed, now, "expired");
+    for (const ledger of outcome.closed) {
+      await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
     }
-    const cleaned = await cleanupToolArtifacts(stateRoot, now);
+    const cleaned = outcome.cleaned;
     if (cleaned.ledgers.length > 0 || cleaned.approvals.length > 0) {
       await logEngineEvent(stateRoot, {
         event: "tool-artifacts-cleaned",
@@ -1109,7 +1118,7 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
         keepMs: TOOL_APPROVAL_KEEP_MS,
       });
     }
-    return { expired: expiredList.length, cleanedLedgers: cleaned.ledgers.length, cleanedApprovals: cleaned.approvals.length };
+    return { expired: outcome.expiredList.length, cleanedLedgers: cleaned.ledgers.length, cleanedApprovals: cleaned.approvals.length };
   } catch (error) {
     if (error instanceof LockBusyError) return empty;
     // 永不抛出（清扫面纪律）：下轮节拍重算。

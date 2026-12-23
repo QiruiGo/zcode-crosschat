@@ -14,7 +14,7 @@
  * - C6/C7 帧走 peer 轴 → tool_frame_peer_axis_unsupported（最小链路=队内轴）；
  * - 旧行为回归：普通 chat 照旧（attemptWake 被调用、无台账副作用）。
  */
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,7 +27,7 @@ import { readToolRequest } from '../core/toolledger.js';
 import { uservoiceWrite } from '../core/uservoice.js';
 import { createTeamRelayCore, xcRelay, type RelayArgs } from './tools-relay.js';
 import type { WakeRequest } from '../engine/wake.js';
-import { engineLogFile } from '../core/paths.js';
+import { engineLogFile, approvalsFile } from '../core/paths.js';
 import { readJsonl } from '../core/jsonl.js';
 
 // attemptWake spy：委托真身（XC_WAKE_ENABLED 未设 → 立即 mailbox 降级，不 spawn）。
@@ -240,9 +240,15 @@ describe('xc_relay v0.7 C6: tool_result 发送侧', () => {
     bindIdentity();
     const core = createTeamRelayCore({ stateRoot, workspace: stateRoot, env: {} });
     await core.xc_message(relayArgs({ msg: toolRequestMsg() }), 'conn-a');
-    // 文件轨批准（实验员/用户手写）+ 台账迁移由门完成；这里直接推台账模拟门已放行。
+    // 文件轨批准 + 台账已放行；提交时仍须在锁内复验真实审批文件。
+    const now = Date.now();
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    writeFileSync(approvalsFile(stateRoot, REQUEST_ID), JSON.stringify({
+      requestId: REQUEST_ID, decision: 'approved', approvedBy: 'lead', decidedAt: now,
+      expiresAt: now + 60_000, tool: 'mcp__plugin_zcx-probe_zcxprobe__probe_ping',
+    }));
     const { updateToolRequest } = await import('../core/toolledger.js');
-    await updateToolRequest(stateRoot, REQUEST_ID, (l) => ({ ...l, state: 'approved', decidedBy: 'lead', decidedAt: Date.now() }));
+    await updateToolRequest(stateRoot, REQUEST_ID, (l) => ({ ...l, state: 'approved', decidedBy: 'lead', decidedAt: now }));
     identityStore.bind('conn-b', {
       sessionKey: 'xc:default:b', teamId: 'default', name: 'b', agentKey: 'b',
       sessionId: 'sess_b', role: 'worker', boundAt: Date.now(),
@@ -295,7 +301,7 @@ describe('xc_relay v0.7 C6: tool_result 发送侧', () => {
     // 迟到的 ok 回投被拒（不再二次结果）。
     const late = await core.xc_message(relayArgs({ msg: toolResultMsg({ result: 'late pong' }), to: 'a' }), 'conn-b');
     expect(late.isError).toBe(true);
-    expect(payloadOf(late)).toMatchObject({ error: 'tool_result_rejected', errorClass: 'request_not_approved' });
+    expect(payloadOf(late)).toMatchObject({ error: 'tool_result_rejected', errorClass: 'request_result_conflict' });
     expect((await readToolRequest(stateRoot, REQUEST_ID))?.state).toBe('refused');
     // 审计留痕两种 status。
     const log = await events();
@@ -312,7 +318,7 @@ describe('xc_relay v0.7 C6: tool_result 发送侧', () => {
     expect((await readToolRequest(stateRoot, REQUEST_ID))?.state).toBe('error');
     const again = await core.xc_message(relayArgs({ msg: toolResultMsg() , to: 'a' }), 'conn-b');
     expect(again.isError).toBe(true);
-    expect(payloadOf(again)).toMatchObject({ errorClass: 'request_already_finalized' });
+    expect(payloadOf(again)).toMatchObject({ errorClass: 'request_result_conflict' });
   });
 
   it('ok 回投的 resultChars 按有效载荷计（字符串不再 +2 引号）', async () => {
@@ -379,13 +385,13 @@ describe('xc_relay v0.7 C6: tool_result 发送侧', () => {
     expect(payloadOf(result)).toMatchObject({ errorClass: 'result_too_large' });
   });
 
-  it('重复回投（台账已 executed）→ request_already_finalized', async () => {
+  it('相同结果重投（台账已 executed）→ 专用认领，不新增结果', async () => {
     await seedApproved();
     const core = createTeamRelayCore({ stateRoot, workspace: stateRoot, env: {} });
-    await core.xc_message(relayArgs({ msg: toolResultMsg(), to: 'a' }), 'conn-b');
+    const first = await core.xc_message(relayArgs({ msg: toolResultMsg(), to: 'a' }), 'conn-b');
     const again = await core.xc_message(relayArgs({ msg: toolResultMsg(), to: 'a' }), 'conn-b');
-    expect(again.isError).toBe(true);
-    expect(payloadOf(again)).toMatchObject({ errorClass: 'request_already_finalized' });
+    expect(again.isError).not.toBe(true);
+    expect(payloadOf(again)).toMatchObject({ delivered: 'duplicate', messageId: payloadOf(first)['messageId'] });
   });
 
   it('tool 不匹配 → tool_mismatch', async () => {
