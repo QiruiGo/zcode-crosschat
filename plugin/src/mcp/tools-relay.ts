@@ -115,7 +115,7 @@ import {
 } from "./protocol.js";
 import { renderMessage, type WakeReceiptState } from "./render.js";
 import { attemptWake, findDuplicateMail, type MailIdentity, type SteerDirective, type SteerOutcome, type WakeDeferral } from "../engine/wake.js";
-import { redactSummarySecrets } from "../core/mail-summary.js";
+import { redactSummarySecrets, toolRequestObservationMask } from "../core/mail-summary.js";
 import type { ToolDeps } from "./core.js";
 
 /** v1 单队固定 default（与 tools.ts 同规）。 */
@@ -939,7 +939,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
 
         const replyExtras = replyParent === undefined ? {} : {
           replyToFrom: replyParent.from,
-          replyToExcerpt: redactSummarySecrets(replyParent.content.split(/\r?\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
+          replyToExcerpt: toolRequestObservationMask(replyParent.content) ?? redactSummarySecrets(replyParent.content.split(/\r?\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
         };
 
         // v0.9.8（S4）+ v0.9.9（V098-02）：**steer 权限闸**。v0.9.8 把闸从入站策略

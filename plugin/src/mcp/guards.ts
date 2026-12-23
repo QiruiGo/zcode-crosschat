@@ -32,7 +32,7 @@ import { withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { getTask, readTeam } from "../core/teamstate.js";
-import { redactSummarySecrets } from "../core/mail-summary.js";
+import { redactSummarySecrets, toolRequestObservationMask } from "../core/mail-summary.js";
 import { memberState } from "../core/types.js";
 import { appendHeldMessage, readInboundPolicy } from "../core/policy.js";
 import { parseToolFrameType } from "../core/toolrelay.js";
@@ -172,7 +172,7 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
         const content = a.msg;
         const replyExtras = replyParent === undefined ? {} : {
           replyToFrom: replyParent.from,
-          replyToExcerpt: redactSummarySecrets(replyParent.content.split(/\r?\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
+          replyToExcerpt: toolRequestObservationMask(replyParent.content) ?? redactSummarySecrets(replyParent.content.split(/\r?\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
         };
         const msg = await withTeamLock(stateRoot, me.teamId, async () => {
           const team = await readTeam(stateRoot, me.teamId);

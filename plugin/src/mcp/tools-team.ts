@@ -43,6 +43,7 @@ import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome
 import { engineHolderIsHeadless } from "../core/config.js";
 import { LOCK_WAIT_MS, LockBusyError, SessionTurnBusyError, pidAlive, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
+import { toolRequestObservationMask } from "../core/mail-summary.js";
 import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, mutateMailbox, readMailbox, readMailboxStrict, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
 import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
@@ -1212,7 +1213,7 @@ async function archiveBeforeStop(deps: ToolDeps, key: string, sessionId: string,
     msgId: m.id,
     from: m.from,
     ts: m.ts,
-    preview: m.content.slice(0, 200),
+    preview: toolRequestObservationMask(m.content) ?? m.content.slice(0, 200),
   }));
   const taskJournals: Array<{ taskId: string; body: string }> = [];
   const skippedJournals: string[] = [];

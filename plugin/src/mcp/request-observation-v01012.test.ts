@@ -108,7 +108,7 @@ it('masks held reply summaries after hold release and writes the real member-sto
 
 // 待 E 路集成窗口应用 C.patch 后启用：C 路边界外 tools-team.ts:1212 的留档
 // preview 仍会直出审批前 tool_request 正文；禁止在 C 路工作树修改该文件。
-it.skip('masks the real member-stop archive preview (待 E 路集成窗口应用 C.patch 后启用)', async () => {
+it('masks the real member-stop archive preview', async () => {
   const { lead, stateRoot } = await fixture('hold');
   const request = (await readMailbox(stateRoot, 'default', 'bob'))[0]!;
   const stopped = await callToolWithWire(lead, 'xc_team', { action: 'member-stop', name: 'bob', reason: 'test' });
