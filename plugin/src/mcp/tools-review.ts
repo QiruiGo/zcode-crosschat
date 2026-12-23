@@ -34,6 +34,9 @@ import { listPendingToolRequests, readToolRequest, updateToolRequest } from "../
 import {
   approvalFileExists,
   buildApprovalFile,
+  checkApproval,
+  isCanonicalApprovalPath,
+  readApprovalFile,
   writeApprovalFile,
 } from "../core/toolapproval.js";
 import { buildApprovalResult } from "../core/toolrelay.js";
@@ -50,7 +53,7 @@ import type { TeamMessage } from "../core/types.js";
 export const ReviewShape = {
   action: z.enum(["list", "accept", "discard", "approve", "deny"]).optional().describe("缺省 list；approve/deny 仅对 axis:\"approval\" 的转办请求生效"),
   axis: z.enum(["team", "peer", "approval", "all"]).optional().describe("缺省 all：两轴隔离件一起列出；approval=转办待批清单"),
-  ids: z.array(z.string()).optional().describe("accept/discard 的消息 id；缺省全部"),
+  ids: z.array(z.string()).optional().describe("accept/discard 的消息 id；缺省=所选轴全部，显式 []=零操作零审计"),
   id: z.string().optional().describe("approve/deny：tool_request 的 requestId"),
   ttlMs: z.number().int().positive().optional().describe("仅 action=approve：批准窗（缺省=请求剩余 ttl；钳制 ≤ 请求窗）"),
   note: z.string().max(512).optional().describe("approve/deny 的批注（进审批文件与审计）"),
@@ -66,6 +69,24 @@ export type ReviewArgs = {
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 共享终态：已有结果，或已过期，均不得被审批动作重开。 */
+function isApprovalAnswered(state: string, resultMessageId?: string): boolean {
+  return state === "executed" || state === "error" || state === "expired"
+    || (state === "refused" && resultMessageId !== undefined && resultMessageId !== "");
+}
+
+function assertCanonicalApprovalTarget(stateRoot: string, requestId: string, file: string | undefined): void {
+  const target = file ?? approvalsFile(stateRoot, requestId);
+  if (!isCanonicalApprovalPath(stateRoot, requestId, target)) {
+    throw new ToolError({
+      error: "invalid_approval_path",
+      requestId,
+      message: "tool-track approvals may only write this request's canonical approvals/<requestId>.json; "
+        + "legacy custom paths remain readable but are not migrated or redirected",
+    });
+  }
+}
 
 /** ids → 两轴路由（队内 id 与 peer msgId 同为 UUID；axis 显式时以其裁决）。 */
 function routeIds(args: ReviewArgs, teamIds: readonly string[], peerIds: readonly string[]): { teamIds: string[]; peerIds: string[] } {
@@ -144,7 +165,7 @@ async function handleApprovalDecision(
     }
     // 终态闸（§3.1；v0.7.2 C7-B6）：已回投（executed/error）或已过期（expired）的
     // 请求不再接受任何审批动作——不写审批文件、不发回执、不改台账。
-    if (ledger.state === "executed" || ledger.state === "error" || ledger.state === "expired") {
+    if (isApprovalAnswered(ledger.state, ledger.resultMessageId)) {
       throw new ToolError({
         error: "request_already_finalized",
         requestId,
@@ -154,6 +175,9 @@ async function handleApprovalDecision(
           + "ask the requester to send a fresh request",
       });
     }
+
+    assertCanonicalApprovalTarget(stateRoot, requestId, ledger.approvalFile);
+    const approvalRead = await readApprovalFile(stateRoot, requestId, ledger.approvalFile);
 
     if (action === "approve") {
       // lead 闸（§3.2）。
@@ -201,7 +225,8 @@ async function handleApprovalDecision(
       });
       const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
       const next = await updateToolRequest(stateRoot, requestId, (l) =>
-        l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved"
+        !isApprovalAnswered(l.state, l.resultMessageId)
+          && (l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved")
           ? { ...l, state: "approved", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "approved via xc_review" }
           : undefined,
       );
@@ -241,7 +266,17 @@ async function handleApprovalDecision(
       );
     }
 
-    // deny：无 lead 门（§3.2）。
+    // deny：pending / 无结果门拒 refused 任何成员可拒；撤销已有有效批准仅现任 lead。
+    if (checkApproval(approvalRead, ledger, now).ok) {
+      const leadKey = leadKeyOf(team);
+      if (leadKey === null || leadKey === "" || leadKey !== me.agentKey) {
+        throw new ToolError({
+          error: "not_lead",
+          leadKey,
+          message: `only the current team lead can revoke an existing valid approval (lead=${leadKey ?? "none"})`,
+        });
+      }
+    }
     const approval = buildApprovalFile({
       requestId,
       decision: "denied",
@@ -253,10 +288,11 @@ async function handleApprovalDecision(
     });
     const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
     const next = await updateToolRequest(stateRoot, requestId, (l) =>
-      l.state === "pending" || l.state === "approved" || l.state === "refused"
-        ? { ...l, state: "denied", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "denied via xc_review" }
-        : undefined,
-    );
+        !isApprovalAnswered(l.state, l.resultMessageId)
+          && (l.state === "pending" || l.state === "approved" || l.state === "refused")
+          ? { ...l, state: "denied", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "denied via xc_review" }
+          : undefined,
+      );
     const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, now);
     const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: now });
     await appendMailboxLocked(stateRoot, me.teamId, ledger.from, receipt);
@@ -358,14 +394,32 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
     return await listApprovalQueue(deps);
   }
 
-  // 两轴 held 清单（list/路由都需要）。
+  // 显式空数组是入口级零操作：不读队列、不调用修改服务、不写审计。
+  if ((action === "accept" || action === "discard") && args.ids !== undefined && args.ids.length === 0) {
+    return okResult("Held inbox: explicit empty ids selected no messages; no axis was modified.", {
+      action, axis, count: 0, messages: [],
+      team: { action, count: 0, messages: [] }, peer: undefined,
+    });
+  }
+
+  // 两轴 held 清单（list/路由都需要）。队内读取前后均在锁内核对当前持有者。
   let teamHeld: TeamMessage[] = [];
   let teamError: { error: string; message: string } | undefined;
   if (axis === "all" || axis === "team") {
     try {
-      teamHeld = await readHeldMessages(deps.stateRoot, me.teamId, me.agentKey);
+      teamHeld = await withTeamLock(deps.stateRoot, me.teamId, async () => {
+        const before = await readTeam(deps.stateRoot, me.teamId);
+        if (before === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+        await requireCurrentMember(deps.stateRoot, before, me, connectionKey, "team-axis");
+        const held = await readHeldMessages(deps.stateRoot, me.teamId, me.agentKey);
+        const after = await readTeam(deps.stateRoot, me.teamId);
+        if (after === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+        await requireCurrentMember(deps.stateRoot, after, me, connectionKey, "team-axis");
+        return held;
+      });
     } catch (err) {
-      teamError = { error: "team_review_failed", message: err instanceof Error ? err.message : String(err) };
+      const error = err instanceof ToolError ? String(err.payload["error"] ?? "team_review_failed") : "team_review_failed";
+      teamError = { error, message: err instanceof Error ? err.message : String(err) };
     }
   }
   let peerView: Awaited<ReturnType<typeof services.review>> | undefined;
@@ -384,6 +438,9 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
   }
 
   if (action === "list") {
+    if (teamError !== undefined && ["identity_stale", "member_removed", "not_a_member"].includes(teamError.error)) {
+      return errorResult({ error: teamError.error, message: teamError.message });
+    }
     const teamRows = teamHeld.map((m) => ({ axis: "team" as const, msgId: m.id, from: m.from, ts: m.ts }));
     const peerRows = (peerView?.held ?? []).map((h) => ({ axis: "peer" as const, msgId: h.msgId, from: h.from, ts: h.ts }));
     const rows = [...teamRows, ...peerRows];
@@ -393,8 +450,14 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
     const corruptedNote = (peerView?.corrupted?.length ?? 0) > 0
       ? `；⚠ peer 暂存区 ${peerView!.corrupted!.length} 条损坏（structured.corrupted）`
       : "";
+    const axisNotes: string[] = [];
+    if (axis === "peer") axisNotes.push("team 轴未选");
+    if (axis === "team") axisNotes.push("peer 轴未选");
+    if (teamError !== undefined) axisNotes.push(`team 轴不可用（${teamError.error}）`);
+    if (peerError !== undefined) axisNotes.push(`peer 轴不可用（${peerError.error}）`);
     return okResult(
-      `Held inbox: ${teamHeld.length} team message(s), ${peerView?.held.length ?? 0} peer message(s) awaiting review.${corruptedNote}`,
+      `Held inbox: ${teamHeld.length} team message(s), ${peerView?.held.length ?? 0} peer message(s) awaiting review.${corruptedNote}`
+        + (axisNotes.length > 0 ? `；${axisNotes.join("；")}` : ""),
       {
         action,
         axis,
@@ -416,9 +479,23 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
     teamHeld.map((m) => m.id),
     (peerView?.held ?? []).map((h) => h.msgId),
   );
+  if (args.ids !== undefined) {
+    const teamSet = new Set(teamHeld.map((m) => m.id));
+    const peerSet = new Set((peerView?.held ?? []).map((h) => h.msgId));
+    const missingTeam = routed.teamIds.find((id) => !teamSet.has(id));
+    const missingPeer = routed.peerIds.find((id) => !peerSet.has(id));
+    if (missingTeam !== undefined || missingPeer !== undefined) {
+      const id = missingTeam ?? missingPeer;
+      throw new ToolError({ error: "unknown_id", id, message: `held message "${id}" was not found on the selected axis` });
+    }
+  }
+  const teamSelected = axis === "all" || axis === "team";
+  const peerSelected = axis === "all" || axis === "peer";
+  const teamGate = teamSelected && (args.ids === undefined || routed.teamIds.length > 0);
+  const peerGate = peerSelected && (args.ids === undefined || routed.peerIds.length > 0);
   let teamResult: { action: string; count: number; messages: TeamMessage[] } | undefined;
   let teamActionResult: ToolResult | undefined;
-  if (axis === "team" || args.ids === undefined || routed.teamIds.length > 0) {
+  if (teamGate) {
     try {
       const moved = await withTeamLock(deps.stateRoot, me.teamId, async () => {
         const team = await readTeam(deps.stateRoot, me.teamId);
@@ -442,7 +519,7 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
     }
   }
   let peerActionResult: Awaited<ReturnType<typeof services.review>> | undefined;
-  if (axis === "peer" || args.ids === undefined || routed.peerIds.length > 0) {
+  if (peerGate) {
     try {
       peerActionResult = await services.review({
         action,
@@ -460,6 +537,10 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
 
   const teamMovedCount = teamResult?.count ?? 0;
   const peerSummary = peerActionResult !== undefined ? renderReviewSummary(peerActionResult) : "peer 轴不可用";
+  if (teamError !== undefined
+      && ["identity_stale", "member_removed", "not_a_member"].includes(teamError.error)) {
+    return errorResult({ error: teamError.error, message: teamError.message });
+  }
   const failNotes: string[] = [];
   if (teamError !== undefined) failNotes.push(`team 轴失败：${teamError.error}（${teamError.message}）`);
   if (peerError !== undefined && peerError.error !== "not_registered") {
@@ -509,9 +590,10 @@ export function registerReviewTools(
 ): void {
   const description =
     "Review this session's inbound-held messages on both axes (team axis and peer axis in one surface). " +
-    "list (default) shows the team held queue and the peer hold quarantine with axis tags; accept/discard route ids by shape (pass axis to disambiguate). " +
+    "list (default) shows only the selected axes; omitted ids means all on each selected axis, while ids:[] is a zero-operation, zero-audit no-op. " +
     'v0.7 approval track (C7): axis:"approval" lists pending tool-transfer requests awaiting authorization; ' +
-    'action:"approve"|"deny" with id:<requestId> writes the approval file (lead only for approve; anyone may deny) and receipts the requester. ' +
+    'action:"approve"|"deny" with id:<requestId> writes only the canonical approvals/<requestId>.json (approve: current lead; deny: any current member unless revoking a valid approval, then current lead). ' +
+    "Answered requests cannot be reopened; legacy custom approval paths remain readable but reject tool-track writes. " +
     "Hold is an optional configuration (XC_INBOUND_MODE / XC_CROSSCHAT_INBOUND) - the default mode is accept, so this surface stays out of the daily path.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> => {
     // 与旧 registerSecurityTools 同口径：handler 边界永不抛出（ToolError/LockBusy

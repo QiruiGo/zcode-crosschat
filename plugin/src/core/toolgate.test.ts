@@ -15,6 +15,7 @@
  * - 遮蔽占位不含请求正文（安全方向）；复读不产生第二张回执（防回投风暴）。
  */
 import { mkdtempSync, rmSync } from 'node:fs';
+import { rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -427,7 +428,9 @@ describe('toolgate v0.7: 渲染文本构建器', () => {
     const custom = join(stateRoot, 'approvals', 'custom-name.json');
     await writeApprovalFile(stateRoot, {
       requestId: 'r-003', decision: 'approved', approvedBy: 'lead', decidedAt: NOW, expiresAt: NOW + 60_000, tool: 'mcp__probe__ping',
-    }, custom);
+    });
+    // Legacy file-track data remains readable; the tool-track writer no longer creates it.
+    await rename(join(stateRoot, 'approvals', 'r-003.json'), custom);
     await createToolRequest(stateRoot, {
       requestId: 'r-003', from: 'bee', to: 'aye', tool: 'mcp__probe__ping', reason: 'x',
       ttlMs: 3_600_000, maxResultChars: 64_000, approvalFile: custom,
