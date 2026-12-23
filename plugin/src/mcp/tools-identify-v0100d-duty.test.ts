@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { localPidDomain } from "../core/peerdir.js";
 import { writePeerRecord, type PeerRecord } from "../core/peerregistry.js";
 import { createWakeNonce, writeSession } from "../core/registry.js";
-import { readTeam } from "../core/teamstate.js";
+import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
 import { DUTY_MAX_CHARS } from "../core/types.js";
 import { handleIdentify } from "./tools-identify.js";
 import { identityStore } from "./identity.js";
@@ -202,6 +202,10 @@ describe("v0.10.0 组 D / G-25：xc_identify duty", () => {
   it("wakeToken 路径也受理 duty（无头回合自带说明）", async () => {
     setPeerServicesForTests(fakePeerServices());
     await anchorSession("sess-d7");
+    // A wake ticket requires an existing current member row; it cannot
+    // bootstrap a missing member on its own.
+    await writeTeam(stateRoot, newTeamState({ teamId: "default", founderKey: "wk7", now: Date.now(),
+      founder: { key: "wk7", sessionId: "sess-d7", role: "peer", joinedAt: 1, lastSeen: 1 } }));
     const { token } = await createWakeNonce(stateRoot, {
       teamId: "default",
       agentKey: "wk7",

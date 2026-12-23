@@ -81,7 +81,25 @@ export async function runStopHook(): Promise<void> {
   }
   try {
     await withSessionTurnLock(ctx.stateRoot, sessionId, async () => {
-      const collection = await collectBoundUnread(ctx.stateRoot, sessionId);
+      const collected = await collectBoundUnread(ctx.stateRoot, sessionId);
+      const ownedNames: string[] = [];
+      for (const name of collected.names) {
+        if (await boundNameStillOwned(ctx.stateRoot, sessionId, name)) ownedNames.push(name);
+      }
+      if (ownedNames.length === 0) {
+        try {
+          await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS, idleReason: "stop" });
+        } catch (error) {
+          await auditHookFailure(ctx.stateRoot, 'stop-liveness', error);
+        }
+        return;
+      }
+      const collection: typeof collected = {
+        ...collected,
+        names: ownedNames,
+        messages: collected.messages.filter((message) => ownedNames.includes(message.to)),
+        history: collected.history.filter((message) => ownedNames.includes(message.to)),
+      };
       if (collection.names.length === 0) {
         try {
           await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS, idleReason: "stop" });

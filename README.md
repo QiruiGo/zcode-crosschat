@@ -170,7 +170,7 @@ ZC plugins list
 
 | 工具 | 作用 |
 |---|---|
-| `xc_identify(name, sessionId, …)` | 注册/重绑/改名/接管（队内 + 跨会话两轴合一；`sessionId` 取钩子注入值；`takeover:true` 显式接管崩溃成员；peer 轴附 `kind`/`modeClass`/`contextChars`；可选 `duty` = 一句话职能声明，≤120 字符，落 `team.json` 成员行、改名/接管不丢，`xc_overview` 与 handoff 花名册可见） |
+| `xc_identify(name, sessionId, …)` | 注册/重绑/改名/接管（队内 + 跨会话两轴合一；`sessionId` 取钩子注入值；`takeover:true` 显式接管崩溃成员；peer 轴附 `kind`/`modeClass`/`contextChars`；可选 `duty` = 一句话职能声明，≤120 字符，落 `team.json` 成员行、改名/接管不丢，`xc_overview` 与 handoff 花名册可见；wakeToken 须匹配当前成员行与供给代次；名字索引缺项不释放已占用成员；任一方向有在途转办时禁止直接改名） |
 | `xc_dispatch(to, title, prompt, {acceptance, dependsOn, priority, delivery})` | 派发可检验任务；`priority`（high/normal/low）只影响取单顺序；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒；回执是投递时刻的状态；之后某条有没有被取走，拿 payload 的 `messageId` 调 `xc_read({scope:"mail", id, statusOnly:true})` 查一次；dispatch 不接收 urgent/steer/interrupt，这些未知参数会被 schema 剥离，不触发互斥拒绝（互斥拒绝适用于 xc_relay）；同一张票重复派发幂等（见下） |
 | `xc_claim(taskId)` | 原子认领 pending 任务，返回一次性 attemptId 凭证；blocked 不占可执行槽，但已有 claimed/in_progress 在途仍不能双线；解除时成员已有执行单则恢复为 claimed 并排队，认领闸不变；history 有续接说明时提示先读 journal，payload 条件性带 `continuationCount` |
 | `xc_report(taskId, attemptId, status, {result, error, evidence, note, urgent})` | 回报 in_progress / completed（证据=工作区内普通文件 + 现算 sha256 + 可选摘要）/ failed / blocked（原因必填）/ continuation（stale 撤销 attempt 的原认领者补交一次非空续接说明，只写任务日志、零回执零唤醒）；`note` 随本条回执投递、不另发消息，不与 continuation 同用；实际追加的回执条件性带 `messageId`；`urgent:true` = 插队回单（重要发现半截就报：回执 urgent 置顶 + 对创建者一次 urgent 唤醒尝试，收方回合进行中则只落邮箱、不打断、本次未唤醒；同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）；blocked 恒 urgent 回执且不占该额度 |

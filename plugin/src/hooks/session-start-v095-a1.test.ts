@@ -139,7 +139,7 @@ describe("v0.9.5 A1：钩子的票据消费随 ppid 采纳档默认关", () => {
 
   it("开启档（XC_ADOPT_BY_PPID=1）照旧消费 + 绑定（v0.9.4 A6 能力保留，功能不减）", async () => {
     process.env["XC_ADOPT_BY_PPID"] = "1";
-    await seedTeam("sess_old_b");
+    await seedTeam("sess_b");
     const token = await seedTicket("b", "sess_b");
 
     await runHook("sess_b");
@@ -189,7 +189,7 @@ describe("v0.9.5 A6：启用档绑定失败 → 票据回滚，wakeToken 兜底�
 
   it("绑定成功 → 票据保持 used（一次性语义不放松，不因 A6 回滚而可重放）", async () => {
     process.env["XC_ADOPT_BY_PPID"] = "1";
-    await seedTeam("sess_old_b");
+    await seedTeam("sess_b");
     const token = await seedTicket("b", "sess_b");
 
     await runHook("sess_b");

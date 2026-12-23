@@ -143,6 +143,7 @@ describe("A6：xc_register 精确对重放属主校验", () => {
 
   it("wakeToken 路径重绑不需要令牌（一次性 nonce 即属主凭据），且代写保留锚定令牌字段", async () => {
     const token = await anchorLikeHook("sess-w");
+    await xcRegister(stateRoot, { name: "m", sessionId: "sess-w" }, nextConn(), { peerRoot });
     // 先以 wake 路径注册（无头回合）。
     const { token: wake } = await createWakeNonce(stateRoot, { teamId: "default", agentKey: "m", sid: "sess-w" });
     const out = await xcRegister(stateRoot, { name: "m", sessionId: "sess-w", wakeToken: wake }, nextConn(), { peerRoot });

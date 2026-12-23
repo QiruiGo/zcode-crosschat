@@ -209,17 +209,24 @@ async function main(): Promise<void> {
     try {
       const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId);
       names = collection.names;
-      const summary = summarizeBoundUnread(collection);
+      const ownedNames: string[] = [];
+      for (const name of collection.names) {
+        if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
+      }
+      names = ownedNames;
+      const visibleMessages = collection.messages.filter((message) => ownedNames.includes(message.to));
+      const visible: typeof collection = {
+        ...collection,
+        names: ownedNames,
+        messages: visibleMessages,
+        history: collection.history.filter((message) => ownedNames.includes(message.to)),
+      };
+      const summary = summarizeBoundUnread(visible);
       let unrelayed: Array<{ id: string; title: string }> = [];
       if (collection.team !== undefined) unrelayed = unrelayedCompletedTasks(collection.team, summary.groups.flatMap((group) => group.messages));
       if (summary.count > 0 || unrelayed.length > 0) {
-        const ownedNames: string[] = [];
-        for (const name of collection.names) {
-          if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
-        }
-        names = ownedNames;
         const summaryIds = summary.groups.flatMap((group) => group.messages.map((message) => message.id));
-        for (const name of ownedNames) await markInjectedConsumed(ctx.stateRoot, name, summaryIds);
+        for (const name of ownedNames) await markInjectedConsumed(ctx.stateRoot, name, summaryIds, Date.now(), { sessionId: ctx.sessionId });
         const handoff = unrelayed.length > 0
           ? `\n另有 ${unrelayed.length} 个已完成任务尚未被你接力：${unrelayed.map((task) => `${task.id}「${task.title}」`).join('、')}。`
           : '';
