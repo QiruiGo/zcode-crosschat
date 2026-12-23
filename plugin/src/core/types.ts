@@ -487,7 +487,7 @@ export interface SessionRecord {
    * v0.10.0（组 A / R6/G-24）：新增第三态 **`dead`**——看门狗判亡（member-dead）后
    * **注册表即时翻转**并落盘（engine/watchdog.ts 判死路径调 core/registry.ts
    * markSessionDead 与 member-dead 事件同临界段双写）。修掉 G-24 的形态：
-   * 「member-dead 后 registry 仍标 running」（监督侧实测 xingtai/m7 等
+   * 「member-dead 后 registry 仍标 running」（监督侧实测多个成员会话
    * 多次被判亡而 sessions/<sid>.json 的 Running 不翻）。翻转由引擎自写，属
    * 同机信任域内的状态真源（README 已知限制 12 同族）；重新 register
    * （xc_identify wakeToken 路径经 anchorSessionForRegister）或下一回合边界

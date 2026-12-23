@@ -20,6 +20,7 @@
  *    不写死版本号（资产名/目录名/安装回显统一 `<版本号>` 占位），没有「第五处」可钉——见 §8 注。
  */
 import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,6 +48,60 @@ const EXPECTED_TOOLS = [
  *  v0.9.4 B3：README 瘦身——已知限制/威胁模型搬 docs/LIMITATIONS.md、版本记录搬 CHANGELOG.md，
  *  两个搬迁宿主一并纳入扫描范围（负例检查随之覆盖，防搬家变成宣称降级的漏洞）。 */
 const DOC_SOURCES = ['README.md', 'docs/LIMITATIONS.md', 'CHANGELOG.md', 'docs/PROTOCOL.md', 'plugin/skills/longtask/SKILL.md', 'plugin/skills/crosschat/SKILL.md'] as const;
+
+/** 公开文本禁词的受控文件范围：`git ls-files` 列出的全部受控文件，按内容判定是否文本。
+ *  v0.10.13 起由六份公开文档扩到全仓受控文本文件（源码注释、插件清单、技能文档、无扩展名文本一并覆盖）。
+ *  无 `.git` 的导出目录（如 git archive 解包快照）里 git 不可用，回退为文件系统遍历。 */
+const TEXT_SNIFF_BYTES = 8192;
+/** 回退遍历排除的目录名（硬编码，不读 .gitignore）。 */
+const FALLBACK_EXCLUDED_DIRS = new Set(['node_modules', 'dist', '.git', 'coverage', '.crosschat', '.cache', '.vitest']);
+
+/** 文本判定：前 8 KiB 出现 NUL 字节视为二进制跳过；否则按 UTF-8 解码。 */
+function readTextIfTextual(abs: string): string | null {
+  const buf = readFileSync(abs);
+  if (buf.subarray(0, TEXT_SNIFF_BYTES).includes(0)) return null;
+  return buf.toString('utf8');
+}
+
+function isTextualRel(rel: string): boolean {
+  return readTextIfTextual(join(REPO_ROOT, rel)) !== null;
+}
+
+function walkTextFiles(absDir: string, relDir = ''): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+    const rel = relDir === '' ? entry.name : `${relDir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (FALLBACK_EXCLUDED_DIRS.has(entry.name)) continue;
+      out.push(...walkTextFiles(join(absDir, entry.name), rel));
+    } else if (entry.isFile() && isTextualRel(rel)) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+/** git 受控文本文件清单；非 git 目录、命令失败或输出为空时返回 null。 */
+function gitTrackedTextFiles(): string[] | null {
+  try {
+    const out = execFileSync('git', ['-C', REPO_ROOT, 'ls-files', '-z'], {
+      encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const tracked = out.split('\0').filter((rel) => rel !== '');
+    if (tracked.length === 0) return null;
+    return tracked.filter(isTextualRel);
+  } catch {
+    return null;
+  }
+}
+
+function trackedTextFiles(): string[] {
+  return (gitTrackedTextFiles() ?? walkTextFiles(REPO_ROOT)).sort();
+}
+
+/** 禁词守卫的显式豁免清单（文件路径 → 原因）。只登记确需在测试夹具/快照里保留
+ *  被禁词原文的受控文件；豁免必须带原因，规则本身不放宽。当前为空：全仓受控文本文件已清零。 */
+const BANNED_WORD_EXEMPTIONS: Readonly<Record<string, string>> = {};
 
 /** front-matter 解析：命令/技能 markdown 的 `--- ... ---` 头（无则抛）。 */
 function frontMatter(text: string): string {
@@ -566,19 +621,35 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.12；REA
   });
 
   it('公开清单禁词与工具/命令/钩子数量门保持', () => {
-    const files = ['README.md', 'CHANGELOG.md', 'docs/PROTOCOL.md', 'docs/LIMITATIONS.md', 'plugin/skills/crosschat/SKILL.md', 'plugin/skills/longtask/SKILL.md'];
-    // 被禁词不在公开仓落原文：按码点拼出，只用于断言公开文档里不出现。
+    // 扫描范围 = 全部受控文本文件（原六份公开文档 + 源码注释/技能/清单等），豁免清单按路径剔除。
+    // 口径自检：仓库内运行时，回退遍历必须覆盖 git ls-files 的全部文本文件（防两套口径漂移）。
+    const gitFiles = gitTrackedTextFiles();
+    if (gitFiles !== null) {
+      const walked = new Set(walkTextFiles(REPO_ROOT));
+      const missing = gitFiles.filter((rel) => !walked.has(rel));
+      expect(missing, `回退遍历漏掉 git ls-files 文本文件：${missing.join(', ')}`).toEqual([]);
+    }
+    const exempt = new Set(Object.keys(BANNED_WORD_EXEMPTIONS));
+    const files = trackedTextFiles().filter((rel) => !exempt.has(rel));
+    // 被禁词不在公开仓落原文：按码点拼出，只用于断言受控文本里不出现（新增词同样按码点拼）。
     const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const banned = [
       [0x6c, 0x69, 0x6d, 0x73, 0x32, 0x2e, 0x30],
       [0x47, 0x41, 0x50, 0x2d, 0x56, 0x30, 0x2e, 0x39],
       [0x52, 0x45, 0x51, 0x55, 0x49, 0x52, 0x45, 0x4d, 0x45, 0x4e, 0x54, 0x53, 0x2d, 0x48, 0x41, 0x4e, 0x44, 0x4f, 0x56, 0x45, 0x52],
       [0x5341, 0x4f1a, 0x8bdd],
+      [0x78, 0x69, 0x6e, 0x67, 0x74, 0x61, 0x69],
     ].map((codes) => String.fromCharCode(...codes));
-    const bannedPattern = new RegExp([...banned.map(escapeRe), `\\b${escapeRe(banned[0].slice(0, 4))}\\b`].join('|'));
+    const bannedPattern = new RegExp([...banned.map(escapeRe), `\\b${escapeRe(banned[0].slice(0, 4))}\\b`].join('|'), 'i');
+    // 全仓范围自检：旧六份文档、源码注释与无扩展名受控文本都在扫描清单内（防 ls-files/文本判定失效后静默放空）。
+    expect(files.length).toBeGreaterThan(400);
+    expect(files).toEqual(expect.arrayContaining([...DOC_SOURCES, 'plugin/src/core/types.ts', 'plugin/src/core/registry.ts', 'plugin/.zcode-plugin/plugin.json', '.gitignore', 'plugin/.gitignore', 'LICENSE']));
     for (const file of files) {
       const text = readRel(file);
-      expect(text).not.toMatch(bannedPattern);
+      expect(text, `${file} 含被禁词`).not.toMatch(bannedPattern);
+    }
+    for (const file of exempt) {
+      expect(BANNED_WORD_EXEMPTIONS[file], `豁免 ${file} 缺原因`).toBeTruthy();
     }
     const currentEntry = readRel('CHANGELOG.md').split(/\r?\n/).find((line) => /^-\s*\*\*v0\.10\.12/.test(line))!;
     expect(currentEntry).not.toMatch(/[A-Za-z]:[\\/]/);

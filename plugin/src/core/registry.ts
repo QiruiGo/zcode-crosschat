@@ -425,7 +425,7 @@ export async function markSessionHeartbeat(
  * v0.10.0（组 A / R6/G-24）：**判亡后注册表活性翻转**（member-dead 的注册表侧双写）。
  *
  * 缺陷形态（G-24，监督侧实测）：看门狗发 member-dead 后 registry 仍标 running
- * （今日 xingtai、m7 等被判亡多次而 sessions/<sid>.json 的 Running 不翻）——
+ * （多个成员会话多次被判亡而 sessions/<sid>.json 的 Running 不翻）——
  * 「engine 事件说亡、注册表说活」，R3 若要改判据，这个前置不修则换了 pid 来源也未必准。
  *
  * 口径（写死）：
