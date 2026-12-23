@@ -1,0 +1,136 @@
+import { isRecord } from "./types.js";
+import { isTimelineTs, timelineTextField, type TimelineEvent } from "./timeline.js";
+export type WakeReasonClass =
+  | "auth" | "quota" | "rate-limit" | "transport" | "capacity" | "busy" | "disabled" | "unknown";
+/** wake.ts/watchdog.ts 的稳定 reason 代码 → 固定类别；未收录代码归 unknown。 */
+export const WAKE_REASON_CLASS = {
+  "provider-rate-limit": "rate-limit", "provider-http-502": "transport", "provider-timeout": "transport", "provider-connect": "transport",
+  "capacity-red": "capacity", "resume-wake-cap": "unknown", "recipient-turn-running": "busy", "owner-present": "unknown",
+  "inflight-nonce": "busy", "member-compacting": "unknown", "wake-disabled": "disabled", "provision-failed": "unknown",
+  "duplicate": "unknown", "watchdog-alert": "unknown", "wake-child-exit": "unknown", "fake-success-suspected": "unknown",
+  "member-state": "unknown", "interactive-lead-chat-only": "unknown", "spawn-config-invalid": "unknown", "message-not-deliverable": "unknown",
+  "stale-sweep": "unknown", "member-dead": "unknown", "lead-dead-no-other-live-members": "unknown", "no-live-recipients": "unknown",
+} as const satisfies Readonly<Record<string, WakeReasonClass>>;
+const SUMMARY_EVENTS = new Set([
+  "wake-degraded", "wake-deferred", "wake-skipped", "wake-retry-skipped",
+  "wake-failed", "wake-retry-failed", "wake-orphan-nonce", "wake-nonce-revoked", "wake-abandoned-rebound", "resume-wake-deferred",
+]);
+export interface WakeSummaryGroup {
+  to: string;
+  reason: string;
+  class: WakeReasonClass;
+  count: number;
+  lastAt: number;
+  retryAfterMs?: number;
+}
+export interface WakeSummary {
+  available: boolean;
+  note?: string;
+  groups: WakeSummaryGroup[];
+  observedFrom: number | null;
+  observedTo: number | null;
+  skippedEvents: number;
+  olderEventsOmitted: boolean;
+  omittedGroups?: number;
+  counting?: "nonce-deduped" | "nonce-or-event";
+  uncorrelatedEvents?: number;
+}
+export interface WakeTailWindow {
+  events: TimelineEvent[];
+  records: readonly unknown[];
+  skippedEvents: number;
+  olderEventsOmitted: boolean;
+}
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+function target(value: unknown): string | undefined {
+  const raw = text(value);
+  if (raw === undefined) return undefined;
+  const cleaned = timelineTextField(raw).slice(0, 48);
+  return cleaned.trim() === "" ? undefined : cleaned;
+}
+function reasonCode(value: unknown): string {
+  const raw = text(value);
+  if (raw === undefined) return "unspecified";
+  const code = raw.match(/^([a-z][a-z0-9-]*)/)?.[1];
+  return code !== undefined && Object.hasOwn(WAKE_REASON_CLASS, code) ? code : "unknown";
+}
+function groupClass(reason: string): WakeReasonClass {
+  return reason === "unspecified" ? "unknown" : WAKE_REASON_CLASS[reason as keyof typeof WAKE_REASON_CLASS] ?? "unknown";
+}
+/** 纯归并：只消费时间线尾窗，不读状态根、不解析错误正文、不产生副作用。 */
+export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
+  if (tail === null) {
+    return {
+      available: false, note: "引擎日志不可读", groups: [], observedFrom: null, observedTo: null,
+      skippedEvents: 0, olderEventsOmitted: false,
+    };
+  }
+  let observedFrom: number | null = null;
+  let observedTo: number | null = null;
+  for (const event of tail.events) {
+    if (!isTimelineTs(event.ts)) continue;
+    observedFrom = observedFrom === null ? event.ts : Math.min(observedFrom, event.ts);
+    observedTo = observedTo === null ? event.ts : Math.max(observedTo, event.ts);
+  }
+  const groups = new Map<string, WakeSummaryGroup & { nonces: Set<string>; retryAt?: number }>();
+  let uncorrelatedEvents = 0;
+  for (const record of tail.records) {
+    if (!isRecord(record) || record["teamId"] !== "default") continue;
+    const event = text(record["event"]);
+    const to = target(record["to"]);
+    const ts = record["ts"];
+    if (event === undefined || !SUMMARY_EVENTS.has(event) || to === undefined || !isTimelineTs(ts)) continue;
+    const reason = reasonCode(record["reason"]);
+    const key = JSON.stringify([to, reason]);
+    let group = groups.get(key);
+    if (group === undefined) {
+      group = { to, reason, class: groupClass(reason), count: 0, lastAt: ts, nonces: new Set() };
+      groups.set(key, group);
+    }
+    const nonce = text(record["nonce"]);
+    if (nonce === undefined) {
+      group.count += 1;
+      uncorrelatedEvents += 1;
+    } else if (!group.nonces.has(nonce)) {
+      group.nonces.add(nonce);
+      group.count += 1;
+    }
+    group.lastAt = Math.max(group.lastAt, ts);
+    if (group.retryAt === undefined || ts >= group.retryAt) {
+      group.retryAt = ts;
+      const retryAfterMs = record["retryAfterMs"];
+      if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) group.retryAfterMs = retryAfterMs;
+      else delete group.retryAfterMs;
+    }
+  }
+  const all = [...groups.values()].sort((a, b) => b.lastAt - a.lastAt || a.to.localeCompare(b.to) || a.reason.localeCompare(b.reason));
+  const omittedGroups = Math.max(0, all.length - 20);
+  return {
+    available: true,
+    groups: all.slice(0, 20).map(({ nonces: _nonces, retryAt: _retryAt, ...group }) => group),
+    observedFrom, observedTo, skippedEvents: tail.skippedEvents, olderEventsOmitted: tail.olderEventsOmitted,
+    ...(omittedGroups > 0 ? { omittedGroups } : {}),
+    counting: uncorrelatedEvents > 0 ? "nonce-or-event" : "nonce-deduped",
+    ...(uncorrelatedEvents > 0 ? { uncorrelatedEvents } : {}),
+  };
+}
+export function renderWakeSummary(summary: WakeSummary): string {
+  if (!summary.available) return `[唤醒失败归并不可用：${summary.note ?? "引擎日志不可读"}]`;
+  const range = summary.observedFrom === null || summary.observedTo === null
+    ? "尾窗无事件"
+    : `${new Date(summary.observedFrom).toISOString()}..${new Date(summary.observedTo).toISOString()}`;
+  const lines = [
+    `唤醒失败归并（${range}；${summary.groups.length} 组）`,
+    summary.counting === "nonce-or-event" ? "计数口径：同 nonce 同原因去重；缺 nonce 按事件计" : "计数口径：同 nonce 同原因去重",
+  ];
+  for (const group of summary.groups) {
+    lines.push(`${timelineTextField(group.to).slice(0, 48)} | ${group.reason} | ${group.class} | ${group.count} | last ${new Date(group.lastAt).toISOString()}`
+      + (group.retryAfterMs === undefined ? "" : ` | retryAfterMs ${group.retryAfterMs}`));
+  }
+  if (summary.omittedGroups !== undefined) lines.push(`[省略 ${summary.omittedGroups} 组（最多展示 20 组）]`);
+  if (summary.olderEventsOmitted) lines.push("[更早事件未读入（olderEventsOmitted）]");
+  if (summary.skippedEvents > 0) lines.push(`[${summary.skippedEvents} 行未能归一化，已跳过]`);
+  return lines.join("\n");
+}

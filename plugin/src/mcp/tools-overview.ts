@@ -34,7 +34,7 @@
 
 import { stat } from "node:fs/promises";
 import { z } from "zod";
-import { invalidParamsError, okResult, ToolError, type ToolResult } from "./protocol.js";
+import { invalidParamsError, okResult, errorResult, ToolError, type ToolResult } from "./protocol.js";
 import {
   renderBoardTruncationNote,
   renderStatusTable,
@@ -105,6 +105,7 @@ import { wakeGateStatus, type WakeGateStatus } from "../engine/wake.js";
 // v0.8.0（A3/A4）：时间线尾部窗口读 + 事件族归一化；checkpoint 年龄/容量 level 推导助手。
 // v0.8.1（C3-B4）：timelineTextField——文本视图控制字符清洗（JSON payload 不洗）。
 import { readTimeline, timelineTextField } from "../core/timeline.js";
+import { renderWakeSummary, summarizeWakeTail, type WakeSummary } from "../core/wake-summary.js";
 // v0.9.8（组 O）：D7 未读裁决单一真源（panel/板面/checkpoint/守卫共用同一判据）+
 // C1 上下文体积估算取数/判据/文案（core/checkpoint.ts；与 checkpoint 提醒同族——
 // 超阈值只建议「先落盘再压缩/新会话」，不自动压缩）。
@@ -460,6 +461,7 @@ export const OverviewShape = {
     "分页起点：team=任务板自头部偏移；peers=清单自头部偏移；timeline=自最新往回跳过 N 条的位置游标（语义不同，防误用；实时追加下会漂移）",
   ),
   limit: z.number().int().min(1).optional().describe("仅 view=timeline：单页事件条数（缺省 20，上限 100，超限钳制并披露 limitClamped）"),
+  summary: z.enum(["wake"]).optional().describe("仅 view=timeline：附唤醒失败归并只读摘要（按目标与稳定原因代码分组，同 nonce 同原因去重）"),
 } as const;
 
 export type OverviewArgs = {
@@ -467,6 +469,7 @@ export type OverviewArgs = {
   history?: boolean;
   offset?: number;
   limit?: number;
+  summary?: "wake";
 };
 
 export interface TeamOverviewCore {
@@ -866,6 +869,9 @@ import type { TeamMessage, TeamState } from "../core/types.js";
 /** xc_overview 主处理器（注册器由 registerOverviewTools 挂进 server + dispatcher）。 */
 export async function handleOverview(deps: ToolDeps, args: OverviewArgs, connectionKey: string): Promise<ToolResult> {
   const view = args.view ?? "team";
+  if (args.summary !== undefined && (view !== "timeline" || args.summary !== "wake")) {
+    return errorResult({ error: "invalid_params", message: 'summary:"wake" is only supported with view:"timeline"' });
+  }
   if (view === "team") {
     return createTeamOverviewCore(deps).xc_status(
       { ...(args.history !== undefined ? { history: args.history } : {}), ...(args.offset !== undefined ? { offset: args.offset } : {}) },
@@ -1045,11 +1051,12 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
       (await callerDeclaredContextChars(deps, connectionKey)) ?? contextCharsFromEnv(deps.env),
       deps.env,
     );
+    let wakeSummary: WakeSummary | undefined;
     const result = await readTimeline(engineLogFile(deps.stateRoot), {
       ...(args.limit !== undefined ? { limit: args.limit } : {}),
       ...(args.offset !== undefined ? { offset: args.offset } : {}),
       budgetChars: budget.total,
-    });
+    }, args.summary === "wake" ? (tail) => { wakeSummary = summarizeWakeTail(tail); } : undefined);
     // v0.8.1（C3-B4）：文本视图控制字符清洗（JSON payload 保持原值）。
     const lines = result.events.map(
       (e) =>
@@ -1082,6 +1089,7 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
         `[窗口内 ${result.skippedEvents} 行未能归一化（坏行/缺 ts/缺 event）已跳过——total 只计成功事件]`,
       );
     }
+    if (wakeSummary !== undefined) parts.push(renderWakeSummary(wakeSummary));
     return okResult(parts.join("\n"), {
       count: result.events.length,
       events: result.events,
@@ -1093,6 +1101,7 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
       ...(result.skippedEvents !== undefined ? { skippedEvents: result.skippedEvents } : {}),
       ...(result.tailWindowBytes !== undefined ? { tailWindowBytes: result.tailWindowBytes } : {}),
       ...(result.olderEventsOmitted !== undefined ? { olderEventsOmitted: result.olderEventsOmitted } : {}),
+      ...(wakeSummary !== undefined ? { wakeSummary } : {}),
     });
   });
 }
@@ -1551,7 +1560,7 @@ export function registerOverviewTools(
     "Observation snapshot (task board / members / peers / capacity / stall in one tool). view=team (default): members with isLead + session liveness (running/idle/dead + livenessSources 四判据来源, PROTOCOL §12.4) + duty (v0.10.0, 职能声明, absent=未声明) + headlessTurn (v0.10.0, 后台回合进行中——引擎事件判据：session-running 晚于 session-idle 且其间有过 wake), priority-ordered task board (budget-windowed with boardTruncated pointer), writeConflicts (full-board declared-key/directory-prefix overlap groups, budget-windowed with writeConflictsOmitted) + undeclaredCount when any task declares writeKeys, unread counts, orphan/stale-receipt warnings, stalled flags (C5). Overlap uses path-segment comparison on declared keys, not filesystem truth, and gives no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem); keys are team-visible and must not contain credentials or private content; hints never reject, lock, or authorize work. " +
     "history:true appends leadHistory; view=peers: addressable cross-session peers (self/member/session rows, rowsTruncated pointer); " +
     "view=panel: self + peers + members (+ liveness / duty / headlessTurn per member row, 含 livenessSources) + task counts + inbound policy; " +
-    "view=timeline: engine.jsonl timeline ordered by ts descending (limit defaults 20, max 100 with limitClamped disclosure; offset is a positional cursor skipping back N from the newest event — drifts under live appends; budget window with truncated pointer; skippedEvents counts unnormalizable lines; olderEventsOmitted disclosed on every page when the tail window truncates the file); " +
+    "view=timeline: engine.jsonl timeline ordered by ts descending (limit defaults 20, max 100 with limitClamped disclosure; offset is a positional cursor skipping back N from the newest event — drifts under live appends; budget window with truncated pointer; skippedEvents counts unnormalizable lines; olderEventsOmitted disclosed on every page when the tail window truncates the file); optional summary:\"wake\" adds a read-only wake-failure rollup grouped by target and stable reason code, deduplicated by nonce within each group; " +
     "view=status: compact status block (task counts by status / stalled / capacity level + watermark (+ memberTrees per-headless-process-tree bytes when the wake-lifecycle ledger is readable, R7) / offline members / member liveness in payload liveness block / headless-turn summary line + headlessTurns list (v0.10.0) / checkpoint ages / unread counts / outbox unseen (v0.10.6: caller's own queued/delivered messages sitting unread in member mailboxes, per-recipient oldest-first with age, max 8 listed, read-only zero-write) / context-size estimate (per-member mailbox bytes+messages, overThreshold facts + one advisory line when over threshold — suggests checkpoint then compress/new session, never auto-compresses, XC_CONTEXT_NUDGE=0 disables) — the no-statusline substitute). Does not require registration; writes snapshot.json (always the full board) only for view=team.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>
     handleOverview(deps, args as unknown as OverviewArgs, connectionKeyOf(extra));
