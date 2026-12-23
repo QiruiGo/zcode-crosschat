@@ -90,9 +90,10 @@ export function renderDispatch(
 export function renderDispatchHints(
   writeOverlap: ReadonlyArray<{ key: string; withTask: string; relation: string }> = [],
   declarationMismatch = false,
+  omitted = 0,
 ): string {
   const overlap = writeOverlap.length > 0
-    ? `\nWrite declaration overlap: ${writeOverlap.map((hint) => `${JSON.stringify(hint.key)} with ${hint.withTask} (${hint.relation})`).join(", ")}. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee.`
+    ? `\nWrite declaration overlap: ${writeOverlap.map((hint) => `${JSON.stringify(hint.key)} with ${hint.withTask} (${hint.relation})`).join(", ")}${omitted > 0 ? `; omitted=${omitted}` : ""}. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee.`
     : "";
   const mismatch = declarationMismatch ? "\nDeclaration mismatch: the existing task's writeKeys were not changed." : "";
   return overlap + mismatch;

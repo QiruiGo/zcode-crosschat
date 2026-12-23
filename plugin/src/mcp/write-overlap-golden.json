@@ -1,0 +1,154 @@
+{
+  "overviewText": "Team \"default\" phase=open founder=a tasks=30 shown=2\nMembers: a b c\nID              STATUS       ASSIGNEE    ATT          RESULT/ERROR  TITLE\nbudget-0        pending      -           0@-            budget-0\nbudget-1        pending      -           0@-            budget-1\n[任务板已按注入预算（1400 字符）截断：本页 2/30 条；其余任务用 xc_overview({offset:2}) 分页读，snapshot.json 仍含全量]\nliveness: running 0 / idle 3 / dead 0\ncapacity: GREEN | 水位 50.0% 可用 | 常驻树 n/a（CIM 进程采样不可用，未评） | 并发回合 n/a（CIM 进程采样不可用，未评） | sampledAt 2023-11-14T22:13:20.000Z | degraded=cim-unavailable | 唤醒闸 关闭（wake_gate 生效值 false）| 单回合预估 1.50GB\n  - degraded: CIM 进程采样不可用——本轮仅 os 水位参与判定，进程类规则（session-limit/turn-concurrency）未评",
+  "overviewPayload": {
+    "teamId": "default",
+    "generatedAt": 1700000000000,
+    "phase": "open",
+    "founderKey": "a",
+    "members": [
+      {
+        "key": "a",
+        "sessionId": "sess-a",
+        "role": "peer",
+        "lastSeen": 1700000000000,
+        "state": "ready",
+        "isLead": true,
+        "liveness": {
+          "state": "idle",
+          "stateAgeMin": null,
+          "lastEventAgeMin": null,
+          "endpointLive": false,
+          "livenessSources": [
+            "registry-lastSeen"
+          ],
+          "witness": null
+        }
+      },
+      {
+        "key": "b",
+        "sessionId": "sess-b",
+        "role": "peer",
+        "lastSeen": 1700000000000,
+        "state": "ready",
+        "isLead": false,
+        "liveness": {
+          "state": "idle",
+          "stateAgeMin": null,
+          "lastEventAgeMin": null,
+          "endpointLive": false,
+          "livenessSources": [
+            "registry-lastSeen"
+          ],
+          "witness": null
+        }
+      },
+      {
+        "key": "c",
+        "sessionId": "sess-c",
+        "role": "peer",
+        "lastSeen": 1700000000000,
+        "state": "ready",
+        "isLead": false,
+        "liveness": {
+          "state": "idle",
+          "stateAgeMin": null,
+          "lastEventAgeMin": null,
+          "endpointLive": false,
+          "livenessSources": [
+            "registry-lastSeen"
+          ],
+          "witness": null
+        }
+      }
+    ],
+    "tasks": [
+      {
+        "id": "budget-0",
+        "title": "budget-0",
+        "status": "pending",
+        "assignee": null,
+        "attempt": 0,
+        "attemptId": null,
+        "dependsOn": [],
+        "createdBy": "a",
+        "result": null,
+        "error": null,
+        "evidenceCount": 0,
+        "updatedAt": 1700000000000
+      },
+      {
+        "id": "budget-1",
+        "title": "budget-1",
+        "status": "pending",
+        "assignee": null,
+        "attempt": 0,
+        "attemptId": null,
+        "dependsOn": [],
+        "createdBy": "a",
+        "result": null,
+        "error": null,
+        "evidenceCount": 0,
+        "updatedAt": 1700000000000
+      }
+    ],
+    "unread": {
+      "a": 0,
+      "b": 0,
+      "c": 0
+    },
+    "boardTruncated": {
+      "shown": 2,
+      "total": 30,
+      "offset": 0,
+      "budgetChars": 1400
+    },
+    "liveness": {
+      "running": 0,
+      "idle": 3,
+      "dead": 0
+    },
+    "capacity": {
+      "sampledAt": 1700000000000,
+      "totalBytes": 1024,
+      "freeBytes": 512,
+      "watermark": 0.5,
+      "steadyTreeBytes": null,
+      "headlessTurnCount": 0,
+      "headlessTurnMaxRssBytes": null,
+      "degraded": "cim-unavailable",
+      "red": false,
+      "violated": [],
+      "detail": [
+        "degraded: CIM 进程采样不可用——本轮仅 os 水位参与判定，进程类规则（session-limit/turn-concurrency）未评"
+      ],
+      "wakeGate": {
+        "enabled": false,
+        "blocked": false,
+        "conditions": [],
+        "blockedScopes": [],
+        "nextRetryAt": null,
+        "deferredWindowCount": 0,
+        "deferredAlertThreshold": 5,
+        "wakeOffSince": null,
+        "wakeOffAlertMs": 1800000,
+        "thresholds": {
+          "warnWatermark": 0.15,
+          "turnEstimateBytes": 1610612736
+        },
+        "thresholdSources": {
+          "warn_watermark": "default",
+          "turn_estimate_bytes": "default",
+          "wake_gate": "env"
+        }
+      }
+    }
+  },
+  "dispatchText": "Task 671c2f2e-t1 dispatched to b via mailbox.",
+  "dispatchPayload": {
+    "taskId": "671c2f2e-t1",
+    "status": "pending",
+    "delivered": "mailbox",
+    "messageId": "<messageId>",
+    "note": "wake-disabled: 交互式会话自动唤醒未开启（来源 env；引擎供给成员 xc_team member-add 不受此开关约束）——工作区 config.json 写 {\"wake_enabled\": true} 一行开启——已落邮箱、本次未唤醒（投递时刻的状态）：收方下回合或 xc_read({scope:\"inbox\"}) pull 兜底；之后是否取件以 xc_read({scope:\"mail\", id, statusOnly:true}) 的结果为准"
+  }
+}
