@@ -12,7 +12,7 @@
  * @module core/toolapproval
  */
 import { mkdir, readFile } from 'node:fs/promises';
-import { isAbsolute, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { approvalsDir, approvalsFile } from './paths.js';
 import { sanitizeKey } from './sanitize.js';
@@ -137,9 +137,26 @@ export async function readApprovalFile(
   return { status: 'ok', approval: value as unknown as ApprovalFile };
 }
 
+/** 工具轨唯一可写目标：本请求专属的 approvals/<requestId>.json。 */
+export function isCanonicalApprovalPath(stateRoot: string, requestId: string, file: string): boolean {
+  if (requestId === '' || /[\\/]/.test(requestId) || requestId === '.' || requestId === '..' || !isAbsolute(file)) return false;
+  const expected = approvalsFile(stateRoot, requestId);
+  return resolve(dirname(expected)) === resolve(approvalsDir(stateRoot))
+    && resolve(file) === resolve(expected);
+}
+
+/** 写入点独立复验：旧自定义路径仍可读，但绝不静默改投或迁移。 */
+export class ApprovalPathError extends Error {
+  constructor() {
+    super('approval write target must be the canonical approvals/<requestId>.json for this request');
+    this.name = 'ApprovalPathError';
+  }
+}
+
 /** 写审批文件（工具轨 xc_review approve/deny；原子写，返回落地路径）。 */
 export async function writeApprovalFile(stateRoot: string, approval: ApprovalFile, overridePath?: string): Promise<string> {
   const file = overridePath !== undefined ? overridePath : approvalsFile(stateRoot, approval.requestId);
+  if (!isCanonicalApprovalPath(stateRoot, approval.requestId, file)) throw new ApprovalPathError();
   await mkdir(approvalsDir(stateRoot), { recursive: true });
   await writeFileAtomic(file, JSON.stringify(approval, null, 2));
   return file;

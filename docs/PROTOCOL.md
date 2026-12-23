@@ -192,6 +192,7 @@ duplicateKey = (to 成员键, 任务票文本) ∧ 该派发信封未被读过(r
 `xc_relay` 对 peer 轴的线上状态帧回执（`PeerStatusReceipt`）：`delivered | held | denied | refused | dropped | expired`。发送侧另有 `pending`（文件降级，见 §22.2）：表示已落接收方传输收件箱、本次未唤醒，待收方下次收件按入站策略接入，不是 `delivered`。
 非送达终态（dropped/expired/refused/denied）在摘要行如实改口为「未投递」并附原因与恢复动作——不自称「已投递」。
 `held` 件进隔离区待 `xc_review({axis:"peer"})` 放行；`expired` 为 hold 超 `XC_HOLD_TTL_MS`（缺省 12h）到期。
+`xc_review` 的 accept/discard 省略 `ids` 才表示**所选轴全部**，显式 `ids:[]` 零操作、零审计；未选轴不调用修改服务。队内 list 在团队锁内读取前后核对当前成员与 sessionId，同名重供给后旧连接得 `identity_stale`，不返回新持有者 held 正文；peer 轴独立。摘要区分未选与不可用轴。
 
 **detail 透出（v0.7.1 规模压-B1）**：接收方在管道 `status` 帧里回的 `detail`（入队闸丢弃原因 + 恢复动作，`admissionDropDetail`）由 `xc_relay` 原样透进 payload `detail` 与摘要行（`未投递原因与恢复动作：…`），并写入 `peer-sent` / `relay-peer` 审计。四种丢弃原因的恢复动作：
 
@@ -459,22 +460,22 @@ payload 标注 `wake:"suppressed (approval-gate bypass guard)"`）。理由：wa
 - 授权文件 `.crosschat/approvals/<requestId>.json`：
   `{requestId, decision:"approved"|"denied", approvedBy, decidedAt, expiresAt, tool, note?}`。
   **谁批准**：用户或 lead（文件轨直接落盘；工具轨 `xc_review({action:"approve",axis:"approval",id})`
-  由插件代写同格式）。请求方（from）与执行方（to）均不能自批（`self-approval refused`；
+  由插件代写同格式），且工具轨唯一可写 `.crosschat/approvals/<requestId>.json`：写入点独立复验规范目标与 requestId，越界或指向另一请求返回 `invalid_approval_path`，零写入；旧自定义路径仍可供文件轨读取，但工具轨拒绝写、不静默改投、不自动迁移。请求方（from）与执行方（to）均不能自批（`self-approval refused`；
   lead 恰为双方时也只能走文件轨）。**批多久**：`expiresAt` 必须 > now 且 ≤ 请求 expiresAt
   （批准窗不超出请求窗）。**工具绑定**：`tool` 与请求逐字节相等（`approval tool mismatch`）；
   不设全局禁用品清单（逐请求审批 + reason 必填 + 反洗白纪律承担 R3 缓解）。
 - 台账 `.crosschat/toolrequests/<requestId>.json`：状态机
   `pending → approved｜denied｜refused → executed｜error｜expired`（`refused`=门自动拒，
   `denied`=审批文件显式拒绝；`refused` 亦含执行方回投 `status:"refused"` 的辞谢——一请求一结果，
-  辞谢同样是终态；显式批准可从 refused/denied 转入——后者写者胜）。
+  辞谢同样是终态；显式批准可从**无结果**的 refused/denied 转入——后者写者胜）。
 - **写者胜（v0.7.2 修复 B-01 ≡ C7-B1）**：门在**任意台账状态**下都重读磁盘审批文件
   （`core/toolgate.ts`）。拒绝态（refused/denied）台账 + 合法批准文件 → 门放行并把台账迁回
   approved；文件轨与工具轨（`xc_review` 代写同格式）自此完全等价。两处不重读：请求窗已关闭
   （`now > expiresAt`——安全边界，批准窗不可能同时满足「> now」与「≤ 请求 expiresAt」）与已终态
   executed/error（回投已发生，请求帧照常带头全文）。
 - **工具轨审批动作的边界**（v0.7.2 修复 C7-B6/C7-B7）：`xc_review({action:"approve"|"deny", axis:"approval"})`
-  对**已终态**（executed/error/expired）台账显式拒绝 `request_already_finalized`——不写审批文件、不发
-  `approval_result` 回执、不改台账（旧实现静默放弃台账迁移却照写文件照发回执并回报 ok）；可审批的
+  对**已终态**（executed/error/expired，或 refused 且已有 resultMessageId）台账显式拒绝 `request_already_finalized`——不写审批文件、不发
+  `approval_result` 回执、不改台账（旧实现静默放弃台账迁移却照写文件照发回执并回报 ok）；无结果的 refused 仍可重新审批。pending 与无结果 refused 任何现任成员可 deny；已有有效批准仅现任 lead 可撤销（非 lead 得 `not_lead`），文件轨用户直接改文件不受此限。可审批的
   台账态 = pending/approved/refused/denied（后者写者胜）。`xc_review({axis:"approval", action:"list"})`
   的**可批清单**只含「pending ∧ 无审批文件 ∧ 未过 `expiresAt`」的请求；已过 `expiresAt`、尚未被
   sweeper 标记 expired 的 pending **不进清单**（旧实现照列并附 `approveHow`，按建议 approve 只得到
@@ -1941,7 +1942,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 ### 21.4 旧连接、身份守卫与接管（04）
 
 - 会话号不符的旧连接每次调用都得到 `identity_stale`，载荷带 `boundSessionId`、`currentSessionId`、`tool`，不清连接缓存；恢复路径是显式 `xc_identify`。审计 `identity-stale-refused{teamId,agentKey,boundSessionId,currentSessionId,tool}` 按状态根、连接、花名与新旧会话号去重，同一连接的同一次失配最多一条。
-- 入口矩阵：dispatch/claim/report、队内 relay 发送/撤回、inbox、mail 的 tool_request 帧、team 的 transfer/member-add/member-stop/idle/cancel/unblock、review 的队内暂存接受/丢弃与 approve/deny 全量判不在册、已停员、会话号失配；team init（团队已存在时）、`xc_identify` 改名、release、checkpoint/compact，以及 mail 其他帧/statusOnly、task/handoff 只判失配。peer 轴的 relay 发送与 peer 轴的审阅接受/丢弃，以及 peer/peer-msg/journal，不要求队内身份；免注册的全景与体检保持豁免。已停员成员读 inbox 从成功变为 `member_removed`，停机帧仍未读。纯读取失配时 `xc_overview` 不附个人字段，其余适用入口报 `identity_stale`。
+- 入口矩阵：dispatch/claim/report、队内 relay 发送/撤回、inbox、mail 的 tool_request 帧、team 的 transfer/member-add/member-stop/idle/cancel/unblock、review 的队内暂存 list/接受/丢弃与 approve/deny 全量判不在册、已停员、会话号失配（list 在锁内读取前后各复验一次）；team init（团队已存在时）、`xc_identify` 改名、release、checkpoint/compact，以及 mail 其他帧/statusOnly、task/handoff 只判失配。peer 轴的 relay 发送与 peer 轴的审阅接受/丢弃，以及 peer/peer-msg/journal，不要求队内身份；免注册的全景与体检保持豁免。已停员成员读 inbox 从成功变为 `member_removed`，停机帧仍未读。纯读取失配时 `xc_overview` 不附个人字段，其余适用入口报 `identity_stale`。
 - 策略短路、审批决定与历史分页审批门都在团队锁内重读团队并守卫，锁忙返回 `busy` 且零写入；缺失台账首拒回执至多一份。member-add 只在入口校验主控，供给收尾不再校验，主控在供给窗口内改名不影响已授权供给成功；对 ready 的同名成员仍拒绝重供给。
 - 普通唤醒票据注册时只按成员行当前会话号复验：目标已换人得 `wake_target_rebound{name,ticketSessionId,holderSessionId}`，票据不消费，审计 `wake-target-rebound{teamId,name,ticketSessionId,holderSessionId}`；欢迎票据仍按供给代次规则。`attemptWake` 入口记录目标比对结果，分层唤醒闸的既有 `wake-skipped` 语义优先；放行后在签票前于注册表锁内重读成员行，换人则放弃唤醒、不签票/不盖租约/不 spawn，返回 `delivered:"mailbox"`，审计 `wake-abandoned-rebound{teamId,to}`。两个放弃分支都挂如实 steer 降级回执；`steer-degraded{result,reason,scene,teamId,to,by,viaUser?}` 与 `message.steerResult` 同步披露。
 - 接管第四道闸：旧持有者会话记录未自述 `dead` 且其中的进程号仍活时，`takeover_live_holder` 带 `source:"session-record"` 与 `boundPid`；peer 轴活记录路径带 `source:"peer-record"`。首个不可逆操作前在 registry→team 组合锁内复验旧绑定、在途票据与第四道闸，变化时返回 `takeover_precondition_changed` 且零副作用；稳定不满足（成员会话号为空、名字表绑第三会话而成员行仍旧）与判活后变化在 message 中区分，并带 `nameSessionId`/`memberSessionId`。peer 轴慢扫描留在锁外，组合锁内不复核 peer 轴第二、三道闸。注册后声明职能按注册后的身份落盘。
