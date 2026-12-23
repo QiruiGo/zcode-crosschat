@@ -31,7 +31,7 @@ import { appendMailboxLocked, createMessage, FRAME_TYPES } from "../core/mailbox
 import { withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
 import { sanitizeKey } from "../core/sanitize.js";
-import { getTask, readTeam } from "../core/teamstate.js";
+import { getTask, leadKeyOf, readTeam } from "../core/teamstate.js";
 import { redactSummarySecrets, toolRequestObservationMask } from "../core/mail-summary.js";
 import { memberState } from "../core/types.js";
 import { appendHeldMessage, readInboundPolicy } from "../core/policy.js";
@@ -39,7 +39,7 @@ import { parseToolFrameType } from "../core/toolrelay.js";
 // v0.9.9（V098-02）：hold 挡下 steer 的如实回执块（与内核 hold 分支同源，防两处漂移）
 // + steer 权限闸（直调组装链核心时的第二道防线）。tools-relay.ts 对本模块只有
 // type-only 反向依赖（ToolDeps），无运行时环。
-import { authorizeSteerForTeamAxis, resolveMessageRefs, steerHeldReceipt, validateReplyTarget, type SteerAuthorizedFlag } from "./tools-relay.js";
+import { authorizeSteerForTeamAxis, revalidateSteerAuthority, resolveMessageRefs, steerHeldReceipt, validateReplyTarget, type SteerAuthorizedFlag } from "./tools-relay.js";
 import type { RelayArgs } from "./tools-relay.js";
 import type { ToolCore, ToolDeps } from "./core.js";
 import type { TeamMessage } from "../core/types.js";
@@ -160,6 +160,11 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
       }
       const inner: RelayArgs & { steerAuthorized?: SteerAuthorizedFlag } =
         steerAuthorized !== undefined ? { ...a, steerAuthorized } : { ...a };
+      const revalidateSteer = async (lockedTeam: Awaited<ReturnType<typeof readTeam>>): Promise<void> => {
+        if (steerRequested && steerAuthorized !== undefined) {
+          await revalidateSteerAuthority(stateRoot, lockedTeam !== undefined ? leadKeyOf(lockedTeam) : null, me, toKey, steerAuthorized);
+        }
+      };
       const policy = await readInboundPolicy(stateRoot, me.teamId, env);
       if (policy.mode === "accept") return core.xc_message(inner, ck);
 
@@ -191,6 +196,7 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
           const team = await readTeam(stateRoot, me.teamId);
           if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
           await requireCurrentMember(stateRoot, team, me, ck, "team-axis");
+          await revalidateSteer(team);
           await requireCurrentMember(stateRoot, team, {
             teamId: me.teamId,
             agentKey: toKey,
@@ -262,6 +268,7 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
         const team = await readTeam(stateRoot, me.teamId);
         if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
         await requireCurrentMember(stateRoot, team, me, ck, "team-axis");
+        await revalidateSteer(team);
         await appendMailboxLocked(stateRoot, me.teamId, me.agentKey, receipt);
         await logEngineEvent(stateRoot, {
           event: "inbound-refused", teamId: me.teamId, from: me.agentKey, to: toKey, messageId: receipt.id, policySource: policy.source,

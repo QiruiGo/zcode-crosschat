@@ -312,6 +312,8 @@ export interface TeamMember {
    * absent = 不在压缩；陈旧值（超窗/异常未来值）按 absent 对待（fail-open）。
    */
   compactInProgressAt?: number;
+  /** v0.10.12-07: identity of this exact compaction; finally/notices never match a later mark. */
+  compactOperationId?: string;
 }
 
 /**
@@ -992,6 +994,7 @@ function coerceMember(value: unknown): TeamMember | undefined {
   const compactRaw = value['compact'];
   const compact = compactRaw === true || compactRaw === false ? compactRaw : undefined;
   const compactInProgressAt = optionalFinite(value['compactInProgressAt']);
+  const compactOperationId = optionalString(value['compactOperationId']);
   return {
     key,
     sessionId,
@@ -1009,6 +1012,7 @@ function coerceMember(value: unknown): TeamMember | undefined {
     ...(duty === undefined || duty.trim() === '' ? {} : { duty }),
     ...(compact === undefined ? {} : { compact }),
     ...(compactInProgressAt === undefined ? {} : { compactInProgressAt }),
+    ...(compactOperationId === undefined ? {} : { compactOperationId }),
   };
 }
 

@@ -115,7 +115,7 @@ export const TeamShape = {
   action: z.enum(["init", "transfer", "release", "member-add", "member-stop", "idle", "cancel", "unblock", "checkpoint", "compact"]),
   takeover: z.boolean().optional().describe("仅 action=init：接管现任 lead（用户明确指令时；R-1/F-4）"),
   to: z.string().min(1).optional().describe("action=transfer：移交目标"),
-  name: z.string().min(1).optional().describe("action=member-add/member-stop/compact：成员名"),
+  name: z.string().min(1).optional().describe("action=member-add/member-stop/compact：成员名；compact 在锁内按 key+sessionId 复验原对象，同名换会话返回 compact_target_changed，不压新行"),
   model: z.string().optional().describe("action=member-add：模型 id（缺省用 member_model 配置，再缺省用枚举首个；显式指定但枚举里不存在 → 显式报错并列可用 modelId，不静默取首个）"),
   reasoningLevel: z.string().optional().describe("action=member-add：推理档位"),
   note: z.string().optional().describe("action=member-add：备注（仅审计）；action=checkpoint：写进检查点第 7 章的一句话；action=compact：传给宿主的压缩说明（摘要保留重点），缺省用内置默认句"),
@@ -131,7 +131,7 @@ export const TeamShape = {
     "action=member-add：该成员是否允许主控压缩其上下文（xc_team compact 的退出开关；缺省 true=允许，false=退出——lead 对它发起 compact 恒拒 compact_opted_out。写入 team.json 成员行；旧成员行无该字段按允许处理）",
   ),
   force: z.boolean().optional().describe(
-    "action=compact：无新检查点也强压（跳过 checkpoint_required 闸；默认说明前会加「该成员未落新检查点——」前缀。成员回合进行中/退出压缩等其余闸不因此放行）",
+    "action=compact：无新检查点也强压（跳过 checkpoint_required 闸；默认说明前会加「该成员未落新检查点——」前缀。成员回合进行中/退出压缩等其余闸不因此放行；完成前换人只保留新行标记并向主控披露 objectChanged，不向新持有者通知或补醒）",
   ),
   taskId: z.string().min(1).optional().describe("action=cancel/unblock：任务 id"),
   summary: z.string().min(1).optional().describe("action=idle：空闲摘要（守则 v2 第 3 条）"),
@@ -639,6 +639,7 @@ async function memberAdd(deps: ToolDeps, args: { name: string; model?: string; r
           // 该形态从未随发布版本落盘）。陈旧残留的另两层兜底：compact 工具面置位时
           // 的锁内清扫 + 唤醒路径对超窗标记 fail-open（wake.ts）。
           compactInProgressAt: undefined,
+          compactOperationId: undefined,
         }
       : {
           key,
@@ -3079,6 +3080,78 @@ async function catchUpWakeAfterCompact(
  * 置位在团队锁内做 lead/在册/标记/活性的权威复验（评审 F14/F6/F13 缩窗）并顺路清扫
  * 陈旧残留；无论成功失败都解除（finally，清标记自兜错不掩盖主结果，评审 F5）。
  */
+interface CompactObject {
+  key: string;
+  sessionId: string;
+  joinedAt?: number;
+  provisionedAt?: number;
+  provisionAttemptId?: string;
+}
+
+function compactObjectMatches(row: TeamMember, target: CompactObject): boolean {
+  return row.key === target.key && row.sessionId === target.sessionId
+    && row.joinedAt === target.joinedAt
+    && row.provisionedAt === target.provisionedAt
+    && row.provisionAttemptId === target.provisionAttemptId;
+}
+
+function compactCompletionObjectCurrent(row: TeamMember, target: CompactObject, operationId: string, markedAt: number): boolean {
+  return compactObjectMatches(row, target) && memberState(row) !== "removed"
+    && row.compactInProgressAt === undefined && row.compactOperationId === undefined
+    && operationId !== "" && markedAt > 0;
+}
+
+function compactTargetChanged(key: string, sessionId: string, currentSessionId: string): ToolError {
+  return new ToolError({
+    error: "compact_target_changed", name: key, sessionId, currentSessionId,
+    message: `member "${key}" changed session while preparing the compact (expected "${sessionId}", current "${currentSessionId}"); the replacement was not compacted, cleared or notified`,
+  });
+}
+
+/** Team lock held: caller and target must still be the exact preflight objects. */
+async function requireCompactObjectLocked(
+  stateRoot: string,
+  team: TeamState,
+  me: BoundIdentity,
+  connectionKey: string,
+  target: CompactObject,
+): Promise<TeamMember> {
+  if (leadKeyOf(team) !== me.agentKey) {
+    throw new ToolError({ error: "not_lead", agentKey: me.agentKey, leadKey: leadKeyOf(team), message: `lead changed while preparing the compact — "${me.agentKey}" is no longer the lead` });
+  }
+  await requireCurrentMember(stateRoot, team, me, connectionKey, "xc_team.compact");
+  const row = team.members.find((entry) => entry.key === target.key);
+  if (row === undefined) throw new ToolError({ error: "unknown_member", name: target.key, message: `member "${target.key}" left the team while preparing the compact` });
+  if (row.sessionId !== target.sessionId) throw compactTargetChanged(target.key, target.sessionId, row.sessionId);
+  const state = memberState(row);
+  if (state === "removed") throw new ToolError({ error: "member_removed", name: target.key, message: `member "${target.key}" was removed while preparing the compact` });
+  if (state === "provisioning" || state === "failed") throw new ToolError({ error: "member_provisioning", name: target.key, memberState: state, message: `member "${target.key}" is ${state}; retry after provisioning settles` });
+  if (memberIdentity(row) !== "engine" || !engineHolderIsHeadless(stateRoot, row)) throw new ToolError({ error: "interactive_unsupported", name: target.key, message: `member "${target.key}" is no longer an engine-supplied headless session` });
+  if (row.compact === false) throw new ToolError({ error: "compact_opted_out", name: target.key, message: `member "${target.key}" opted out of context compaction` });
+  const now = Date.now();
+  if (row.compactInProgressAt !== undefined && now - row.compactInProgressAt > -60_000 && now - row.compactInProgressAt <= COMPACT_IN_PROGRESS_STALE_MS) {
+    throw new ToolError({ error: "member_busy", name: target.key, message: `member "${target.key}" is being compacted by another xc_team compact` });
+  }
+  let record;
+  try { record = await readSession(stateRoot, row.sessionId); } catch { record = undefined; }
+  if (sessionTurnInProgress(record, now)) throw new ToolError({ error: "member_busy", name: target.key, message: `member "${target.key}" has a turn in progress — wait for the turn to end, then retry` });
+  return row;
+}
+
+async function compactObjectStillCurrent(
+  stateRoot: string,
+  teamId: string,
+  target: CompactObject,
+  operationId: string,
+  markedAt: number,
+): Promise<boolean> {
+  return withTeamLock(stateRoot, teamId, async () => {
+    const team = await readTeam(stateRoot, teamId);
+    const row = team?.members.find((entry) => entry.key === target.key);
+    return row !== undefined && compactCompletionObjectCurrent(row, target, operationId, markedAt);
+  });
+}
+
 export async function handleTeamCompact(
   deps: ToolDeps,
   args: { name: string; note?: string; force?: boolean },
@@ -3228,15 +3301,23 @@ export async function handleTeamCompact(
         `主控 ${me.agentKey} 要求你立刻执行 xc_team({action:"checkpoint", note:"<当前进度与下一步>"}) 落一份新检查点。\n`
         + `背景：主控准备压缩你的上下文（xc_team compact）。压缩说明将按：${instructions}\n`
         + "落完检查点后保持空闲、不要领取新任务；主控看到你回到空闲后会压缩你的上下文，完成后会再通知你。";
+      const target: CompactObject = { key, sessionId: member.sessionId };
       const message = createMessage(me.agentKey, key, wakeText, { deliveryClaimedAt: now });
-      await appendMailbox(stateRoot, me.teamId, key, message);
+      await withTeamLock(stateRoot, me.teamId, async () => {
+        const lockedTeam = await readTeam(stateRoot, me.teamId);
+        if (lockedTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+        await requireCompactObjectLocked(stateRoot, lockedTeam, me, connectionKey, target);
+        await appendMailboxLocked(stateRoot, me.teamId, key, message);
+      });
       let delivered: "wake" | "mailbox" = "mailbox";
-      if (member.sessionId.trim() !== "") {
+      if (target.sessionId.trim() !== "") {
+        // The wake remains pinned to the preflight sid. attemptWake's holder
+        // revalidation refuses a same-name replacement instead of waking it.
         const sent = await attemptWake({
           stateRoot,
           teamId: me.teamId,
-          toAgentKey: key,
-          toSessionId: member.sessionId,
+          toAgentKey: target.key,
+          toSessionId: target.sessionId,
           workspace,
           reason: "compact-checkpoint",
           receiptIds: [message.id],
@@ -3249,6 +3330,7 @@ export async function handleTeamCompact(
         event: "member-compact-checkpoint-required",
         teamId: me.teamId,
         name: key,
+        sessionId: target.sessionId,
         by: me.agentKey,
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
         ...(checkpointAgeMin !== undefined ? { checkpointAgeMin } : {}),
@@ -3285,6 +3367,11 @@ export async function handleTeamCompact(
     } catch {
       baselineUnreadIds = new Set<string>(); // 读失败按空基线（宁多补醒一次，不漏）
     }
+    const target: CompactObject = { key, sessionId: member.sessionId };
+    const operationId = randomUUID();
+    let markedAt = 0;
+    let objectChanged = false;
+    let operationSnapshot: { operationId: string; markedAt: number } | undefined;
     let outcome: CompactOutcome | undefined;
     try {
       outcome = await withSessionTurnLock(stateRoot, member.sessionId, async (): Promise<CompactOutcome> => {
@@ -3299,68 +3386,29 @@ export async function handleTeamCompact(
         // 概率极低且消息不丢）。
         await withTeamLock(stateRoot, me.teamId, async () => {
           const marked = await readTeam(stateRoot, me.teamId);
-          if (marked === undefined || leadKeyOf(marked) !== me.agentKey) {
-            throw new ToolError({
-              error: "not_lead",
-              agentKey: me.agentKey,
-              ...(marked !== undefined ? { leadKey: leadKeyOf(marked) } : {}),
-              message: `lead changed while preparing the compact — "${me.agentKey}" is no longer the lead of team "${me.teamId}"`,
-            });
-          }
-          const row = marked.members.find((m) => m.key === key);
-          if (row === undefined) {
-            throw new ToolError({
-              error: "unknown_member",
-              name: key,
-              teamId: me.teamId,
-              message: `member "${key}" left the team while preparing the compact (stopped or swept)`,
-            });
-          }
-          // 评审 F6：锁内重验压缩标记（闸 5 的无锁读只是预检）——本成员已有新鲜标记
-          // 即另一路 compact 在进行，收 member_busy，绝不进二次压缩。
-          const rowMarkAt = row.compactInProgressAt;
-          const rowCompacting = rowMarkAt !== undefined
-            && now - rowMarkAt > -60_000
-            && now - rowMarkAt <= COMPACT_IN_PROGRESS_STALE_MS;
-          if (rowCompacting) {
-            throw new ToolError({
-              error: "member_busy",
-              name: key,
-              message: `member "${key}" is being compacted by another xc_team compact (compactInProgressAt is fresh) — `
-                + "wait for that compaction to finish, then retry",
-            });
-          }
-          // 评审 F13 缩窗：锁内复验活性（判据与闸 5 逐字同源）——普通/urgent 唤醒若
-          // 恰在此刻 spawn 出回合，这里能拦住绝大多数交错；残余竞态明示接受。
-          let lockedRecord;
-          try {
-            lockedRecord = await readSession(stateRoot, member.sessionId);
-          } catch {
-            lockedRecord = undefined; // 记录缺失/损坏：按空闲处理（与闸 5 同口径）
-          }
-          if (sessionTurnInProgress(lockedRecord, Date.now())) {
-            throw new ToolError({
-              error: "member_busy",
-              name: key,
-              message: `member "${key}" has a turn in progress (session liveness=running, ts plausible) — `
-                + "the host does not refuse cross-instance compaction, so the plugin must gate it: wait for the turn to end, then retry",
-            });
-          }
-          // 评审 F1 锁内清扫：顺路清掉全队陈旧的压缩标记（超新鲜窗/异常未来值）——
-          // 崩溃残留形态（lead 的 MCP server 崩、标记无人清）在唤醒路径已 fail-open，
-          // 这里把残留字节真正复位；与置位同一次 writeTeam 落盘，零额外开销。
+          if (marked === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+          const row = await requireCompactObjectLocked(stateRoot, marked, me, connectionKey, target);
+          // 评审 F1 锁内清扫：只清陈旧标记；新供给/另一操作的标记绝不代清。
           for (const m of marked.members) {
             const at = m.compactInProgressAt;
             if (at !== undefined && (now - at > COMPACT_IN_PROGRESS_STALE_MS || now - at <= -60_000)) {
               delete m.compactInProgressAt;
+              delete m.compactOperationId;
             }
           }
-          row.compactInProgressAt = Date.now();
+          markedAt = Date.now();
+          row.compactInProgressAt = markedAt;
+          row.compactOperationId = operationId;
+          // Bind the post-clear notice/catch-up checks to this exact supplied
+          // member row. A same-key same-sid reprovision changes these fields.
+          target.joinedAt = row.joinedAt;
+          target.provisionedAt = row.provisionedAt;
+          target.provisionAttemptId = row.provisionAttemptId;
           await writeTeam(stateRoot, marked);
         });
         try {
           return await compactMemberSession({
-            sessionId: member.sessionId,
+            sessionId: target.sessionId,
             workspace,
             env,
             instructions,
@@ -3375,10 +3423,15 @@ export async function handleTeamCompact(
           try {
             await withTeamLock(stateRoot, me.teamId, async () => {
               const marked = await readTeam(stateRoot, me.teamId);
-              const row = marked?.members.find((m) => m.key === key);
-              if (marked !== undefined && row !== undefined) {
+              const row = marked?.members.find((m) => m.key === target.key);
+              if (marked !== undefined && row !== undefined && row.sessionId === target.sessionId
+                && row.compactInProgressAt === markedAt && row.compactOperationId === operationId) {
+                operationSnapshot = { operationId, markedAt };
                 delete row.compactInProgressAt;
+                delete row.compactOperationId;
                 await writeTeam(stateRoot, marked);
+              } else if (row !== undefined) {
+                objectChanged = true;
               }
             });
           } catch (clearErr) {
@@ -3413,15 +3466,26 @@ export async function handleTeamCompact(
       if (err instanceof ToolError) throw err;
       // 评审 F7 失败路径补偿：压缩窗口内到达的消息（其唤醒被标记闸跳过）也要补醒，
       // 之后才如实报失败。
-      await catchUpWakeAfterCompact(
-        stateRoot, me.teamId, key, member.sessionId, workspace, env, baselineUnreadIds,
-        new Set<string>(), "已失败（详情见主控的 compact 回执）", me.agentKey,
-      );
+      const operation = operationSnapshot;
+      if (operation === undefined) {
+        objectChanged = true;
+      } else if (!objectChanged) {
+        objectChanged = !(await compactObjectStillCurrent(stateRoot, me.teamId, target, operation.operationId, operation.markedAt));
+      }
+      if (!objectChanged) {
+        await catchUpWakeAfterCompact(
+          stateRoot, me.teamId, target.key, target.sessionId, workspace, env, baselineUnreadIds,
+          new Set<string>(), "已失败（详情见主控的 compact 回执）", me.agentKey,
+        );
+      }
       const detail = String(err instanceof Error ? err.message : err);
       await logEngineEvent(stateRoot, {
-        event: "member-compact-failed",
-        teamId: me.teamId,
-        name: key,
+      event: "member-compact-failed",
+      teamId: me.teamId,
+      name: key,
+      sessionId: target.sessionId,
+      compactOperationId: operationId,
+      objectChanged,
         by: me.agentKey,
         error: detail.slice(0, 500),
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
@@ -3430,6 +3494,9 @@ export async function handleTeamCompact(
       throw new ToolError({
         error: "compact_failed",
         name: key,
+        sessionId: target.sessionId,
+        compactOperationId: operationId,
+        objectChanged,
         detail: detail.slice(0, 500),
         message: `compaction of member "${key}" failed: ${detail}`,
       });
@@ -3440,18 +3507,6 @@ export async function handleTeamCompact(
       outcome.preCompactTokenCount !== undefined && outcome.postCompactTokenCount !== undefined
         ? `${outcome.preCompactTokenCount} → ${outcome.postCompactTokenCount}`
         : "unknown";
-    await logEngineEvent(stateRoot, {
-      event: "member-compacted",
-      teamId: me.teamId,
-      name: key,
-      by: me.agentKey,
-      ...(outcome.preCompactTokenCount !== undefined ? { preCompactTokenCount: outcome.preCompactTokenCount } : {}),
-      ...(outcome.postCompactTokenCount !== undefined ? { postCompactTokenCount: outcome.postCompactTokenCount } : {}),
-      ...(outcome.truePostCompactTokenCount !== undefined ? { truePostCompactTokenCount: outcome.truePostCompactTokenCount } : {}),
-      ...(outcome.operationId !== undefined ? { operationId: outcome.operationId } : {}),
-      ...(checkpointPath !== undefined ? { checkpointPath } : {}),
-      ...(args.force === true ? { force: true } : {}),
-    });
     const noticeText =
       `你的上下文已被主控 ${me.agentKey} 于 ${new Date(now).toISOString()} 压缩（xc_team compact，`
       + `${args.force === true ? "force" : "有新检查点"}）。`
@@ -3466,8 +3521,18 @@ export async function handleTeamCompact(
     const warnings: string[] = [];
     let noticeMessageId: string | undefined;
     try {
-      await appendMailbox(stateRoot, me.teamId, key, notice);
-      noticeMessageId = notice.id;
+      await withTeamLock(stateRoot, me.teamId, async () => {
+        const current = await readTeam(stateRoot, me.teamId);
+        const row = current?.members.find((entry) => entry.key === target.key);
+        const operation = operationSnapshot;
+        if (operation === undefined || row === undefined
+          || !compactCompletionObjectCurrent(row, target, operation.operationId, operation.markedAt)) {
+          objectChanged = true;
+          return;
+        }
+        await appendMailboxLocked(stateRoot, me.teamId, target.key, notice);
+        noticeMessageId = notice.id;
+      });
     } catch (error) {
       if (!(error instanceof LockBusyError)) throw error;
       warnings.push("完成通知没能写进成员邮箱：团队锁被占用；锁释放后不会自动补写，成员不会自动得知，主控需自行告知或等下次唤醒。");
@@ -3478,29 +3543,63 @@ export async function handleTeamCompact(
     }
     // 评审 F7 成功路径补偿：压缩窗口内到达的消息（不含刚投的通知本身——契约是不唤醒
     // 投递）补发一次唤醒，成员不再带未读闲置。通知写入失败时不得虚构 noticeMessageId。
-    const catchUp = await catchUpWakeAfterCompact(
-      stateRoot, me.teamId, key, member.sessionId, workspace, env, baselineUnreadIds,
-      new Set(noticeMessageId === undefined ? [] : [noticeMessageId]),
-      args.force === true ? "已完成（force，无新鲜检查点依据）" : "已完成",
-      me.agentKey,
-    );
-    if (catchUp?.warning !== undefined) warnings.push(catchUp.warning);
+    let catchUpResult: Awaited<ReturnType<typeof catchUpWakeAfterCompact>>;
+    let catchUpSummary = "";
+    const operation = operationSnapshot;
+    if (operation !== undefined && !objectChanged
+      && !(await compactObjectStillCurrent(stateRoot, me.teamId, target, operation.operationId, operation.markedAt))) {
+      objectChanged = true;
+    }
+    if (objectChanged) {
+      warnings.push(`压缩对象 ${target.key}@${target.sessionId} 在完成前已换人；未清新持有者标记、未向其投递旧对象通知或补唤醒。压缩结果仍属于原会话 ${target.sessionId}。`);
+    } else {
+      const catchUp = await catchUpWakeAfterCompact(
+        stateRoot, me.teamId, target.key, target.sessionId, workspace, env, baselineUnreadIds,
+        new Set(noticeMessageId === undefined ? [] : [noticeMessageId]),
+        args.force === true ? "已完成（force，无新鲜检查点依据）" : "已完成",
+        me.agentKey,
+      );
+      catchUpResult = catchUp;
+      if (catchUp?.warning !== undefined) {
+        warnings.push(catchUp.warning);
+        catchUpSummary = " Catch-up wake was not sent after compaction (no automatic retry; see warnings).";
+      }
+      if (catchUp !== undefined && catchUp.warning === undefined) {
+        warnings.push(`Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).`);
+        catchUpSummary = ` Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).`;
+      }
+    }
     const noticeSummary = noticeMessageId === undefined
-      ? "; completion notice was not written because the team lock was busy (no automatic retry; the lead must tell the member or wait for the next wake)"
+      ? objectChanged
+        ? "; completion notice was not written because the original compact object changed"
+        : "; completion notice was not written because the team lock was busy (no automatic retry; the lead must tell the member or wait for the next wake)"
       : "; notice left in its mailbox (no wake)";
+    await logEngineEvent(stateRoot, {
+      event: "member-compacted",
+      teamId: me.teamId,
+      name: key,
+      sessionId: target.sessionId,
+      compactOperationId: operationId,
+      objectChanged,
+      by: me.agentKey,
+      ...(outcome.preCompactTokenCount !== undefined ? { preCompactTokenCount: outcome.preCompactTokenCount } : {}),
+      ...(outcome.postCompactTokenCount !== undefined ? { postCompactTokenCount: outcome.postCompactTokenCount } : {}),
+      ...(outcome.truePostCompactTokenCount !== undefined ? { truePostCompactTokenCount: outcome.truePostCompactTokenCount } : {}),
+      ...(outcome.operationId !== undefined ? { operationId: outcome.operationId } : {}),
+      ...(checkpointPath !== undefined ? { checkpointPath } : {}),
+      ...(args.force === true ? { force: true } : {}),
+    });
     return okResult(
       `Member "${key}" context compacted by lead: tokens ${tokensSummary}`
         + `${outcome.truePostCompactTokenCount !== undefined ? ` (host truePost ${outcome.truePostCompactTokenCount})` : ""}`
         + `${checkpointPath !== undefined ? `; checkpoint ${checkpointPath}` : "; no checkpoint on disk (force)"}`
         + `${noticeSummary}; audit member-compacted.`
-        + (catchUp !== undefined
-          ? catchUp.warning !== undefined
-            ? ` Catch-up wake was not sent after compaction (no automatic retry; see warnings).`
-            : ` Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).`
-          : ""),
+        + catchUpSummary,
       {
         name: key,
-        sessionId: member.sessionId,
+        sessionId: target.sessionId,
+        compactOperationId: operationId,
+        objectChanged,
         ...(outcome.preCompactTokenCount !== undefined ? { preCompactTokenCount: outcome.preCompactTokenCount } : {}),
         ...(outcome.postCompactTokenCount !== undefined ? { postCompactTokenCount: outcome.postCompactTokenCount } : {}),
         ...(outcome.truePostCompactTokenCount !== undefined ? { truePostCompactTokenCount: outcome.truePostCompactTokenCount } : {}),
@@ -3508,7 +3607,7 @@ export async function handleTeamCompact(
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
         ...(args.force === true ? { force: true } : {}),
         ...(noticeMessageId !== undefined ? { noticeMessageId } : {}),
-        ...(catchUp !== undefined ? { catchUpWake: catchUp } : {}),
+        ...(catchUpResult !== undefined ? { catchUpWake: catchUpResult } : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
         durationMs: outcome.durationMs,
       },

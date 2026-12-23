@@ -166,7 +166,7 @@ export const RelayShape = {
   msg: z.string().min(1).optional().describe("消息正文（/xc-say 场景必须逐字引用用户原话——origin=user 盖章按字节匹配）。仅在 withdrawMessageIds 撤回模式下可省略"),
   urgent: z.boolean().optional().describe("插队：排到目标所有未读之前 + 尽力推送唤醒"),
   interrupt: z.boolean().optional().describe("软中断（v0.9 G-2）：发结构化 INTERRUPT 信封（urgent 置顶语义不变）；宿主无回合中注入原语，收方在下一回合 inbox-check 撞见后按安全点纪律回确认，payload 如实回报"),
-  steer: z.boolean().optional().describe("硬插队（v0.9.8 组 S）：仅对引擎供给成员且存在活唤醒回合时执行「终止旧回合 → --resume 新回合，纠偏作新回合首条指令」；目标空闲降级为普通唤醒；交互式会话降级为软中断（回执 unsupported，请人工 Esc）。仅 lead 或用户（origin=user）可用；成员互发一律拒绝（只允许软 interrupt）；peer 轴拒绝。不传 = 不触发任何终止（soft-interrupt/urgent 语义不变）"),
+  steer: z.boolean().optional().describe("硬插队（v0.9.8 组 S）：仅对引擎供给成员且存在活唤醒回合时执行「终止旧回合 → --resume 新回合，纠偏作新回合首条指令」；目标空闲降级为普通唤醒；交互式会话降级为软中断（回执 unsupported，请人工 Esc）。仅 lead 或用户（origin=user）可用，写入口锁内复验原依据；成员互发一律拒绝（只允许软 interrupt）；peer 轴拒绝。不传 = 不触发任何终止（soft-interrupt/urgent 语义不变）"),
   summary: z.string().optional().describe("一句话摘要（peer 轴帧携带；队内轴进审计）"),
   sourceTaskId: z.string().optional().describe("来源任务；可单独提供并从任务板补当前 attempt（过期自动作废）"),
   sourceAttemptId: z.string().optional(),
@@ -514,6 +514,29 @@ export type StampOutcome = UservoiceMatch | { hit: false; reason: string };
  * 拒绝时一个字节都不落箱（连 hold 隔离区都不进——「成员互发一律拒绝」的纪律形态），
  * 审计 `steer-rejected` 与 accept 策略下同形（adv-4 B：hold 不再吞掉拒绝）。
  */
+/** Pure authority predicate shared by preflight and every locked write entry. */
+export function steerAuthorityAllows(teamLeadKey: string | null, me: BoundIdentity, userStampHit: boolean): boolean {
+  const isLead = teamLeadKey !== null && teamLeadKey !== "" && me.agentKey === teamLeadKey;
+  return isLead || userStampHit;
+}
+
+/**
+ * v0.10.12-07: locked revalidation of the original authority basis. A lead
+ * basis must still be lead; a user basis is the already-consumed stamp result,
+ * never a second consumption. No write or wake may precede this check.
+ */
+export async function revalidateSteerAuthority(
+  stateRoot: string,
+  teamLeadKey: string | null,
+  me: BoundIdentity,
+  toKey: string,
+  authorized: SteerAuthorizedFlag,
+): Promise<void> {
+  const isLead = teamLeadKey !== null && teamLeadKey !== "" && me.agentKey === teamLeadKey;
+  const isUser = !isLead && authorized.viaUser === true && authorized.stamp?.hit === true;
+  await assertSteerAuthorized(stateRoot, me, toKey, teamLeadKey, isLead, isUser);
+}
+
 export async function assertSteerAuthorized(
   stateRoot: string,
   me: BoundIdentity,
@@ -596,11 +619,12 @@ export async function authorizeSteerForTeamAxis(
   const isLead = leadKey !== null && leadKey !== "" && me.agentKey === leadKey;
   const toKey = sanitizeKey(args.to);
   if (isLead) {
-    await assertSteerAuthorized(deps.stateRoot, me, toKey, leadKey, true, false);
+    await assertSteerAuthorized(deps.stateRoot, me, toKey, leadKey, steerAuthorityAllows(leadKey, me, false), false);
     return { viaUser: false };
   }
   const stamp = await computeUservoiceStamp(deps, me, args.msg ?? "", now, parseToolFrameType(args.msg ?? "") !== undefined);
-  await assertSteerAuthorized(deps.stateRoot, me, toKey, leadKey, false, stamp.hit === true);
+  const isUser = steerAuthorityAllows(leadKey, me, stamp.hit === true);
+  await assertSteerAuthorized(deps.stateRoot, me, toKey, leadKey, false, isUser);
   return { viaUser: true, stamp };
 }
 
@@ -980,14 +1004,24 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         };
         // v0.9.9（V098-02）：编排层（guards 之前）的权限闸结论。在场 = 已放行且
         // （非 lead 路径）印章已在其处消费——本层不重跑闸、不重跑盖章。
-        const steerAuthorized = (args as RelayArgs & { steerAuthorized?: SteerAuthorizedFlag }).steerAuthorized;
+        let steerAuthorized = (args as RelayArgs & { steerAuthorized?: SteerAuthorizedFlag }).steerAuthorized;
         if (steerRequested && steerAuthorized === undefined) {
           const steerTeam = await readTeam(stateRoot, me.teamId);
           const steerLeadKey = steerTeam !== undefined ? leadKeyOf(steerTeam) : null;
-          const isLead = steerLeadKey !== null && steerLeadKey !== "" && me.agentKey === steerLeadKey;
-          const isUser = isLead || (await computeStamp()).hit === true;
-          await assertSteerAuthorized(stateRoot, me, toKey, steerLeadKey, isLead, isUser);
+          if (steerAuthorityAllows(steerLeadKey, me, false)) {
+            steerAuthorized = { viaUser: false };
+          } else {
+            // Direct-core callers consume once here; the locked write reuses
+            // this result and revalidates the lead/user basis, never the stamp.
+            steerAuthorized = { viaUser: true, stamp: await computeStamp() };
+          }
         }
+
+        const revalidateSteer = async (lockedTeam: Awaited<ReturnType<typeof readTeam>>): Promise<void> => {
+          if (steerRequested && steerAuthorized !== undefined) {
+            await revalidateSteerAuthority(stateRoot, lockedTeam !== undefined ? leadKeyOf(lockedTeam) : null, me, toKey, steerAuthorized);
+          }
+        };
 
         // 入站策略（§7.4-I4）：chat 路径前置裁决（与 guards.ts guardedMessage 同口径；
         // 组装链包装时 accept 双读无害、hold/refuse 外层短路后内层不可达）。
@@ -1022,6 +1056,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             const heldTeam = await readTeam(stateRoot, me.teamId);
             if (heldTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
             await requireCurrentMember(stateRoot, heldTeam, me, connectionKey, "team-axis");
+            await revalidateSteer(heldTeam);
             await requireCurrentMember(stateRoot, heldTeam, {
               teamId: me.teamId,
               agentKey: toKey,
@@ -1070,14 +1105,20 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             JSON.stringify({ type: "delivery-refused", teamId: me.teamId, to: toKey, reason: "inbound policy refuse" }),
             { deliveryClaimedAt: now },
           );
-          await appendMailbox(stateRoot, me.teamId, me.agentKey, receipt);
-          await logEngineEvent(stateRoot, {
-            event: "inbound-refused",
-            teamId: me.teamId,
-            from: me.agentKey,
-            to: toKey,
-            messageId: receipt.id,
-            policySource: policy.source,
+          await withTeamLock(stateRoot, me.teamId, async () => {
+            const lockedTeam = await readTeam(stateRoot, me.teamId);
+            if (lockedTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+            await requireCurrentMember(stateRoot, lockedTeam, me, connectionKey, "team-axis");
+            await revalidateSteer(lockedTeam);
+            await appendMailboxLocked(stateRoot, me.teamId, me.agentKey, receipt);
+            await logEngineEvent(stateRoot, {
+              event: "inbound-refused",
+              teamId: me.teamId,
+              from: me.agentKey,
+              to: toKey,
+              messageId: receipt.id,
+              policySource: policy.source,
+            });
           });
           return errorResult({
             error: "inbound_refused",
@@ -1106,6 +1147,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           const team = await readTeam(stateRoot, me.teamId);
           if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
           await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
+          await revalidateSteer(team);
           const recipient = team.members.find((m) => m.key === toKey);
           if (recipient === undefined) {
             throw new ToolError({
