@@ -482,6 +482,8 @@ export interface NewTaskInput {
   prompt: string;
   acceptance?: string;
   dependsOn?: string[];
+  /** 可选的非秘密资源声明；调用方须先校验，空数组不落盘。 */
+  writeKeys?: string[];
   /**
    * v0.6.1（红队四番战 安全对-3 修复）：派发时指定的受领成员（sanitized key）。
    * xc_claim 据此校验「只有受领人可认领」（与 xc_report 的 not_assignee 对齐）；
@@ -521,6 +523,7 @@ export function makeTask(team: TeamState, input: NewTaskInput, now: number = Dat
     prompt: input.prompt,
     ...(input.acceptance === undefined ? {} : { acceptance: input.acceptance }),
     dependsOn: [...(input.dependsOn ?? [])],
+    ...(input.writeKeys === undefined ? {} : { writeKeys: [...input.writeKeys] }),
     status: 'pending',
     assignee: null,
     attempt: 0,

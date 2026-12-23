@@ -13,6 +13,7 @@
  * Pure types + validators only: no filesystem, no engine, no MCP imports.
  * @module core/types
  */
+import { parseWriteKeys } from './write-overlap.js';
 
 /**
  * Task machine statuses (DESIGN.md §2.6).
@@ -182,6 +183,8 @@ export interface Task {
   prompt: string;
   acceptance?: string;
   dependsOn: string[];
+  /** 团队可见的非秘密写入资源声明；缺失、空数组或损坏均按未声明。 */
+  writeKeys?: string[];
   status: TaskStatus;
   /** Sanitized member key, or `null` while unassigned. */
   assignee: string | null;
@@ -838,6 +841,7 @@ function coerceTask(value: unknown, now: number = Date.now()): Task | undefined 
   if (typeof status !== 'string' || !TASK_STATUSES.includes(status as TaskStatus)) return undefined;
   const dependsOn = coerceDependsOn(value['dependsOn']);
   if (dependsOn === undefined) return undefined;
+  const writeKeys = parseWriteKeys(value['writeKeys']);
   const evidence = coerceEvidence(value['evidence'] ?? []);
   if (evidence === undefined) return undefined;
   const historyRaw = value['history'] ?? [];
@@ -904,6 +908,7 @@ function coerceTask(value: unknown, now: number = Date.now()): Task | undefined 
     prompt,
     ...(acceptance === undefined ? {} : { acceptance }),
     dependsOn,
+    ...(writeKeys === undefined ? {} : { writeKeys }),
     status: status as TaskStatus,
     assignee,
     attempt,

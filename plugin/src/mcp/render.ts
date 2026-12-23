@@ -86,6 +86,18 @@ export function renderDispatch(
   return `Task ${taskId} dispatched to ${to} via ${delivered}.`;
 }
 
+/** 声明提示仅供协调，不暗示排他或所有权。 */
+export function renderDispatchHints(
+  writeOverlap: ReadonlyArray<{ key: string; withTask: string; relation: string }> = [],
+  declarationMismatch = false,
+): string {
+  const overlap = writeOverlap.length > 0
+    ? `\nWrite declaration overlap: ${writeOverlap.map((hint) => `${JSON.stringify(hint.key)} with ${hint.withTask} (${hint.relation})`).join(", ")}. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee.`
+    : "";
+  const mismatch = declarationMismatch ? "\nDeclaration mismatch: the existing task's writeKeys were not changed." : "";
+  return overlap + mismatch;
+}
+
 export function renderInbox(consumed: number, discarded: number, unread: number, malformed = 0, batchPointer = ""): string {
   // v0.10.7（N6/P4）：stale 段只在**本次新丢弃 > 0** 时出现（与 malformed 段同款条件拼接）
   // ——discarded 的计数口径已改为「本次才打标的新丢弃」（core/mailbox.ts

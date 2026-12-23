@@ -32,6 +32,7 @@ import {
 import {
   renderClaim,
   renderDispatch,
+  renderDispatchHints,
   renderReport,
   type DispatchDeferredState,
   type UrgentReportState,
@@ -79,6 +80,7 @@ import { findInflightWakeNonce, readSession } from "../core/registry.js";
 import { receiverInjectBudget, contextCharsFromEnv, truncateField } from "../core/budget.js";
 import { sha256Of } from "../core/msgstore.js";
 import { deadlockedDependents } from "../core/graph.js";
+import { dispatchWriteOverlaps, parseWriteKeys } from "../core/write-overlap.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
 
@@ -102,6 +104,7 @@ export const DispatchShape = {
   prompt: z.string().min(1).describe("任务内容（要做什么）"),
   acceptance: z.string().optional().describe("验收标准（可检验）"),
   dependsOn: z.array(z.string()).optional().describe("依赖的任务 id 列表"),
+  writeKeys: z.array(z.string()).max(32).optional().describe("可选写入资源声明键（最多 32 项，每项 trim 后 1–160 字符，拒绝控制字符，精确去重）。按声明键做路径段比较，不代表文件系统真值，不构成排他或所有权保证；例如 src/App.ts 与 src/app.ts 在大小写敏感的文件系统上是两个文件。键团队可见，禁止填写凭据或私密正文。仅提示交叠，不拦、不锁、不授权。"),
   priority: z.enum(["high", "normal", "low"]).optional().describe("任务优先级；缺省 normal（影响展示/取单顺序，不做抢占）"),
   // v0.9.1（G-13）：查重硬闸的显式越权开关——同一受领人已有同票活任务时默认拒绝
   // （duplicate_active_task），传 true 才放行并落审计。**只**越过任务板查重这一层，
@@ -139,7 +142,7 @@ export const ReportShape = {
   urgent: z.boolean().optional().describe("插队回单（v0.10.0 R8）：true 时回执消息 urgent 置顶 + 对任务创建者 urgent 唤醒尝试；创建者非 lead 时 lead 邮箱落一份不唤醒的通知。半截（in_progress/blocked）也可用。防风暴：同一成员 10 分钟内最多 5 次（XC_URGENT_REPORT_MAX 可调），超出自动降级为普通回单"),
 } as const;
 
-export type DispatchArgs = { to: string; title: string; prompt: string; acceptance?: string; dependsOn?: string[]; priority?: (typeof TASK_PRIORITIES)[number]; force?: boolean; delivery?: "auto" | "mailbox" };
+export type DispatchArgs = { to: string; title: string; prompt: string; acceptance?: string; dependsOn?: string[]; writeKeys?: string[]; priority?: (typeof TASK_PRIORITIES)[number]; force?: boolean; delivery?: "auto" | "mailbox" };
 export type ClaimArgs = { taskId: string };
 export type ReportArgs = {
   taskId: string;
@@ -684,6 +687,11 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
         return withSessionTurnGuard(stateRoot, me, "xc_dispatch", async () => {
           const toKey = sanitizeKey(args.to);
           if (toKey === me.agentKey) throw invalidParamsError("cannot dispatch to yourself");
+          const writeKeys = parseWriteKeys(args.writeKeys);
+          if (args.writeKeys !== undefined && writeKeys === undefined
+            && !(Array.isArray(args.writeKeys) && args.writeKeys.length === 0)) {
+            throw invalidParamsError("writeKeys must contain at most 32 strings, each 1-160 chars after trim, without control characters", { error: "invalid_write_keys" });
+          }
           const now = Date.now();
 
           // registry → team 是唯一合法锁序；与登记清理共用 registry 锁，
@@ -748,6 +756,8 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 status: task?.status ?? "pending",
                 duplicateKey: dispatchDedupKey(toKey, ticket),
                 originalCreatedBy: task?.createdBy,
+                declarationMismatch: JSON.stringify([...(task?.writeKeys ?? [])].sort()) !== JSON.stringify([...(writeKeys ?? [])].sort()),
+                writeOverlap: dispatchWriteOverlaps(team.tasks, task?.id ?? ""),
               };
             }
 
@@ -822,11 +832,13 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               prompt: args.prompt,
               acceptance: args.acceptance?.trim() || undefined,
               dependsOn: args.dependsOn,
+              ...(writeKeys === undefined ? {} : { writeKeys }),
               to: toKey,
               createdBy: me.agentKey,
               ...(args.priority !== undefined ? { priority: args.priority } : {}),
             }, now);
             appendTaskHistory(task, "created", me.agentKey, undefined, now);
+            const writeOverlap = dispatchWriteOverlaps(team.tasks, task.id);
 
             const toSessionId = team.members.find((m) => m.key === toKey)?.sessionId ?? null;
             const openTaskIds = team.tasks
@@ -884,6 +896,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               busy: openTaskIds.length > 0 || sessionRunning,
               openTaskIds,
               sessionRunning,
+              writeOverlap,
             };
           }), { waitMs: 15_000 });
 
@@ -893,13 +906,16 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             const by = prepared.originalCreatedBy;
             return okResult(
               `Task ${prepared.taskId} already dispatched (duplicate); no new task created.`
-                + (by !== undefined && by !== me.agentKey ? ` (first dispatched by "${by}")` : ""),
+                + (by !== undefined && by !== me.agentKey ? ` (first dispatched by "${by}")` : "")
+                + renderDispatchHints(prepared.writeOverlap, prepared.declarationMismatch),
               {
                 taskId: prepared.taskId,
                 status: prepared.status,
                 delivered: "duplicate",
                 duplicateKey: prepared.duplicateKey,
                 ...(by !== undefined ? { originalCreatedBy: by } : {}),
+                ...(prepared.declarationMismatch ? { declarationMismatch: true } : {}),
+                ...(prepared.writeOverlap.length > 0 ? { writeOverlap: prepared.writeOverlap } : {}),
               },
             );
           }
@@ -959,7 +975,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           const deferred: DispatchDeferredState | undefined = prepared.busy
             ? { reason: "busy", openTaskIds: prepared.openTaskIds }
             : undefined;
-          return okResult(renderDispatch(prepared.taskId, toKey, sent.delivered, sent, deferred), {
+          return okResult(renderDispatch(prepared.taskId, toKey, sent.delivered, sent, deferred) + renderDispatchHints(prepared.writeOverlap), {
             taskId: prepared.taskId,
             status: prepared.status,
             delivered: sent.delivered,
@@ -969,6 +985,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             ...(prepared.busy || sent.wakeDeferredReason !== undefined
               ? { wakeDeferred: sent.wakeDeferredReason ?? RECIPIENT_TURN_RUNNING }
               : sent.wakeDeferred !== undefined ? { wakeDeferred: sent.wakeDeferred } : {}),
+            ...(prepared.writeOverlap.length > 0 ? { writeOverlap: prepared.writeOverlap } : {}),
             ...(args.priority !== undefined ? { priority: args.priority } : {}),
             ...(prepared.teamResetWarning !== undefined ? { teamResetWarning: prepared.teamResetWarning } : {}),
             ...(sent.wakeLog ? { wakeLog: sent.wakeLog } : {}),
@@ -1800,7 +1817,7 @@ export function registerTaskTools(
   };
   reg(
     "xc_dispatch",
-    "Dispatch a verifiable task to a registered member (creates pending task + mailbox message, then optionally wakes the target). priority (high/normal/low, default normal) only orders presentation/claim suggestions - it never preempts. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}.",
+    "Dispatch a verifiable task to a registered member (creates pending task + mailbox message, then optionally wakes the target). priority (high/normal/low, default normal) only orders presentation/claim suggestions - it never preempts. writeKeys optionally declares team-visible non-secret resource keys (max 32, each 1-160 chars after trim, no control characters, exact deduplication); matching keys or directory-prefix pairs on unfinished tasks produce advisory writeOverlap entries, and team overview reports writeConflicts/undeclaredCount. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem). Keys are team-visible: never include credentials or private content. Hints never reject, lock, or authorize work. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}.",
     DispatchShape,
     async (args, extra) => taskCore.xc_dispatch(args as unknown as DispatchArgs, connectionKeyOf(extra)),
   );

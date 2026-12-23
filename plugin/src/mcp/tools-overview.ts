@@ -53,6 +53,7 @@ import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
 import { readWatchdogState, residualAuditCounts } from "../engine/watchdog-state.js";
 import { readTeam } from "../core/teamstate.js";
+import { computeWriteOverlaps } from "../core/write-overlap.js";
 import { headlessTurnMembers, orderedExecutingTasks, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
 import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
@@ -489,6 +490,10 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
         const now = Date.now();
         // v0.5（R-23）：任务 result/error 观测面截断（磁盘真源 team.json 不动，xc_read scope:"task" 拉全文）。
         const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
+        const hasWriteDeclarations = (team?.tasks ?? []).some((task) => (task.writeKeys?.length ?? 0) > 0);
+        const writeOverlap = hasWriteDeclarations
+          ? computeWriteOverlaps(team?.tasks ?? [])
+          : { writeConflicts: [], undeclaredCount: 0 };
 
         const snapshot: StatusSnapshot = {
           teamId,
@@ -580,12 +585,17 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
           + JSON.stringify({ ...snapshot, tasks: [] }).length
           + BOARD_TRUNCATION_NOTE_MAX_CHARS;
         const nonTaskBudget = Math.max(0, budget.total - fixedChars);
+        const writeCosts = writeOverlap.writeConflicts.map((group) => JSON.stringify(group).length + 2);
         const historyShown = args.history === true
           ? batchWindowCount(historyCosts, nonTaskBudget)
           : 0;
         const historySpent = historyCosts.slice(0, historyShown).reduce((sum, cost) => sum + cost, 0);
+        const writeShown = hasWriteDeclarations
+          ? batchWindowCount(writeCosts, Math.max(0, nonTaskBudget - historySpent))
+          : 0;
+        const writeSpent = writeCosts.slice(0, writeShown).reduce((sum, cost) => sum + cost, 0);
         const boardCosts = page.map((t) => statusTaskRowText(t).length + JSON.stringify(t).length);
-        const boardShown = batchWindowCount(boardCosts, Math.max(0, nonTaskBudget - historySpent));
+        const boardShown = batchWindowCount(boardCosts, Math.max(0, nonTaskBudget - historySpent - writeSpent));
         const windowedTasks = page.slice(0, boardShown);
         const historyTruncated = historyShown < historyEntries.length;
         const boardTruncated = boardOffset + boardShown < allTasks.length;
@@ -723,6 +733,15 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
           ...(liveness !== null ? { liveness: { ...liveness.counts } } : {}),
           // v0.10.0（组 D / G-25）挂载点：职能声明清单（无声明 = 不出键）。
           ...(dutyEntries.length > 0 ? { duties: dutyEntries } : {}),
+          ...(hasWriteDeclarations
+            ? {
+                writeConflicts: writeOverlap.writeConflicts.slice(0, writeShown),
+                undeclaredCount: writeOverlap.undeclaredCount,
+                ...(writeShown < writeOverlap.writeConflicts.length
+                  ? { writeConflictsOmitted: writeOverlap.writeConflicts.length - writeShown }
+                  : {}),
+              }
+            : {}),
           // v0.10.0（组 D / R4）挂载点：后台回合进行中清单（含判定依据的两个事件时刻）。
           ...(headless.size > 0 ? { headlessTurns: [...headless.values()] } : {}),
           // C5 挂载点：stalled / 建议行 / 阈值钳制 WARNING / v0.8.1（C4-F2）非法回落披露。
@@ -806,6 +825,11 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
           // v0.10.0（组 D / G-25）：职能声明行（成员细节在 payload members[].duty）。
           + (dutyEntries.length > 0
             ? `\nduty: ${dutyEntries.map((e) => `${e.key}=${foldForLine(e.duty)}`).join(", ")}`
+            : "")
+          + (hasWriteDeclarations
+            ? `\nWrite declarations: ${writeOverlap.writeConflicts.slice(0, writeShown).map((group) => `${JSON.stringify(group.key)}=[${group.taskIds.join(", ")}] (${group.relation})`).join(", ") || "(no overlap)"}; undeclared=${writeOverlap.undeclaredCount}`
+              + (writeShown < writeOverlap.writeConflicts.length ? `; omitted=${writeOverlap.writeConflicts.length - writeShown}` : "")
+              + ". Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee."
             : "")
           // v0.10.0（组 D / R4）：后台回合进行中行（判定依据=引擎事件，见 headlessTurnMembers）。
           + (headless.size > 0 ? `\n${headlessTextLine(headless)}` : "")
@@ -1524,7 +1548,7 @@ export function registerOverviewTools(
   registry: PrimaryRegistry,
 ): void {
   const description =
-    "Observation snapshot (task board / members / peers / capacity / stall in one tool). view=team (default): members with isLead + session liveness (running/idle/dead + livenessSources 四判据来源, PROTOCOL §12.4) + duty (v0.10.0, 职能声明, absent=未声明) + headlessTurn (v0.10.0, 后台回合进行中——引擎事件判据：session-running 晚于 session-idle 且其间有过 wake), priority-ordered task board (budget-windowed with boardTruncated pointer), unread counts, orphan/stale-receipt warnings, stalled flags (C5); " +
+    "Observation snapshot (task board / members / peers / capacity / stall in one tool). view=team (default): members with isLead + session liveness (running/idle/dead + livenessSources 四判据来源, PROTOCOL §12.4) + duty (v0.10.0, 职能声明, absent=未声明) + headlessTurn (v0.10.0, 后台回合进行中——引擎事件判据：session-running 晚于 session-idle 且其间有过 wake), priority-ordered task board (budget-windowed with boardTruncated pointer), writeConflicts (full-board declared-key/directory-prefix overlap groups, budget-windowed with writeConflictsOmitted) + undeclaredCount when any task declares writeKeys, unread counts, orphan/stale-receipt warnings, stalled flags (C5). Overlap uses path-segment comparison on declared keys, not filesystem truth, and gives no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem); keys are team-visible and must not contain credentials or private content; hints never reject, lock, or authorize work. " +
     "history:true appends leadHistory; view=peers: addressable cross-session peers (self/member/session rows, rowsTruncated pointer); " +
     "view=panel: self + peers + members (+ liveness / duty / headlessTurn per member row, 含 livenessSources) + task counts + inbound policy; " +
     "view=timeline: engine.jsonl timeline ordered by ts descending (limit defaults 20, max 100 with limitClamped disclosure; offset is a positional cursor skipping back N from the newest event — drifts under live appends; budget window with truncated pointer; skippedEvents counts unnormalizable lines; olderEventsOmitted disclosed on every page when the tail window truncates the file); " +
