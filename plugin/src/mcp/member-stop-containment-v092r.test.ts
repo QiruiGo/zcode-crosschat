@@ -12,7 +12,7 @@
  * - V092R-08（失败无副作用·授权次序）：非 lead 调用 member-stop → not_lead，且
  *   **零副作用**——无 archive 目录落盘、无 member-archive-written 审计行、受害成员
  *   与其任务原样；lead 对不存在成员 stop → invalid_params，同样零副作用（不造幻影
- *   留档）；removed 成员再 stop → member_removed 且不覆盖既有留档快照。
+ *   留档）；removed 成员再 stop 按停员事实幂等补件、不覆盖既有留档快照。
  *   回归：lead 正常停止仍留档 + 审计 + 回池（happy path 不变）。
  *
  * 平台注记：junction 为 Windows 形态（mklink /J 免提权）；非 win32 平台相关用例
@@ -319,7 +319,7 @@ describe("v0.9.2 V092R-08：member-stop 失败零副作用（授权校验先于�
     expect(engineEvents()).toEqual([]);
   });
 
-  it("removed 成员再 stop → member_removed 且不覆盖既有留档快照（失败可重试、无写入）", async () => {
+  it("removed 成员再 stop → 有证据幂等补件且不覆盖既有留档快照", async () => {
     const { leadConn } = await seedTeam();
     const first = await stopAs(leadConn, "b", true);
     expect(first.isError).toBeFalsy();
@@ -331,9 +331,9 @@ describe("v0.9.2 V092R-08：member-stop 失败零副作用（授权校验先于�
     expect(archiveEventsBefore).toBe(1);
 
     const second = await stopAs(leadConn, "b", true);
-    expect(second.isError).toBe(true);
-    expect((payloadOf(second) as { error: string }).error).toBe("member_removed");
-    // 留档快照不被失败调用重写。
+    expect(second.isError, JSON.stringify(payloadOf(second))).toBeFalsy();
+    expect(payloadOf(second)).toMatchObject({ name: "b", noticeDelivery: "complete" });
+    // 留档快照不被幂等补件重写。
     expect(readFileSync(journalPath, "utf8")).toContain("<!-- probe-marker-v092r08 -->");
     expect(engineEvents().filter((line) => line.includes('"member-archive-written"')).length).toBe(archiveEventsBefore);
   });

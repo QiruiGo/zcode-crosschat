@@ -343,6 +343,22 @@ export interface TeamState {
   /** Monotonic counter used to allocate task ids (`<era>-t1`, `<era>-t2`, ...). */
   seq: number;
   createdAt: number;
+  /** v0.10.12-08: durable stop facts used to repair notices after a committed stop. */
+  stopNotices?: StopNoticeRecord[];
+}
+
+/** Internal recovery evidence for one member-stop commit; never projected to members. */
+export interface StopNoticeRecord {
+  stopId: string;
+  targetKey: string;
+  targetSessionId: string;
+  leadKey: string;
+  stoppedAt: number;
+  reason?: string;
+  taskIds: string[];
+  revokedReceiptMessageIds: string[];
+  shutdownMessageId: string;
+  notices: TeamMessage[];
 }
 
 /** v0.5（R-6）：lead 变更史条目（宽容解析：event 枚举外/ts 非数字整条丢弃）。 */
@@ -1062,6 +1078,7 @@ export function coerceTeamState(value: unknown, expectedTeamId: string, now: num
   if (!isFiniteNumber(seq) || !Number.isSafeInteger(seq) || seq < 0) {
     return { ok: false, defect: 'field "seq" is not a safe non-negative integer' };
   }
+  const stopNotices = coerceStopNotices(value['stopNotices']);
   return {
     ok: true,
     state: {
@@ -1077,8 +1094,47 @@ export function coerceTeamState(value: unknown, expectedTeamId: string, now: num
       tasks,
       seq,
       createdAt,
+      ...(stopNotices === undefined ? {} : { stopNotices }),
     },
   };
+}
+
+/** v0.10.12-08: malformed recovery entries are discarded, never guessed into notices. */
+function coerceStopNotices(value: unknown): StopNoticeRecord[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: StopNoticeRecord[] = [];
+  for (const raw of value) {
+    if (!isRecord(raw)) continue;
+    const stopId = optionalString(raw['stopId']);
+    const targetKey = optionalString(raw['targetKey']);
+    const targetSessionId = optionalString(raw['targetSessionId']);
+    const leadKey = optionalString(raw['leadKey']);
+    const stoppedAt = optionalFinite(raw['stoppedAt']);
+    const shutdownMessageId = optionalString(raw['shutdownMessageId']);
+    const taskIds = optionalStringArray(raw['taskIds']);
+    const revokedReceiptMessageIds = optionalStringArray(raw['revokedReceiptMessageIds']);
+    if (stopId === undefined || targetKey === undefined || targetSessionId === undefined
+      || leadKey === undefined || stoppedAt === undefined || shutdownMessageId === undefined
+      || taskIds === undefined || revokedReceiptMessageIds === undefined || !Array.isArray(raw['notices'])) continue;
+    const notices: TeamMessage[] = [];
+    let valid = true;
+    for (const candidate of raw['notices']) {
+      if (!isTeamMessage(candidate)) { valid = false; break; }
+      notices.push(normalizeMessage(candidate));
+    }
+    if (!valid || !notices.some((notice) => notice.id === shutdownMessageId && notice.to === targetKey)) continue;
+    out.push({
+      stopId, targetKey, targetSessionId, leadKey, stoppedAt, shutdownMessageId,
+      taskIds, revokedReceiptMessageIds, notices,
+      ...(typeof raw['reason'] === 'string' ? { reason: raw['reason'] } : {}),
+    });
+  }
+  return out;
+}
+
+function optionalStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string' && entry.trim() !== '')) return undefined;
+  return [...value];
 }
 
 /** R-6：宽容解析 leadHistory——条目缺字段/枚举外整条丢弃；超 32 条取尾部。 */
