@@ -997,6 +997,19 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         // 转办/审批帧的控制点是审批门，不是入站策略——hold 会让请求永远躺隔离区）。
         const policy = await readInboundPolicy(stateRoot, me.teamId, env);
         if (policy.mode === "hold" && toolFrameType === undefined) {
+          // Capture the recipient binding before taking the lock. The locked
+          // recheck below must compare against this snapshot, not against the
+          // same locked row it is trying to validate.
+          const heldTargetTeam = await readTeam(stateRoot, me.teamId);
+          const heldTarget = heldTargetTeam?.members.find((member) => member.key === toKey);
+          if (heldTarget === undefined) {
+            throw new ToolError({
+              error: "not_a_member",
+              agentKey: toKey,
+              message: `"${toKey}" is not a member of team "${me.teamId}"`,
+            });
+          }
+          const heldTargetSessionId = heldTarget.sessionId;
           // v0.9.1（G-10）：refs 随暂存件保留（审阅放行后插队不丢引用）。
           const msg: TeamMessage = {
             ...createMessage(me.agentKey, toKey, content, {
@@ -1006,7 +1019,17 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             }),
             ...(refs !== undefined ? { refs } : {}),
           };
-          await appendHeldMessage(stateRoot, me.teamId, toKey, msg);
+          await withTeamLock(stateRoot, me.teamId, async () => {
+            const heldTeam = await readTeam(stateRoot, me.teamId);
+            if (heldTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+            await requireCurrentMember(stateRoot, heldTeam, me, connectionKey, "team-axis");
+            await requireCurrentMember(stateRoot, heldTeam, {
+              teamId: me.teamId,
+              agentKey: toKey,
+              sessionId: heldTargetSessionId,
+            }, connectionKey, "team-axis");
+            await appendHeldMessage(stateRoot, me.teamId, toKey, msg);
+          });
           await logEngineEvent(stateRoot, {
             event: "inbound-held",
             teamId: me.teamId,
