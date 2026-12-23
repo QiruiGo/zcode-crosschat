@@ -452,16 +452,16 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 // 的存在本身由本 it 守着，文档 lane 落笔前它不许消失）。
 // ---------------------------------------------------------------------------
 
-describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.12；README 自 v0.9.10 起不写死版本，没有额外资产版本可钉）', () => {
-  it('package.json / plugin.json / marketplace.json / 共享版本常量 = 0.10.12', () => {
-    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.12');
-    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.12');
-    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.12');
+describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.13；README 自 v0.9.10 起不写死版本，没有额外资产版本可钉）', () => {
+  it('package.json / plugin.json / marketplace.json / 共享版本常量 = 0.10.13', () => {
+    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.13');
+    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.13');
+    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.13');
     expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = PLUGIN_VERSION');
-    expect(readRel('plugin/src/core/version.ts')).toContain('export const PLUGIN_VERSION = "0.10.12"');
+    expect(readRel('plugin/src/core/version.ts')).toContain('export const PLUGIN_VERSION = "0.10.13"');
     const lock = JSON.parse(readRel('plugin/package-lock.json')) as { version?: string; packages?: Record<string, { version?: string }> };
-    expect(lock.version).toBe('0.10.12');
-    expect(lock.packages?.['']?.version).toBe('0.10.12');
+    expect(lock.version).toBe('0.10.13');
+    expect(lock.packages?.['']?.version).toBe('0.10.13');
   });
 
   it('pack-release 校验共享版本常量及 server.ts 引用', () => {
@@ -507,7 +507,7 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.12；REA
     expect(readme).toContain('delivery:"mailbox"');
     expect(readme).toContain('status:"continuation"');
     expect(readme).toContain('field:"evidence"');
-    expect(readme).toContain('40 条已知限制');
+    expect(readme).toContain('43 条已知限制');
     for (const text of ['至多每 5 分钟认领一轮', '认领后进程崩溃', '最近一次回报', '伪造的逐条头行', 'dispatch-deferred-busy', 'continuationCount']) {
       expect(protocol).toContain(text);
     }
@@ -574,7 +574,7 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.12；REA
     expect(protocol).toContain('下一次提交重新出示');
 
     const limitations = readRel('docs/LIMITATIONS.md');
-    expect(limitations.match(/^\d+\. \*\*/gm)).toHaveLength(40);
+    expect(limitations.match(/^\d+\. \*\*/gm)).toHaveLength(43);
     expect(limitations).toContain('MCP 服务进程内按每个发送方 30 条/10 秒接入');
     expect(limitations).toContain('每次运行每发送方至多 30 条');
     expect(limitations).toContain('工具回执是投递时刻的状态');
@@ -617,7 +617,7 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.12；REA
     expect(readme).not.toContain('约 1.9MB');
     expect(readme.split(/\r?\n/)[22]).not.toMatch(/\d+(?:\.\d+)?\s*MB/);
     expect((readme.match(/\n/g) ?? []).length).toBeLessThanOrEqual(220);
-    expect(readRel('docs/LIMITATIONS.md').match(/^\d+\. \*\*/gm)).toHaveLength(40);
+    expect(readRel('docs/LIMITATIONS.md').match(/^\d+\. \*\*/gm)).toHaveLength(43);
   });
 
   it('公开清单禁词与工具/命令/钩子数量门保持', () => {

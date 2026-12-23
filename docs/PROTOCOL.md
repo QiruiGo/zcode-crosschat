@@ -161,6 +161,14 @@ duplicateKey = (to 成员键, 任务票文本) ∧ 该派发信封未被读过(r
 
 `xc_dispatch` 的 `to` 除会籍存在性（`not_a_member`）外，还过一道**生命周期**闸：目标成员 `state === 'removed'`（`xc_team member-stop` 已留档 + 回池其开放任务）→ 显式拒绝 `member_removed`（**不建单、不投递**），payload/文案指引两条恢复动作（改派活成员 / lead 的 `xc_team member-add` 幂等重供给），并落 engine.jsonl `dispatch-refused` 审计。理由：removed 成员的 pending 派单会永久搁浅——他人 claim 得 `not_assignee`、停机成员自身无法认领、pending 不在 `SWEEPABLE` 清扫域、创建者无任何回执（红队 c8b3 实测）。`provisioning`/`failed`/`ready` 目标不受本闸影响（fail-closed 只针对已停机）。
 
+### 4.4 写入资源声明（writeKeys，v0.10.13）
+
+`xc_dispatch` 的可选 `writeKeys` 是字符串数组：最多 32 项，每项去除首尾空白后 1–160 字符，拒控制字符，按去重后的原键保存；空数组按未提供，非法数组整单拒绝 `invalid_write_keys`。声明只用于提示，不拦派单、不加锁、不授权。
+
+参与比较的开放状态为 `pending` / `claimed` / `in_progress` / `blocked`；终态不参与。比较键按路径段归一化：忽略大小写、统一斜杠、忽略末尾斜杠，且必须整段相等（`a/b` 不匹配 `a/bc`）；目录声明覆盖其下文件，如 `docs` 覆盖 `docs/index.md`。两任务间存在直接或传递依赖时记 `ordered`，否则记 `overlap`。
+
+派单回执以 `writeOverlap:[{key,withTask,relation}]` 披露本次任务与其他开放任务的交叠；同一收方、同一票文本的重复派发若声明不同，返回既有任务并披露 `declarationMismatch:true`，不建新单、不覆盖原声明。团队视图输出 `writeConflicts:[{key,taskIds,relation}]` 与 `undeclaredCount`，两者只统计开放状态；`undeclaredCount` 是缺声明或声明损坏的开放任务数。旧数据与损坏声明一律按未声明，不猜补、不迁移。
+
 ## 5. 停滞检测（C5）与容量水位（C3）
 
 - 停滞：`lastProgress` 超 `XC_STALL_MINUTES`（缺省 120 分钟）的任务在 `xc_overview` 标 `stalled` 并附建议（催/转交/取消）。v0.8.1 C4-F2 起 0/负数/非数字不再静默回落：回落内置缺省 120min 并附 WARNING + payload `stalledThresholdFallback:true`（与 §12 的 offline 家族同款两级披露）。
@@ -1149,6 +1157,12 @@ API：`xc_overview({ view: "status" })` 的「发出未读」行——`unread` �
 
 降级与耗时：某个成员邮箱读取失败（权限/IO 意外）只让该成员贡献为零，不让整个视图失败（不区分「空」与「读失败」）；坏行/超长行按既有邮箱读取口径跳过。大邮箱**不做尾部扫描优化**：最老的合规消息可能在文件任意位置，正确性要求全量扫描——成本与既有 unread 计数同阶（每成员一次邮箱读），如实声明。
 
+### 14.7 只读工作树事实（v0.10.13）
+
+`xc_read({scope:"handoff"})` 与 `xc_team({action:"checkpoint"})` 可只读采集当前工作区的 git 事实：分支、短提交号、已暂存/未暂存/未跟踪计数、stash 计数与主要路径（最多 8 条，超出另计）。JSON 字段为 `worktree`；文本不输出文件内容。采样使用 `git --no-optional-locks status --porcelain=v2 -z --branch` 与 `git stash list`，共用 3 秒总预算，stash 单读失败为 `null`，不阻断其余事实。
+
+检查点仅在成功识别 git 工作区时追加 `## 8. 工作树`；非 git、无 git、超时与失败不追加该章，payload 仍可按 `kind` 保留降级结果。交接包把工作树行插在第 6 章之后、第 7 章「建议下一步」之前；预算不足时先去路径与 stash 明细、只留计数，再略去工作树行并在 `truncated.droppedSections` 记 `worktree`，JSON 的 `worktree` 不因文本裁切而删除。此后继续既有 pool → unread → tasks → suggestions → 正文硬截的降级序。
+
 ## 15. v0.9.1 增量：文件引用（G-10）/ spawn 前容量闸（G-12-b）/ 消费确认（G-12v3）
 
 > 本节是 v0.9.1 三组修复中【组 C 传输与容量】的协议下沉处（refs + 容量闸 + G-17 结论），
@@ -2060,3 +2074,13 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 | 票据/占用 | 旧票或 names 缺项可覆盖绑定 | 共享票据谓词，严格锁内复验 | 旧进程可写坏名字索引；新版按 fail-closed 拒绝，不自动修复历史 |
 | 停员补件 | 旧进程先通知后写板，可能无恢复证据 | 先提交 `stopNotices`，再按消息号补件 | 旧写者抹键后只能返回 unknown，不承诺跨版本恰一次 |
 | 回退 | 新版先写板再追加回执 | 旧版不识别新内部证据 | 回退后不承诺接管/停员补件语义，已提交板面不自动回滚 |
+
+## 24. v0.10.13 增量：写入声明、工作树事实与体检视图
+
+### 24.1 体检的 hooks 一节
+
+`xc_doctor` 缺省输出新增只读 `hooks` 块：`serverVersion` 为服务进程的共享插件版本；`sessionsByPluginVersion` 为活会话登记的版本分布；`staleSessions` 为严格早于服务版本的登记数；`staleSessionsUnknown` 为缺版本、版本损坏或不可比较的登记数。`liveness:"dead"` 不计入活登记，其他活登记（含旧记录未写活性字段）计入；登记目录读不到时这些版本计数为 `null`，不是零。
+
+`recentHookActivity` 只统计日志尾窗内最近 60 分钟的 `hook-session-start` 与 `hook-stop-probe`，字段为 `{count,windowMinutes,skippedEvents?,olderEventsOmitted?,note?}`。尾窗读不到日志时 `count:null` 并附 `note`；窗口内坏行跳过并计入 `skippedEvents`，旧事件因尾窗上限省略时以 `olderEventsOmitted` 披露。不可读登记文件跳过并以 `skippedUnreadable` 披露；所有字段只出计数，不带会话号或路径。
+
+自本版起 SessionStart 登记开始写入 `pluginVersion`，更早记录缺该字段，按 unknown 统计。MCP handshake 与发版校验共用 `plugin/src/core/version.ts` 的 `PLUGIN_VERSION`，`server.ts` 只引用该常量，不再另写版本真源。
