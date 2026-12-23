@@ -38,6 +38,7 @@ import { DEFAULT_TEAM_ID, type TeamState } from "./types.js";
 // v0.5（R-23）：观测面截断接线（仍只 import core/*——budget/msgstore 均为 M1 契约基座）。
 import { contextCharsFromEnv, receiverInjectBudget, truncateField } from "./budget.js";
 import { sha256Of } from "./msgstore.js";
+import { readInboundPolicy } from "./policy.js";
 
 // ---------------------------------------------------------------------------
 // 快照类型（v0.1.0 render.ts 的形状 + §7.3.1 的 v2 可选增量）
@@ -109,6 +110,8 @@ export interface StatusSnapshot {
     wakeSource?: string;
     maxMembers: number;
     inboundMode: string;
+    /** 队内入站模式的实际来源（policy/env/default）。 */
+    inboundSource?: "policy" | "env" | "default";
   };
   /**
    * v0.5.1（故障注-2 修复）：孤儿任务引用（agentKey → 指向不存在任务的 id 列表）。
@@ -144,8 +147,6 @@ export const DEFAULT_MAX_MEMBERS = 8;
 /** stale_task_minutes 缺省（plugin.json userConfig stale_task_minutes.default，§5.4）。 */
 export const DEFAULT_STALE_TASK_MINUTES = 30;
 
-const INBOUND_MODES: readonly string[] = ["accept", "hold", "refuse"];
-
 /**
  * XC_WAKE_ENABLED 严格判定：非 "true" 一律按关（V7；与 engine/wake.ts isWakeEnabled
  * 同语义的就地副本——本模块只 import M1，不引 engine）。
@@ -159,12 +160,6 @@ export function maxMembersFromEnv(env: NodeJS.ProcessEnv): number {
   const raw = env["XC_MAX_MEMBERS"];
   const n = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
   return Number.isFinite(n) && Number.isSafeInteger(n) && n > 0 ? n : DEFAULT_MAX_MEMBERS;
-}
-
-/** XC_INBOUND_MODE 防御解析：非 accept/hold/refuse 的一切值取 accept（默认策略）。 */
-export function inboundModeFromEnv(env: NodeJS.ProcessEnv): string {
-  const raw = env["XC_INBOUND_MODE"];
-  return typeof raw === "string" && INBOUND_MODES.includes(raw) ? raw : "accept";
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +248,8 @@ export async function buildSnapshot(
   // config.json 在场即按 file 层显示（畸形回落 env 并照常显示），否则 env/默认。
   // wakeSource 标注判定来源（file/env/default），schema 只增可选字段。
   const wakeGate = resolveWakeGate(stateRoot, env);
+  // 队内入站模式与发送路径同源，避免快照把非法配置误报成 accept。
+  const inboundPolicy = await readInboundPolicy(stateRoot, team.teamId, env);
   return {
     teamId: team.teamId,
     generatedAt: now,
@@ -267,7 +264,8 @@ export async function buildSnapshot(
       wakeEnabled: wakeGate.enabled,
       wakeSource: wakeGate.source,
       maxMembers: maxMembersFromEnv(env),
-      inboundMode: inboundModeFromEnv(env),
+      inboundMode: inboundPolicy.mode,
+      inboundSource: inboundPolicy.source,
     },
   };
 }

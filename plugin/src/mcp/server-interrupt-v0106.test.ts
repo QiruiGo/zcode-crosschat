@@ -7,6 +7,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeSession } from '../core/registry.js';
+import { newTeamState, writeTeam } from '../core/teamstate.js';
+import { appendMailbox, createMessage } from '../core/mailbox.js';
 import type { HostDbConnection, HostDbConnector } from '../core/interrupt.js';
 import type { InterruptRecoveryOptions } from '../engine/interrupt-recovery.js';
 
@@ -142,6 +144,42 @@ describe('v0.10.6 L2：真实 server 与真实轮询器生命周期', () => {
     }
     await vi.waitFor(() => { expect(exitSpy).toHaveBeenCalledWith(0); });
     expect(pipeMocks.stopPeerEndpoint).toHaveBeenCalledTimes(1);
+  });
+
+  it('v0106-main-decorates-real-tool-registration：真实 main 注册面给工具结果附插队提示', async () => {
+    const root = join(process.cwd(), '.crosschat');
+    const team = newTeamState({ teamId: 'default', founderKey: 'a', now: NOW });
+    team.members.push(
+      { key: 'a', sessionId: 'sess-decorated-a', role: 'worker', joinedAt: NOW, lastSeen: NOW },
+      { key: 'b', sessionId: 'sess-decorated-b', role: 'worker', joinedAt: NOW, lastSeen: NOW },
+    );
+    await writeTeam(root, team);
+    await writeSession(root, {
+      sessionId: 'sess-decorated-a', cwd: root, startedAt: NOW, lastSeen: NOW, lastTurnTs: NOW,
+    });
+    await appendMailbox(root, 'default', 'a', createMessage('b', 'a', '纠偏', { interrupt: true }));
+
+    const connection = await connectMain({ loadSqlite: async () => undefined });
+    const { identityStore } = await import('./identity.js');
+    try {
+      identityStore.bind('__stdio__', {
+        sessionKey: 'xc:default:a', teamId: 'default', name: 'a', agentKey: 'a',
+        sessionId: 'sess-decorated-a', role: 'worker', boundAt: NOW,
+      });
+      const result = await connection.client.callTool({ name: 'xc_overview', arguments: { view: 'team' } });
+      expect(result.isError).toBeFalsy();
+      expect(JSON.stringify(result)).toContain('你有 1 条插队待读');
+      const content = (result as { content?: Array<{ type?: string; text?: string }> }).content ?? [];
+      const payloads = content.flatMap((block) => {
+        if (block.type !== 'text' || typeof block.text !== 'string') return [];
+        try { return [JSON.parse(block.text) as Record<string, unknown>]; } catch { return []; }
+      });
+      expect(payloads).toContainEqual(expect.objectContaining({ pendingInterrupt: 1 }));
+    } finally {
+      identityStore.unbind('__stdio__');
+      await connection.close();
+    }
+    await vi.waitFor(() => { expect(exitSpy).toHaveBeenCalledWith(0); });
   });
 
   it('v0106-tool-and-command-surface-unchanged：真实 main() 注册面工具仍恰 10、命令目录仍恰 8', async () => {

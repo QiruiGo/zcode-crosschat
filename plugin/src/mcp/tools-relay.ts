@@ -1030,6 +1030,14 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         // 转办/审批帧的控制点是审批门，不是入站策略——hold 会让请求永远躺隔离区）。
         const policy = await readInboundPolicy(stateRoot, me.teamId, env);
         if (policy.mode === "hold" && toolFrameType === undefined) {
+          const invalidEnv = policy.source === "env" && policy.reason === "not-an-enum-value";
+          const policyHint = invalidEnv
+            ? ` XC_INBOUND_MODE only accepts accept/hold/refuse; received ${JSON.stringify(policy.raw ?? "")}. `
+              + "Fix the setting or use xc_review accept."
+            : "";
+          const policyDetails = invalidEnv
+            ? { policyReason: policy.reason, policyRaw: policy.raw }
+            : {};
           // Capture the recipient binding before taking the lock. The locked
           // recheck below must compare against this snapshot, not against the
           // same locked row it is trying to validate.
@@ -1070,6 +1078,9 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             from: me.agentKey,
             to: toKey,
             messageId: msg.id,
+            policySource: policy.source,
+            ...(policy.reason === undefined ? {} : { policyReason: policy.reason }),
+            ...(policy.raw === undefined ? {} : { policyRaw: policy.raw }),
             ...(urgent ? { urgent: true } : {}),
             ...(interruptRequested ? { interruptRequested: true } : {}),
             ...(steerRequested ? { steerRequested: true } : {}),
@@ -1077,13 +1088,14 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           });
           return okResult(
             `Message held by inbound policy (mode=hold, source=${policy.source}): quarantined in ` +
-            `${toKey}.held.jsonl; hooks/wakes never see it until xc_review({action:"accept"}) accepts it.`,
+              `${toKey}.held.jsonl; hooks/wakes never see it until xc_review({action:"accept"}) accepts it.${policyHint}`,
             {
               messageId: msg.id,
               from: me.agentKey,
               to: toKey,
               delivered: "held",
               policy: "hold",
+              ...policyDetails,
               ...(urgent ? { urgent: true } : {}),
               // held 件不带 envelope 标注——信封未进可读邮箱（接受审阅后随元数据渲染）。
               // v0.9.8（S5）：steer 请求被 hold 挡下 → 回执明说「steer 未执行」（消息在

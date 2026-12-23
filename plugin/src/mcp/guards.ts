@@ -169,6 +169,14 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
       if (policy.mode === "accept") return core.xc_message(inner, ck);
 
       if (policy.mode === "hold") {
+        const invalidEnv = policy.source === "env" && policy.reason === "not-an-enum-value";
+        const policyHint = invalidEnv
+          ? ` XC_INBOUND_MODE only accepts accept/hold/refuse; received ${JSON.stringify(policy.raw ?? "")}. `
+            + "Fix the setting or use xc_review accept."
+          : "";
+        const policyDetails = invalidEnv
+          ? { policyReason: policy.reason, policyRaw: policy.raw }
+          : {};
         // Snapshot the recipient binding before taking the lock; the locked
         // recheck must reject a same-name takeover rather than validate the
         // replacement row against itself.
@@ -231,18 +239,19 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
           });
           if (refs !== undefined) heldMessage.refs = refs;
           if (steerRequested) (heldMessage as TeamMessage & { steer?: boolean }).steer = true;
-          await appendHeld(stateRoot, me.teamId, toKey, heldMessage);
+          await appendHeld(stateRoot, me.teamId, toKey, heldMessage, policy);
           return heldMessage;
         });
         return okResult(
           `Message held by inbound policy (mode=hold, source=${policy.source}): quarantined in ` +
-            `${toKey}.held.jsonl; hooks/wakes never see it until xc_review accepts it.`,
+            `${toKey}.held.jsonl; hooks/wakes never see it until xc_review accepts it.${policyHint}`,
           {
             messageId: msg.id,
             from: me.agentKey,
             to: toKey,
             delivered: "held",
             policy: "hold",
+            ...policyDetails,
             ...(urgent ? { urgent: true } : {}),
             ...(refs !== undefined ? { refs } : {}),
             // held 件不带 envelope 标注——信封未进可读邮箱（接受审阅后随元数据渲染）。
@@ -303,6 +312,7 @@ async function appendHeld(
   teamId: string,
   toKey: string,
   msg: TeamMessage & { steer?: boolean },
+  policy: Awaited<ReturnType<typeof readInboundPolicy>>,
 ): Promise<void> {
   await appendHeldMessage(stateRoot, teamId, toKey, msg);
   await logEngineEvent(stateRoot, {
@@ -311,6 +321,9 @@ async function appendHeld(
     from: msg.from,
     to: toKey,
     messageId: msg.id,
+    policySource: policy.source,
+    ...(policy.reason === undefined ? {} : { policyReason: policy.reason }),
+    ...(policy.raw === undefined ? {} : { policyRaw: policy.raw }),
     ...(msg.urgent === true ? { urgent: true } : {}),
     ...(msg.interrupt === true ? { interruptRequested: true } : {}),
     ...(msg.steer === true ? { steerRequested: true } : {}),

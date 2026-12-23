@@ -168,6 +168,15 @@ describe("render: renderPanorama v2 全景（§7.3.1）", () => {
     expect(text).toContain("Engine: wake=on maxMembers=8 inbound=accept");
   });
 
+  it("入站模式存在来源时同步渲染，避免快照与运行时口径看起来矛盾", () => {
+    const base = panoramaSnapshot();
+    const text = renderPanorama({
+      ...base,
+      engine: { ...base.engine!, inboundMode: "hold", inboundSource: "env" },
+    });
+    expect(text).toContain("inbound=hold source=env");
+  });
+
   it("成员状态表：lead ★ 标注 + working/idle/provisioning/removed 派生 + openTaskId/未读", () => {
     const text = renderPanorama(panoramaSnapshot());
     // lead a：无 state/openTaskId 字段 → ready 语义 + 无开放任务 → idle；未读 1。

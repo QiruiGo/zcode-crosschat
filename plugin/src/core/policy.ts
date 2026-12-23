@@ -25,15 +25,14 @@
  * Lock contract: appendHeldMessage is an O_APPEND write (mailbox discipline);
  * accept/discard Hheld rewrite the held file and appendHeldMessage touches the
  * main mailbox — both MUST run under the team lock (mcp/guards.ts enforces).
- * Policy reads are lockless (rename-atomic whole-file writes, §2.7-5); a
- * corrupt/absent policy file falls back to env/default + audit — the policy
- * must never break the collaboration loop (fail-open, documented).
+ * Policy reads are lockless (rename-atomic whole-file writes, §2.7-5)；文件
+ * 不存在才继续读取 env/缺省值，损坏或不可读一律隔离并审计（fail-closed）。
  *
  * @module core/policy
  */
 import { mkdir, readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { writeFileAtomic } from './atomic.js';
+import { stripLeadingBom, writeFileAtomic } from './atomic.js';
 import { appendJsonl, readJsonl, type MalformedLine } from './jsonl.js';
 import { appendMailboxLocked } from './mailbox.js';
 import { logEngineEvent } from './log.js';
@@ -63,59 +62,113 @@ export function heldInboxFile(stateRoot: string, teamId: string, agentKey: strin
 // Mode resolution: policy.json > XC_INBOUND_MODE env > default
 // ---------------------------------------------------------------------------
 
-/** Env spelling of one mode; anything else falls back to accept (V7 defense:
- * template expansion behavior unconfirmed, so unknown values never escalate). */
-export function inboundModeFromEnv(raw: string | undefined | null): InboundMode {
-  if (raw === 'hold' || raw === 'refuse') return raw;
-  return DEFAULT_INBOUND_MODE;
+/** 判断一个未知值是否属于入站三态。 */
+function isInboundMode(value: unknown): value is InboundMode {
+  return typeof value === 'string' && (INBOUND_MODES as readonly string[]).includes(value);
 }
 
-/** Validate one parsed policy value; undefined when it is not a mode record. */
+/** 未展开的用户配置模板按未设处理，避免宿主展开差异隔离全队。 */
+const UNEXPANDED_TEMPLATE_RE = /^\$\{user_config\.[^}]*\}$/;
+
+type InboundEnvValue =
+  | { state: 'unset' }
+  | { state: 'valid'; mode: InboundMode }
+  | { state: 'invalid'; raw: string };
+
+/** 与 peer 的未设判定对齐；合法枚举仍保持队内原有的大小写敏感与精确匹配。 */
+function classifyInboundEnv(raw: string | undefined | null): InboundEnvValue {
+  if (raw === undefined || raw === null) return { state: 'unset' };
+  const value = raw.trim();
+  if (value === '' || value.toLowerCase() === 'unset' || UNEXPANDED_TEMPLATE_RE.test(value)) {
+    return { state: 'unset' };
+  }
+  return isInboundMode(raw) ? { state: 'valid', mode: raw } : { state: 'invalid', raw };
+}
+
+/** 环境变量未设时用缺省值；显式非法值隔离，绝不静默放行。 */
+export function inboundModeFromEnv(raw: string | undefined | null): InboundMode {
+  const classified = classifyInboundEnv(raw);
+  if (classified.state === 'unset') return DEFAULT_INBOUND_MODE;
+  return classified.state === 'valid' ? classified.mode : 'hold';
+}
+
+/** 校验一个已解析的策略值；不是合法模式记录时返回 undefined。 */
 export function coerceInboundPolicy(value: unknown): InboundMode | undefined {
   if (!isRecord(value)) return undefined;
   const mode = value['mode'];
-  return typeof mode === 'string' && (INBOUND_MODES as readonly string[]).includes(mode)
-    ? (mode as InboundMode)
-    : undefined;
+  return isInboundMode(mode) ? mode : undefined;
 }
 
 export interface InboundPolicyResolution {
   mode: InboundMode;
   /** Where the mode came from (audit/diagnostics). */
   source: 'policy' | 'env' | 'default';
+  /** 非法配置的机器可读原因；仅异常分支携带。 */
+  reason?: 'not-an-enum-value' | 'not-a-mode-record' | 'unreadable';
+  /** 非法 env 的截断原值；仅 env 异常分支携带。 */
+  raw?: string;
 }
 
 /**
- * Resolve the effective inbound mode for one team (lockless read):
- * 1. policy.json when it parses to a valid mode record;
- * 2. else XC_INBOUND_MODE env ("hold"/"refuse" honored, V7: unknown → accept);
- * 3. else accept. A corrupt policy file audits `policy-invalid` and fails open.
+ * 解析一个团队的队内入站模式（无锁读取）：
+ * 1. policy.json 存在且合法时以文件为准；
+ * 2. 文件不存在时才读取 XC_INBOUND_MODE；
+ * 3. env 也未设时用缺省 accept。
+ * 显式非法 env、损坏或不可读的 policy.json 一律 hold，并各写一条审计。
  */
 export async function readInboundPolicy(
   stateRoot: string,
   teamId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<InboundPolicyResolution> {
+  const envValue = classifyInboundEnv(env['XC_INBOUND_MODE']);
+  const auditInvalidEnv = async (shadowedBy?: 'policy'): Promise<void> => {
+    if (envValue.state !== 'invalid') return;
+    await logEngineEvent(stateRoot, {
+      event: 'policy-invalid',
+      teamId,
+      source: 'env',
+      reason: 'not-an-enum-value',
+      raw: envValue.raw.slice(0, 200),
+      ...(shadowedBy === undefined ? {} : { shadowedBy }),
+    });
+  };
+
   let raw: string;
   try {
     raw = await readFile(policyFile(stateRoot, teamId), 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      // Unreadable policy (permissions): fail open + audit, never break chat.
-      await logEngineEvent(stateRoot, { event: 'policy-invalid', teamId, error: String(error) });
-      return { mode: inboundModeFromEnv(env['XC_INBOUND_MODE']), source: 'env' };
+      // 不可读策略按隔离处理；审计原因后不再回落 env。
+      await logEngineEvent(stateRoot, {
+        event: 'policy-invalid', teamId, source: 'policy', reason: 'unreadable', error: String(error),
+      });
+      return { mode: 'hold', source: 'policy', reason: 'unreadable' };
     }
-    const envMode = inboundModeFromEnv(env['XC_INBOUND_MODE']);
-    return { mode: envMode, source: envMode === DEFAULT_INBOUND_MODE ? 'default' : 'env' };
+    if (envValue.state === 'unset') return { mode: DEFAULT_INBOUND_MODE, source: 'default' };
+    if (envValue.state === 'invalid') {
+      await auditInvalidEnv();
+      return { mode: 'hold', source: 'env', reason: 'not-an-enum-value', raw: envValue.raw.slice(0, 200) };
+    }
+    return {
+      mode: envValue.mode,
+      source: envValue.mode === DEFAULT_INBOUND_MODE ? 'default' : 'env',
+    };
   }
   try {
-    const parsed = coerceInboundPolicy(JSON.parse(raw));
-    if (parsed !== undefined) return { mode: parsed, source: 'policy' };
+    const parsed = coerceInboundPolicy(JSON.parse(stripLeadingBom(raw)));
+    if (parsed !== undefined) {
+      // 文件仍是最终胜者，但非法 env 不能因短路而永久不可诊断。
+      await auditInvalidEnv('policy');
+      return { mode: parsed, source: 'policy' };
+    }
   } catch {
-    /* fall through to the invalid audit */
+    /* 损坏文件统一走下方审计与隔离分支 */
   }
-  await logEngineEvent(stateRoot, { event: 'policy-invalid', teamId, raw: raw.slice(0, 200) });
-  return { mode: inboundModeFromEnv(env['XC_INBOUND_MODE']), source: 'env' };
+  await logEngineEvent(stateRoot, {
+    event: 'policy-invalid', teamId, source: 'policy', reason: 'not-a-mode-record', raw: raw.slice(0, 200),
+  });
+  return { mode: 'hold', source: 'policy', reason: 'not-a-mode-record' };
 }
 
 /** Persist the team policy record (whole-file atomic; caller locks if racing). */

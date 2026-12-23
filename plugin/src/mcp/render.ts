@@ -421,7 +421,7 @@ export interface PanoramaExtras {
   /** 任务 DAG 的派生视图：任务 id → 其依赖 id 列表（§7.3.1 "dag"）。 */
   dag?: Record<string, string[]>;
   /** 引擎/配置面信息（§7.3.1 "engine"）。 */
-  engine?: { wakeEnabled?: boolean; maxMembers?: number; inboundMode?: string };
+  engine?: { wakeEnabled?: boolean; maxMembers?: number; inboundMode?: string; inboundSource?: string };
   /**
    * v0.5.3（A13 修复）：任务板窗口化时的任务总数。摘要行 `tasks=` 恒显示该总数，
    * 窗口行数另列 `shown=`——此前 tasks=N 显示的是注入窗口行数（201 单显示 tasks=53），
@@ -476,8 +476,10 @@ export function renderPanorama(snapshot: StatusSnapshot & PanoramaExtras): strin
   );
   if (snapshot.engine !== undefined) {
     const e = snapshot.engine;
+    const inbound = e.inboundMode ?? "accept";
+    const inboundSource = e.inboundSource === undefined ? "" : ` source=${e.inboundSource}`;
     lines.push(
-      `Engine: wake=${e.wakeEnabled === true ? "on" : "off"} maxMembers=${e.maxMembers ?? "?"} inbound=${e.inboundMode ?? "accept"}`,
+      `Engine: wake=${e.wakeEnabled === true ? "on" : "off"} maxMembers=${e.maxMembers ?? "?"} inbound=${inbound}${inboundSource}`,
     );
   }
   // 成员状态表：key(state, openTaskId, unread)；lead 加 ★。
