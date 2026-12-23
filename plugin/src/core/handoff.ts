@@ -35,6 +35,7 @@ import { lastProgressTs, stallSuggestion, type StallFlag } from './stall.js';
 import { COMPRESS_ADVICE_LINE } from './capacity.js';
 import { sanitizeKey } from './sanitize.js';
 import { checkpointUnreadRef, type CapacityLevel } from './checkpoint.js';
+import { formatWorktreeLine, type WorktreeFacts } from './worktree.js';
 
 // ---------------------------------------------------------------------------
 // 常量（代码常量，无 env——「不新增必填配置」纪律）
@@ -196,6 +197,8 @@ export interface HandoffInput {
   continuityHint?: string;
   /** 工具层披露（容量采样失败 / 花名漂移等）；原样进 payload。 */
   warnings?: string[];
+  /** 工作树只读事实；absent = 旧调用方，不新增文本行或 payload 键。 */
+  worktree?: WorktreeFacts;
 }
 
 export interface HandoffTruncation {
@@ -246,6 +249,8 @@ export type HandoffPayload = {
    * duty absent = 未声明职能（v0.10.0 组 D / G-25）。absent = 调用方未提供 roster 输入。
    */
   roster?: Array<{ key: string; peerName?: string; isLead?: boolean; duty?: string }>;
+  /** 工作树只读事实；仅调用方注入时在场。 */
+  worktree?: WorktreeFacts;
 };
 
 export interface HandoffAssembly {
@@ -680,15 +685,41 @@ function suggestionsTotal(input: HandoffInput, displayed: readonly string[]): nu
 }
 
 /** 截断尾行（§4.3 冻结文案）；L5 = 整体硬截。 */
-function compose(body: string, level: DegradeLevel, dropped: readonly string[]): string {
-  if (level === 0) return body;
+function truncationMarker(level: DegradeLevel, dropped: readonly string[]): string {
   const names = level === 5 ? [...dropped, '正文'] : [...dropped];
-  const marker =
-    `[已按 ${HANDOFF_BUDGET_CHARS} 字符预算截断：略去/缩减 ${names.join('、')}；`
+  return `[已按 ${HANDOFF_BUDGET_CHARS} 字符预算截断：略去/缩减 ${names.join('、')}；`
     + '全文用 xc_read(scope:"inbox") / xc_overview / xc_read(scope:"task") 取]';
+}
+function compose(body: string, level: DegradeLevel, dropped: readonly string[]): string {
+  if (level === 0) {
+    return dropped.includes('worktree')
+      ? `${body}\n（工作树行按 ${HANDOFF_BUDGET_CHARS} 字符预算略去，见 payload.worktree）`
+      : body;
+  }
+  const marker = truncationMarker(level, dropped);
   if (level < 5) return `${body}\n${marker}`;
   const keep = Math.max(0, HANDOFF_BUDGET_CHARS - marker.length - 1);
   return `${body.slice(0, keep)}\n${marker}`;
+}
+
+/** Fit the optional worktree section before chapter 7; degrade to counts before dropping it. */
+function fitWorktreeLine(rendered: RenderedBody, facts: WorktreeFacts | undefined, level: DegradeLevel): RenderedBody {
+  if (facts === undefined) return rendered;
+  const full = `- ${formatWorktreeLine(facts)}`;
+  const compact = facts.kind === 'git' ? `- ${formatWorktreeLine(facts, false)}` : full;
+  const marker = '\n## 7. 建议下一步';
+  const at = rendered.body.indexOf(marker);
+  if (at < 0) return rendered;
+  for (const line of full === compact ? [full] : [full, compact]) {
+    const body = `${rendered.body.slice(0, at)}\n\n${line}\n${rendered.body.slice(at)}`;
+    if (level === 5) {
+      const keep = Math.max(0, HANDOFF_BUDGET_CHARS - truncationMarker(level, rendered.dropped).length - 1);
+      if (at + 2 + line.length + 1 <= keep) return { ...rendered, body };
+    } else if (compose(body, level, rendered.dropped).length <= HANDOFF_BUDGET_CHARS) {
+      return { ...rendered, body };
+    }
+  }
+  return { ...rendered, dropped: [...rendered.dropped, 'worktree'] };
 }
 
 // ---------------------------------------------------------------------------
@@ -709,7 +740,7 @@ export function assembleHandoff(input: HandoffInput): HandoffAssembly {
   const levels: DegradeLevel[] = [0, 1, 2, 3, 4, 5];
   let chosen: { level: DegradeLevel; text: string; rendered: RenderedBody } | undefined;
   for (const level of levels) {
-    const rendered = renderBody(input, level, suggestions);
+    const rendered = fitWorktreeLine(renderBody(input, level, suggestions), input.worktree, level);
     const text = compose(rendered.body, level, rendered.dropped);
     if (text.length <= HANDOFF_BUDGET_CHARS || level === 5) {
       chosen = { level, text, rendered };
@@ -796,6 +827,7 @@ export function assembleHandoff(input: HandoffInput): HandoffAssembly {
       : {}),
     ...(input.warnings !== undefined && input.warnings.length > 0 ? { warnings: [...input.warnings] } : {}),
     ...(input.unread.withheld !== undefined ? { unreadWithheld: input.unread.withheld } : {}),
+    ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
   };
   return { text, payload };
 }

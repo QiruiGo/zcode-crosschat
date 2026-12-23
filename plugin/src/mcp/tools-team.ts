@@ -85,6 +85,7 @@ import { errorResult, invalidParamsError, mapToolError, okResult, ToolError, typ
 import { identityStore, type BoundIdentity } from "./identity.js";
 import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding.js";
 import type { ToolDeps } from "./core.js";
+import { readWorktreeFacts, worktreeWorkspace } from "../core/worktree.js";
 
 const TEAM_ID = DEFAULT_TEAM_ID;
 
@@ -2549,6 +2550,7 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
       capacity = null;
     }
     const stallMs = stallThresholdMs(deps.env, staleThresholdMsFromEnv(deps.env)).ms;
+    const worktree = await readWorktreeFacts(worktreeWorkspace(deps.stateRoot, deps.workspace));
 
     let result: CheckpointWriteResult;
     try {
@@ -2574,6 +2576,7 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
         stallThresholdMs: stallMs,
         ...(args.note !== undefined ? { note: args.note } : {}),
         now,
+        worktree,
       });
     } catch (err) {
       // 写盘失败不得假装成功（§3.6）：结构化错误 + 审计，payload 附 path 与首因错误。
@@ -2669,6 +2672,7 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
         pruned: result.pruned,
         ...(warnings.length > 0 ? { warnings } : {}),
         ...(result.pruneError !== undefined ? { pruneError: result.pruneError } : {}),
+        ...(result.worktree !== undefined ? { worktree: result.worktree } : {}),
       },
     );
   });
@@ -3696,7 +3700,7 @@ export function registerTeamTools(
     "action=init becomes lead (takeover:true ONLY on explicit user instruction); v0.10.0 removed-member identity checks reject an in-roster removed caller with member_removed; transfer/release move/drop the metadata lead role (a committed transfer whose new-lead notice fails returns notice_delivery_failed); " +
     "member-add provisions an engine member (lead only; duty (optional, v0.10.0) declares what the member is responsible for — one line, <=120 chars, kept on the team.json member row and shown on xc_overview member rows / the xc_read handoff roster); member-stop removes a member, requeues its open tasks and returns its unclaimed dispatches (pending tasks reserved via `to`) to the shared pending pool — both with creator receipts — and (default archive:true) writes .crosschat/archive/<name>/ first (C4); the stop fact commits before notices, and retries repair missing notices by their preallocated ids without rewriting the archive (noticeDelivery complete/repaired/unknown); " +
     "idle reports idleness to the lead; cancel cancels a task (lead or creator), and cancelling an already-cancelled task reissues any missing manual or dependency-deadlock receipts; unblock restores a blocked task: when the member has executing tasks it defaults to claimed and queues behind them (the member may explicitly xc_report(in_progress) to run in parallel; lead/creator/claimant); otherwise it returns to the preBlocked status, with an unblock-notice to the claimant; a committed board change whose notice fails returns notice_delivery_failed; " +
-    "checkpoint writes a 7-section handoff checkpoint to .crosschat/checkpoints/<you>/<ISO>.md server-side (keeps the newest 20 per member; note goes into section 7; capacity is fully sampled without writing its cache); " +
+    "checkpoint writes the 7-section handoff checkpoint to .crosschat/checkpoints/<you>/<ISO>.md server-side (keeps the newest 20 per member; note goes into section 7; capacity is fully sampled without writing its cache), plus an optional section 8 with read-only worktree branch/commit and uncommitted counts/paths for git workspaces; this display is not a clean-or-safe guarantee, and path names come from version-control status without file contents; " +
     "there is no PreCompact hook on this platform, so use it before accepting compression or handing over; " +
     "compact (lead only, v0.10.1) compacts an idle engine member's context via a transient app-server (session/resume + session/compact): gates run in order not_lead/unknown_member/self_not_allowed/member_removed/interactive_unsupported (state=provisioning/failed reports member_provisioning instead)/compact_opted_out/member_busy/checkpoint_required (a fresh checkpoint within XC_COMPACT_CHECKPOINT_MAX_AGE_MIN, default 30 min, else a wake asking the member to run xc_team checkpoint first — force:true skips this gate)/compact_failed; success returns pre/post token counts and the checkpoint path used, the member gets a mailbox notice (no wake) and a catch-up wake (scene compact-resume) for messages that arrived during the compact window.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>

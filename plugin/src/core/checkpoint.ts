@@ -62,6 +62,7 @@ import {
 // （core/mailbox.ts 的新鲜度裁决，1:1 移植）与读取面都从这里出，panel/板面/
 // checkpoint/守卫不再各写一份过滤条件（复制的判据必然漂移）。
 import { isCurrentMail, readMailbox } from './mailbox.js';
+import { formatWorktreeLine, type WorktreeFacts } from './worktree.js';
 import {
   DEFAULT_TEAM_ID,
   type MemberRole,
@@ -312,6 +313,8 @@ export interface CheckpointData {
   note?: string;
   /** 检查点时刻（ms epoch；单测注入用）。 */
   now: number;
+  /** 工作树只读事实；仅 git 成功读取时新增第 8 章。 */
+  worktree?: WorktreeFacts;
 }
 
 export interface CheckpointWriteResult {
@@ -348,6 +351,8 @@ export interface CheckpointWriteResult {
    * （与 unread 读取失败同渠道）——「留档缺节不静默」。
    */
   journalSkips?: readonly string[];
+  /** 工具层注入的工作树只读事实（若有）。 */
+  worktree?: WorktreeFacts;
 }
 
 // --- 小工具 -------------------------------------------------------------------
@@ -538,6 +543,12 @@ export function buildCheckpointMarkdown(data: CheckpointData): string {
   // 7. note
   out.push('## 7. note');
   out.push(normalizeCheckpointNote(data.note) === '' ? '（未提供）' : normalizeCheckpointNote(data.note));
+
+  if (data.worktree?.kind === 'git') {
+    out.push('');
+    out.push('## 8. 工作树');
+    out.push(`- ${formatWorktreeLine(data.worktree)}`);
+  }
 
   return `${out.join('\n')}\n`;
 }
@@ -790,6 +801,7 @@ export async function writeCheckpoint(stateRoot: string, data: CheckpointData): 
     ...(tmp.removed > 0 ? { tmpRemoved: tmp.removed } : {}),
     ...(tmp.error !== undefined ? { tmpSweepError: tmp.error } : {}),
     ...(journalSkips.length > 0 ? { journalSkips } : {}),
+    ...(data.worktree !== undefined ? { worktree: data.worktree } : {}),
   };
 }
 

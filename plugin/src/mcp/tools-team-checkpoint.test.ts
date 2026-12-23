@@ -11,6 +11,7 @@
  * - 工具面不新增：注册器只注册 xc_team 一个工具（精确集合 = 恰 10 由 legacy-removal.test.ts 断言）；
  * - 未知 action 走 zod 拒（`action:"checkpoint"` 之外的拼写错值）。
  */
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -144,8 +145,9 @@ describe("xc_team action=checkpoint：服务端落盘（临时 stateRoot 端到�
     // payload 键集（§3.4）
     const payload = payloadOf(res) as Record<string, unknown>;
     expect(Object.keys(payload).sort()).toEqual(
-      ["bytes", "capacity", "createdAt", "path", "pruned", "tasks", "unread"],
+      ["bytes", "capacity", "createdAt", "path", "pruned", "tasks", "unread", "worktree"],
     );
+    expect(payload["worktree"]).toEqual({ kind: "not-git" });
     expect(payload["tasks"]).toEqual([
       { taskId: "t-a1", status: "in_progress" },
       { taskId: "t-b2", status: "blocked" },
@@ -188,6 +190,23 @@ describe("xc_team action=checkpoint：服务端落盘（临时 stateRoot 端到�
     const events = await engineEvents();
     const checkpoint = events.find((e) => e["event"] === "checkpoint");
     expect(checkpoint).toMatchObject({ teamId: "default", agentKey: "alice", openTasks: 2, unread: 3, pruned: 0 });
+  });
+
+  it("git workspace adds chapter 8 and worktree JSON facts", async () => {
+    const runGit = (args: string[]) => execFileSync("git", ["-C", workDir, ...args], { windowsHide: true, stdio: "ignore" });
+    runGit(["init", "-b", "feat-x"]);
+    await writeFile(join(workDir, ".gitignore"), ".crosschat/\npeer-root/\n");
+    await writeFile(join(workDir, "tracked.txt"), "base\n");
+    runGit(["add", "."]);
+    runGit(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"]);
+    await seedTeam();
+    await writeFile(join(workDir, "tracked.txt"), "changed\n");
+    bind("alice", "conn-alice");
+    const res = await handleTeam(deps, { action: "checkpoint" }, "conn-alice");
+    const payload = payloadOf(res) as { path: string; worktree: Record<string, unknown> };
+    expect(payload.worktree).toMatchObject({ kind: "git", branch: "feat-x", staged: 0, unstaged: 1, untracked: 0, paths: ["tracked.txt"] });
+    const md = await readFile(payload.path, "utf8");
+    expect(md).toContain("## 8. 工作树\n- 工作树：feat-x @");
   });
 
   it("每 agent 保留最近 20 份：连写 21 次后恰 20 份、最旧被删", async () => {
@@ -344,7 +363,7 @@ describe("xc_team action=checkpoint：v0.8.1 修复回归", () => {
     expect(res.isError).toBeUndefined();
     // payload 冻结形状不增不减（§14.1）——披露走审计事件
     expect(Object.keys(payloadOf(res) as Record<string, unknown>).sort()).toEqual(
-      ["bytes", "capacity", "createdAt", "path", "pruned", "tasks", "unread"],
+      ["bytes", "capacity", "createdAt", "path", "pruned", "tasks", "unread", "worktree"],
     );
     const swept = (await engineEvents()).filter((e) => e["event"] === "checkpoint-tmp-swept");
     expect(swept).toHaveLength(1);

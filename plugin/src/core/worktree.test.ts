@@ -1,0 +1,145 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { classifyGitStatusError, parseWorktreeStatus, readWorktreeFacts, worktreeWorkspace } from './worktree.js';
+const dirs: string[] = [];
+function temp(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'xc-worktree-'));
+  dirs.push(dir);
+  return dir;
+}
+function git(repo: string, args: string[]): string {
+  return execFileSync('git', ['-C', repo, ...args], {
+    windowsHide: true,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: join(repo, '.git', 'absent-global-config'),
+    },
+  }).trim();
+}
+function repo(): string {
+  const dir = temp();
+  git(dir, ['init', '-b', 'feat-x']);
+  git(dir, ['config', 'user.name', 'Test']);
+  git(dir, ['config', 'user.email', 'test@example.invalid']);
+  writeFileSync(join(dir, 'a.txt'), 'a\n');
+  writeFileSync(join(dir, 'b.txt'), 'b\n');
+  git(dir, ['add', '.']);
+  git(dir, ['commit', '-m', 'base']);
+  return dir;
+}
+function indexFacts(dir: string): { mtimeMs: number; hash: string } {
+  const path = join(dir, '.git', 'index');
+  return { mtimeMs: statSync(path).mtimeMs, hash: createHash('sha256').update(readFileSync(path)).digest('hex') };
+}
+afterEach(() => { vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+describe('worktree facts: v2 status parsing and read-only behavior', () => {
+  it('counts staged, unstaged, untracked and rename; preserves spaces/Chinese; index unchanged', async () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'a.txt'), 'staged\n');
+    git(dir, ['add', 'a.txt']);
+    writeFileSync(join(dir, 'a.txt'), 'staged then unstaged\n');
+    git(dir, ['mv', 'b.txt', 'renamed 文件.txt']);
+    writeFileSync(join(dir, 'new file.txt'), 'new\n');
+    writeFileSync(join(dir, '中文 文件.txt'), 'new\n');
+    const before = indexFacts(dir);
+    const facts = await readWorktreeFacts(dir);
+    expect(facts).toEqual({
+      kind: 'git', branch: 'feat-x', head: git(dir, ['rev-parse', 'HEAD']).slice(0, 8),
+      staged: 2, unstaged: 1, untracked: 2, stashCount: 0,
+      paths: ['a.txt', 'renamed 文件.txt', 'new file.txt', '中文 文件.txt'], truncated: 0,
+    });
+    expect(indexFacts(dir)).toEqual(before);
+    expect((await readWorktreeFacts(dir, { maxPaths: 2 })).kind).toBe('git');
+    const capped = await readWorktreeFacts(dir, { maxPaths: 2 });
+    expect(capped.kind === 'git' && capped.paths).toEqual(['a.txt', 'renamed 文件.txt']);
+    expect(capped.kind === 'git' && capped.truncated).toBe(2);
+  });
+  it('detached HEAD keeps the commit and reports branch null', async () => {
+    const dir = repo();
+    const head = git(dir, ['rev-parse', 'HEAD']).slice(0, 8);
+    git(dir, ['checkout', '--detach']);
+    expect(await readWorktreeFacts(dir)).toEqual({
+      kind: 'git', branch: null, head, staged: 0, unstaged: 0, untracked: 0, stashCount: 0, paths: [], truncated: 0,
+    });
+  });
+  it('counts two stash entries and returns null when stash listing fails', async () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'a.txt'), 'one\n'); git(dir, ['stash', 'push', '-m', 'one']);
+    writeFileSync(join(dir, 'a.txt'), 'two\n'); git(dir, ['stash', 'push', '-m', 'two']);
+    expect(await readWorktreeFacts(dir)).toMatchObject({ kind: 'git', stashCount: 2 });
+    expect(await readWorktreeFacts(dir, { maxOutputBytes: 80 })).toMatchObject({ kind: 'git', stashCount: null });
+  });
+  it('initial repository reports an empty head', async () => {
+    const dir = temp();
+    git(dir, ['init', '-b', 'feat-x']);
+    vi.stubEnv('GIT_DIR', join(dir, 'missing'));
+    const facts = await readWorktreeFacts(dir);
+    expect(facts).toMatchObject({ kind: 'git', branch: 'feat-x', head: '' });
+  });
+  it('non-git directory degrades to not-git', async () => {
+    expect(await readWorktreeFacts(temp())).toEqual({ kind: 'not-git' });
+  });
+  it('missing git degrades to no-git without throwing', async () => {
+    vi.stubEnv('PATH', '');
+    expect(await readWorktreeFacts(temp())).toEqual({ kind: 'no-git' });
+  });
+  it('tiny timeout degrades to timeout without throwing', async () => {
+    expect(await readWorktreeFacts(repo(), { timeoutMs: 1 })).toEqual({ kind: 'timeout' });
+  });
+  it('does not expose worktree file contents', async () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'secret.txt'), 'not read\n');
+    const facts = await readWorktreeFacts(dir);
+    expect(JSON.stringify(facts)).not.toContain('not read');
+  });
+  it('classifies 128 errors and bounds oversized stdout', async () => {
+    expect(classifyGitStatusError('fatal: not a git repository')).toEqual({ kind: 'not-git' });
+    expect(classifyGitStatusError('fatal: dubious ownership in repository')).toEqual({ kind: 'error', code: 'dubious-ownership' });
+    expect(classifyGitStatusError('fatal: cannot change to missing')).toEqual({ kind: 'error', code: 'git-status-failed' });
+    expect(await readWorktreeFacts(join(temp(), 'missing'))).toEqual({ kind: 'error', code: 'git-status-failed' });
+    expect(await readWorktreeFacts(repo(), { maxOutputBytes: 1 })).toEqual({ kind: 'error', code: 'output-too-large' });
+  });
+  it('selects dependency workspace for ancestor roots and falls back for remote anchors', () => {
+    const base = temp();
+    const workspace = join(base, 'subrepo');
+    expect(worktreeWorkspace(join(base, '.crosschat'), workspace)).toBe(workspace);
+    expect(worktreeWorkspace(join(workspace, '.crosschat'), workspace)).toBe(workspace);
+    expect(worktreeWorkspace(join(base, 'anchor', '.crosschat'), workspace)).toBe(join(base, 'anchor'));
+  });
+  it('counts untracked directories once and sanitizes control characters in JSON paths', async () => {
+    const dir = repo();
+    mkdirSync(join(dir, 'newdir'));
+    writeFileSync(join(dir, 'newdir', 'a.txt'), 'a');
+    writeFileSync(join(dir, 'newdir', 'b.txt'), 'b');
+    expect(await readWorktreeFacts(dir)).toMatchObject({ untracked: 1, paths: ['newdir/'] });
+    expect(parseWorktreeStatus('# branch.oid abcdef012345\0# branch.head main\0? bad\nname\0')).toMatchObject({ paths: ['bad name'] });
+  });
+  it('parses unmerged paths from field 9', () => {
+    expect(parseWorktreeStatus('u UU N... 100644 100644 100644 h1 h2 h3 src/a b.ts\0')).toMatchObject({ paths: ['src/a b.ts'] });
+  });
+  it('merge conflicts count as both staged and unstaged once', async () => {
+    const dir = repo();
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src', 'a b.txt'), 'base\n');
+    git(dir, ['add', '.']); git(dir, ['commit', '-m', 'nested']);
+    git(dir, ['checkout', '-b', 'other']);
+    writeFileSync(join(dir, 'src', 'a b.txt'), 'other\n');
+    git(dir, ['commit', '-am', 'other']);
+    git(dir, ['checkout', 'feat-x']);
+    writeFileSync(join(dir, 'src', 'a b.txt'), 'main\n');
+    git(dir, ['commit', '-am', 'main']);
+    try {
+      execFileSync('git', ['-C', dir, 'merge', 'other'], { windowsHide: true, stdio: 'ignore' });
+    } catch {
+      // 预期合并冲突
+    }
+    const facts = await readWorktreeFacts(dir);
+    expect(facts).toMatchObject({ kind: 'git', staged: 1, unstaged: 1, paths: ['src/a b.txt'] });
+  });
+});
