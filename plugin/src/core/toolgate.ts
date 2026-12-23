@@ -59,6 +59,29 @@ export interface ToolGateContext {
 
 export type ToolGateOutcome = 'pass' | 'refuse';
 
+/**
+ * v0.10.12-03: side-effect-free result authorization, called with the team lock held.
+ * A ledger's approved state is not an authorization by itself: the current approval
+ * file and both windows are revalidated before any result mailbox append.
+ */
+export async function validateToolResultSubmission(
+  stateRoot: string,
+  ledger: ToolRequestLedger,
+  now: number,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (now > ledger.expiresAt) return { ok: false, reason: 'request expired' };
+  const answered = ledger.state === 'executed' || ledger.state === 'error'
+    || (ledger.state === 'refused' && ledger.resultMessageId !== undefined);
+  if (ledger.state !== 'approved' && !answered) return { ok: false, reason: 'request not approved' };
+  const read = await readApprovalFile(stateRoot, ledger.requestId, ledger.approvalFile);
+  const verdict = checkApproval(
+    read,
+    { requestId: ledger.requestId, tool: ledger.tool, from: ledger.from, to: ledger.to, expiresAt: ledger.expiresAt },
+    now,
+  );
+  return verdict.ok ? { ok: true } : { ok: false, reason: verdict.reason };
+}
+
 export interface ToolGateRenderResult {
   gate: ToolGateOutcome;
   requestId?: string;

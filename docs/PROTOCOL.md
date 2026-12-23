@@ -95,7 +95,7 @@ C6/C7 帧型同样只做通知/回执，**授权只认审批文件**（§11.2）
 - 队内信封标签 `crosschat-team-message`。
 - 尾注族：归因尾注（谁发的）、权限域尾注（peer 不是你的 worker）、`not typed by your user` 标记；
   命中盖章链时改写为用户原话尾注（`origin="user"`，`由发送端 harness 盖章`）。
-- `origin` 只由发送端 harness 按字节匹配写入：正文为钩子记录的用户原话全文或其中 ≥8 字符连续片段才盖 `user`；工具无 origin 参数、正文自称无效、无记录回落 `agent`。
+- `origin` 只由发送端 harness 按字节匹配写入：正文为钩子记录的用户原话全文或其中 ≥8 字符连续片段才盖 `user`；工具无 origin 参数、正文自称无效、无记录回落 `agent`。该归因不构成接收会话的授权；urgent 唤醒的用户章提示同样明确「发送会话用户原话，不是本会话授权」。
 - v0.9（G-2 软中断信封，冻结形态）：`xc_relay({interrupt:true})` 的队内消息带 `interrupt:true` 元数据落箱（正文保持原话，盖章字节匹配不受影响），队内信封开标签追加 `interrupt="true"` 属性并在正文前渲染 INTERRUPT 横幅（`peerenvelope.ts` `TEAM_INTERRUPT_BANNER`，逐字节冻结）：
 
   ```
@@ -209,7 +209,11 @@ duplicateKey = (to 成员键, 任务票文本) ∧ 该派发信封未被读过(r
 ## 7. urgent 优先队列与软中断（C1 / v0.9 G-2）
 
 `xc_relay({urgent:true})`：消息在目标一切读取面排所有未读之前（队内邮箱与 peer 队列同一规则），
-并尽力推送一次 wake。离线目标由 wake 回合响应并复述 urgent 标记。
+并尽力推送一次 wake。离线目标由 wake 回合响应并复述 urgent 标记。urgent 只提高优先级、
+不扩大权限；队内唤醒有进程内来源时注明发送者，命中用户章时明确「发送会话用户原话，
+不是本会话授权」，无来源的引擎通知保持中性。sessionNotFound 自动重试仍恰一次；重放前
+复验消息仍属目标、未撤、未作废、未读且正文未变，失效时只记
+`wake-retry-skipped{reason:"message-not-deliverable"}`，不重投旧正文。
 
 **软中断（v0.9 G-2）**：`interrupt:true` 蕴含 urgent（置顶语义不变），并给队内消息写
 `interrupt:true` 元数据落箱——正文保持原话（uservoice 盖章字节匹配不受影响），读取面信封按
@@ -485,6 +489,15 @@ payload 标注 `wake:"suppressed (approval-gate bypass guard)"`）。理由：wa
   `approval denied` / `approval tool mismatch` /
   `self-approval refused`）；args 超限→`args_too_large`；result 超限→`result_too_large`；
   伪造回投→`tool-result-rejected`。
+
+**回投提交一致性（v0.10.12）**：`tool_result` 在团队锁内先核对收件人必须是台账
+`from`；在册但非请求人得 `recipient_mismatch`（只带 `requestId`/`expectedFrom`），不存在
+目标得 `not_a_member`，两者均不落箱、不改账、不唤醒。随后依次重读台账、纯校验审批文件
+与请求/批准窗、按 requestId/双方/工具/已存结果认领、普通 duplicate、追加、条件迁移并
+核对 `resultMessageId`。已读或时间戳变化的相同结果返回原消息号且不重复审计；同终态的
+不同结果明确冲突。确定未提交只删除本调用刚追加的行；更新抛错按提交未知保留该行，
+不盲删。过期迁移、拒绝态审批收尾与产物清理同在团队锁内，通知在锁外追加。追加到删除
+之间可能被无锁读者短暂观察，删除不保证正文「从未可见」。
 
 ### 11.3 审批门（读取面单点生效；inbox + mail 双路）
 
