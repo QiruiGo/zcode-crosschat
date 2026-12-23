@@ -235,6 +235,8 @@ export interface Task {
    * absent = 旧记录（v0.6.1 之前落盘）或已回池任务，无受领人信息，认领面兼容开放。
    */
   to?: string;
+  /** v0.10.13：派单信封投递状态；absent=旧记录，pending=已建单待补落，sent=已落。 */
+  dispatchDelivery?: 'pending' | 'sent';
 }
 
 /**
@@ -893,6 +895,11 @@ function coerceTask(value: unknown, now: number = Date.now()): Task | undefined 
   // v0.6.1（安全对-3 修复）：受领人字段宽容读取——非法值丢弃（absent=无受领人
   // 信息，认领面兼容开放），绝不整文件拒绝（§11.1 纪律）。
   const to = optionalString(value['to']);
+  // v0.10.13：派单投递状态宽容增量；非法值丢弃，旧任务板行为不变。
+  const dispatchDeliveryRaw = value['dispatchDelivery'];
+  const dispatchDelivery = dispatchDeliveryRaw === 'pending' || dispatchDeliveryRaw === 'sent'
+    ? dispatchDeliveryRaw
+    : undefined;
   // v0.7.2（C8-B2 修复）：lastProgressTs 宽容读取——非有限数/非安全整数即丢弃
   // （absent=存量记录，读取方按 history 末条推导兜底），不整文件拒绝。
   const lastProgressTsRaw = value['lastProgressTs'];
@@ -928,6 +935,7 @@ function coerceTask(value: unknown, now: number = Date.now()): Task | undefined 
     ...(blockedAt === undefined ? {} : { blockedAt }),
     ...(preBlockedStatus === undefined ? {} : { preBlockedStatus }),
     ...(to === undefined ? {} : { to }),
+    ...(dispatchDelivery === undefined ? {} : { dispatchDelivery }),
     ...(offlineNoticeAt === undefined ? {} : { offlineNoticeAt }),
   };
 }

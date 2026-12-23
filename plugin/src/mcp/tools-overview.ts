@@ -557,6 +557,7 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
               ...(error !== null && error.truncated ? { errorTruncated: error.truncated } : {}),
               evidenceCount: t.evidence.length,
               updatedAt: t.updatedAt,
+              ...(t.dispatchDelivery === "pending" ? { dispatchDelivery: "pending" as const } : {}),
             };
           }),
           unread: {},

@@ -64,6 +64,8 @@ export interface StatusSnapshotTask {
   error: string | null;
   evidenceCount: number;
   updatedAt: number;
+  /** v0.10.13：仅信封待落时披露，提示主控用同票重派补落。 */
+  dispatchDelivery?: 'pending';
   /** v2 派生视图：当前未满足（缺失或未 completed）的依赖 id（快照时算，§7.3.1）。 */
   blockedBy?: string[];
   /** v0.5（R-23）：result 超单条注入预算被截断时的原长与原文指纹（全文走 xc_task_read）。 */

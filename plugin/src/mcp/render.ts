@@ -558,9 +558,10 @@ export function statusTaskRowText(task: StatusSnapshotTask): string {
   // v0.7.2（C9-B1）：RESULT/ERROR 不截断——journal 指针必须在文本面可定位；
   // 仍折叠为单行（多行 result 不破坏板面一行一任务的形态）。
   const outcomeOneLine = outcome.replace(/\s+/g, " ").trim();
+  const deliveryPending = task.dispatchDelivery === "pending" ? " [dispatch-delivery:pending；同票重派补落]" : "";
   return (
     `${padId(task.id, COL.id)}  ${pad(task.status, COL.status)}  ${pad(task.assignee ?? "-", COL.assignee)}  `
-    + `${pad(att, COL.att)}  ${outcomeOneLine}  ${task.title}`
+    + `${pad(att, COL.att)}  ${outcomeOneLine}  ${task.title}${deliveryPending}`
   );
 }
 
