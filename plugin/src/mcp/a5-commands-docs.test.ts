@@ -396,15 +396,15 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 // 的存在本身由本 it 守着，文档 lane 落笔前它不许消失）。
 // ---------------------------------------------------------------------------
 
-describe('A5 版本号一致性（四处版本文件 = 0.10.11；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
-  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.11', () => {
-    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.11');
-    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.11');
-    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.11');
-    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.11"');
+describe('A5 版本号一致性（四处版本文件 = 0.10.12；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
+  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.12', () => {
+    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.12');
+    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.12');
+    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.12');
+    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.12"');
     const lock = JSON.parse(readRel('plugin/package-lock.json')) as { version?: string; packages?: Record<string, { version?: string }> };
-    expect(lock.version).toBe('0.10.11');
-    expect(lock.packages?.['']?.version).toBe('0.10.11');
+    expect(lock.version).toBe('0.10.12');
+    expect(lock.packages?.['']?.version).toBe('0.10.12');
   });
 
   it('v0107-changelog-protocol-releasing-and-public-docs-gates：2026-12-09 条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {
@@ -523,5 +523,58 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.11；README 自 v0.9
     expect(readme).toContain('输出写出成功后才按消息号确认');
     expect(readme).toContain('写失败不确认');
     expect(readme.match(/回执是投递时刻的状态/g)).toHaveLength(2);
+  });
+
+  it('v0.10.12 合并唯一条目、公开变化齐全且无遗留编号', () => {
+    const changelog = readRel('CHANGELOG.md');
+    const headers = changelog.split(/\r?\n/).filter((line) => /^-\s*\*\*v0\.10\.12/.test(line));
+    expect(headers).toHaveLength(1);
+    const entry = headers[0]!;
+    expect(entry).toContain('2026-12-23');
+    for (let n = 1; n <= 13; n++) expect(entry).toContain(`v0.10.12-${String(n).padStart(2, '0')}`);
+    for (const text of ['ids:[]', '单轴', 'recipient_mismatch', '已否决', 'request_not_approved', '专属审批', '撤销已有有效批准仅现任 lead', '固定遮蔽', 'stopNotices', '中性横幅', '用户章', 'peer 转发包装', 'member_removed', 'capacity/sample.json', 'pending/approved', '先写任务板']) {
+      expect(entry).toContain(text);
+    }
+    expect(entry).not.toContain('实施中');
+    expect(entry).not.toMatch(/v0\.10\.11-\d|B\d+|[A-Za-z]:[\\/]/);
+  });
+
+  it('三处 0.10.11 终审遗留清零，包体积不写死且限制仍 40 条', () => {
+    expect(readRel('docs/PROTOCOL.md')).not.toContain('同名新进程取代');
+    expect(readRel('docs/PROTOCOL.md')).toContain('同名新供给取代');
+    expect(readRel('docs/PROTOCOL.md')).toContain('## 23. v0.10.12 增量');
+    for (const text of ['compact_target_changed', 'stopNotices', 'capacity/sample.json']) {
+      expect(readRel('docs/PROTOCOL.md')).toContain(text);
+      expect(readRel('plugin/skills/crosschat/SKILL.md')).toContain(text);
+    }
+    expect(readRel('docs/PROTOCOL.md')).toContain('显式 `ids:[]` 零操作、零审计');
+    expect(readRel('plugin/skills/crosschat/SKILL.md')).toContain('显式 `ids:[]` 零操作零审计');
+    const readme = readRel('README.md');
+    expect(readme).not.toContain('约 1.9MB');
+    expect(readme.split(/\r?\n/)[22]).not.toMatch(/\d+(?:\.\d+)?\s*MB/);
+    expect((readme.match(/\n/g) ?? []).length).toBeLessThanOrEqual(220);
+    expect(readRel('docs/LIMITATIONS.md').match(/^\d+\. \*\*/gm)).toHaveLength(40);
+  });
+
+  it('公开清单禁词与工具/命令/钩子数量门保持', () => {
+    const files = ['README.md', 'CHANGELOG.md', 'docs/PROTOCOL.md', 'docs/LIMITATIONS.md', 'plugin/skills/crosschat/SKILL.md', 'plugin/skills/longtask/SKILL.md'];
+    // 被禁词不在公开仓落原文：按码点拼出，只用于断言公开文档里不出现。
+    const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const banned = [
+      [0x6c, 0x69, 0x6d, 0x73, 0x32, 0x2e, 0x30],
+      [0x47, 0x41, 0x50, 0x2d, 0x56, 0x30, 0x2e, 0x39],
+      [0x52, 0x45, 0x51, 0x55, 0x49, 0x52, 0x45, 0x4d, 0x45, 0x4e, 0x54, 0x53, 0x2d, 0x48, 0x41, 0x4e, 0x44, 0x4f, 0x56, 0x45, 0x52],
+      [0x5341, 0x4f1a, 0x8bdd],
+    ].map((codes) => String.fromCharCode(...codes));
+    const bannedPattern = new RegExp([...banned.map(escapeRe), `\\b${escapeRe(banned[0].slice(0, 4))}\\b`].join('|'));
+    for (const file of files) {
+      const text = readRel(file);
+      expect(text).not.toMatch(bannedPattern);
+    }
+    const currentEntry = readRel('CHANGELOG.md').split(/\r?\n/).find((line) => /^-\s*\*\*v0\.10\.12/.test(line))!;
+    expect(currentEntry).not.toMatch(/[A-Za-z]:[\\/]/);
+    expect(readdirSync(join(REPO_ROOT, 'plugin', 'commands')).filter((name) => /^xc-.*\.md$/.test(name))).toHaveLength(8);
+    const hooks = readRel('plugin/hooks/hooks.json');
+    expect((hooks.match(/^\s*"(?:SessionStart|UserPromptSubmit|Stop)"\s*:/gm) ?? []).length).toBe(3);
   });
 });

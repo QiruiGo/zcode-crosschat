@@ -117,7 +117,7 @@ export async function connectToolClient(
 ): Promise<ToolClientConnection> {
   let server: McpServer;
   try {
-    server = new McpServer({ name: 'xc-real-chain-test', version: '0.10.11' });
+    server = new McpServer({ name: 'xc-real-chain-test', version: '0.10.12' });
     if (options.decoratePendingNotices === true) decorateToolCallsWithPendingInterruptNotice(server, deps);
     const registry: PrimaryRegistry = new Map();
     const core = composeCore(deps);
@@ -129,7 +129,7 @@ export async function connectToolClient(
     registerTeamTools(server, deps, core, registry);
     registerReviewTools(server, deps, core, registry);
     registerDoctorTool(server, {
-      version: '0.10.11',
+      version: '0.10.12',
       env: deps.env,
       cwd: deps.workspace,
       stateRoot: deps.stateRoot,
@@ -171,7 +171,7 @@ export async function connectToolClient(
     (serverTransport as unknown as { sessionId?: string }).sessionId = options.transportSessionId;
   }
   const clientTransport = new ByteLinkedClientTransport(serverStdin, clientStdout, requests);
-  const client = new Client({ name: 'xc-real-chain-test-client', version: '0.10.11' });
+  const client = new Client({ name: 'xc-real-chain-test-client', version: '0.10.12' });
   let closePromise: Promise<void> | undefined;
   let closed = false;
   const connection: ToolClientConnection = {

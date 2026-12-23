@@ -33,7 +33,7 @@ async function releaseLib(): Promise<ReleaseLib> {
   return await import(libUrl) as ReleaseLib;
 }
 
-describe('v0.10.11-08 发布冒测隔离', () => {
+describe('发布冒测隔离', () => {
   it('场景根深于向上发现上限，HOME 与消息根均在场景内且不继承会话锚', async () => {
     const lib = await releaseLib();
     workspace = lib.createSmokeWorkspace();
@@ -96,7 +96,7 @@ describe('v0.10.11-08 发布冒测隔离', () => {
   });
 });
 
-describe('v0.10.11-08 发布包数字属主', () => {
+describe('发布包数字属主', () => {
   it('真实 tar 生成的包各条目属主与组均为数字 0，且没有用户名或主机名', async () => {
     const lib = await releaseLib();
     workspace = lib.createSmokeWorkspace();
