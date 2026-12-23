@@ -57,7 +57,7 @@ import { getPeerSessionContext } from "./peer-drain.js";
 import { pushLeadHistory } from "./tools-team.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
-import { listToolRequests } from "../core/toolledger.js";
+import { isTerminalToolState, listToolRequests } from "../core/toolledger.js";
 const TEAM_ID = DEFAULT_TEAM_ID;
 // ---------------------------------------------------------------------------
 // zod 入参 schema（§1.2 T1；regToken 不设替代物——硬闸随 §2.2-P1 砍除）
@@ -181,7 +181,7 @@ async function teamMemberCleanForRename(
   // 「陈旧件也算未读」——观测四面 0 而守卫 2 的矛盾（成员被幽灵未读挡住改名）。
   const unread = currentUnreadMessages(team, await readMailbox(stateRoot, teamId, agentKey));
   const inflightTransfers = (await listToolRequests(stateRoot))
-    .filter((ledger) => !['executed', 'error', 'refused', 'denied', 'expired'].includes(ledger.state))
+    .filter((ledger) => !isTerminalToolState(ledger.state))
     .filter((ledger) => ledger.from === agentKey || ledger.to === agentKey);
   if (openTaskIds.length > 0 || createdOpenIds.length > 0 || designatedPendingIds.length > 0 || inflightTransfers.length > 0) {
     const parts: string[] = [];

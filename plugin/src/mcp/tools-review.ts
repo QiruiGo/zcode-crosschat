@@ -36,6 +36,7 @@ import {
   buildApprovalFile,
   checkApproval,
   isCanonicalApprovalPath,
+  isToolRequestAnswered,
   readApprovalFile,
   writeApprovalFile,
 } from "../core/toolapproval.js";
@@ -70,10 +71,9 @@ export type ReviewArgs = {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** 共享终态：已有结果，或已过期，均不得被审批动作重开。 */
-function isApprovalAnswered(state: string, resultMessageId?: string): boolean {
-  return state === "executed" || state === "error" || state === "expired"
-    || (state === "refused" && resultMessageId !== undefined && resultMessageId !== "");
+/** Approval expiry is handled separately; execution answers and executor refusals are final. */
+function isApprovalAnswered(ledger: { state: string; decidedBy?: string }): boolean {
+  return isToolRequestAnswered(ledger) || ledger.state === 'expired';
 }
 
 function assertCanonicalApprovalTarget(stateRoot: string, requestId: string, file: string | undefined): void {
@@ -165,7 +165,7 @@ async function handleApprovalDecision(
     }
     // 终态闸（§3.1；v0.7.2 C7-B6）：已回投（executed/error）或已过期（expired）的
     // 请求不再接受任何审批动作——不写审批文件、不发回执、不改台账。
-    if (isApprovalAnswered(ledger.state, ledger.resultMessageId)) {
+    if (isApprovalAnswered(ledger)) {
       throw new ToolError({
         error: "request_already_finalized",
         requestId,
@@ -225,7 +225,7 @@ async function handleApprovalDecision(
       });
       const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
       const next = await updateToolRequest(stateRoot, requestId, (l) =>
-        !isApprovalAnswered(l.state, l.resultMessageId)
+        !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved")
           ? { ...l, state: "approved", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "approved via xc_review" }
           : undefined,
@@ -288,7 +288,7 @@ async function handleApprovalDecision(
     });
     const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
     const next = await updateToolRequest(stateRoot, requestId, (l) =>
-        !isApprovalAnswered(l.state, l.resultMessageId)
+        !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "approved" || l.state === "refused")
           ? { ...l, state: "denied", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "denied via xc_review" }
           : undefined,

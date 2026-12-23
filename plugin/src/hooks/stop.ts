@@ -12,7 +12,7 @@ import { SessionTurnBusyError, withSessionTurnLock, withTeamLock } from '../core
 import {
   auditHookFailure,
   auditStateRootAnchorStale,
-  boundNamesForSession,
+  boundOrStoppedNamesForSession,
   boundNameStillOwned,
   collectBoundUnread,
   emitAdditionalContext,
@@ -21,6 +21,7 @@ import {
   MailboxReadError,
   peerRootFromEnv,
   readStdinPayload,
+  readBoundStoppedMemberFinalMessages,
   refreshPeerBaseRecord,
   resolveHookContext,
   summarizeBoundUnread,
@@ -70,7 +71,7 @@ export async function runStopHook(): Promise<void> {
   // Resolve it before taking the turn lock: an unbound subagent must stay silent,
   // not turn lock contention into a mailbox-read block.
   const sessionId = ctx.sessionId;
-  const boundNames = await boundNamesForSession(ctx.stateRoot, sessionId);
+  const boundNames = await boundOrStoppedNamesForSession(ctx.stateRoot, sessionId);
   if (boundNames.length === 0) {
     try {
       await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS, idleReason: "stop" });
@@ -86,7 +87,11 @@ export async function runStopHook(): Promise<void> {
       for (const name of collected.names) {
         if (await boundNameStillOwned(ctx.stateRoot, sessionId, name)) ownedNames.push(name);
       }
-      if (ownedNames.length === 0) {
+      const stopped = await readBoundStoppedMemberFinalMessages(
+        ctx.stateRoot, sessionId, boundNames.filter((name) => !collected.names.includes(name)),
+      );
+      const visibleNames = [...ownedNames, ...stopped.names];
+      if (visibleNames.length === 0) {
         try {
           await markSessionIdle(ctx.stateRoot, sessionId, { waitMs: HOOK_LOCK_WAIT_MS, idleReason: "stop" });
         } catch (error) {
@@ -96,9 +101,9 @@ export async function runStopHook(): Promise<void> {
       }
       const collection: typeof collected = {
         ...collected,
-        names: ownedNames,
-        messages: collected.messages.filter((message) => ownedNames.includes(message.to)),
-        history: collected.history.filter((message) => ownedNames.includes(message.to)),
+        names: visibleNames,
+        messages: [...collected.messages.filter((message) => ownedNames.includes(message.to)), ...stopped.messages],
+        history: [...collected.history.filter((message) => ownedNames.includes(message.to)), ...stopped.messages],
       };
       if (collection.names.length === 0) {
         try {

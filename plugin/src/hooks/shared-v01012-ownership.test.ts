@@ -1,9 +1,9 @@
 /** v0.10.12-06: consumption stamps require the calling session's current member binding. */
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { boundNameStillOwned, markInjectedConsumed, readStoppedMemberFinalMessages } from './shared.js';
+import { boundNameStillOwned, finalMessageIdsForStoppedMember, markInjectedConsumed, readStoppedMemberFinalMessages } from './shared.js';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
 import { bindName, writeNames } from '../core/registry.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
@@ -70,6 +70,35 @@ describe('v0.10.12-06 current-holder consumption', () => {
     expect(await readStoppedMemberFinalMessages(root, 'sid-new', 'm', [])).toEqual([]);
     expect(await readStoppedMemberFinalMessages(root, 'sid-new', 'missing', [id])).toEqual([]);
     expect(await boundNameStillOwned(root, 'sid-new', 'm')).toBe(false);
+  });
+
+  it('stopped final ids come only from the matching durable stop fact', async () => {
+    const id = await seed();
+    const final = createMessage('peer', 'm', 'final');
+    await appendMailbox(root, 'default', 'm', final);
+    const revoked = createMessage('peer', 'm', 'revoked');
+    await appendMailbox(root, 'default', 'm', revoked);
+    const team = (await readTeam(root, 'default'))!;
+    team.members[0]!.state = 'removed';
+    team.stopNotices = [{ stopId: 's', targetKey: 'm', targetSessionId: 'sid-new', leadKey: 'm',
+      stoppedAt: 1, taskIds: [], revokedReceiptMessageIds: [], shutdownMessageId: final.id,
+      notices: [revoked, final] }];
+    await writeTeam(root, team);
+    expect(await finalMessageIdsForStoppedMember(root, 'sid-new', 'm')).toEqual([revoked.id, final.id]);
+    expect((await readStoppedMemberFinalMessages(root, 'sid-new', 'm')).map((message) => message.id)).toEqual(expect.arrayContaining([revoked.id, final.id]));
+    team.members[0]!.state = 'ready';
+    await writeTeam(root, team);
+    expect(await finalMessageIdsForStoppedMember(root, 'sid-new', 'm')).toEqual([]);
+    expect(await readStoppedMemberFinalMessages(root, 'sid-new', 'm')).toEqual([]);
+    team.members[0]!.state = 'removed';
+    team.stopNotices = undefined;
+    await writeTeam(root, team);
+    expect(await finalMessageIdsForStoppedMember(root, 'sid-new', 'm')).toEqual([]);
+    expect(await readStoppedMemberFinalMessages(root, 'sid-new', 'm')).toEqual([]);
+    await writeFile(join(root, 'teams', 'default', 'team.json'), '{broken', 'utf8');
+    expect(await finalMessageIdsForStoppedMember(root, 'sid-new', 'm')).toEqual([]);
+    expect(await readStoppedMemberFinalMessages(root, 'sid-new', 'm')).toEqual([]);
+    expect(id).not.toBe(final.id);
   });
 
   it('missing members, empty member sids, and missing names fail closed', async () => {

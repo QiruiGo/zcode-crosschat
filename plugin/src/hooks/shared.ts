@@ -470,6 +470,62 @@ export async function collectBoundUnread(
   };
 }
 
+/** Current bound names plus removed names whose durable SID still belongs to this session. */
+export async function boundOrStoppedNamesForSession(stateRoot: string, sessionId: string): Promise<string[]> {
+  if (sessionId.trim() === '') return [];
+  const bound = await boundNamesForSession(stateRoot, sessionId);
+  try {
+    const [names, team] = await Promise.all([readNames(stateRoot), readTeam(stateRoot, DEFAULT_TEAM_ID)]);
+    const stopped = Object.entries(names)
+      .filter(([name, binding]) => binding.sessionId === sessionId && team?.members.some((member) =>
+        member.key === name && member.state === 'removed' && member.sessionId === sessionId))
+      .map(([name]) => name);
+    return [...new Set([...bound, ...stopped])];
+  } catch {
+    return bound;
+  }
+}
+
+/** Resolve the durable stop fact's explicit final-message whitelist; missing facts fail closed. */
+export async function finalMessageIdsForStoppedMember(
+  stateRoot: string,
+  sessionId: string,
+  agentKey: string,
+): Promise<string[]> {
+  if (sessionId.trim() === '' || agentKey.trim() === '') return [];
+  try {
+    return await withTeamLock(stateRoot, DEFAULT_TEAM_ID, async () => {
+      const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+      const member = team?.members.find((row) => row.key === agentKey);
+      if (member?.state !== 'removed' || member.sessionId === '' || member.sessionId !== sessionId) return [];
+      const ids = (team?.stopNotices ?? [])
+        .filter((fact) => fact.targetKey === agentKey && fact.targetSessionId === sessionId)
+        .flatMap((fact) => [...fact.notices.map((notice) => notice.id), fact.shutdownMessageId])
+        .filter((id) => id !== '');
+      return [...new Set(ids)];
+    }, { waitMs: HOOK_LOCK_WAIT_MS });
+  } catch {
+    return [];
+  }
+}
+
+/** Collect only explicitly authorized final mail for removed members bound to this session. */
+export async function readBoundStoppedMemberFinalMessages(
+  stateRoot: string,
+  sessionId: string,
+  candidateNames: readonly string[],
+): Promise<{ names: string[]; messages: TeamMessage[] }> {
+  const team = await readTeam(stateRoot, DEFAULT_TEAM_ID).catch(() => undefined);
+  const names = candidateNames.filter((name) => team?.members.some((member) =>
+    member.key === name && member.state === 'removed' && member.sessionId !== '' && member.sessionId === sessionId));
+  const messages: TeamMessage[] = [];
+  for (const name of names) {
+    const ids = await finalMessageIdsForStoppedMember(stateRoot, sessionId, name);
+    messages.push(...await readStoppedMemberFinalMessages(stateRoot, sessionId, name, ids));
+  }
+  return { names, messages };
+}
+
 /**
  * The only stopped-member mailbox read exception: the original stopped session
  * may read explicitly named final messages. Missing/empty/corrupt ownership
@@ -479,10 +535,12 @@ export async function readStoppedMemberFinalMessages(
   stateRoot: string,
   sessionId: string,
   agentKey: string,
-  messageIds: readonly string[],
+  messageIds?: readonly string[],
 ): Promise<TeamMessage[]> {
-  if (sessionId.trim() === '' || messageIds.length === 0) return [];
-  const requested = new Set(messageIds);
+  if (sessionId.trim() === '') return [];
+  const requestedIds = messageIds ?? await finalMessageIdsForStoppedMember(stateRoot, sessionId, agentKey);
+  if (requestedIds.length === 0) return [];
+  const requested = new Set(requestedIds);
   try {
     return await withRegistryThenTeamLocks(stateRoot, DEFAULT_TEAM_ID, async () => {
       const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);

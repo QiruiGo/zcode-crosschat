@@ -17,6 +17,17 @@ import { writeFileAtomic } from './atomic.js';
 import { approvalsDir, approvalsFile } from './paths.js';
 import { sanitizeKey } from './sanitize.js';
 
+/**
+ * Requests with a terminal execution/refusal answer cannot be reopened or re-claimed.
+ * A gate refusal is deliberately reopenable: toolgate writes decidedBy:'gate', while an
+ * executor's refusal is finalized by relay with decidedBy:ledger.to. Missing provenance
+ * fails closed. resultMessageId is not authoritative because it may later be cleared.
+ */
+export function isToolRequestAnswered(ledger: { state: string; decidedBy?: string }): boolean {
+  if (ledger.state === 'executed' || ledger.state === 'error') return true;
+  return ledger.state === 'refused' && ledger.decidedBy !== 'gate';
+}
+
 /** 审批文件格式（E4 §5 原型形态，v0.7 落地同款）。 */
 export interface ApprovalFile {
   requestId: string;

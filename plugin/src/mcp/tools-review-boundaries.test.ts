@@ -257,12 +257,16 @@ describe('v0.10.12-01 real-link approval matrix', () => {
     }
   });
 
-  it('refused without a result may be approved again or denied by any member', async () => {
+  it('refused without a stored result id fails closed for approve and deny', async () => {
     await seedRequest('reopen');
-    await updateToolRequest(stateRoot, 'reopen', (l) => ({ ...l, state: 'refused' }));
-    expect(toolPayload((await review('lead', { action: 'approve', id: 'reopen' })).result)['decision']).toBe('approved');
+    await updateToolRequest(stateRoot, 'reopen', (l) => ({ ...l, state: 'refused', resultMessageId: undefined }));
+    const before = await readToolRequest(stateRoot, 'reopen');
+    expect(toolPayload((await review('lead', { action: 'approve', id: 'reopen' })).result)).toMatchObject({ error: 'request_already_finalized', ledgerState: 'refused' });
     await seedRequest('reopen-deny', 'refused');
-    expect(toolPayload((await review('bob', { action: 'deny', id: 'reopen-deny' })).result)['decision']).toBe('denied');
+    const deniedBefore = await readToolRequest(stateRoot, 'reopen-deny');
+    expect(toolPayload((await review('bob', { action: 'deny', id: 'reopen-deny' })).result)).toMatchObject({ error: 'request_already_finalized', ledgerState: 'refused' });
+    expect(await readToolRequest(stateRoot, 'reopen')).toEqual(before);
+    expect(await readToolRequest(stateRoot, 'reopen-deny')).toEqual(deniedBefore);
   });
 
   it('pending may be denied by a member but an existing valid approval requires the current lead to revoke', async () => {

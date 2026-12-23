@@ -17,6 +17,8 @@ const sharedMocks = vi.hoisted(() => ({
   auditHookFailure: vi.fn(async (_stateRoot: string | undefined, _hook: string, _error: unknown) => {}),
   emitAdditionalContext: vi.fn((_text: string) => {}),
   boundNamesForSession: vi.fn<(root: string, sid: string) => Promise<string[]>>(async () => []),
+  boundOrStoppedNamesForSession: vi.fn<(root: string, sid: string) => Promise<string[]>>(async () => []),
+  readBoundStoppedMemberFinalMessages: vi.fn(async (_root: string, _sid: string, _names: readonly string[]) => ({ names: [] as string[], messages: [] as Array<Record<string, unknown>> })),
   boundNameStillOwned: vi.fn(async () => true),
   collectBoundUnread: vi.fn(async (_root: string, _sid: string) => ({
     names: [] as string[], messages: [] as Array<Record<string, unknown>>, history: [] as Array<Record<string, unknown>>,
@@ -68,6 +70,8 @@ beforeEach(() => {
     event: "Stop",
   });
   sharedMocks.boundNamesForSession.mockResolvedValue([]);
+  sharedMocks.boundOrStoppedNamesForSession.mockImplementation(async (_root, sid) => sharedMocks.boundNamesForSession(_root, sid));
+  sharedMocks.readBoundStoppedMemberFinalMessages.mockResolvedValue({ names: [], messages: [] });
   sharedMocks.collectBoundUnread.mockImplementation(async () => ({
     names: await sharedMocks.boundNamesForSession("<stateRoot>", "sess-x"),
     messages: [], history: [], team: undefined, peers: [],

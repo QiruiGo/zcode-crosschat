@@ -102,7 +102,7 @@ import {
 } from "../core/toolrelay.js";
 import { validateToolResultSubmission } from "../core/toolgate.js";
 import { createToolRequest, readToolRequest, transitionToolRequest } from "../core/toolledger.js";
-import { isWithinStateRoot } from "../core/toolapproval.js";
+import { isToolRequestAnswered, isWithinStateRoot } from "../core/toolapproval.js";
 import { sha256File, sanitizeEvidenceNote } from "./tools-tasks.js";
 import type { MessageRef } from "../core/types.js";
 import {
@@ -922,8 +922,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           }
           // Keep the existing frame-error priority outside the lock. Answered
           // requests bypass this gate only to reach the result-specific claim.
-          const answered = ledger.state === "executed" || ledger.state === "error"
-            || (ledger.state === "refused" && ledger.resultMessageId !== undefined);
+          const answered = isToolRequestAnswered(ledger);
           if (!answered) {
             const check = checkToolResultFrame(content, me.agentKey, ledger);
             if (!check.ok) {
@@ -1177,7 +1176,10 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             }
             if (toKey !== ledger.from) {
               throw new ToolError({
-                error: "tool_result_rejected", errorClass: "recipient_mismatch",
+                error: "tool_result_rejected",
+                // Preserve the established stale-request error priority: a
+                // terminal refusal is not approved for another recipient.
+                errorClass: ledger.state === 'refused' ? 'request_not_approved' : 'recipient_mismatch',
                 requestId: ledger.requestId, expectedFrom: ledger.from,
               });
             }
@@ -1201,8 +1203,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             if (!approval.ok) {
               throw resultSubmissionError(approval.reason.replaceAll(" ", "_"), approval.reason, ledger.requestId);
             }
-            const answered = ledger.state === "executed" || ledger.state === "error"
-              || (ledger.state === "refused" && ledger.resultMessageId !== undefined);
+            const answered = isToolRequestAnswered(ledger);
             if (answered) {
               const history = await readMailbox(stateRoot, me.teamId, ledger.from);
               const stored = history.find((entry) => entry.id === ledger.resultMessageId);

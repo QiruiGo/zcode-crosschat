@@ -65,6 +65,7 @@ async function seedRequest(state: 'pending' | 'refused' = 'pending', ttlMs = 3_6
   await createToolRequest(stateRoot, {
     requestId: REQUEST_ID, from: 'bee', to: 'aye', tool: 'mcp__probe__ping', reason: '宿主注入类工具',
     ttlMs, maxResultChars: 64_000, state, createdAt: NOW - 1000, expiresAt: NOW + ttlMs,
+    ...(state === 'refused' ? { decidedBy: 'gate', decisionReason: 'approval missing' } : {}),
   });
 }
 
@@ -288,7 +289,7 @@ describe('xc_review v0.7.2 (C7-B6): 终态台账不接受审批动作', () => {
     for (const state of ['pending', 'approved', 'refused', 'denied'] as const) {
       await seedRequest('pending');
       const { updateToolRequest } = await import('../core/toolledger.js');
-      await updateToolRequest(stateRoot, REQUEST_ID, (l) => ({ ...l, state }));
+      await updateToolRequest(stateRoot, REQUEST_ID, (l) => ({ ...l, state, ...(state === 'refused' ? { decidedBy: 'gate', decisionReason: 'approval missing' } : {}) }));
       const result = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
       expect(payloadOf(result), state).toMatchObject({ decision: 'approved', ledgerState: 'approved' });
       rmSync(join(stateRoot, 'toolrequests'), { recursive: true, force: true });

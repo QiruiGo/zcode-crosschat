@@ -37,13 +37,14 @@
 import {
   auditHookFailure,
   auditStateRootAnchorStale,
-  boundNamesForSession,
+  boundOrStoppedNamesForSession,
   boundNameStillOwned,
   emitAdditionalContext,
   logHookEvent,
   markInjectedConsumed,
   peerRootFromEnv,
   readHookPermissionMode,
+  readBoundStoppedMemberFinalMessages,
   readStdinPayload,
   refreshPeerBaseRecord,
   refreshSessionRegistration,
@@ -201,25 +202,33 @@ async function main(): Promise<void> {
   // --- v0.10.4: all bound mailboxes, one deduplicated summary renderer ---
   let names: string[] = [];
   try {
-    names = await boundNamesForSession(ctx.stateRoot, ctx.sessionId);
+    names = await boundOrStoppedNamesForSession(ctx.stateRoot, ctx.sessionId!);
   } catch (error) {
     await auditHookFailure(ctx.stateRoot, 'prompt-submit-names', error);
   }
   if (names.length > 0) {
     try {
-      const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId);
+      const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId!);
+      const stoppedCandidates = names.filter((name) => !collection.names.includes(name));
       names = collection.names;
       const ownedNames: string[] = [];
       for (const name of collection.names) {
         if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
       }
       names = ownedNames;
-      const visibleMessages = collection.messages.filter((message) => ownedNames.includes(message.to));
+      const stopped = await readBoundStoppedMemberFinalMessages(
+        ctx.stateRoot, ctx.sessionId!, stoppedCandidates,
+      );
+      const visibleNames = [...ownedNames, ...stopped.names];
+      const visibleMessages = [
+        ...collection.messages.filter((message) => ownedNames.includes(message.to)),
+        ...stopped.messages,
+      ];
       const visible: typeof collection = {
         ...collection,
-        names: ownedNames,
+        names: visibleNames,
         messages: visibleMessages,
-        history: collection.history.filter((message) => ownedNames.includes(message.to)),
+        history: [...collection.history.filter((message) => ownedNames.includes(message.to)), ...stopped.messages],
       };
       const summary = summarizeBoundUnread(visible);
       let unrelayed: Array<{ id: string; title: string }> = [];
@@ -230,8 +239,8 @@ async function main(): Promise<void> {
         const handoff = unrelayed.length > 0
           ? `\n另有 ${unrelayed.length} 个已完成任务尚未被你接力：${unrelayed.map((task) => `${task.id}「${task.title}」`).join('、')}。`
           : '';
-        if (names.length > 0) blocks.unshift(summary.text + handoff);
-        if (names.length > 0 && summary.text.startsWith('⛔')) {
+        if (visibleNames.length > 0) blocks.unshift(summary.text + handoff);
+        if (visibleNames.length > 0 && summary.text.startsWith('⛔')) {
           const [banner, ...rest] = summary.text.split('\n');
           interruptBanner = banner;
           blocks[0] = rest.join('\n') + handoff;

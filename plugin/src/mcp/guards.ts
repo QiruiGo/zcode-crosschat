@@ -164,6 +164,19 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
       if (policy.mode === "accept") return core.xc_message(inner, ck);
 
       if (policy.mode === "hold") {
+        // Snapshot the recipient binding before taking the lock; the locked
+        // recheck must reject a same-name takeover rather than validate the
+        // replacement row against itself.
+        const heldTargetTeam = await readTeam(stateRoot, me.teamId);
+        const heldTarget = heldTargetTeam?.members.find((member) => member.key === toKey);
+        if (heldTarget === undefined) {
+          throw new ToolError({
+            error: "not_a_member",
+            agentKey: toKey,
+            message: `"${toKey}" is not a member of team "${me.teamId}"`,
+          });
+        }
+        const heldTargetSessionId = heldTarget.sessionId;
         // hold 隔离副本保留 urgent 标记（C1：接受审阅后插队不丢）。
         // v0.9（G-2）：软中断元数据同样保留（接受审阅后信封横幅随读取面渲染不丢）。
         // v0.9.9（V098-02）：steer 元数据同样保留（J1/J2/J3 的读面宽容拷贝认它；
@@ -178,6 +191,11 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
           const team = await readTeam(stateRoot, me.teamId);
           if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
           await requireCurrentMember(stateRoot, team, me, ck, "team-axis");
+          await requireCurrentMember(stateRoot, team, {
+            teamId: me.teamId,
+            agentKey: toKey,
+            sessionId: heldTargetSessionId,
+          }, ck, "team-axis");
           // 与内核正常路径同源：显式来源按任务板复验，只给 task 时补当前 attempt。
           const source: { sourceTaskId?: string; sourceAttemptId?: string; sourceTaskStatus?: TeamMessage['sourceTaskStatus'] } = chatExtrasOf(a);
           if (source.sourceTaskId !== undefined) {
