@@ -672,36 +672,50 @@ export async function repoolUnclaimedTasksLocked(
   key: string,
   input: { reason: string; detail?: string; by?: string; now?: number },
 ): Promise<{ taskId: string; title: string; createdBy: string }[]> {
+  const prepared = prepareUnclaimedRepoolLocked(team, key, input);
+  if (prepared.released.length === 0) return prepared.released;
+  await writeTeam(stateRoot, team);
+  for (const receipt of prepared.receipts) {
+    await appendMailboxLocked(stateRoot, team.teamId, receipt.to, receipt);
+  }
+  return prepared.released;
+}
+
+/**
+ * v0.10.12-08: prepare releases and creator receipts without I/O. member-stop uses
+ * this to persist removed + every task mutation before any notice is appended.
+ */
+export function prepareUnclaimedRepoolLocked(
+  team: TeamState,
+  key: string,
+  input: { reason: string; detail?: string; by?: string; now?: number },
+): { released: { taskId: string; title: string; createdBy: string }[]; receipts: TeamMessage[] } {
   const released: { taskId: string; title: string; createdBy: string }[] = [];
   const now = input.now ?? Date.now();
   for (const task of memberUnclaimedTasks(team.tasks, key)) {
     if (!releaseUnclaimedTask(task, { by: input.by ?? 'engine', now, event: 'released-member-unavailable' })) continue;
     released.push({ taskId: task.id, title: task.title, createdBy: task.createdBy });
   }
-  if (released.length === 0) return released;
-  await writeTeam(stateRoot, team);
   const detail = input.detail !== undefined && input.detail.trim() !== '' ? `: ${input.detail.trim().slice(0, 300)}` : '';
-  for (const entry of released) {
-    await appendMailboxLocked(stateRoot, team.teamId, entry.createdBy, createMessage(
-      key,
-      entry.createdBy,
-      JSON.stringify({
-        type: 'task-receipt',
-        teamId: team.teamId,
-        taskId: entry.taskId,
-        status: 'failed',
-        error: `revoked: member "${key}" became unavailable (${input.reason})${detail}; task returned to the pending pool`,
-        title: entry.title,
-      }),
-      {
-        taskId: entry.taskId,
-        sourceTaskId: entry.taskId,
-        sourceTaskStatus: 'pending',
-        deliveryClaimedAt: now,
-      },
-    ));
-  }
-  return released;
+  const receipts = released.map((entry) => createMessage(
+    key,
+    entry.createdBy,
+    JSON.stringify({
+      type: 'task-receipt',
+      teamId: team.teamId,
+      taskId: entry.taskId,
+      status: 'failed',
+      error: `revoked: member "${key}" became unavailable (${input.reason})${detail}; task returned to the pending pool`,
+      title: entry.title,
+    }),
+    {
+      taskId: entry.taskId,
+      sourceTaskId: entry.taskId,
+      sourceTaskStatus: 'pending',
+      deliveryClaimedAt: now,
+    },
+  ));
+  return { released, receipts };
 }
 
 /**

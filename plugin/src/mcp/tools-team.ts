@@ -43,10 +43,10 @@ import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome
 import { engineHolderIsHeadless } from "../core/config.js";
 import { LOCK_WAIT_MS, LockBusyError, SessionTurnBusyError, pidAlive, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
-import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, mutateMailbox, readMailbox, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
+import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, mutateMailbox, readMailbox, readMailboxStrict, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
 import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
-import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, readTeam, repoolUnclaimedTasksLocked, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
+import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, prepareUnclaimedRepoolLocked, readTeam, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
 import { taskJournalPath, writeArchive } from "../core/archive.js";
 // v0.8.0（A1，DESIGN-V0.8.md §3）：checkpoint 服务端落盘 + 容量水位推导（与 handoff/status 共用同一助手）。
 // v0.9.8（组 O D7/V097-21）：未读裁决统一到 core/checkpoint.ts 单一真源
@@ -65,7 +65,7 @@ import {
   type CheckpointWriteResult,
 } from "../core/checkpoint.js";
 import { checkLinkContainment, checkpointFile } from "../core/paths.js";
-import { capacityCacheFile, judgeCapacity, sampleCapacity } from "../core/capacity.js";
+import { capacityCacheFile, judgeCapacity, sampleCapacityWithoutCache } from "../core/capacity.js";
 import { stallThresholdMs } from "../core/stall.js";
 import {
   DEFAULT_TEAM_ID,
@@ -77,7 +77,7 @@ import {
   sanitizeDuty,
 } from "../core/types.js";
 import { applyLivenessTransition, freshEvidence, PROVISION_FLATTEN_FRESH_MS, sessionRecordPid, sessionTurnInProgress } from "../core/liveness.js";
-import type { LeadHistoryEntry, MemberState, TeamMember, TeamMessage, TeamState } from "../core/types.js";
+import type { LeadHistoryEntry, MemberState, StopNoticeRecord, TeamMember, TeamMessage, TeamState } from "../core/types.js";
 import { deadlockedDependents, revokeAttempt } from "../core/graph.js";
 import { cascadeDependencyDeadlockLocked, staleThresholdMsFromEnv } from "./task-edges.js";
 import { errorResult, invalidParamsError, mapToolError, okResult, ToolError, type ToolResult } from "./protocol.js";
@@ -1164,7 +1164,10 @@ interface MemberStopOutcome {
    * 在途被收回。absent/空数组 = 无未认领单（旧行为逐字节保持）。
    */
   repooledUnclaimed: { taskId: string; title: string }[];
-  shutdownMessageId: string;
+  fact: StopNoticeRecord;
+  fresh: boolean;
+  repaired: boolean;
+  shutdownAppended: boolean;
   toSessionId: string;
   archive?: { dir: string; journalPath: string; metaPath: string; skippedJournals?: string[]; warnings?: string[] };
   archiveError?: string;
@@ -1273,7 +1276,7 @@ async function archiveBeforeStop(deps: ToolDeps, key: string, sessionId: string,
  * 锁内保留原校验为**权威**副本：预检与加锁之间队状态可变（TOCTOU），锁内闸兜底
  * （同机敌对进程换链属威胁模型明示边界，paths.ts:440-443 同口径不防）。
  */
-function assertStopAuthorized(team: TeamState, me: BoundIdentity, key: string): TeamMember {
+function assertStopAuthorized(team: TeamState, me: BoundIdentity, key: string, allowCommittedRemoval = false): TeamMember {
   if (leadKeyOf(team) !== me.agentKey) {
     throw new ToolError({
       error: "not_lead",
@@ -1286,7 +1289,7 @@ function assertStopAuthorized(team: TeamState, me: BoundIdentity, key: string): 
   if (member === undefined) {
     throw invalidParamsError(`no member "${key}" in team "${team.teamId}"`);
   }
-  if (memberState(member) === "removed") {
+  if (memberState(member) === "removed" && !allowCommittedRemoval) {
     throw new ToolError({
       error: "member_removed",
       name: key,
@@ -1301,30 +1304,65 @@ function assertStopAuthorized(team: TeamState, me: BoundIdentity, key: string): 
   return member;
 }
 
+function stopFactFor(team: TeamState, key: string, sessionId: string, leadKey: string): StopNoticeRecord | undefined {
+  return team.stopNotices?.findLast((fact) => (
+    fact.targetKey === key && fact.targetSessionId === sessionId && fact.leadKey === leadKey
+  ));
+}
+
+/** v0.10.12-08: read each recipient once and fail closed on malformed lines. */
+async function deliverStopNoticesLocked(stateRoot: string, teamId: string, fact: StopNoticeRecord, append: (notice: TeamMessage) => Promise<void>): Promise<string[]> {
+  const recipients = [...new Set(fact.notices.map((notice) => notice.to))];
+  const existing = new Map<string, Set<string>>();
+  for (const recipient of recipients) {
+    const ids = new Set<string>();
+    for (const message of await readMailboxStrict(stateRoot, teamId, recipient)) {
+      if (ids.has(message.id)) throw new Error(`duplicate message id in mailbox "${recipient}": ${message.id}`);
+      ids.add(message.id);
+    }
+    existing.set(recipient, ids);
+  }
+  const appendedIds: string[] = [];
+  for (const notice of fact.notices) {
+    if (existing.get(notice.to)?.has(notice.id) === true) continue;
+    await append(notice);
+    existing.get(notice.to)?.add(notice.id);
+    appendedIds.push(notice.id);
+  }
+  return appendedIds;
+}
+
 async function memberStop(deps: ToolDeps, args: { name: string; reason?: string; archive?: boolean }, me: BoundIdentity, connectionKey: string): Promise<ToolResult> {
   const { stateRoot, workspace, env } = deps;
   const key = sanitizeKey(args.name);
   if (key === "") throw invalidParamsError(`name ${JSON.stringify(args.name)} sanitizes to an empty key`);
   const now = Date.now();
 
-  // ---- v0.9.2（V092R-08）：授权/入参预检——失败在副作用之前返回，零留档、零审计行 ----
+  // Authorization still precedes archive/audit. A committed removal with matching
+  // evidence is repairable; an older writer that dropped the evidence is unknown.
   const preflightTeam = await readTeam(stateRoot, me.teamId);
   if (preflightTeam === undefined) {
     throw new ToolError({ error: "no_team", message: "no team on disk yet" });
   }
   await requireCurrentMember(stateRoot, preflightTeam, me, connectionKey, "team-axis");
-  assertStopAuthorized(preflightTeam, me, key);
+  const preflightMember = assertStopAuthorized(preflightTeam, me, key, true);
+  const preflightFact = memberState(preflightMember) === "removed"
+    ? stopFactFor(preflightTeam, key, preflightMember.sessionId, me.agentKey)
+    : undefined;
+  if (memberState(preflightMember) === "removed" && preflightFact === undefined) {
+    return okResult(
+      `Member "${key}" was already removed, but its stop-notice evidence is unavailable; the committed stop cannot be confirmed or repaired.`,
+      { name: key, state: "removed", revokedTasks: [], repooledUnclaimed: [], noticeDelivery: "unknown", shutdownWake: "skipped" },
+    );
+  }
 
-  // ---- 停止前留档（C4，缺省 true；写失败不阻断停止——任务照常回池，「不丢」）----
   let archiveOutcome: MemberStopOutcome["archive"];
   let archiveError: string | undefined;
-  if (args.archive !== false) {
+  if (preflightFact === undefined && args.archive !== false) {
     try {
       archiveOutcome = await archiveBeforeStop(deps, key, "", args.reason ?? "", now);
       await logEngineEvent(stateRoot, {
         event: "member-archive-written", teamId: me.teamId, name: key, by: me.agentKey,
-        // V092R-07：逃逸/超限 journal 的跳过事实入审计（meta 之外的第二披露面；
-        // 措辞与 archive 结果的 warnings 同源，逐条如实）。
         ...(archiveOutcome?.warnings !== undefined && archiveOutcome.warnings.length > 0
           ? { skippedJournals: archiveOutcome.skippedJournals ?? [], warning: archiveOutcome.warnings.join("；") }
           : {}),
@@ -1337,23 +1375,40 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
     }
   }
 
-  // ---- 团队锁内：removed + 收回开放任务 + 回执 + shutdown 帧（§6.1/§7.3.3）----
   const out = await withTeamLock(stateRoot, me.teamId, async (): Promise<MemberStopOutcome> => {
     const team = await readTeam(stateRoot, me.teamId);
-    if (team === undefined) {
-      throw new ToolError({ error: "no_team", message: "no team on disk yet" });
-    }
+    if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
     await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
-    // 权威复核（V092R-08 预检的锁内副本；错误信封逐字一致）。
-    const member = assertStopAuthorized(team, me, key);
+    const member = assertStopAuthorized(team, me, key, true);
+    if (member.sessionId !== preflightMember.sessionId) {
+      throw new ToolError({
+        error: "stop_precondition_changed", name: key,
+        message: `member "${key}" was rebound before the stop lock was acquired; retry for the current holder`,
+      });
+    }
+    const priorFact = memberState(member) === "removed"
+      ? stopFactFor(team, key, member.sessionId, me.agentKey)
+      : undefined;
+    if (memberState(member) === "removed") {
+      if (priorFact === undefined) {
+        throw new ToolError({ error: "member_removed", name: key, message: `stop evidence for member "${key}" is unavailable` });
+      }
+      const appendedIds = await deliverStopNoticesLocked(stateRoot, me.teamId, priorFact, async (notice) => { await appendMailboxLocked(stateRoot, me.teamId, notice.to, notice); });
+      return {
+        key, stopReason: priorFact.reason, revoked: [], repooledUnclaimed: [], fact: priorFact,
+        fresh: false, repaired: appendedIds.length > 0,
+        shutdownAppended: appendedIds.includes(priorFact.shutdownMessageId),
+        toSessionId: member.sessionId,
+      };
+    }
 
-    // 开放任务收回（§7.3.3，dsh remove_member 对应物）：引擎特权重置回 pending 池。
     const revoked: { taskId: string; title: string; previousStatus: string }[] = [];
+    const revokedReceipts: TeamMessage[] = [];
     for (const task of memberOpenTasks(team.tasks, key)) {
       const previousStatus = task.status;
       revokeAttempt(task, { event: "revoked-member-stop", by: me.agentKey, now });
       revoked.push({ taskId: task.id, title: task.title, previousStatus });
-      const receipt = createMessage(
+      revokedReceipts.push(createMessage(
         key,
         task.createdBy,
         JSON.stringify({
@@ -1365,122 +1420,89 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
           title: task.title,
         }),
         { taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: task.status, deliveryClaimedAt: now },
-      );
-      await appendMailboxLocked(stateRoot, me.teamId, task.createdBy, receipt);
+      ));
     }
 
-    // shutdown-request 帧（§6.1：成员按守则 7 收尾；FRAME_TYPES 白名单类型）。
     const shutdown = createMessage(
       me.agentKey,
       key,
-      JSON.stringify({
-        type: "shutdown-request",
-        teamId: me.teamId,
-        from: me.agentKey,
-        reason: args.reason ?? "",
-      }),
+      JSON.stringify({ type: "shutdown-request", teamId: me.teamId, from: me.agentKey, reason: args.reason ?? "" }),
       { deliveryClaimedAt: now },
     );
-    await appendMailboxLocked(stateRoot, me.teamId, key, shutdown);
-
-    const idx = team.members.findIndex((m) => m.key === key);
+    const idx = team.members.findIndex((entry) => entry.key === key);
     team.members[idx] = {
-      ...team.members[idx]!,
-      state: "removed",
-      ...(args.reason === undefined ? {} : { stopReason: args.reason }),
-      lastSeen: now,
+      ...team.members[idx]!, state: "removed",
+      ...(args.reason === undefined ? {} : { stopReason: args.reason }), lastSeen: now,
     };
 
-    // ---- v0.9.9（V098-06）：该成员名下**未认领单**连带回池（与上方开放任务收回同一
-    //      临界段、同一次 writeTeam 落盘）----
-    // 缺陷形态（51-v098 验收 adv-3 i=0）：旧实现只收回**已认领**在途单
-    // （memberOpenTasks → revokeAttempt），派了没人领的单（pending ∧ assignee 空 ∧
-    // to 命中）永久搁浅——他人 claim 得 not_assignee（to 硬闸）、停机成员无法认领、
-    // pending 不在 stale 清扫域（SWEEPABLE 只含 claimed/in_progress）、创建者零回执。
-    // 修法 = 回池判据改用 to（teamstate.memberUnclaimedTasks），释放/回执/审计与
-    // 供给失败面（provision.ts catch）和判死面（watchdog）同源——
-    // repoolUnclaimedTasksLocked 的锁内半边（自持写盘 + createdBy task-receipt）。
-    // 为什么必须在锁内：与「开放任务收回 + removed」拆成两次落盘的话，进程崩在中间
-    // 即留下 removed 成员名下的 to 预留单永久搁浅（看门狗跳过 removed 成员、清扫域
-    // 不含 pending、他人 not_assignee——四处皆不救）。
-    // best-effort：回池失败不阻断停止本身（成员已 removed、开放任务已回池的「不丢」
-    // 底线已守），但如实披露（payload repoolError + 审计 member-stop-repool-failed）。
     let repooledUnclaimed: { taskId: string; title: string }[] = [];
     let repoolError: string | undefined;
+    let unclaimedReceipts: TeamMessage[] = [];
     try {
-      const released = await repoolUnclaimedTasksLocked(stateRoot, team, key, {
-        reason: "member-stopped",
-        ...(args.reason === undefined ? {} : { detail: args.reason }),
-        by: me.agentKey,
-        now,
+      const prepared = prepareUnclaimedRepoolLocked(team, key, {
+        reason: "member-stopped", ...(args.reason === undefined ? {} : { detail: args.reason }),
+        by: me.agentKey, now,
       });
-      repooledUnclaimed = released.map((entry) => ({ taskId: entry.taskId, title: entry.title }));
+      repooledUnclaimed = prepared.released.map((entry) => ({ taskId: entry.taskId, title: entry.title }));
+      unclaimedReceipts = prepared.receipts;
     } catch (error) {
       repoolError = error instanceof Error ? error.message : String(error);
-      await logEngineEvent(stateRoot, {
-        event: "member-stop-repool-failed",
-        teamId: me.teamId,
-        name: key,
-        by: me.agentKey,
-        error: repoolError,
-      });
     }
 
-    await writeTeam(stateRoot, team);
-    return {
-      key,
-      stopReason: args.reason,
-      revoked,
-      repooledUnclaimed,
+    const fact: StopNoticeRecord = {
+      stopId: shutdown.id,
+      targetKey: key,
+      targetSessionId: member.sessionId,
+      leadKey: me.agentKey,
+      stoppedAt: now,
+      ...(args.reason === undefined ? {} : { reason: args.reason }),
+      taskIds: [...revoked, ...repooledUnclaimed].map((entry) => entry.taskId),
+      revokedReceiptMessageIds: revokedReceipts.map((receipt) => receipt.id),
       shutdownMessageId: shutdown.id,
-      toSessionId: member.sessionId,
+      notices: [...revokedReceipts, ...unclaimedReceipts, shutdown],
+    };
+    team.stopNotices = [...(team.stopNotices ?? []), fact];
+    await writeTeam(stateRoot, team);
+    if (repoolError !== undefined) {
+      await logEngineEvent(stateRoot, {
+        event: "member-stop-repool-failed", teamId: me.teamId, name: key, by: me.agentKey, error: repoolError,
+      });
+    }
+    await deliverStopNoticesLocked(stateRoot, me.teamId, fact, async (notice) => { await appendMailboxLocked(stateRoot, me.teamId, notice.to, notice); });
+    return {
+      key, stopReason: args.reason, revoked, repooledUnclaimed, fact,
+      fresh: true, repaired: false, shutdownAppended: true, toSessionId: member.sessionId,
       ...(archiveOutcome !== undefined ? { archive: archiveOutcome } : {}),
       ...(archiveError !== undefined ? { archiveError } : {}),
       ...(repoolError !== undefined ? { repoolError } : {}),
     };
   });
 
-  await logEngineEvent(stateRoot, {
-    event: "member-stopped", teamId: me.teamId, name: out.key, by: me.agentKey,
-    stopReason: out.stopReason ?? null, revokedTasks: out.revoked.map((r) => r.taskId),
-    // v0.9.9（V098-06）：未认领单回池事实入停机审计（与 member-unclaimed-repooled
-    // 同族；空数组 = 无未认领单，旧审计形状不变）。
-    repooledUnclaimedTasks: out.repooledUnclaimed.map((r) => r.taskId),
-  });
-  // v0.9.9（V098-06）：未认领单回池的观测面事件（与供给失败/判死两面同键同值：
-  // member-unclaimed-repooled{name,taskIds,reason}）。锁外落（teamstate 的锁内半边
-  // 只做状态+回执，不写 engine.jsonl）；无回池 = 零事件。
+  if (out.fresh || out.repaired) {
+    await logEngineEvent(stateRoot, {
+      event: "member-stopped", teamId: me.teamId, name: out.key, by: me.agentKey,
+      stopReason: out.stopReason ?? null, revokedTasks: out.revoked.map((entry) => entry.taskId),
+      repooledUnclaimedTasks: out.repooledUnclaimed.map((entry) => entry.taskId),
+    });
+  }
   if (out.repooledUnclaimed.length > 0) {
     await logEngineEvent(stateRoot, {
-      event: "member-unclaimed-repooled",
-      teamId: me.teamId,
-      name: out.key,
-      taskIds: out.repooledUnclaimed.map((r) => r.taskId),
-      reason: "member-stopped",
-      by: me.agentKey,
+      event: "member-unclaimed-repooled", teamId: me.teamId, name: out.key,
+      taskIds: out.repooledUnclaimed.map((entry) => entry.taskId), reason: "member-stopped", by: me.agentKey,
     });
   }
 
-  // ---- 锁外：尽力唤醒成员收尾（§6.1「尽力唤醒（成员按守则 7 收尾）」）----
   let delivered: "wake" | "mailbox" | "skipped" = "skipped";
   let wakeNote: string | undefined;
-  // v0.9.6（V095-14）：wake 态的结构化披露键（同 member-add 投产唤醒口径）。
   let wakeStartConfirmed: boolean | undefined;
   let wakeTiers: { spawnOk: "ok"; childAlive: "ok" | "no"; consumed: "pending" } | undefined;
   let wakeFailureSeen: boolean | undefined;
   let failureEvidence: string | undefined;
-  if (out.toSessionId.trim() !== "") {
+  if (out.shutdownAppended && out.toSessionId.trim() !== "") {
     const sent = await attemptWake({
-      stateRoot,
-      teamId: me.teamId,
-      toAgentKey: out.key,
-      toSessionId: out.toSessionId,
-      workspace,
-      reason: "shutdown",
-      receiptIds: [out.shutdownMessageId],
-      ticket:
-        `成员 "${out.key}" 已被 lead 停止：不要再领取新任务；如手头仍有单，其 attempt 已被引擎收回，` +
-        "直接结束回合即可。",
+      stateRoot, teamId: me.teamId, toAgentKey: out.key, toSessionId: out.toSessionId,
+      workspace, reason: "shutdown", receiptIds: [out.fact.shutdownMessageId],
+      ticket: `成员 "${out.key}" 已被 lead 停止：不要再领取新任务；如手头仍有单，其 attempt 已被引擎收回，直接结束回合即可。`,
       env,
     });
     delivered = sent.delivered;
@@ -1492,12 +1514,9 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
   }
 
   return okResult(
-    `Member "${out.key}" removed (state removed` +
-      `${out.stopReason === undefined ? "" : `, reason: ${out.stopReason}`}); ` +
-      `requeued tasks: ${out.revoked.map((r) => r.taskId).join(", ") || "none"}; ` +
-      // v0.9.9（V098-06）：未认领单回池事实进回执（不变式 5：回池不得虚报——空 =
-      // 无未认领单，与修复前逐字节一致）。
-      `unclaimed tasks returned to the pending pool: ${out.repooledUnclaimed.map((r) => r.taskId).join(", ") || "none"}` +
+    `Member "${out.key}" removed (state removed${out.stopReason === undefined ? "" : `, reason: ${out.stopReason}`}); ` +
+      `requeued tasks: ${out.revoked.map((entry) => entry.taskId).join(", ") || "none"}; ` +
+      `unclaimed tasks returned to the pending pool: ${out.repooledUnclaimed.map((entry) => entry.taskId).join(", ") || "none"}` +
       `${out.repoolError !== undefined ? ` (REPOOL FAILED: ${out.repoolError})` : ""}; ` +
       `shutdown notice → ${delivered === "skipped" ? "skipped（未尝试唤醒）" : renderDeliveryOutcome(delivered, wakeStartConfirmed, { startConfirmed: wakeStartConfirmed, wakeFailureSeen, failureEvidence })}` +
       `${out.archive !== undefined ? `; archive → ${out.archive.dir}` : ""}` +
@@ -1506,12 +1525,11 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
         : ""}` +
       `${out.archiveError !== undefined ? `; ARCHIVE FAILED: ${out.archiveError}` : ""}.`,
     {
-      name: out.key,
-      state: "removed",
+      name: out.key, state: "removed",
       ...(out.stopReason === undefined ? {} : { stopReason: out.stopReason }),
-      revokedTasks: out.revoked,
-      repooledUnclaimed: out.repooledUnclaimed,
-      shutdownMessageId: out.shutdownMessageId,
+      revokedTasks: out.revoked, repooledUnclaimed: out.repooledUnclaimed,
+      shutdownMessageId: out.fact.shutdownMessageId,
+      noticeDelivery: out.fresh ? "complete" : out.repaired ? "repaired" : "complete",
       shutdownWake: delivered,
       ...(wakeStartConfirmed !== undefined ? { startConfirmed: wakeStartConfirmed } : {}),
       ...(wakeTiers !== undefined ? { wakeTiers } : {}),
@@ -1586,7 +1604,16 @@ export function createLeadToolCore(deps: ToolDepsLike): LeadToolCore {
               now,
             });
           }
-          if (hadTeam) requireCurrentMemberRead(team, me, "team-init");
+          if (hadTeam) {
+            const caller = team.members.find((entry) => entry.key === me.agentKey);
+            if (caller !== undefined && memberState(caller) === "removed") {
+              throw new ToolError({
+                error: "member_removed", agentKey: me.agentKey, teamId: me.teamId,
+                message: `member "${me.agentKey}" was removed from team "${me.teamId}"; a stopped connection cannot init or take over`,
+              });
+            }
+            requireCurrentMemberRead(team, me, "team-init");
+          }
           // ★R-1：lead_exists 错误载荷补现任 lead 的 sessionId；F-4 接管须显式传 {takeover:true}。
           if (team.leadKey !== undefined && team.leadKey !== me.agentKey && args.takeover !== true) {
             throw new ToolError({
@@ -2514,7 +2541,7 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
     // C3 容量采样（与 overview 同款惰性采样 + 判定；失败只降级为 UNKNOWN，不阻断写盘）。
     let capacity: CapacityView | null = null;
     try {
-      const sample = await sampleCapacity(deps.env, capacityCacheFile(deps.stateRoot), now);
+      const sample = await sampleCapacityWithoutCache(deps.env, capacityCacheFile(deps.stateRoot), now);
       capacity = capacityViewOf(sample, judgeCapacity(sample, deps.env));
     } catch {
       capacity = null;
@@ -3566,10 +3593,10 @@ export function registerTeamTools(
 ): void {
   const description =
     "Command family in one tool (actions: init/transfer/release/member-add/member-stop/idle/cancel/unblock/checkpoint/compact). " +
-    "action=init becomes lead (takeover:true ONLY on explicit user instruction); transfer/release move/drop the metadata lead role (a committed transfer whose new-lead notice fails returns notice_delivery_failed); " +
-    "member-add provisions an engine member (lead only; duty (optional, v0.10.0) declares what the member is responsible for — one line, <=120 chars, kept on the team.json member row and shown on xc_overview member rows / the xc_read handoff roster); member-stop removes a member, requeues its open tasks and returns its unclaimed dispatches (pending tasks reserved via `to`) to the shared pending pool — both with creator receipts — and (default archive:true) writes .crosschat/archive/<name>/ first (C4); " +
+    "action=init becomes lead (takeover:true ONLY on explicit user instruction); an in-roster removed caller is rejected with member_removed; transfer/release move/drop the metadata lead role (a committed transfer whose new-lead notice fails returns notice_delivery_failed); " +
+    "member-add provisions an engine member (lead only; duty (optional, v0.10.0) declares what the member is responsible for — one line, <=120 chars, kept on the team.json member row and shown on xc_overview member rows / the xc_read handoff roster); member-stop removes a member, requeues its open tasks and returns its unclaimed dispatches (pending tasks reserved via `to`) to the shared pending pool — both with creator receipts — and (default archive:true) writes .crosschat/archive/<name>/ first (C4); the stop fact commits before notices, and retries repair missing notices by their preallocated ids without rewriting the archive (noticeDelivery complete/repaired/unknown); " +
     "idle reports idleness to the lead; cancel cancels a task (lead or creator), and cancelling an already-cancelled task reissues any missing manual or dependency-deadlock receipts; unblock restores a blocked task: when the member has executing tasks it defaults to claimed and queues behind them (the member may explicitly xc_report(in_progress) to run in parallel; lead/creator/claimant); otherwise it returns to the preBlocked status, with an unblock-notice to the claimant; a committed board change whose notice fails returns notice_delivery_failed; " +
-    "checkpoint writes a 7-section handoff checkpoint to .crosschat/checkpoints/<you>/<ISO>.md server-side (keeps the newest 20 per member; note goes into section 7); " +
+    "checkpoint writes a 7-section handoff checkpoint to .crosschat/checkpoints/<you>/<ISO>.md server-side (keeps the newest 20 per member; note goes into section 7; capacity is fully sampled without writing its cache); " +
     "there is no PreCompact hook on this platform, so use it before accepting compression or handing over; " +
     "compact (lead only, v0.10.1) compacts an idle engine member's context via a transient app-server (session/resume + session/compact): gates run in order not_lead/unknown_member/self_not_allowed/member_removed/interactive_unsupported (state=provisioning/failed reports member_provisioning instead)/compact_opted_out/member_busy/checkpoint_required (a fresh checkpoint within XC_COMPACT_CHECKPOINT_MAX_AGE_MIN, default 30 min, else a wake asking the member to run xc_team checkpoint first — force:true skips this gate)/compact_failed; success returns pre/post token counts and the checkpoint path used, the member gets a mailbox notice (no wake) and a catch-up wake (scene compact-resume) for messages that arrived during the compact window.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>

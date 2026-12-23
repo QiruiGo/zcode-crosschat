@@ -6,12 +6,10 @@
  *
  * v0.7.2（C9-B6 修复，25-能力反向检验）：容量挂载。PROTOCOL §5 承诺容量采样
  * 「仅在 xc_overview/xc_doctor 调用时惰性采样」——此前 doctor 这一半完全不成立
- * （既不采样也不展示）。现在 doctor 与 overview 走同一 `sampleCapacity` 入口
- * （同一 `capacity/sample.json` 缓存、同一 `XC_MEM_SAMPLE_MIN_MS` 窗口、同一
- * judgeCapacity 判定），采样/判定任何意外都按 overview 同纪律降级为「不挂载」，
- * 体检其余面不受影响。唯一写入是那份**派生缓存**（非状态真源；与 overview 共用
- * 同一文件，先跑 doctor 还能替后续 overview 暖缓存），已在模块注释与 PROTOCOL §5
- * 如实披露。
+ * （既不采样也不展示）。现在 doctor 与 overview 走同一容量采样/判定入口，但 doctor
+ * 使用禁写缓存形态：冷/过期时仍完整采样，不创建或改写 capacity/sample.json。
+ * overview 继续维护派生缓存。采样/判定任何意外都按 overview 同纪律降级为
+ * 「不挂载」，体检其余面不受影响。
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 // v0.8.1（M01 修复）：zod **只作类型**导入（编译期擦除，不进 bundle）。
@@ -28,7 +26,7 @@ import {
   judgeCapacity,
   memWarnWatermarkInfoFromEnv,
   MEM_WATERMARK_FALLBACK_WARNING,
-  sampleCapacity,
+  sampleCapacityWithoutCache,
   type CapacitySample,
   type CapacityVerdict,
 } from "../core/capacity.js";
@@ -72,7 +70,7 @@ export interface DoctorReport {
   guidance: string;
 }
 
-/** 容量采样缝（单测注入；生产 = sampleCapacity 真采样 + 缓存写入）。 */
+/** 容量采样缝（单测注入；生产 = 完整采样 + 禁写缓存）。 */
 export type CapacitySamplerFn = (
   env: NodeJS.ProcessEnv,
   cacheFile: string,
@@ -90,7 +88,7 @@ export async function sampleDoctorCapacity(input: {
   capacitySampler?: CapacitySamplerFn;
 }): Promise<DoctorCapacity | null> {
   try {
-    const sampler = input.capacitySampler ?? sampleCapacity;
+    const sampler = input.capacitySampler ?? sampleCapacityWithoutCache;
     const sample = await sampler(input.env, capacityCacheFile(input.stateRoot), input.now ?? Date.now());
     const verdict = judgeCapacity(sample, input.env);
     // v0.8.1（29 红队 C4-O1 修复）：XC_MEM_WARN_WATERMARK 越界（0/负数/≥1/非数字）

@@ -884,6 +884,10 @@ function formatBytes(n: number): string {
 
 // --- 采样与缓存 ---------------------------------------------------------------
 
+// v0.10.12（门禁返修）：禁写磁盘的调用方仍在进程内复用窗口期样本，避免同一进程
+// 连续 checkpoint/doctor 为每次观测重复启动 CIM；设备水位仍逐次实时刷新。
+const readOnlyCapacitySamples = new Map<string, CapacitySample>();
+
 /** 缓存文件路径（paths.ts 本版不动，构建器放本模块）：`<.crosschat>/capacity/sample.json`。 */
 export function capacityCacheFile(stateRoot: string): string {
   return join(stateRoot, 'capacity', 'sample.json');
@@ -911,6 +915,17 @@ function watermarkOf(totalBytes: number, freeBytes: number): number {
  */
 export async function sampleCapacity(env: NodeJS.ProcessEnv, cacheFile: string, now: number): Promise<CapacitySample> {
   return sampleCapacityWithSampler(env, cacheFile, now, () => takeFreshSample(now, stateRootFromCacheFile(cacheFile)));
+}
+
+/** v0.10.12-11: full sampling for read-only callers; a cold/expired cache is never written. */
+export async function sampleCapacityWithoutCache(env: NodeJS.ProcessEnv, cacheFile: string, now: number): Promise<CapacitySample> {
+  return sampleCapacityWithSampler(
+    env, cacheFile, now,
+    () => takeFreshSample(now, stateRootFromCacheFile(cacheFile)),
+    readOsWatermark,
+    false,
+    readOnlyCapacitySamples,
+  );
 }
 
 /**
@@ -956,19 +971,31 @@ export async function sampleCapacityWithSampler(
   now: number,
   sampler: (now: number) => CapacitySample | Promise<CapacitySample>,
   osReader: () => OsWatermark = readOsWatermark,
+  writeCache = true,
+  memoryCache?: Map<string, CapacitySample>,
 ): Promise<CapacitySample> {
   const minMs = memSampleMinMsFromEnv(env);
   if (minMs > 0) {
+    const memoryCached = memoryCache?.get(cacheFile);
+    if (memoryCached !== undefined && memoryCached.sampledAt <= now && now - memoryCached.sampledAt < minMs) {
+      const live = osReader();
+      const totalBytes = Number.isFinite(live.totalBytes) && live.totalBytes > 0 ? live.totalBytes : memoryCached.totalBytes;
+      const freeBytes = Number.isFinite(live.freeBytes) && live.freeBytes >= 0 ? live.freeBytes : memoryCached.freeBytes;
+      return { ...memoryCached, totalBytes, freeBytes, watermark: watermarkOf(totalBytes, freeBytes) };
+    }
+    memoryCache?.delete(cacheFile);
     const cached = await readSampleCache(cacheFile, now, minMs);
     if (cached !== null) {
       const live = osReader();
       const totalBytes = Number.isFinite(live.totalBytes) && live.totalBytes > 0 ? live.totalBytes : cached.totalBytes;
       const freeBytes = Number.isFinite(live.freeBytes) && live.freeBytes >= 0 ? live.freeBytes : cached.freeBytes;
+      memoryCache?.set(cacheFile, cached);
       return { ...cached, totalBytes, freeBytes, watermark: watermarkOf(totalBytes, freeBytes) };
     }
   }
   const fresh = await sampler(now);
-  await writeSampleCache(cacheFile, fresh).catch(() => undefined); // 缓存尽力而为，失败不影响返回
+  if (writeCache) await writeSampleCache(cacheFile, fresh).catch(() => undefined); // 缓存尽力而为，失败不影响返回
+  else if (minMs > 0) memoryCache?.set(cacheFile, fresh);
   return fresh;
 }
 
