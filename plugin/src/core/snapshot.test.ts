@@ -86,16 +86,14 @@ describe("env 防御解析（V7 / V18 同口径）", () => {
 });
 
 describe("buildSnapshot（§7.3.1 v2 形状）", () => {
-  it("非法 XC_INBOUND_MODE 与运行时同源报 hold/env，并写一条审计", async () => {
+  it("非法 XC_INBOUND_MODE 与运行时同源报 hold/env，快照读取不写审计", async () => {
     const team = await seedTeam();
     const snap = await buildSnapshot(root, team, { env: { XC_INBOUND_MODE: "yolo" } });
     expect(snap.engine).toMatchObject({ inboundMode: "hold", inboundSource: "env" });
-    expect(policyAudits()).toEqual([
-      expect.objectContaining({ source: "env", reason: "not-an-enum-value", raw: "yolo" }),
-    ]);
+    expect(policyAudits()).toEqual([]);
   });
 
-  it("未设写法与合法 policy.json 同源报告实际来源", async () => {
+  it("未设写法与合法 policy.json 同源报告实际来源，快照读取不写审计", async () => {
     const team = await seedTeam();
     const unset = await buildSnapshot(root, team, { env: { XC_INBOUND_MODE: "${user_config.inbound_mode}" } });
     expect(unset.engine).toMatchObject({ inboundMode: "accept", inboundSource: "default" });
@@ -104,9 +102,7 @@ describe("buildSnapshot（§7.3.1 v2 形状）", () => {
     await writeInboundPolicy(root, "default", "refuse");
     const policy = await buildSnapshot(root, team, { env: { XC_INBOUND_MODE: "true" } });
     expect(policy.engine).toMatchObject({ inboundMode: "refuse", inboundSource: "policy" });
-    expect(policyAudits()).toEqual([
-      expect.objectContaining({ source: "env", reason: "not-an-enum-value", shadowedBy: "policy" }),
-    ]);
+    expect(policyAudits()).toEqual([]);
   });
 
   it("v0.9（G-6 钩子侧热生效）：Stop 钩子每次收尾经 buildSnapshot 现读 config.json——改文件即改 wake 显示", async () => {

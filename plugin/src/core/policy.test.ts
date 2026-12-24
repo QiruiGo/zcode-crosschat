@@ -6,13 +6,16 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_INBOUND_MODE,
+  INBOUND_MODE_PLACEHOLDER,
   appendHeldMessage,
   acceptHeldMessages,
   discardHeldMessages,
   heldInboxFile,
+  inboundHoldReceipt,
   inboundModeFromEnv,
   policyFile,
   readHeldMessages,
@@ -47,6 +50,42 @@ describe("inboundModeFromEnv（未设用默认；显式非法值隔离）", () =
   });
 });
 
+describe("未展开模板豁免只认清单声明的占位符", () => {
+  const manifest = JSON.parse(
+    readFileSync(fileURLToPath(new URL("../../.zcode-plugin/plugin.json", import.meta.url)), "utf8"),
+  ) as { mcpServers: { crosschat: { env: Record<string, string> } } };
+
+  it("占位符常量与插件清单里的声明逐字一致", () => {
+    expect(INBOUND_MODE_PLACEHOLDER).toBe(manifest.mcpServers.crosschat.env["XC_INBOUND_MODE"]);
+    expect(INBOUND_MODE_PLACEHOLDER).toBe("${user_config.inbound_mode}");
+  });
+
+  it.each([INBOUND_MODE_PLACEHOLDER, `  ${INBOUND_MODE_PLACEHOLDER}  `])(
+    "声明的真实占位符 %j 视为未设置 → 默认 accept 且不审计",
+    async (raw) => {
+      expect(inboundModeFromEnv(raw)).toBe(DEFAULT_INBOUND_MODE);
+      expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: raw })).toEqual({
+        mode: "accept", source: "default",
+      });
+      expect(policyAudits()).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["${user_config.}", "<redacted: 15 chars>"],
+    ["${user_config.other_setting}", "<redacted: 28 chars>"],
+    ["${user_config.inbound_mode", "<redacted: 26 chars>"],
+  ])("非声明模板或畸形写法 %j 按非法值隔离（not-an-enum-value）", async (raw, shown) => {
+    expect(inboundModeFromEnv(raw)).toBe("hold");
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: raw })).toEqual({
+      mode: "hold", source: "env", reason: "not-an-enum-value", raw: shown,
+    });
+    expect(policyAudits()).toEqual([
+      expect.objectContaining({ teamId: "default", source: "env", reason: "not-an-enum-value", raw: shown }),
+    ]);
+  });
+});
+
 function policyAudits(): Array<Record<string, unknown>> {
   const file = join(dir, "logs", "engine.jsonl");
   if (!existsSync(file)) return [];
@@ -78,33 +117,36 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     expect(policyAudits()).toEqual([]);
   });
 
-  it.each(["true", "HOLD", " hold "])("未知 env %j → hold + 恰好一条审计", async (raw) => {
-    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: raw })).toEqual({
-      mode: "hold", source: "env", reason: "not-an-enum-value", raw,
-    });
-    expect(policyAudits()).toEqual([
-      expect.objectContaining({ teamId: "default", source: "env", reason: "not-an-enum-value", raw }),
-    ]);
-  });
+  it.each([["true", "true"], ["HOLD", "HOLD"], [" hold ", "hold"]])(
+    "未知 env %j → hold + 恰好一条审计（展示值 %j）",
+    async (raw, shown) => {
+      expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: raw })).toEqual({
+        mode: "hold", source: "env", reason: "not-an-enum-value", raw: shown,
+      });
+      expect(policyAudits()).toEqual([
+        expect.objectContaining({ teamId: "default", source: "env", reason: "not-an-enum-value", raw: shown }),
+      ]);
+    },
+  );
 
-  it("env 原值的控制字符在回执与审计中折空格，200 字符上限不变", async () => {
+  it("env 原值含控制字符或超长时按脱敏规则展示，原文不落审计", async () => {
     const raw = "bad\n\tvalue";
     expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: raw })).toEqual({
-      mode: "hold", source: "env", reason: "not-an-enum-value", raw: "bad  value",
+      mode: "hold", source: "env", reason: "not-an-enum-value", raw: "<redacted: 10 chars>",
     });
     expect(policyAudits()).toEqual([
-      expect.objectContaining({ source: "env", raw: "bad  value" }),
+      expect.objectContaining({ source: "env", raw: "<redacted: 10 chars>" }),
     ]);
     expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "x".repeat(250) }))
-      .toMatchObject({ raw: "x".repeat(200) });
+      .toMatchObject({ raw: "<redacted: 250 chars>" });
   });
 
-  it("损坏策略原值的控制字符在审计中折空格", async () => {
+  it("损坏策略原值含控制字符时按脱敏规则展示", async () => {
     mkdirSync(join(dir, "teams", "default"), { recursive: true });
     writeFileSync(policyFile(dir, "default"), '{\r\n"mode":\t"bad"}', "utf8");
     expect(await readInboundPolicy(dir, "default", {})).toMatchObject({ mode: "hold", source: "policy" });
     expect(policyAudits()).toEqual([
-      expect.objectContaining({ source: "policy", raw: '{  "mode": "bad"}' }),
+      expect.objectContaining({ source: "policy", raw: "<redacted: 17 chars>" }),
     ]);
   });
 
@@ -112,7 +154,7 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     await writeInboundPolicy(dir, "default", "accept");
     writeFileSync(policyFile(dir, "default"), "not json{", "utf8");
     expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "refuse" })).toEqual({
-      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "not json{",
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "<redacted: 9 chars>",
     });
     expect(policyAudits()).toEqual([
       expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record" }),
@@ -123,7 +165,7 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     await writeInboundPolicy(dir, "default", "accept");
     writeFileSync(policyFile(dir, "default"), JSON.stringify({ mode: "block-everything" }), "utf8");
     expect(await readInboundPolicy(dir, "default", {})).toEqual({
-      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: JSON.stringify({ mode: "block-everything" }),
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "<redacted: 27 chars>",
     });
     expect(policyAudits()).toEqual([
       expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record" }),
@@ -151,7 +193,7 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     await writeInboundPolicy(dir, "default", "accept");
     writeFileSync(policyFile(dir, "default"), "\uFEFFnot json{", "utf8");
     expect(await readInboundPolicy(dir, "default", {})).toEqual({
-      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "\uFEFFnot json{",
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "<redacted: 9 chars>",
     });
     expect(policyAudits()).toEqual([
       expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record" }),
@@ -175,10 +217,10 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     mkdirSync(join(dir, "teams", "default"), { recursive: true });
     writeFileSync(policyFile(dir, "default"), "{not json", "utf8");
     expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "true" })).toEqual({
-      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "{not json",
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "<redacted: 9 chars>",
     });
     expect(policyAudits()).toEqual([
-      expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record", raw: "{not json" }),
+      expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record", raw: "<redacted: 9 chars>" }),
       expect.objectContaining({
         teamId: "default", source: "env", reason: "not-an-enum-value", raw: "true", shadowedBy: "policy",
       }),
@@ -193,6 +235,110 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     expect(policyAudits()).toEqual([
       expect.objectContaining({ teamId: "default", source: "policy", reason: "unreadable" }),
     ]);
+  });
+
+  it("audit='never'：非法 env 与损坏策略文件都只解析、不写审计", async () => {
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "true" }, "never")).toEqual({
+      mode: "hold", source: "env", reason: "not-an-enum-value", raw: "true",
+    });
+    expect(policyAudits()).toEqual([]);
+
+    mkdirSync(join(dir, "teams", "default"), { recursive: true });
+    writeFileSync(policyFile(dir, "default"), "{not json", "utf8");
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "true" }, "never")).toEqual({
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "<redacted: 9 chars>",
+    });
+    expect(policyAudits()).toEqual([]);
+  });
+
+  it("audit='non-accept'：合法策略 accept 不写审计，损坏策略 hold 照常写隔离审计", async () => {
+    await writeInboundPolicy(dir, "default", "accept");
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "true" }, "non-accept")).toEqual({
+      mode: "accept", source: "policy",
+    });
+    expect(policyAudits()).toEqual([]);
+
+    writeFileSync(policyFile(dir, "default"), "{not json", "utf8");
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "true" }, "non-accept")).toEqual({
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "<redacted: 9 chars>",
+    });
+    expect(policyAudits()).toEqual([
+      expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record", raw: "<redacted: 9 chars>" }),
+      expect.objectContaining({
+        teamId: "default", source: "env", reason: "not-an-enum-value", raw: "true", shadowedBy: "policy",
+      }),
+    ]);
+  });
+
+  it("audit='non-accept'：env 非法导致 hold 时照常写环境值审计", async () => {
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "true" }, "non-accept")).toEqual({
+      mode: "hold", source: "env", reason: "not-an-enum-value", raw: "true",
+    });
+    expect(policyAudits()).toEqual([
+      expect.objectContaining({ teamId: "default", source: "env", reason: "not-an-enum-value", raw: "true" }),
+    ]);
+  });
+});
+
+describe("policyRaw 展示规则（短安全值原样，其余只披露码点数）", () => {
+  function engineLogText(): string {
+    const file = join(dir, "logs", "engine.jsonl");
+    return existsSync(file) ? readFileSync(file, "utf8") : "";
+  }
+
+  it("短的拼错枚举值原样展示（审计与回执同源）", async () => {
+    const res = await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "ture" });
+    expect(res).toEqual({ mode: "hold", source: "env", reason: "not-an-enum-value", raw: "ture" });
+    expect(policyAudits()).toEqual([expect.objectContaining({ raw: "ture" })]);
+    expect(inboundHoldReceipt(res).details).toEqual({ policyReason: "not-an-enum-value", policyRaw: "ture" });
+    expect(inboundHoldReceipt(res).hint).toContain('"ture"');
+  });
+
+  it("16 个安全字符原样展示，17 个转脱敏", async () => {
+    const safe16 = "a".repeat(16);
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: safe16 }))
+      .toMatchObject({ raw: safe16 });
+    const safe17 = "a".repeat(17);
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: safe17 }))
+      .toMatchObject({ raw: "<redacted: 17 chars>" });
+  });
+
+  it("含空格长串、Bearer 合成值、非 ASCII 值都写成 <redacted: N chars>，原文不进审计与回执", async () => {
+    const secret = `Bearer ${"k7Qx".repeat(8)}`;
+    const cases: Array<[string, string]> = [
+      ["not a valid mode value", "<redacted: 22 chars>"],
+      [secret, "<redacted: 39 chars>"],
+      ["非法值", "<redacted: 3 chars>"],
+      ["坏😀", "<redacted: 2 chars>"],
+    ];
+    for (const [raw, shown] of cases) {
+      const res = await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: raw });
+      expect(res).toEqual({ mode: "hold", source: "env", reason: "not-an-enum-value", raw: shown });
+      const receipt = inboundHoldReceipt(res);
+      expect(receipt.details).toEqual({ policyReason: "not-an-enum-value", policyRaw: shown });
+      expect(receipt.hint).toContain(JSON.stringify(shown));
+      expect(JSON.stringify(receipt)).not.toContain(raw);
+    }
+    const log = engineLogText();
+    expect(log).not.toContain(secret);
+    expect(log).not.toContain("not a valid mode value");
+    expect(log).not.toContain("非法值");
+  });
+
+  it("损坏策略文件的原值走同一规则：短安全值原样，含凭据内容只披露码点数", async () => {
+    mkdirSync(join(dir, "teams", "default"), { recursive: true });
+    writeFileSync(policyFile(dir, "default"), "notjson", "utf8");
+    expect(await readInboundPolicy(dir, "default", {})).toEqual({
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "notjson",
+    });
+
+    const secret = `{"mode":"accept","token":"sk-live-SECRET-0123456789"`;
+    writeFileSync(policyFile(dir, "default"), secret, "utf8");
+    const res = await readInboundPolicy(dir, "default", {});
+    const shown = `<redacted: ${Array.from(secret.trim()).length} chars>`;
+    expect(res).toEqual({ mode: "hold", source: "policy", reason: "not-a-mode-record", raw: shown });
+    expect(inboundHoldReceipt(res).details).toEqual({ policyReason: "not-a-mode-record", policyRaw: shown });
+    expect(engineLogText()).not.toContain("sk-live-SECRET-0123456789");
   });
 });
 

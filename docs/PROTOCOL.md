@@ -2091,7 +2091,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 
 ### 24.2 队内入站策略 fail-closed（v0.10.13）
 
-- 未设判定：环境值缺省、空串、纯空白、`unset`（忽略大小写与首尾空白）或未展开的 `${user_config.*}` 模板均视为未设置；仅在未设置时走默认 `accept`。合法值仍为大小写敏感的 `accept` / `hold` / `refuse`。
-- 合法 `policy.json` 优先于环境值；文件不存在才读环境值。非法环境值一律 `hold` 并审计 `policy-invalid{source:"env",reason:"not-an-enum-value",raw}`；若合法策略文件覆盖它，仍写同事件并带 `shadowedBy:"policy"`。损坏、非模式记录或不可读的策略文件一律 `hold` 并审计 `policy-invalid{source:"policy",reason:"not-a-mode-record"|"unreadable"}`，不回落合法环境值；策略文件损坏或不可读时，非法环境值同样写该环境值事件并带 `shadowedBy:"policy"`。
-- 隔离回执一律带 `policyReason` 与修复指引；有原始内容时带 `policyRaw`（控制字符折空格后再截断，最多 200 字符），不可读时不带。快照与运行时读取同一策略解析器（`inboundSource` 标明来源），避免展示面与裁决面分叉。
-- **升级提示**：若升级后发现队内自由消息被隔离，按原因处置：环境值非法就把配置值改成 `accept` / `hold` / `refuse` 之一；策略文件损坏或不可读就修好或删除该文件（损坏文件改成 `{"mode":"accept"}`、`hold` 或 `refuse`）。已隔离消息可在 `xc_review` 查看并处置。协议帧不受自由消息入站模式影响。
+- 未设判定：环境值缺省、空串、纯空白、`unset`（忽略大小写与首尾空白）或插件清单声明的完整占位符 `${user_config.inbound_mode}`（逐字一致，允许首尾空白）视为未设置；仅在未设置时走默认 `accept`。其它 `${user_config.*}` 模板、空字段（`${user_config.}`）与缺括号的畸形写法一律按非法环境值隔离，原因 `not-an-enum-value`。合法值仍为大小写敏感的 `accept` / `hold` / `refuse`。
+- 合法 `policy.json` 优先于环境值；文件不存在才读环境值。非法环境值一律 `hold` 并审计 `policy-invalid{source:"env",reason:"not-an-enum-value",raw}`；若合法策略文件覆盖它，仍写同事件并带 `shadowedBy:"policy"`。损坏、非模式记录或不可读的策略文件一律 `hold` 并审计 `policy-invalid{source:"policy",reason:"not-a-mode-record"|"unreadable"}`，不回落合法环境值；策略文件损坏或不可读时，非法环境值同样写该环境值事件并带 `shadowedBy:"policy"`。审计只在裁决入口写一次：守卫层（`guards.ts`）与内核前置裁决（`tools-relay.ts`）各在其裁决入口写；守卫放行后内核的二次读取若仍为 `accept` 则不写，若得到非 `accept`（如策略文件在两次读取之间损坏或改判导致隔离）则照常写该次隔离对应的审计；快照读取不写。裁决结论只经进程内私有标记传递，不认入参里的普通字段。因此一次裁决里的非法环境值审计恰好一条（带 `shadowedBy:"policy"` 时也是同一条），快照刷新不追加。
+- 因配置异常被隔离的回执（非法环境值、策略文件损坏或不可读）一律带 `policyReason` 与修复指引；按配置正常 hold 的回执不带这两项，回执文本写明来源与处置办法。有诊断展示值时带 `policyRaw`，不可读时不带。`policyRaw` 的展示规则（环境值非法与策略文件损坏/非模式记录两个来源统一）：原值去首尾空白后不超过 16 个 Unicode 码点且只含字母、数字、连字符、下划线、点，就原样展示；否则写成 `<redacted: N chars>`，`N` 为去首尾空白后的码点数。审计事件、回执字段与提示文案只用这一产出，不落原文。快照与运行时读取同一策略解析器（`inboundSource` 标明来源），避免展示面与裁决面分叉。
+- **升级提示**：若升级后发现队内自由消息被隔离，按原因处置：环境值非法就把配置值改成 `accept` / `hold` / `refuse` 之一；策略文件损坏或不可读就修好或删除该文件（损坏文件改成 `{"mode":"accept"}`、`{"mode":"hold"}` 或 `{"mode":"refuse"}`）。已隔离消息可在 `xc_review` 查看并处置。协议帧不受自由消息入站模式影响。

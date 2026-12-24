@@ -508,6 +508,20 @@ export interface SteerAuthorizedFlag {
 export type StampOutcome = UservoiceMatch | { hit: false; reason: string };
 
 /**
+ * 入站策略「守卫已裁决」结论的内部承载（v0.10.13 第四代 I 线评审修订）：
+ * 以入参对象为键的模块私有 WeakSet。守卫层（guards.ts）裁决放行后调用
+ * {@link markInboundPolicyAdjudicated} 标记实际传给内核的入参对象；内核只认
+ * WeakSet 成员，不认入参里的任何普通字段——外部调用方无法通过入参伪造。
+ */
+const inboundPolicyAdjudicatedArgs = new WeakSet<object>();
+
+/** 守卫层裁决放行后标记入参对象（内部边界，不入 RelayShape/zod 工具面参数）。 */
+export function markInboundPolicyAdjudicated<T extends object>(args: T): T {
+  inboundPolicyAdjudicatedArgs.add(args);
+  return args;
+}
+
+/**
  * v0.9.9（V098-02）：**steer 权限闸**（S4：仅 lead 或 origin=user 用户原话）——
  * 编排层与内核层共用的判定出口（审计 + 结构化拒绝；通过则静默返回）。
  *
@@ -1025,10 +1039,17 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
 
         // 入站策略（§7.4-I4）：chat 路径前置裁决（与 guards.ts guardedMessage 同口径；
         // 组装链包装时 accept 双读无害、hold/refuse 外层短路后内层不可达）。
+        // 审计只在裁决入口写一次：直调内核（无守卫层）时本处是裁决入口，写审计；
+        // 守卫层已裁决并放行时（模块私有 WeakSet 标记，入参普通字段不可伪造），
+        // 二次读取仅在结果为 accept 时不写审计；得到非 accept（如两次读取之间策略
+        // 文件损坏或改判）时照常写该次隔离对应的审计。
         // hold 暂存件保留 urgent（审阅接受后插队不丢）；refuse 回写白名单帧不唤醒。
         // v0.7（C6）：C6/C7 协议帧免入站策略（PROTOCOL §9「协议帧不受影响」口径；
         // 转办/审批帧的控制点是审批门，不是入站策略——hold 会让请求永远躺隔离区）。
-        const policy = await readInboundPolicy(stateRoot, me.teamId, env);
+        const policyAdjudicated = inboundPolicyAdjudicatedArgs.has(args);
+        const policy = await readInboundPolicy(
+          stateRoot, me.teamId, env, policyAdjudicated ? 'non-accept' : 'always',
+        );
         if (policy.mode === "hold" && toolFrameType === undefined) {
           const { hint: policyHint, details: policyDetails } = inboundHoldReceipt(policy);
           // Capture the recipient binding before taking the lock. The locked

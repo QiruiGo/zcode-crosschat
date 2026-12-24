@@ -35,7 +35,7 @@ import { dirname, join } from 'node:path';
 import { stripLeadingBom, writeFileAtomic } from './atomic.js';
 import { appendJsonl, readJsonl, type MalformedLine } from './jsonl.js';
 import { appendMailboxLocked } from './mailbox.js';
-import { logEngineEvent } from './log.js';
+import { logEngineEvent, type EngineEvent } from './log.js';
 import { sanitizeKey } from './sanitize.js';
 import { isRecord, type TeamMessage } from './types.js';
 
@@ -67,27 +67,38 @@ function isInboundMode(value: unknown): value is InboundMode {
   return typeof value === 'string' && (INBOUND_MODES as readonly string[]).includes(value);
 }
 
-/** 未展开的用户配置模板按未设处理，避免宿主展开差异隔离全队。 */
-const UNEXPANDED_TEMPLATE_RE = /^\$\{user_config\.[^}]*\}$/;
+/** 插件清单声明的入站模式占位符（唯一字面量；未展开时视为未设置）。 */
+export const INBOUND_MODE_PLACEHOLDER = '${user_config.inbound_mode}';
 
 type InboundEnvValue =
   | { state: 'unset' }
   | { state: 'valid'; mode: InboundMode }
   | { state: 'invalid'; raw: string };
 
-/** 与 peer 的未设判定对齐；合法枚举仍保持队内原有的大小写敏感与精确匹配。 */
+/** 与 peer 的未设判定对齐；合法枚举仍保持队内原有的大小写敏感与精确匹配。
+ *  模板豁免只认清单声明的完整占位符（逐字一致，允许首尾空白）；其它模板、
+ *  空字段与缺括号的畸形写法一律按非法值隔离。 */
 function classifyInboundEnv(raw: string | undefined | null): InboundEnvValue {
   if (raw === undefined || raw === null) return { state: 'unset' };
   const value = raw.trim();
-  if (value === '' || value.toLowerCase() === 'unset' || UNEXPANDED_TEMPLATE_RE.test(value)) {
+  if (value === '' || value.toLowerCase() === 'unset' || value === INBOUND_MODE_PLACEHOLDER) {
     return { state: 'unset' };
   }
   return isInboundMode(raw) ? { state: 'valid', mode: raw } : { state: 'invalid', raw };
 }
 
-/** 回执与审计只保留可单行展示的原值；控制字符折空格后再截断。 */
+/** 诊断面展示规则：去首尾空白后不超过 16 个码点且只含字母、数字、连字符、
+ *  下划线、点，才原样展示；其余只披露码点数，绝不落原文。 */
+const POLICY_RAW_MAX_SAFE_CODE_POINTS = 16;
+const POLICY_RAW_SAFE_RE = /^[A-Za-z0-9._-]*$/;
+
 function policyRaw(value: string): string {
-  return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 200);
+  const trimmed = value.trim();
+  const codePoints = Array.from(trimmed).length;
+  if (codePoints <= POLICY_RAW_MAX_SAFE_CODE_POINTS && POLICY_RAW_SAFE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return `<redacted: ${codePoints} chars>`;
 }
 
 /** 环境变量未设时用缺省值；显式非法值隔离，绝不静默放行。 */
@@ -113,26 +124,37 @@ export interface InboundPolicyResolution {
   source: 'policy' | 'env' | 'default';
   /** 非法配置的机器可读原因；仅异常分支携带。 */
   reason?: InboundPolicyReason;
-  /** 非法配置的截断原值（控制字符已折空格）；env 非法与策略文件损坏分支携带，不可读时不带。 */
+  /** 非法配置的诊断展示值（短安全值原样，其余 `<redacted: N chars>`）；env 非法与策略文件损坏分支携带，不可读时不带。 */
   raw?: string;
 }
+
+/** `policy-invalid` 审计写入模式：`always` 每次解析都写；`non-accept` 仅解析结果不是
+ *  `accept` 时写；`never` 不写。 */
+export type InboundPolicyAuditMode = 'always' | 'non-accept' | 'never';
 
 /**
  * 解析一个团队的队内入站模式（无锁读取）：
  * 1. policy.json 存在且合法时以文件为准；
  * 2. 文件不存在时才读取 XC_INBOUND_MODE；
  * 3. env 也未设时用缺省 accept。
- * 显式非法 env、损坏或不可读的 policy.json 一律 hold，并各写一条审计。
+ * 显式非法 env、损坏或不可读的 policy.json 一律 hold。
+ *
+ * `audit` 控制 `policy-invalid` 审计的写入时机：`always`（默认，裁决入口用）每次解析都写；
+ * `non-accept`（守卫已裁决放行后的内核二次读取用）仅在本次解析结果不是 `accept` 时写——
+ * 若两次读取之间策略文件损坏或改判导致隔离，照常写该次隔离对应的审计；
+ * `never`（快照读取用）不写，避免每次快照刷新追加审计。
  */
 export async function readInboundPolicy(
   stateRoot: string,
   teamId: string,
   env: NodeJS.ProcessEnv = process.env,
+  audit: InboundPolicyAuditMode = 'always',
 ): Promise<InboundPolicyResolution> {
   const envValue = classifyInboundEnv(env['XC_INBOUND_MODE']);
-  const auditInvalidEnv = async (shadowedBy?: 'policy'): Promise<void> => {
+  const pending: EngineEvent[] = [];
+  const queueInvalidEnv = (shadowedBy?: 'policy'): void => {
     if (envValue.state !== 'invalid') return;
-    await logEngineEvent(stateRoot, {
+    pending.push({
       event: 'policy-invalid',
       teamId,
       source: 'env',
@@ -141,6 +163,13 @@ export async function readInboundPolicy(
       ...(shadowedBy === undefined ? {} : { shadowedBy }),
     });
   };
+  const finish = async (resolution: InboundPolicyResolution): Promise<InboundPolicyResolution> => {
+    const write = audit === 'always' || (audit === 'non-accept' && resolution.mode !== 'accept');
+    if (write) {
+      for (const event of pending) await logEngineEvent(stateRoot, event);
+    }
+    return resolution;
+  };
 
   let raw: string;
   try {
@@ -148,50 +177,50 @@ export async function readInboundPolicy(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       // 不可读策略按隔离处理；审计原因后不再回落 env，非法 env 同样留痕。
-      await logEngineEvent(stateRoot, {
+      pending.push({
         event: 'policy-invalid', teamId, source: 'policy', reason: 'unreadable', error: String(error),
       });
-      await auditInvalidEnv('policy');
-      return { mode: 'hold', source: 'policy', reason: 'unreadable' };
+      queueInvalidEnv('policy');
+      return finish({ mode: 'hold', source: 'policy', reason: 'unreadable' });
     }
-    if (envValue.state === 'unset') return { mode: DEFAULT_INBOUND_MODE, source: 'default' };
+    if (envValue.state === 'unset') return finish({ mode: DEFAULT_INBOUND_MODE, source: 'default' });
     if (envValue.state === 'invalid') {
-      await auditInvalidEnv();
-      return { mode: 'hold', source: 'env', reason: 'not-an-enum-value', raw: policyRaw(envValue.raw) };
+      queueInvalidEnv();
+      return finish({ mode: 'hold', source: 'env', reason: 'not-an-enum-value', raw: policyRaw(envValue.raw) });
     }
-    return {
+    return finish({
       mode: envValue.mode,
       source: envValue.mode === DEFAULT_INBOUND_MODE ? 'default' : 'env',
-    };
+    });
   }
   try {
     const parsed = coerceInboundPolicy(JSON.parse(stripLeadingBom(raw)));
     if (parsed !== undefined) {
       // 文件仍是最终胜者，但非法 env 不能因短路而永久不可诊断。
-      await auditInvalidEnv('policy');
-      return { mode: parsed, source: 'policy' };
+      queueInvalidEnv('policy');
+      return finish({ mode: parsed, source: 'policy' });
     }
   } catch {
     /* 损坏文件统一走下方审计与隔离分支 */
   }
-  await logEngineEvent(stateRoot, {
+  pending.push({
     event: 'policy-invalid', teamId, source: 'policy', reason: 'not-a-mode-record', raw: policyRaw(raw),
   });
-  await auditInvalidEnv('policy');
-  return { mode: 'hold', source: 'policy', reason: 'not-a-mode-record', raw: policyRaw(raw) };
+  queueInvalidEnv('policy');
+  return finish({ mode: 'hold', source: 'policy', reason: 'not-a-mode-record', raw: policyRaw(raw) });
 }
 
 export interface InboundHoldReceipt {
   /** 追加到隔离回执文本末尾的修复指引；正常 hold（无异常原因）为空串。 */
   hint: string;
-  /** 回执附加字段：异常隔离带 policyReason，有原始内容时再带 policyRaw。 */
+  /** 回执附加字段：异常隔离带 policyReason，有诊断展示值（见 policyRaw 规则）时再带 policyRaw。 */
   details: { policyReason?: InboundPolicyReason; policyRaw?: string };
 }
 
 /**
  * 入站策略隔离回执的提示文案与结构化字段（guards.ts 与 tools-relay.ts 共用）。
- * 任何异常隔离都带 policyReason；policyRaw 只在有原始内容时带（非法 env、
- * 损坏策略文件），不可读时不带。修复指引按来源给，不含绝对路径。
+ * 任何异常隔离都带 policyReason；policyRaw 只在有诊断展示值时带（非法 env、
+ * 损坏策略文件，均按 policyRaw 规则处理），不可读时不带。修复指引按来源给，不含绝对路径。
  */
 export function inboundHoldReceipt(policy: InboundPolicyResolution): InboundHoldReceipt {
   switch (policy.reason) {

@@ -250,7 +250,8 @@ export async function buildSnapshot(
   // wakeSource 标注判定来源（file/env/default），schema 只增可选字段。
   const wakeGate = resolveWakeGate(stateRoot, env);
   // 队内入站模式与发送路径同源，避免快照把非法配置误报成 accept。
-  const inboundPolicy = await readInboundPolicy(stateRoot, team.teamId, env);
+  // 快照读取不是裁决入口，不写 policy-invalid 审计（否则每次刷新都会追加）。
+  const inboundPolicy = await readInboundPolicy(stateRoot, team.teamId, env, "never");
   return {
     teamId: team.teamId,
     generatedAt: now,

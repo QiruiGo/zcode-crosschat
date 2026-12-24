@@ -39,7 +39,7 @@ import { parseToolFrameType } from "../core/toolrelay.js";
 // v0.9.9（V098-02）：hold 挡下 steer 的如实回执块（与内核 hold 分支同源，防两处漂移）
 // + steer 权限闸（直调组装链核心时的第二道防线）。tools-relay.ts 对本模块只有
 // type-only 反向依赖（ToolDeps），无运行时环。
-import { authorizeSteerForTeamAxis, revalidateSteerAuthority, resolveMessageRefs, steerHeldReceipt, validateReplyTarget, type SteerAuthorizedFlag } from "./tools-relay.js";
+import { authorizeSteerForTeamAxis, markInboundPolicyAdjudicated, revalidateSteerAuthority, resolveMessageRefs, steerHeldReceipt, validateReplyTarget, type SteerAuthorizedFlag } from "./tools-relay.js";
 import type { RelayArgs } from "./tools-relay.js";
 import type { ToolCore, ToolDeps } from "./core.js";
 import type { TeamMessage } from "../core/types.js";
@@ -64,6 +64,15 @@ function chatExtrasOf(args: Parameters<ToolCore["xc_message"]>[0]): ChatExtras {
     ...(args.sourceTaskId !== undefined ? { sourceTaskId: args.sourceTaskId } : {}),
     ...(args.sourceAttemptId !== undefined ? { sourceAttemptId: args.sourceAttemptId } : {}),
   };
+}
+
+/** 剥掉入参里同名的普通字段：裁决结论只经模块私有 WeakSet 传递，外部字段一律丢弃
+ *  （直通分支同样不带它进入内核）。 */
+function stripInjectedPolicyFlag<T extends object>(args: T): T {
+  if (!Object.prototype.hasOwnProperty.call(args, "inboundPolicyAdjudicated")) return args;
+  const copy = { ...args } as Record<string, unknown>;
+  delete copy["inboundPolicyAdjudicated"];
+  return copy as T;
 }
 
 /**
@@ -122,7 +131,8 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
    * 成员→成员 steer 在生产路径到不了本层（编排层权限闸已拒 + 审计，隔离区都不进）；
    * 直调组装链核心的 steer 由本层第二道闸兜底（见下方 steerAuthorized）。 */
   const guardedMessage: ToolCore["xc_message"] = (args, connectionKey) =>
-    gated(args, connectionKey, async (a, ck) => {
+    gated(args, connectionKey, async (rawArgs, ck) => {
+      const a = stripInjectedPolicyFlag(rawArgs);
       const me = identityStore.require(ck);
       // Production preflight: replyTo must be rejected before hold/refuse can write.
       let replyParent: TeamMessage | undefined;
@@ -165,8 +175,12 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
           await revalidateSteerAuthority(stateRoot, lockedTeam !== undefined ? leadKeyOf(lockedTeam) : null, me, toKey, steerAuthorized);
         }
       };
-      const policy = await readInboundPolicy(stateRoot, me.teamId, env);
-      if (policy.mode === "accept") return core.xc_message(inner, ck);
+      // 守卫层是裁决入口：写审计；判定放行后经模块私有 WeakSet 标记实际传给内核的
+      // 入参对象（外部无法用入参字段伪造），内核的二次读取仅在结果仍为 accept 时不写审计。
+      const policy = await readInboundPolicy(stateRoot, me.teamId, env, "always");
+      if (policy.mode === "accept") {
+        return core.xc_message(markInboundPolicyAdjudicated({ ...inner }), ck);
+      }
 
       if (policy.mode === "hold") {
         const { hint: policyHint, details: policyDetails } = inboundHoldReceipt(policy);
