@@ -9,8 +9,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createToolCore, type ToolCore } from "./core.js";
 import { identityStore } from "./identity.js";
 import { payloadOf, type ToolResult } from "./protocol.js";
-import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
+import { makeTask, newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
 import { isCurrentMail, readMailbox } from "../core/mailbox.js";
+import { handleRead } from "./tools-read.js";
 import { engineLogFile, inboxFile, teamFile } from "../core/paths.js";
 import { writeSession } from "../core/registry.js";
 import { createTeamOverviewCore } from "./tools-overview.js";
@@ -296,7 +297,9 @@ describe("v0.10.13 派单写序与补偿", () => {
 
     const retry = await dispatch("envelope-failure", OLD_PROMPT);
     expect(retry.isError).toBeFalsy();
-    expect(payloadOf(retry)["taskId"]).toBe(pending.tasks[0]!.id);
+    expect(payloadOf(retry)).toMatchObject({ taskId: pending.tasks[0]!.id, recovered: true, envelopeReused: false });
+    expect(payloadOf(retry)["deliveryState"]).toBeUndefined();
+    expect(payloadOf(retry)["messageId"]).toBe((await readMailbox(stateRoot, "default", "b"))[0]!.id);
     const sent = (await readTeam(stateRoot, "default"))!;
     expect(sent.tasks).toHaveLength(1);
     expect(sent.tasks[0]!.dispatchDelivery).toBe("sent");
@@ -325,12 +328,68 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
     expect((await engineEvents()).filter((e) => e["event"] === "dispatch-delivery-state-failed")).toHaveLength(1);
 
+    const messageId = payloadOf(first)["messageId"];
+    expect(inject.wakeHits).toBe(1);
+
     const retry = await dispatch("state-write-failure", OLD_PROMPT);
     expect(retry.isError).toBeFalsy();
+    expect(payloadOf(retry)).toMatchObject({ taskId: payloadOf(first)["taskId"], messageId, recovered: true, envelopeReused: true });
+    expect(payloadOf(retry)["deliveryState"]).toBeUndefined();
     expect(payloadOf(retry)["warnings"]).toBeUndefined();
     expect((await readTeam(stateRoot, "default"))!.tasks).toHaveLength(1);
     expect((await readTeam(stateRoot, "default"))!.tasks[0]!.dispatchDelivery).toBe("sent");
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
+    expect(inject.wakeHits).toBe(2);
+  });
+
+  it("R16 来源尝试已换：不复用失效信封，新信封送达且旧信封留箱待丢弃", async () => {
+    const team = (await readTeam(stateRoot, "default"))!;
+    const source = makeTask(team, { title: "source", prompt: "source-attempt", createdBy: "a" }, Date.now());
+    source.status = "in_progress";
+    source.assignee = "a";
+    source.attempt = 1;
+    source.attemptId = "source-attempt-1";
+    await writeTeam(stateRoot, team);
+
+    inject.failBoard = "second";
+    const first = await dispatch("stale-source-envelope", OLD_PROMPT);
+    inject.failBoard = null;
+    expect(first.isError).toBeFalsy();
+    expect(payloadOf(first)["deliveryState"]).toBe("pending");
+    const taskId = payloadOf(first)["taskId"];
+    const oldMessageId = payloadOf(first)["messageId"];
+    const teamBeforeRetry = (await readTeam(stateRoot, "default"))!;
+    const oldEnvelope = (await readMailbox(stateRoot, "default", "b"))[0]!;
+    expect(oldEnvelope).toMatchObject({ id: oldMessageId, taskId, sourceTaskId: source.id, sourceAttemptId: "source-attempt-1" });
+    expect(isCurrentMail(teamBeforeRetry, oldEnvelope)).toBe(true);
+
+    const currentSource = teamBeforeRetry.tasks.find((item) => item.id === source.id)!;
+    currentSource.attempt = 2;
+    currentSource.attemptId = "source-attempt-2";
+    await writeTeam(stateRoot, teamBeforeRetry);
+    expect(isCurrentMail(teamBeforeRetry, oldEnvelope)).toBe(false);
+
+    const retry = await dispatch("stale-source-envelope", OLD_PROMPT);
+    expect(retry.isError).toBeFalsy();
+    expect(payloadOf(retry)).toMatchObject({ taskId, recovered: true, envelopeReused: false, delivered: "mailbox" });
+    expect(payloadOf(retry)["messageId"]).not.toBe(oldMessageId);
+    expect(payloadOf(retry)["deliveryState"]).toBeUndefined();
+    expect(inject.wakeHits).toBe(2);
+    const sent = (await readTeam(stateRoot, "default"))!;
+    expect(sent.tasks.find((item) => item.id === taskId)!.dispatchDelivery).toBe("sent");
+    const box = await readMailbox(stateRoot, "default", "b");
+    expect(box).toHaveLength(2);
+    expect(box[0]).toMatchObject({ id: oldMessageId });
+    expect(box[0]!.discardedAt).toBeUndefined();
+    const current = box[1]!;
+    expect(current).toMatchObject({ id: payloadOf(retry)["messageId"], taskId, sourceTaskId: source.id, sourceAttemptId: "source-attempt-2" });
+    expect(isCurrentMail(sent, current)).toBe(true);
+
+    const inbox = await handleRead({ stateRoot, workspace: root, env: {} }, { scope: "inbox" }, "conn-b");
+    expect(inbox.isError).toBeFalsy();
+    expect(payloadOf(inbox)["staleDiscarded"]).toBe(1);
+    expect(payloadOf(inbox)["messages"]).toEqual([expect.objectContaining({ id: current.id, content: current.content })]);
+    expect((await readMailbox(stateRoot, "default", "b"))[0]!.discardedAt).toEqual(expect.any(Number));
   });
 
   it("R12 已认领任务同票重派：返回 duplicate、状态如实、零写入零唤醒", async () => {
