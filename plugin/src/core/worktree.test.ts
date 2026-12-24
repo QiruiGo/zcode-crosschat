@@ -132,8 +132,75 @@ describe('worktree facts: v2 status parsing and read-only behavior', () => {
     expect(await readWorktreeFacts(dir)).toMatchObject({ untracked: 1, paths: ['newdir/'] });
     expect(parseWorktreeStatus('# branch.oid abcdef012345\0# branch.head main\0? bad\nname\0')).toMatchObject({ paths: ['bad name'] });
   });
-  it('parses unmerged paths from field 9', () => {
-    expect(parseWorktreeStatus('u UU N... 100644 100644 100644 h1 h2 h3 src/a b.ts\0')).toMatchObject({ paths: ['src/a b.ts'] });
+  it('parses unmerged paths from field 10', () => {
+    expect(parseWorktreeStatus('u UU N... 100644 100644 100644 100644 h1 h2 h3 src/a b.ts\0')).toMatchObject({ paths: ['src/a b.ts'] });
+  });
+  it('parses a SHA-1 unmerged record with a 40-character object id', () => {
+    const h1 = '1'.repeat(40);
+    const h2 = '2'.repeat(40);
+    const h3 = '3'.repeat(40);
+    const facts = parseWorktreeStatus(`u UU N... 100644 100644 100644 100644 ${h1} ${h2} ${h3} src/a.ts\0`);
+    expect(facts).toMatchObject({ total: 1, staged: 1, unstaged: 1, paths: ['src/a.ts'] });
+    expect(facts.paths[0]).not.toContain(h3);
+  });
+  it('parses a SHA-256 unmerged record with a 64-character object id without leaking ids into the path', () => {
+    const h1 = 'a'.repeat(64);
+    const h2 = 'b'.repeat(64);
+    const h3 = 'c'.repeat(64);
+    const facts = parseWorktreeStatus(`u UU N... 100644 100644 100644 100644 ${h1} ${h2} ${h3} src/a.ts\0`);
+    expect(facts).toMatchObject({ total: 1, staged: 1, unstaged: 1, paths: ['src/a.ts'] });
+    expect(facts.paths[0]).not.toContain(h3);
+    expect(facts.paths[0]).not.toMatch(/[0-9a-f]{64}/);
+  });
+  it('keeps an unmerged path containing spaces complete', () => {
+    const h1 = 'd'.repeat(64);
+    const h2 = 'e'.repeat(64);
+    const h3 = 'f'.repeat(64);
+    const facts = parseWorktreeStatus(`u UU N... 100644 100644 100644 100644 ${h1} ${h2} ${h3} src/中文 空格/a  b.ts\0`);
+    expect(facts.paths).toEqual(['src/中文 空格/a  b.ts']);
+  });
+  it('maps an untracked workspace directory itself to "." instead of an empty path', () => {
+    const facts = parseWorktreeStatus('? newdir/\0', 8, 'newdir/');
+    expect(facts).toMatchObject({ total: 1, untracked: 1, paths: ['.'], truncated: 0 });
+  });
+  it('reports the workspace directory itself as "." when it is the untracked entry', async () => {
+    const dir = temp();
+    git(dir, ['init', '-b', 'feat-x']);
+    mkdirSync(join(dir, 'newdir'));
+    writeFileSync(join(dir, 'newdir', 'a.txt'), 'a\n');
+    const facts = await readWorktreeFacts(join(dir, 'newdir'));
+    expect(facts).toMatchObject({
+      kind: 'git', branch: 'feat-x', total: 1, staged: 0, unstaged: 0, untracked: 1, paths: ['.'], truncated: 0,
+    });
+    const line = formatWorktreeLine(facts);
+    expect(line).toContain('主要：本目录（整体未跟踪）');
+    expect(line).not.toContain('主要：；');
+  });
+  it('parses a SHA-256 unmerged record from real git output without leaking object ids', async () => {
+    const dir = temp();
+    git(dir, ['init', '-b', 'feat-x', '--object-format=sha256']);
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src', 'a b.txt'), 'base\n');
+    git(dir, ['add', '.']);
+    git(dir, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'base']);
+    git(dir, ['checkout', '-b', 'other']);
+    writeFileSync(join(dir, 'src', 'a b.txt'), 'other\n');
+    git(dir, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-am', 'other']);
+    git(dir, ['checkout', 'feat-x']);
+    writeFileSync(join(dir, 'src', 'a b.txt'), 'main\n');
+    git(dir, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-am', 'main']);
+    try {
+      git(dir, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'merge', 'other']);
+    } catch {
+      // 预期合并冲突
+    }
+    const facts = await readWorktreeFacts(dir);
+    expect(facts).toMatchObject({
+      kind: 'git', branch: 'feat-x', staged: 1, unstaged: 1, total: 1, paths: ['src/a b.txt'], truncated: 0,
+    });
+    if (facts.kind === 'git') {
+      expect(facts.paths.join(' ')).not.toMatch(/[0-9a-f]{64}/);
+    }
   });
   it('merge conflicts count as both staged and unstaged once', async () => {
     const dir = repo();

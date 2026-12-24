@@ -46,7 +46,9 @@ function cleanPath(path: string): string {
 function workspacePath(path: string, prefix: string): string | null {
   if (prefix === '') return path;
   if (!path.startsWith(prefix)) return null;
-  return path.slice(prefix.length);
+  const scoped = path.slice(prefix.length);
+  // 工作区目录本身整体未跟踪时，porcelain 给出目录项本身（如 `? newdir/` 配前缀 `newdir/`）。
+  return scoped === '' ? '.' : scoped;
 }
 export function classifyGitStatusError(stderr: string): WorktreeFacts {
   const text = stderr.toLowerCase();
@@ -100,8 +102,9 @@ export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS
     } else if (record.startsWith('u ')) {
       const fields = record.split(' ');
       xy = fields[1] ?? '';
-      const pathIndex = /^[0-9a-f]{40}$/.test(fields[9] ?? '') ? 10 : 9;
-      path = fields.slice(pathIndex).join(' ');
+      // v2 未合并记录固定 10 个字段（u xy sub m1 m2 m3 mW h1 h2 h3 path），
+      // 对象号长度随仓库对象格式变化（SHA-1 40 位 / SHA-256 64 位），路径恒从下标 10 开始。
+      path = fields.slice(10).join(' ');
       const scopedPath = workspacePath(cleanPath(path), prefix);
       if (scopedPath === null) continue;
       total += 1;
@@ -274,8 +277,9 @@ export function formatWorktreeLine(facts: WorktreeFacts, includePaths = true, in
   // total 独立按状态条目累计；三类分类计数可能重叠（如同一文件 MM）。
   const counts = `本目录未提交 ${facts.total} 处（已暂存 ${facts.staged} / 未暂存 ${facts.unstaged} / 未跟踪 ${facts.untracked}）`;
   const stash = includeStash && facts.stashCount !== null ? `；stash ${facts.stashCount} 条（整仓）` : '';
-  const paths = includePaths && facts.paths.length > 0
-    ? `；主要：${facts.paths.join('、')}${facts.truncated > 0 ? ` 等 ${facts.truncated} 处` : ''}`
+  const displayPaths = facts.paths.map((path) => (path === '.' ? '本目录（整体未跟踪）' : path));
+  const paths = includePaths && displayPaths.length > 0
+    ? `；主要：${displayPaths.join('、')}${facts.truncated > 0 ? ` 等 ${facts.truncated} 处` : ''}`
     : '';
   return `工作树：${where} ${at}（整仓）；${counts}${stash}${paths}`;
 }

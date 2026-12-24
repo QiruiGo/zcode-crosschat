@@ -161,6 +161,29 @@ describe("buildSnapshot（§7.3.1 v2 形状）", () => {
     expect(snap.tasks.find((t) => t.id === t2.id)!.blockedBy).toEqual([t1.id]);
   });
 
+  it("信封待落标记：pending 保留，sent 或未带不出现（buildSnapshot 与 refreshSnapshot）", async () => {
+    const team = await seedTeam();
+    const pendingTask = makeTask(team, { title: "待落信封", prompt: "P3", createdBy: "a" }, 100);
+    pendingTask.dispatchDelivery = "pending";
+    const sentTask = makeTask(team, { title: "已落信封", prompt: "P4", createdBy: "a" }, 100);
+    sentTask.dispatchDelivery = "sent";
+    const plainTask = makeTask(team, { title: "未带标记", prompt: "P5", createdBy: "a" }, 100);
+    await writeTeam(root, team);
+
+    const snap = await buildSnapshot(root, team, { env: {} });
+    expect(snap.tasks.find((t) => t.id === pendingTask.id)!.dispatchDelivery).toBe("pending");
+    expect("dispatchDelivery" in snap.tasks.find((t) => t.id === sentTask.id)!).toBe(false);
+    expect("dispatchDelivery" in snap.tasks.find((t) => t.id === plainTask.id)!).toBe(false);
+
+    await refreshSnapshot(root, "default");
+    const file = join(root, "teams", "default", "snapshot.json");
+    const disk = JSON.parse(readFileSync(file, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    const byId = new Map(disk.tasks.map((t) => [t["id"], t]));
+    expect(byId.get(pendingTask.id)!["dispatchDelivery"]).toBe("pending");
+    expect("dispatchDelivery" in byId.get(sentTask.id)!).toBe(false);
+    expect("dispatchDelivery" in byId.get(plainTask.id)!).toBe(false);
+  });
+
   it("W2 字段缺省（v0.1.0 旧数据）→ state/identity 省略、leadKey 省略（§6.5 兼容）", async () => {
     const team = await seedTeam(); // 不带 v2 字段
     const snap = await buildSnapshot(root, team, { env: {} });

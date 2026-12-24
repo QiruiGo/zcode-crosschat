@@ -43,6 +43,17 @@ describe('worktree display integration', () => {
     expect(md).not.toContain('主要：');
     expect(md).not.toContain('src/a.ts');
   });
+  it('renders an untracked workspace root as a readable path without empty entries', () => {
+    const facts: WorktreeFacts = {
+      ...gitFacts, total: 1, staged: 0, unstaged: 0, untracked: 1, paths: ['.'], truncated: 0,
+    };
+    const h = assembleHandoff(handoff(facts));
+    expect(h.text).toContain('主要：本目录（整体未跟踪）');
+    expect(h.text).not.toContain('主要：；');
+    expect(h.text).not.toContain('、、');
+    expect(h.payload.worktree).toEqual(facts);
+    expect(buildCheckpointMarkdown(checkpoint(facts))).not.toContain('主要：');
+  });
   it('non-git facts render one degraded handoff line but no checkpoint chapter', () => {
     const facts: WorktreeFacts = { kind: 'not-git' };
     const h = assembleHandoff(handoff(facts));

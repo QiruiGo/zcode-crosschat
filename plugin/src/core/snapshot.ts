@@ -225,6 +225,7 @@ export async function buildSnapshot(
         : {}),
       evidenceCount: t.evidence.length,
       updatedAt: t.updatedAt,
+      ...(t.dispatchDelivery === "pending" ? { dispatchDelivery: "pending" as const } : {}),
       blockedBy: unsatisfiedDependencies(team.tasks, t.dependsOn),
     };
   });
