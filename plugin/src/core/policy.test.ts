@@ -112,7 +112,7 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     await writeInboundPolicy(dir, "default", "accept");
     writeFileSync(policyFile(dir, "default"), "not json{", "utf8");
     expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "refuse" })).toEqual({
-      mode: "hold", source: "policy", reason: "not-a-mode-record",
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "not json{",
     });
     expect(policyAudits()).toEqual([
       expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record" }),
@@ -123,7 +123,7 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     await writeInboundPolicy(dir, "default", "accept");
     writeFileSync(policyFile(dir, "default"), JSON.stringify({ mode: "block-everything" }), "utf8");
     expect(await readInboundPolicy(dir, "default", {})).toEqual({
-      mode: "hold", source: "policy", reason: "not-a-mode-record",
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: JSON.stringify({ mode: "block-everything" }),
     });
     expect(policyAudits()).toEqual([
       expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record" }),
@@ -151,10 +151,47 @@ describe("readInboundPolicy：policy.json > env > default", () => {
     await writeInboundPolicy(dir, "default", "accept");
     writeFileSync(policyFile(dir, "default"), "\uFEFFnot json{", "utf8");
     expect(await readInboundPolicy(dir, "default", {})).toEqual({
-      mode: "hold", source: "policy", reason: "not-a-mode-record",
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "\uFEFFnot json{",
     });
     expect(policyAudits()).toEqual([
       expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record" }),
+    ]);
+  });
+
+  it("不可读 + 非法 env → 两条审计（策略文件 unreadable，env 带 shadowedBy:policy）", async () => {
+    mkdirSync(policyFile(dir, "default"), { recursive: true });
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "true" })).toEqual({
+      mode: "hold", source: "policy", reason: "unreadable",
+    });
+    expect(policyAudits()).toEqual([
+      expect.objectContaining({ teamId: "default", source: "policy", reason: "unreadable" }),
+      expect.objectContaining({
+        teamId: "default", source: "env", reason: "not-an-enum-value", raw: "true", shadowedBy: "policy",
+      }),
+    ]);
+  });
+
+  it("损坏 + 非法 env → 两条审计（策略文件 not-a-mode-record，env 带 shadowedBy:policy）", async () => {
+    mkdirSync(join(dir, "teams", "default"), { recursive: true });
+    writeFileSync(policyFile(dir, "default"), "{not json", "utf8");
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "true" })).toEqual({
+      mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "{not json",
+    });
+    expect(policyAudits()).toEqual([
+      expect.objectContaining({ teamId: "default", source: "policy", reason: "not-a-mode-record", raw: "{not json" }),
+      expect.objectContaining({
+        teamId: "default", source: "env", reason: "not-an-enum-value", raw: "true", shadowedBy: "policy",
+      }),
+    ]);
+  });
+
+  it("不可读 + 合法 env → 只出一条策略文件审计，不写环境值审计", async () => {
+    mkdirSync(policyFile(dir, "default"), { recursive: true });
+    expect(await readInboundPolicy(dir, "default", { XC_INBOUND_MODE: "refuse" })).toEqual({
+      mode: "hold", source: "policy", reason: "unreadable",
+    });
+    expect(policyAudits()).toEqual([
+      expect.objectContaining({ teamId: "default", source: "policy", reason: "unreadable" }),
     ]);
   });
 });

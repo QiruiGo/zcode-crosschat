@@ -34,7 +34,7 @@ import { sanitizeKey } from "../core/sanitize.js";
 import { getTask, leadKeyOf, readTeam } from "../core/teamstate.js";
 import { redactSummarySecrets, toolRequestObservationMask } from "../core/mail-summary.js";
 import { memberState } from "../core/types.js";
-import { appendHeldMessage, readInboundPolicy } from "../core/policy.js";
+import { appendHeldMessage, inboundHoldReceipt, readInboundPolicy } from "../core/policy.js";
 import { parseToolFrameType } from "../core/toolrelay.js";
 // v0.9.9（V098-02）：hold 挡下 steer 的如实回执块（与内核 hold 分支同源，防两处漂移）
 // + steer 权限闸（直调组装链核心时的第二道防线）。tools-relay.ts 对本模块只有
@@ -169,14 +169,7 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
       if (policy.mode === "accept") return core.xc_message(inner, ck);
 
       if (policy.mode === "hold") {
-        const invalidEnv = policy.source === "env" && policy.reason === "not-an-enum-value";
-        const policyHint = invalidEnv
-          ? ` XC_INBOUND_MODE only accepts accept/hold/refuse; received ${JSON.stringify(policy.raw ?? "")}. `
-            + "Fix the setting or use xc_review accept."
-          : "";
-        const policyDetails = invalidEnv
-          ? { policyReason: policy.reason, policyRaw: policy.raw }
-          : {};
+        const { hint: policyHint, details: policyDetails } = inboundHoldReceipt(policy);
         // Snapshot the recipient binding before taking the lock; the locked
         // recheck must reject a same-name takeover rather than validate the
         // replacement row against itself.

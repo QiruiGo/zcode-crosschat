@@ -295,6 +295,16 @@ describe("入站策略解析（policy.json > env > default，显式非法 fail-c
       expect(payloadOf(res)).toMatchObject({ policyReason: "not-an-enum-value", policyRaw: "true" });
       expect(JSON.stringify(res)).toContain("XC_INBOUND_MODE only accepts accept/hold/refuse");
     }
+    if (name === "损坏 policy.json") {
+      expect(payloadOf(res)).toMatchObject({ policyReason: "not-a-mode-record", policyRaw: "{not json" });
+      expect(JSON.stringify(res)).toContain("not a valid mode record");
+    }
+    if (name === "不可读 policy.json") {
+      const payload = payloadOf(res);
+      expect(payload["policyReason"]).toBe("unreadable");
+      expect(payload).not.toHaveProperty("policyRaw");
+      expect(JSON.stringify(res)).toContain("could not be read");
+    }
     expect(mainInboxLines("b")).toHaveLength(0);
     expect(await readHeldMessages(stateRoot, "default", "b")).toEqual([
       expect.objectContaining({ content: "must stay quarantined" }),

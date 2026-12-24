@@ -80,7 +80,7 @@ import { DEFAULT_TEAM_ID, memberState } from "../core/types.js";
 import type { TeamMessage, TeamState } from "../core/types.js";
 import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, deleteMailboxMessagesLocked, readMailbox } from "../core/mailbox.js";
 import { getTask, readTeam, leadKeyOf, soleOpenTaskWithAttempt } from "../core/teamstate.js";
-import { appendHeldMessage, readInboundPolicy } from "../core/policy.js";
+import { appendHeldMessage, inboundHoldReceipt, readInboundPolicy } from "../core/policy.js";
 import { localPidDomain, peerInboxFile, peerKeyFile, peerRootFromEnv, readPeerBaseRecord } from "../core/peerdir.js";
 import { checkLinkContainment } from "../core/paths.js";
 import { peerRowsFromRecord, resolvePeerTarget, type PeerRow } from "../core/peeraddr.js";
@@ -1030,14 +1030,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         // 转办/审批帧的控制点是审批门，不是入站策略——hold 会让请求永远躺隔离区）。
         const policy = await readInboundPolicy(stateRoot, me.teamId, env);
         if (policy.mode === "hold" && toolFrameType === undefined) {
-          const invalidEnv = policy.source === "env" && policy.reason === "not-an-enum-value";
-          const policyHint = invalidEnv
-            ? ` XC_INBOUND_MODE only accepts accept/hold/refuse; received ${JSON.stringify(policy.raw ?? "")}. `
-              + "Fix the setting or use xc_review accept."
-            : "";
-          const policyDetails = invalidEnv
-            ? { policyReason: policy.reason, policyRaw: policy.raw }
-            : {};
+          const { hint: policyHint, details: policyDetails } = inboundHoldReceipt(policy);
           // Capture the recipient binding before taking the lock. The locked
           // recheck below must compare against this snapshot, not against the
           // same locked row it is trying to validate.

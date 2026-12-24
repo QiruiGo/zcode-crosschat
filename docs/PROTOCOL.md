@@ -2092,6 +2092,6 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 ### 24.2 队内入站策略 fail-closed（v0.10.13）
 
 - 未设判定：环境值缺省、空串、纯空白、`unset`（忽略大小写与首尾空白）或未展开的 `${user_config.*}` 模板均视为未设置；仅在未设置时走默认 `accept`。合法值仍为大小写敏感的 `accept` / `hold` / `refuse`。
-- 合法 `policy.json` 优先于环境值；文件不存在才读环境值。非法环境值一律 `hold` 并审计 `policy-invalid{source:"env",reason:"not-an-enum-value",raw}`；若合法策略文件覆盖它，仍写同事件并带 `shadowedBy:"policy"`。损坏、非模式记录或不可读的策略文件一律 `hold` 并审计 `policy-invalid{source:"policy",reason:"not-a-mode-record"|"unreadable"}`，不回落合法环境值。
-- 隔离回执带 `policyReason`、`policyRaw` 与修复指引；`policyRaw` 的控制字符折空格后再截断，最多 200 字符。快照与运行时读取同一策略解析器（`inboundSource` 标明来源），避免展示面与裁决面分叉。
-- **升级提示**：若升级后发现队内自由消息被隔离，把配置值改成 `accept` / `hold` / `refuse` 之一即可；已隔离消息可在 `xc_review` 查看并处置。协议帧不受自由消息入站模式影响。
+- 合法 `policy.json` 优先于环境值；文件不存在才读环境值。非法环境值一律 `hold` 并审计 `policy-invalid{source:"env",reason:"not-an-enum-value",raw}`；若合法策略文件覆盖它，仍写同事件并带 `shadowedBy:"policy"`。损坏、非模式记录或不可读的策略文件一律 `hold` 并审计 `policy-invalid{source:"policy",reason:"not-a-mode-record"|"unreadable"}`，不回落合法环境值；策略文件损坏或不可读时，非法环境值同样写该环境值事件并带 `shadowedBy:"policy"`。
+- 隔离回执一律带 `policyReason` 与修复指引；有原始内容时带 `policyRaw`（控制字符折空格后再截断，最多 200 字符），不可读时不带。快照与运行时读取同一策略解析器（`inboundSource` 标明来源），避免展示面与裁决面分叉。
+- **升级提示**：若升级后发现队内自由消息被隔离，按原因处置：环境值非法就把配置值改成 `accept` / `hold` / `refuse` 之一；策略文件损坏或不可读就修好或删除该文件（损坏文件改成 `{"mode":"accept"}`、`hold` 或 `refuse`）。已隔离消息可在 `xc_review` 查看并处置。协议帧不受自由消息入站模式影响。

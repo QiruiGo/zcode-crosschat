@@ -13,7 +13,7 @@
  * - forwardOf 移除守卫（v0.7：旧名垫片删除后改挂 xc_relay 主路径）；
  * - splitAxisSuffix 用例。
  */
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -287,6 +287,47 @@ describe('xc_relay 双轴路由', () => {
     await writeTeam(stateRoot, team);
     const result = await xcRelay(relayDeps(), core(), { to: 'b', msg: 'x' }, 'conn-a', false);
     expect(payloadOf_(result)['error']).toBe('member_removed');
+  });
+});
+
+// ─────────────────────────── 入站策略隔离回执 ───────────────────────────
+
+describe('xc_relay 入站策略隔离回执（策略文件损坏/不可读）', () => {
+  it('损坏 policy.json：回执带 policyReason 与 policyRaw，文本含修复指引', async () => {
+    await seedTeam();
+    bindIdentity();
+    const { policyFile } = await import('../core/policy.js');
+    mkdirSync(join(stateRoot, 'teams', 'default'), { recursive: true });
+    writeFileSync(policyFile(stateRoot, 'default'), '{not json', 'utf8');
+
+    const result = await core().xc_message({ to: 'b', msg: '被暂存' }, 'conn-a');
+    const payload = payloadOf_(result);
+    expect(payload['delivered']).toBe('held');
+    expect(payload['policy']).toBe('hold');
+    expect(payload).toMatchObject({ policyReason: 'not-a-mode-record', policyRaw: '{not json' });
+    const text = result.content[0]!.text;
+    expect(text).toContain('not a valid mode record');
+    expect(text).toContain('{"mode":"accept"}');
+    expect(text).toContain('xc_review');
+    expect(await readMailbox(stateRoot, 'default', 'b')).toHaveLength(0);
+  });
+
+  it('不可读 policy.json：回执带 policyReason 且不带 policyRaw，文本含修复指引', async () => {
+    await seedTeam();
+    bindIdentity();
+    const { policyFile } = await import('../core/policy.js');
+    mkdirSync(policyFile(stateRoot, 'default'), { recursive: true });
+
+    const result = await core().xc_message({ to: 'b', msg: '被暂存' }, 'conn-a');
+    const payload = payloadOf_(result);
+    expect(payload['delivered']).toBe('held');
+    expect(payload['policy']).toBe('hold');
+    expect(payload['policyReason']).toBe('unreadable');
+    expect(payload).not.toHaveProperty('policyRaw');
+    const text = result.content[0]!.text;
+    expect(text).toContain('could not be read');
+    expect(text).toContain('xc_review');
+    expect(await readMailbox(stateRoot, 'default', 'b')).toHaveLength(0);
   });
 });
 

@@ -104,13 +104,16 @@ export function coerceInboundPolicy(value: unknown): InboundMode | undefined {
   return isInboundMode(mode) ? mode : undefined;
 }
 
+/** 非法配置的机器可读原因。 */
+export type InboundPolicyReason = 'not-an-enum-value' | 'not-a-mode-record' | 'unreadable';
+
 export interface InboundPolicyResolution {
   mode: InboundMode;
   /** Where the mode came from (audit/diagnostics). */
   source: 'policy' | 'env' | 'default';
   /** 非法配置的机器可读原因；仅异常分支携带。 */
-  reason?: 'not-an-enum-value' | 'not-a-mode-record' | 'unreadable';
-  /** 非法 env 的截断原值；仅 env 异常分支携带。 */
+  reason?: InboundPolicyReason;
+  /** 非法配置的截断原值（控制字符已折空格）；env 非法与策略文件损坏分支携带，不可读时不带。 */
   raw?: string;
 }
 
@@ -144,10 +147,11 @@ export async function readInboundPolicy(
     raw = await readFile(policyFile(stateRoot, teamId), 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      // 不可读策略按隔离处理；审计原因后不再回落 env。
+      // 不可读策略按隔离处理；审计原因后不再回落 env，非法 env 同样留痕。
       await logEngineEvent(stateRoot, {
         event: 'policy-invalid', teamId, source: 'policy', reason: 'unreadable', error: String(error),
       });
+      await auditInvalidEnv('policy');
       return { mode: 'hold', source: 'policy', reason: 'unreadable' };
     }
     if (envValue.state === 'unset') return { mode: DEFAULT_INBOUND_MODE, source: 'default' };
@@ -173,7 +177,49 @@ export async function readInboundPolicy(
   await logEngineEvent(stateRoot, {
     event: 'policy-invalid', teamId, source: 'policy', reason: 'not-a-mode-record', raw: policyRaw(raw),
   });
-  return { mode: 'hold', source: 'policy', reason: 'not-a-mode-record' };
+  await auditInvalidEnv('policy');
+  return { mode: 'hold', source: 'policy', reason: 'not-a-mode-record', raw: policyRaw(raw) };
+}
+
+export interface InboundHoldReceipt {
+  /** 追加到隔离回执文本末尾的修复指引；正常 hold（无异常原因）为空串。 */
+  hint: string;
+  /** 回执附加字段：异常隔离带 policyReason，有原始内容时再带 policyRaw。 */
+  details: { policyReason?: InboundPolicyReason; policyRaw?: string };
+}
+
+/**
+ * 入站策略隔离回执的提示文案与结构化字段（guards.ts 与 tools-relay.ts 共用）。
+ * 任何异常隔离都带 policyReason；policyRaw 只在有原始内容时带（非法 env、
+ * 损坏策略文件），不可读时不带。修复指引按来源给，不含绝对路径。
+ */
+export function inboundHoldReceipt(policy: InboundPolicyResolution): InboundHoldReceipt {
+  switch (policy.reason) {
+    case 'not-an-enum-value':
+      return {
+        hint: ` XC_INBOUND_MODE only accepts accept/hold/refuse; received ${JSON.stringify(policy.raw ?? "")}. `
+          + "Fix the setting or use xc_review accept.",
+        details: { policyReason: policy.reason, policyRaw: policy.raw },
+      };
+    case 'not-a-mode-record':
+      return {
+        hint: " Policy file policy.json is not a valid mode record: change it to "
+          + '{"mode":"accept"}, {"mode":"hold"} or {"mode":"refuse"}, or delete the file; '
+          + "use xc_review to accept or discard held messages.",
+        details: {
+          policyReason: policy.reason,
+          ...(policy.raw === undefined ? {} : { policyRaw: policy.raw }),
+        },
+      };
+    case 'unreadable':
+      return {
+        hint: " Policy file policy.json could not be read: check its permissions or delete the file; "
+          + "use xc_review to accept or discard held messages.",
+        details: { policyReason: policy.reason },
+      };
+    default:
+      return { hint: "", details: {} };
+  }
 }
 
 /** Persist the team policy record (whole-file atomic; caller locks if racing). */
