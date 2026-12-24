@@ -1318,7 +1318,10 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     }
   }
 
-  const worktree = await readWorktreeFacts(worktreeWorkspace(deps.stateRoot, deps.workspace));
+  const worktreeWorkspacePath = worktreeWorkspace(deps.stateRoot, deps.workspace);
+  const worktree = worktreeWorkspacePath === undefined
+    ? { kind: 'workspace-unrelated' as const }
+    : await readWorktreeFacts(worktreeWorkspacePath);
   const assembled = assembleHandoff({
     now,
     filter,

@@ -126,12 +126,14 @@ describe('worktree facts: v2 status parsing and read-only behavior', () => {
     expect(await readWorktreeFacts(join(temp(), 'missing'))).toEqual({ kind: 'error', code: 'git-status-failed' });
     expect(await readWorktreeFacts(repo(), { maxOutputBytes: 1 })).toEqual({ kind: 'error', code: 'output-too-large' });
   });
-  it('selects dependency workspace for ancestor roots and falls back for remote anchors', () => {
+  it('selects related dependency workspaces and rejects unrelated or sibling directories', () => {
     const base = temp();
     const workspace = join(base, 'subrepo');
-    expect(worktreeWorkspace(join(base, '.crosschat'), workspace)).toBe(workspace);
+    expect(worktreeWorkspace(join(base, '.crosschat'), workspace)).toBeUndefined();
     expect(worktreeWorkspace(join(workspace, '.crosschat'), workspace)).toBe(workspace);
-    expect(worktreeWorkspace(join(base, 'anchor', '.crosschat'), workspace)).toBe(join(base, 'anchor'));
+    expect(worktreeWorkspace(join(base, 'anchor', '.crosschat'), workspace)).toBeUndefined();
+    expect(worktreeWorkspace(join(base, 'other', '.crosschat'), workspace)).toBeUndefined();
+    expect(worktreeWorkspace(join(base, '.crosschat'))).toBe(base);
   });
   it('counts untracked directories once and sanitizes control characters in JSON paths', async () => {
     const dir = repo();
@@ -140,6 +142,15 @@ describe('worktree facts: v2 status parsing and read-only behavior', () => {
     writeFileSync(join(dir, 'newdir', 'b.txt'), 'b');
     expect(await readWorktreeFacts(dir)).toMatchObject({ untracked: 1, paths: ['newdir/'] });
     expect(parseWorktreeStatus('# branch.oid abcdef012345\0# branch.head main\0? bad\nname\0')).toMatchObject({ paths: ['bad name'] });
+  });
+  it('matches raw paths against the workspace prefix before cleaning display values', () => {
+    expect(parseWorktreeStatus('? a\tb/f\0', 8, 'a\tb/')).toMatchObject({
+      total: 1, untracked: 1, paths: ['f'], truncated: 0,
+    });
+  });
+  it('skips truncated unmerged records with no path', () => {
+    const facts = parseWorktreeStatus('u UU N... 100644 100644 100644 100644 h1 h2 h3\0');
+    expect(facts).toMatchObject({ total: 0, staged: 0, unstaged: 0, paths: [] });
   });
   it('parses unmerged paths from field 10', () => {
     expect(parseWorktreeStatus('u UU N... 100644 100644 100644 100644 h1 h2 h3 src/a b.ts\0')).toMatchObject({ paths: ['src/a b.ts'] });

@@ -219,6 +219,18 @@ describe("xc_team action=checkpoint：服务端落盘（临时 stateRoot 端到�
     expect(md).not.toContain("tracked.txt");
   });
 
+  it("unrelated workspace writes a reason-only chapter without sampling paths", async () => {
+    await seedTeam();
+    bind("alice", "conn-alice");
+    deps.workspace = `${workDir}-unrelated`;
+    const res = await handleTeam(deps, { action: "checkpoint" }, "conn-alice");
+    const payload = payloadOf(res) as { path: string; worktree: Record<string, unknown> };
+    expect(payload.worktree).toEqual({ kind: "workspace-unrelated" });
+    const md = await readFile(payload.path, "utf8");
+    expect(md).toContain("## 8. 工作树\n- 工作树：工作区与状态根无目录关系，未采样");
+    expect(md).not.toContain("主要：");
+  });
+
   it("持久检查点不为整仓 git stash list 采样（读工作树时关闭 stash；交接包保留这一步）", async () => {
     await seedTeam();
     bind("alice", "conn-alice");

@@ -198,6 +198,16 @@ describe("xc_read scope=handoff：self 视角七要素", () => {
     expect(textOf(res)).toContain("工作树：feat-x @");
   });
 
+  it("unrelated workspace skips sampling and discloses a path-free reason", async () => {
+    await seedTeam();
+    bind("alice", "conn-alice");
+    deps.workspace = `${workDir}-unrelated`;
+    const res = await handoff({}, "conn-alice");
+    expect(payloadOf(res)).toMatchObject({ worktree: { kind: "workspace-unrelated" } });
+    expect(textOf(res)).toContain("工作树：工作区与状态根无目录关系，未采样");
+    expect(textOf(res)).not.toContain("主要：");
+  });
+
   it("payload 十键（七要素 + filter + roster + worktree）；文本七章；identity/isLead 如实", async () => {
     await seedTeam([
       task({ id: "t-a1", status: "in_progress", assignee: "alice", attempt: 2 }),

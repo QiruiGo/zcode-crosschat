@@ -55,6 +55,16 @@ describe('worktree display integration', () => {
     expect(h.payload.worktree).toEqual(facts);
     expect(buildCheckpointMarkdown(checkpoint(facts))).not.toContain('主要：');
   });
+  it('unrelated workspace facts disclose the reason without paths in handoff or checkpoint', () => {
+    const facts: WorktreeFacts = { kind: 'workspace-unrelated' };
+    const h = assembleHandoff(handoff(facts));
+    expect(h.text).toContain('工作树：工作区与状态根无目录关系，未采样');
+    expect(h.text).not.toContain('主要：');
+    expect(h.payload.worktree).toEqual(facts);
+    const md = buildCheckpointMarkdown(checkpoint(facts));
+    expect(md).toContain('## 8. 工作树\n- 工作树：工作区与状态根无目录关系，未采样');
+    expect(md).not.toContain('主要：');
+  });
   it('non-git facts render one degraded handoff line but no checkpoint chapter', () => {
     const facts: WorktreeFacts = { kind: 'not-git' };
     const h = assembleHandoff(handoff(facts));

@@ -2531,8 +2531,11 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
     const openTasksForSampling = memberOpenTasks(team.tasks, me.agentKey);
     // 所有可能慢的采样都在锁外完成。检查点因此是近似快照：宁可未读/容量/journal
     // 稍旧，也不能让身份校验与写盘之间再出现慢操作。持久检查点不列路径，故不采样
-    // 整仓 git stash list（交接包保留这一步）。
-    const worktree = await readWorktreeFacts(worktreeWorkspace(deps.stateRoot, deps.workspace), { includeStash: false });
+    // 整仓 git stash list（交接包保留这一步）；工作区与状态根没有目录关系时不采样。
+    const worktreeWorkspacePath = worktreeWorkspace(deps.stateRoot, deps.workspace);
+    const worktree = worktreeWorkspacePath === undefined
+      ? { kind: 'workspace-unrelated' as const }
+      : await readWorktreeFacts(worktreeWorkspacePath, { includeStash: false });
     // 未读读取失败 → 第 5 章如实记「（未读读取失败）」+ payload warnings[]（§3.6），
     // 不让邮箱读取问题毁掉整份检查点。
     const warnings: string[] = [];

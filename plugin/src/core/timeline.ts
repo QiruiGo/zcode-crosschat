@@ -337,8 +337,10 @@ async function readTail(file: string): Promise<TailRead | null> {
     const buffer = Buffer.alloc(TAIL_READ_MAX_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, TAIL_READ_MAX_BYTES, start);
     return { text: buffer.subarray(0, bytesRead).toString('utf8'), windowed: true, fileBytes: size };
+  } catch {
+    return null; // 打开成功后的取大小或读取失败同样按日志不可读处理
   } finally {
-    await handle.close();
+    await handle.close().catch(() => {});
   }
 }
 

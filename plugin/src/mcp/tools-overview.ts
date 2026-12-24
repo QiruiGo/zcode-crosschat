@@ -1132,10 +1132,16 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
         `[窗口内 ${result.skippedEvents} 行未能归一化（坏行/缺 ts/缺 event）已跳过——total 只计成功事件]`,
       );
     }
+    let text = parts.join("\n");
     if (wakeSummary !== undefined) {
-      parts.push(renderWakeSummary(wakeSummary, Math.max(200, Math.min(1000, budget.total))));
+      const remaining = Math.max(0, budget.total - text.length);
+      const rendered = renderWakeSummary(wakeSummary, Math.min(1000, remaining));
+      const disclosure = "[唤醒摘要未展示：预算余量不足]";
+      if (rendered.length + 1 <= remaining) text += `\n${rendered}`;
+      else if (disclosure.length + 1 <= remaining) text += `\n${disclosure}`;
+      else text = `${text.slice(0, Math.max(0, budget.total - disclosure.length - 1))}\n${disclosure}`;
     }
-    return okResult(parts.join("\n"), {
+    return okResult(wakeSummary === undefined ? text : text.slice(0, budget.total), {
       count: result.events.length,
       events: result.events,
       total: result.total,

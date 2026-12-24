@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
+import * as fs from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as ts from "typescript";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleOverview } from "./tools-overview.js";
 import { okResult, payloadOf, type ToolResult } from "./protocol.js";
 import type { ToolDeps } from "./core.js";
 import { TAIL_READ_MAX_BYTES } from "../core/timeline.js";
 import { renderWakeSummary, WAKE_REASON_CLASS, type WakeSummary } from "../core/wake-summary.js";
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, open: vi.fn(actual.open) };
+});
 let workDir: string;
 let stateRoot: string;
 let deps: ToolDeps;
@@ -30,6 +35,27 @@ function view(args: Parameters<typeof handleOverview>[1]): Promise<ToolResult> {
 }
 function summaryOf(result: ToolResult): WakeSummary {
   return payloadOf(result)["wakeSummary"] as WakeSummary;
+}
+function textOf(result: ToolResult): string {
+  return (result.content[0] as { text: string }).text;
+}
+async function viewWithBodyLength(target: number, actorChars: number, windowed = false): Promise<ToolResult> {
+  const records = (firstActorChars: number, secondActorChars = firstActorChars): unknown[] => [1, 2].map((ts) => ({
+    ts, event: "wake-deferred", teamId: "default", to: "alice",
+    agentKey: "x".repeat(ts === 1 ? firstActorChars : secondActorChars),
+    reason: "capacity-red", nonce: `n${ts}`,
+  }));
+  const write = async (rows: unknown[]): Promise<void> => {
+    if (!windowed) return writeLog(rows, ["{bad"]);
+    await mkdir(join(stateRoot, "logs"), { recursive: true });
+    const huge = JSON.stringify({ ts: 0, event: "status", pad: "x".repeat(TAIL_READ_MAX_BYTES) });
+    await writeFile(join(stateRoot, "logs", "engine.jsonl"), [huge, ...rows.map((row) => JSON.stringify(row)), "{bad"].join("\n") + "\n", "utf8");
+  };
+  await write(records(actorChars));
+  const baseline = textOf(await view({ view: "timeline", limit: 2 }));
+  await write(records(actorChars + target - baseline.length, actorChars));
+  expect(textOf(await view({ view: "timeline", limit: 2 })).length).toBe(target);
+  return view({ view: "timeline", summary: "wake", limit: 2 });
 }
 async function hashRoot(): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
@@ -60,12 +86,38 @@ describe("xc_overview timeline summary=wake", () => {
     expect(summary.groups.find((g) => g.reason === "recipient-turn-running")).toMatchObject({ class: "busy", count: 1 });
     expect(summary).toMatchObject({ counting: "nonce-or-event", uncorrelatedEvents: 1, observedFrom: 1, observedTo: 6 });
   });
+  it("增补平面成员名按完整名称归并，展示时按码点裁切", async () => {
+    const prefix = "😀".repeat(24);
+    await writeLog([
+      { ts: 1, event: "wake-deferred", teamId: "default", to: `${prefix}a${"x".repeat(30)}`, reason: "capacity-red", nonce: "n1" },
+      { ts: 2, event: "wake-deferred", teamId: "default", to: `${prefix}b${"x".repeat(30)}`, reason: "capacity-red", nonce: "n2" },
+    ]);
+    const result = await view({ view: "timeline", summary: "wake" });
+    const summary = summaryOf(result);
+    expect(summary.groups.map((group) => group.to)).toEqual([`${prefix}b${"x".repeat(30)}`, `${prefix}a${"x".repeat(30)}`]);
+    const text = (result.content[0] as { text: string }).text;
+    const summaryText = text.slice(text.indexOf("唤醒失败归并（"));
+    expect(summaryText).toContain(`${prefix}a${"x".repeat(23)}… | capacity-red |`);
+    expect(summaryText.match(/😀/g)).toHaveLength(48);
+  });
   it("日志缺失 available=false；坏行只增 skippedEvents；尾窗截断披露", async () => {
     expect(summaryOf(await view({ view: "timeline", summary: "wake" }))).toMatchObject({ available: false, groups: [] });
     const huge = JSON.stringify({ ts: 1, event: "status", pad: "x".repeat(TAIL_READ_MAX_BYTES) });
     await mkdir(join(stateRoot, "logs"), { recursive: true });
     await writeFile(join(stateRoot, "logs", "engine.jsonl"), `${huge}\n${JSON.stringify({ ts: 2, event: "wake-deferred", teamId: "default", to: "alice", reason: "capacity-red" })}\n{bad\n`, "utf8");
     expect(summaryOf(await view({ view: "timeline", summary: "wake" }))).toMatchObject({ available: true, skippedEvents: 1, olderEventsOmitted: true });
+  });
+  it("日志打开成功后读取抛 EIO 时 available=false", async () => {
+    const handle = {
+      stat: vi.fn().mockResolvedValue({ size: 10 }),
+      readFile: vi.fn().mockRejectedValue(Object.assign(new Error("read failed"), { code: "EIO" })),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.mocked(fs.open).mockResolvedValueOnce(handle as unknown as fs.FileHandle);
+    const result = await view({ view: "timeline", summary: "wake" });
+    expect(result.isError).toBeUndefined();
+    expect(summaryOf(result)).toMatchObject({ available: false, groups: [] });
+    expect(handle.close).toHaveBeenCalledOnce();
   });
   it("不跨团队合并、不解析正文且调用前后状态根不变", async () => {
     await writeLog([
@@ -107,7 +159,7 @@ describe("xc_overview timeline summary=wake", () => {
       ts: i + 1, event: "wake-deferred", teamId: "default", to: `member-${i}-${"x".repeat(80)}`,
       reason: "capacity-red", nonce: `n${i}`, retryAfterMs: 1000,
     })));
-    const result = await view({ view: "timeline", summary: "wake" });
+    const result = await view({ view: "timeline", summary: "wake", limit: 1 });
     const text = (result.content[0] as { text: string }).text;
     const summaryText = text.slice(text.indexOf("唤醒失败归并（"));
     expect(summaryText.length).toBeLessThanOrEqual(1000);
@@ -122,7 +174,54 @@ describe("xc_overview timeline summary=wake", () => {
     expect(summaryText.split("\n").filter((line) => line.includes(" | capacity-red | "))).toHaveLength(shown);
     expect(summaryText.endsWith(disclosure![0])).toBe(true);
     expect(summaryOf(result).groups).toHaveLength(20);
-    expect(summaryOf(result).groups.every((group) => group.to.length === 48)).toBe(true);
+    expect(summaryOf(result).groups.every((group) => group.to.length > 48)).toBe(true);
+    expect(text).toContain(`${"member-19-" + "x".repeat(38)}… | capacity-red |`);
+  });
+  it("摘要与接近占满预算的时间线正文合计不超预算并披露", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1000", XC_INJECT_TOTAL_CHARS: "1000" };
+    await writeLog(Array.from({ length: 20 }, (_, i) => ({
+      ts: i + 1, event: "wake-deferred", teamId: "default", to: `m${i}`, agentKey: "x".repeat(700),
+      reason: "capacity-red", nonce: `n${i}`,
+    })));
+    const result = await view({ view: "timeline", summary: "wake", limit: 3 });
+    const text = (result.content[0] as { text: string }).text;
+    expect(text.length).toBeLessThanOrEqual(1000);
+    expect(text).toContain("[唤醒摘要未展示：预算余量不足]");
+    expect(text).not.toContain(" | capacity-red | capacity | ");
+    expect(summaryOf(result).groups).toHaveLength(20);
+  });
+  it("短正文按预算余量与 1000 的小值展示摘要且合计不超预算", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1000", XC_INJECT_TOTAL_CHARS: "1000" };
+    await writeLog(Array.from({ length: 20 }, (_, i) => ({
+      ts: i + 1, event: "wake-deferred", teamId: "default", to: `m${i}`, agentKey: "x".repeat(250),
+      reason: "capacity-red", nonce: `n${i}`,
+    })));
+    const result = await view({ view: "timeline", summary: "wake", limit: 1 });
+    const text = (result.content[0] as { text: string }).text;
+    const summaryText = text.slice(text.indexOf("唤醒失败归并（"));
+    expect(text.length).toBeLessThanOrEqual(1000);
+    expect(summaryText).toContain(" | capacity-red | ");
+    expect(summaryText).toContain("唤醒摘要按预算截断：展示");
+    expect(summaryOf(result).groups).toHaveLength(20);
+  });
+  it("摘要预算充足时展示完整渲染", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1000", XC_INJECT_TOTAL_CHARS: "1000" };
+    const text = textOf(await viewWithBodyLength(500, 100));
+    expect(text.length).toBeLessThanOrEqual(1000);
+    expect(text).toContain("唤醒失败归并（");
+    expect(text).toContain(" | capacity-red | capacity | 2 | ");
+  });
+  it("余量只够短披露时保留一行短披露", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "2000", XC_INJECT_TOTAL_CHARS: "2000" };
+    const text = textOf(await viewWithBodyLength(1981, 700, true));
+    expect(text.length).toBeLessThanOrEqual(2000);
+    expect(text).toContain("[唤醒摘要未展示：预算余量不足]");
+  });
+  it("余量连短披露都不够时裁正文并保留短披露", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "2000", XC_INJECT_TOTAL_CHARS: "2000" };
+    const text = textOf(await viewWithBodyLength(1990, 700, true));
+    expect(text.length).toBeLessThanOrEqual(2000);
+    expect(text).toContain("[唤醒摘要未展示：预算余量不足]");
   });
   it("摘要上限大于文本长度时不披露截断，默认渲染不设上限", async () => {
     deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1000", XC_INJECT_TOTAL_CHARS: "1000" };
@@ -137,6 +236,20 @@ describe("xc_overview timeline summary=wake", () => {
     expect(renderWakeSummary(summary)).toBe(renderWakeSummary(summary, 1000));
     expect(renderWakeSummary(summary).length).toBeLessThan(1000);
     expect(renderWakeSummary(summary, 10_000)).toBe(renderWakeSummary(summary));
+  });
+  it("非有限预算 NaN 与 -Infinity 按 200 截断并披露，Infinity 仍不限制", () => {
+    const summary: WakeSummary = {
+      available: true, groups: Array.from({ length: 20 }, (_, i) => ({
+        to: `member-${i}-${"x".repeat(100)}`, reason: "capacity-red", class: "capacity", count: 1, lastAt: i + 1,
+      })), observedFrom: 1, observedTo: 20, skippedEvents: 0, olderEventsOmitted: false,
+    };
+    for (const maxChars of [NaN, -Infinity]) {
+      const rendered = renderWakeSummary(summary, maxChars);
+      expect(rendered.length).toBeLessThanOrEqual(200);
+      expect(rendered).toContain("唤醒摘要按预算截断：展示");
+    }
+    expect(renderWakeSummary(summary, Infinity)).toBe(renderWakeSummary(summary));
+    expect(renderWakeSummary(summary, Infinity).length).toBeGreaterThan(200);
   });
   it("不可用提示在小预算下始终保留", async () => {
     deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1000", XC_INJECT_TOTAL_CHARS: "1000" };
@@ -166,7 +279,7 @@ describe("xc_overview timeline summary=wake", () => {
     expect(summary.skippedEvents).toBe(1);
     expect(capacity).toMatchObject({ count: 3, lastAt: 3 });
     expect(capacity.retryAfterMs).toBeUndefined();
-    expect(capacity.to.length).toBeLessThanOrEqual(48);
+    expect(capacity.to.length).toBeGreaterThan(48);
     expect(capacity.to).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
     expect(summary.groups.find((group) => group.reason === "unknown")).toMatchObject({ class: "unknown", count: 1 });
     const text = (result.content[0] as { text: string }).text;

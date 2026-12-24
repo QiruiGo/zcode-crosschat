@@ -47,8 +47,12 @@ function text(value: unknown): string | undefined {
 function target(value: unknown): string | undefined {
   const raw = text(value);
   if (raw === undefined) return undefined;
-  const cleaned = timelineTextField(raw).slice(0, 48);
-  return cleaned.trim() === "" ? undefined : cleaned;
+  const cleaned = timelineTextField(raw);
+  return cleaned.trim() === '' ? undefined : cleaned;
+}
+function targetText(value: string): string {
+  const points = [...timelineTextField(value)];
+  return points.length <= 48 ? points.join('') : `${points.slice(0, 48).join('')}…`;
 }
 function reasonCode(value: unknown): string {
   const raw = text(value);
@@ -126,14 +130,14 @@ export function renderWakeSummary(summary: WakeSummary, maxChars?: number): stri
     summary.counting === "nonce-or-event" ? "计数口径：同 nonce 同原因去重；缺 nonce 按事件计" : "计数口径：同 nonce 同原因去重"
   ];
   const groupLines = summary.groups.map((group) =>
-    `${timelineTextField(group.to).slice(0, 48)} | ${group.reason} | ${group.class} | ${group.count} | last ${new Date(group.lastAt).toISOString()}`
+    `${targetText(group.to)} | ${group.reason} | ${group.class} | ${group.count} | last ${new Date(group.lastAt).toISOString()}`
     + (group.retryAfterMs === undefined ? "" : ` | retryAfterMs ${group.retryAfterMs}`));
   const footer: string[] = [];
   if (summary.omittedGroups !== undefined) footer.push(`[省略 ${summary.omittedGroups} 组（最多展示 20 组）]`);
   if (summary.olderEventsOmitted) footer.push("[更早事件未读入（olderEventsOmitted）]");
   if (summary.skippedEvents > 0) footer.push(`[${summary.skippedEvents} 行未能归一化，已跳过]`);
-  if (maxChars === undefined || !Number.isFinite(maxChars)) return [...header, ...groupLines, ...footer].join("\n");
-  const limit = Math.max(200, Math.floor(maxChars));
+  if (maxChars === undefined || maxChars === Infinity) return [...header, ...groupLines, ...footer].join("\n");
+  const limit = Math.max(200, Number.isFinite(maxChars) ? Math.floor(maxChars) : 200);
   const complete = [...header, ...groupLines, ...footer].join("\n");
   if (complete.length <= limit) return complete;
   const disclosure = (shown: number): string => `[唤醒摘要按预算截断：展示 ${shown}/${summary.groups.length} 组]`;

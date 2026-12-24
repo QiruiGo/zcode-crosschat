@@ -14,6 +14,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 export type WorktreeFacts =
   | { kind: 'git'; branch: string | null; head: string; total: number; staged: number; unstaged: number; untracked: number; stashCount: number | null; paths: string[]; truncated: number; pathError?: string }
   | { kind: 'not-git' }
+  | { kind: 'workspace-unrelated' }
   | { kind: 'no-git' }
   | { kind: 'timeout' }
   | { kind: 'error'; code: string };
@@ -25,12 +26,13 @@ export interface ReadWorktreeOptions {
 const DEFAULT_TIMEOUT_MS = 3_000;
 const DEFAULT_MAX_PATHS = 8;
 const MAX_OUTPUT_BYTES = 1024 * 1024; const MAX_STDERR_BYTES = 4 * 1024;
-/** 状态根位于工作区内或工作区位于状态根父目录内时，优先使用工具依赖的工作区。 */
-export function worktreeWorkspace(stateRoot: string, workspace?: string): string {
+/** 状态根位于工作区内或工作区位于状态根内时，优先使用工具依赖的工作区；无目录关系返回 undefined。 */
+export function worktreeWorkspace(stateRoot: string, workspace?: string): string | undefined {
   if (workspace !== undefined && workspace !== '') {
     const root = resolve(stateRoot);
     const ws = resolve(workspace);
-    if (within(ws, root) || within(dirname(root), ws)) return workspace;
+    if (within(ws, root) || within(root, ws)) return workspace;
+    return undefined;
   }
   return dirname(stateRoot);
 }
@@ -48,11 +50,11 @@ function cleanPath(path: string): string {
 }
 /** porcelain 路径相对仓库根；限定工作区后去掉前缀，只展示当前目录内路径。 */
 function workspacePath(path: string, prefix: string): string | null {
-  if (prefix === '') return path;
+  if (prefix === '') return cleanPath(path);
   if (!path.startsWith(prefix)) return null;
   const scoped = path.slice(prefix.length);
   // 工作区目录本身整体未跟踪时，porcelain 给出目录项本身（如 `? newdir/` 配前缀 `newdir/`）。
-  return scoped === '' ? '.' : scoped;
+  return scoped === '' ? '.' : cleanPath(scoped);
 }
 export function classifyGitStatusError(stderr: string): WorktreeFacts {
   const text = stderr.toLowerCase();
@@ -89,7 +91,7 @@ export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS
     }
     if (record.startsWith('#') || record.startsWith('!')) continue;
     if (record.startsWith('? ')) {
-      const path = workspacePath(cleanPath(record.slice(2)), prefix);
+      const path = workspacePath(record.slice(2), prefix);
       if (path === null) continue;
       total += 1;
       untracked += 1;
@@ -109,7 +111,8 @@ export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS
       // v2 未合并记录固定 10 个字段（u xy sub m1 m2 m3 mW h1 h2 h3 path），
       // 对象号长度随仓库对象格式变化（SHA-1 40 位 / SHA-256 64 位），路径恒从下标 10 开始。
       path = fields.slice(10).join(' ');
-      const scopedPath = workspacePath(cleanPath(path), prefix);
+      if (fields.length < 11 || path.trim() === '') continue;
+      const scopedPath = workspacePath(path, prefix);
       if (scopedPath === null) continue;
       total += 1;
       staged += 1;
@@ -127,7 +130,7 @@ export function parseWorktreeStatus(output: string, maxPaths = DEFAULT_MAX_PATHS
     const y = xy[1] ?? ' ';
     const changedX = x !== ' ' && x !== '.' && x !== '?' && x !== '!';
     const changedY = y !== ' ' && y !== '.' && y !== '?' && y !== '!';
-    const scopedPath = workspacePath(cleanPath(path), prefix);
+    const scopedPath = workspacePath(path, prefix);
     if (scopedPath === null) continue;
     total += 1;
     if (changedX) staged += 1;
@@ -275,6 +278,7 @@ export async function readWorktreeFacts(
 /** 交接包与检查点共用的单行展示；绝不包含文件内容。 */
 export function formatWorktreeLine(facts: WorktreeFacts, includePaths = true, includeStash = includePaths): string {
   if (facts.kind === 'not-git') return '工作树：非 git 工作区';
+  if (facts.kind === 'workspace-unrelated') return '工作树：工作区与状态根无目录关系，未采样';
   if (facts.kind === 'no-git') return '工作树：未安装 git';
   if (facts.kind === 'timeout') return '工作树：读取超时';
   if (facts.kind === 'error') return '工作树：读取失败';

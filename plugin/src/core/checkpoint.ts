@@ -548,7 +548,7 @@ export function buildCheckpointMarkdown(data: CheckpointData): string {
   out.push('## 7. note');
   out.push(normalizeCheckpointNote(data.note) === '' ? '（未提供）' : normalizeCheckpointNote(data.note));
 
-  if (data.worktree?.kind === 'git') {
+  if (data.worktree?.kind === 'git' || data.worktree?.kind === 'workspace-unrelated') {
     out.push('');
     out.push('## 8. 工作树');
     // 持久检查点只留整仓分支/提交与当前目录计数，不落具体路径，也不展示整仓 stash 计数。
