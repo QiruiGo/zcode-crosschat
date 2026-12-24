@@ -56,13 +56,17 @@ import { taskJournalPath, writeArchive } from "../core/archive.js";
 // readUnreadMailbox（不过 isCurrentMail，与全部观测面矛盾）。
 import {
   CHECKPOINT_JOURNAL_MAX_BYTES,
+  CHECKPOINT_JOURNAL_MAX_TASKS,
   capacityViewOf,
   checkpointStamp,
   checkpointUnreadRef,
   currentUnreadMessages,
-  latestCheckpoint,
+  listCheckpoints,
+  maintainCheckpointDir,
+  readTaskJournalTail,
   writeCheckpoint,
   type CapacityView,
+  type CheckpointOwnership,
   type CheckpointWriteResult,
 } from "../core/checkpoint.js";
 import { checkLinkContainment, checkpointFile } from "../core/paths.js";
@@ -2516,16 +2520,19 @@ export type TeamActionArgs = {
  */
 export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string }, connectionKey: string): Promise<ToolResult> {
   return runTeamTool(async () => {
-    // 绑定查找只用于路由采样目录；真正授权推迟到团队锁内的提交段。
+    // 绑定查找只用于路由采样目录；真正授权在团队锁内的提交段复验。
     const me = identityStore.require(connectionKey);
     const now = Date.now();
     const team = await readTeam(deps.stateRoot, me.teamId);
-    const member = team?.members.find((m) => m.key === me.agentKey);
-    const openTasks = memberOpenTasks(team?.tasks ?? [], me.agentKey);
-    const pool = sortTasksForBoard((team?.tasks ?? []).filter((t) => t.status === "pending"));
-    // 所有可能慢的采样都在身份校验之前完成，且不持锁。检查点因此是近似快照：
-    // 宁可未读与容量稍旧，也不能让身份校验与写盘之间再出现慢操作。
-    const worktree = await readWorktreeFacts(worktreeWorkspace(deps.stateRoot, deps.workspace));
+    if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
+    // v0.10.13：在任何慢采样之前按当前成员身份拒绝被接管淘汰的旧会话（identity_stale）——
+    // 旧实现先跑完 git/邮箱/容量采样、读到新持有者的邮箱，才在锁内被拒。
+    requireCurrentMemberRead(team, me, "team-axis");
+    const openTasksForSampling = memberOpenTasks(team.tasks, me.agentKey);
+    // 所有可能慢的采样都在锁外完成。检查点因此是近似快照：宁可未读/容量/journal
+    // 稍旧，也不能让身份校验与写盘之间再出现慢操作。持久检查点不列路径，故不采样
+    // 整仓 git stash list（交接包保留这一步）。
+    const worktree = await readWorktreeFacts(worktreeWorkspace(deps.stateRoot, deps.workspace), { includeStash: false });
     // 未读读取失败 → 第 5 章如实记「（未读读取失败）」+ payload warnings[]（§3.6），
     // 不让邮箱读取问题毁掉整份检查点。
     const warnings: string[] = [];
@@ -2536,13 +2543,17 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
       // isCurrentMail，core/checkpoint.ts currentUnreadMessages 单一真源）——旧实现
       // readUnreadMailbox 不过新鲜度裁决，checkpoint 会发布与 panel/status/板面
       // 矛盾的未读数（V097-21：观测四面 0、checkpoint 2）。
-      unreadMessages = team === undefined ? [] : urgentFirst(currentUnreadMessages(team, await readMailbox(deps.stateRoot, me.teamId, me.agentKey)));
+      unreadMessages = urgentFirst(currentUnreadMessages(team, await readMailbox(deps.stateRoot, me.teamId, me.agentKey)));
     } catch (err) {
       unreadMessages = [];
       unreadError = err instanceof Error ? err.message : String(err);
       warnings.push(`unread read failed: ${unreadError}`);
     }
     const unread = unreadMessages.map(checkpointUnreadRef);
+    // journal 尾部读取是慢 I/O：锁外按预读任务板采样，锁内只做重读任务板/身份复验/写盘。
+    const journalTails = await Promise.all(
+      openTasksForSampling.slice(0, CHECKPOINT_JOURNAL_MAX_TASKS).map((t) => readTaskJournalTail(deps.stateRoot, t.id)),
+    );
     // C3 容量采样（与 overview 同款惰性采样 + 判定；失败只降级为 UNKNOWN，不阻断写盘）。
     let capacity: CapacityView | null = null;
     try {
@@ -2554,13 +2565,19 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
     const stallMs = stallThresholdMs(deps.env, staleThresholdMsFromEnv(deps.env)).ms;
 
     let result: CheckpointWriteResult;
+    let lockedOpenTasks = openTasksForSampling;
     let writeFailure: { cause: unknown } | undefined;
     try {
       result = await withTeamLock(deps.stateRoot, me.teamId, async () => {
-        // 提交段只做锁内重读、当前持有者校验与写盘；采样数据有意保留为校验前的近似快照。
+        // 提交段只做锁内重读任务板、当前持有者校验与立即写盘；采样数据有意保留为
+        // 校验前的近似快照，任务板派生内容（我的任务/待领池/依赖/身份）一律取锁内版本。
         const currentTeam = await readTeam(deps.stateRoot, me.teamId);
         if (currentTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
         requireCurrentMemberRead(currentTeam, me, "team-axis");
+        const currentMember = currentTeam.members.find((m) => m.key === me.agentKey);
+        const currentOpenTasks = memberOpenTasks(currentTeam.tasks, me.agentKey);
+        const currentPool = sortTasksForBoard(currentTeam.tasks.filter((t) => t.status === "pending"));
+        lockedOpenTasks = currentOpenTasks;
         try {
           return await writeCheckpoint(deps.stateRoot, {
             agentKey: me.agentKey,
@@ -2570,22 +2587,23 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
             // 与 DESIGN-V0.2 §6.1 的公开口径）。此前直读 team.leadKey ?? null，无显式 lead
             // 时 front-matter/身份章渲染 `(none)`，而 status/team 视图展示 founder——
             // 同一团队两个答案（且 handoff 同时 isLead:true 自相矛盾）。
-            leadKey: team === undefined ? null : leadKeyOf(team) ?? null,
-            member: member === undefined
+            leadKey: leadKeyOf(currentTeam) ?? null,
+            member: currentMember === undefined
               ? null
-              : { role: member.role, state: memberState(member), sessionId: member.sessionId, lastSeen: member.lastSeen },
-            openTasks,
-            allTasks: team?.tasks ?? [],
-            pool,
+              : { role: currentMember.role, state: memberState(currentMember), sessionId: currentMember.sessionId, lastSeen: currentMember.lastSeen },
+            openTasks: currentOpenTasks,
+            allTasks: currentTeam.tasks,
+            pool: currentPool,
             unread,
             unreadTotal: unread.length,
             ...(unreadError !== undefined ? { unreadError } : {}),
             capacity,
             stallThresholdMs: stallMs,
+            journalTails,
             ...(args.note !== undefined ? { note: args.note } : {}),
             now,
             worktree,
-          });
+          }, { deferMaintenance: true });
         } catch (cause) {
           writeFailure = { cause };
           throw cause;
@@ -2613,6 +2631,9 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
         ...(path !== undefined ? { path } : {}),
       });
     }
+    // 锁外维护：滚动删除超帽份数 + 残留 .tmp 清扫（写盘已成功；维护失败只披露不阻断）。
+    const maintenance = await maintainCheckpointDir(deps.stateRoot, me.agentKey);
+    result = { ...result, ...maintenance };
 
     await logEngineEvent(deps.stateRoot, {
       event: "checkpoint",
@@ -2678,7 +2699,7 @@ export async function handleTeamCheckpoint(deps: ToolDeps, args: { note?: string
       {
         path: result.path,
         createdAt: result.createdAt,
-        tasks: openTasks.map((t) => ({ taskId: t.id, status: t.status })),
+        tasks: lockedOpenTasks.map((t) => ({ taskId: t.id, status: t.status })),
         unread: result.unread,
         capacity: result.capacity,
         bytes: result.bytes,
@@ -3294,23 +3315,38 @@ export async function handleTeamCompact(
           + "the host does not refuse cross-instance compaction, so the plugin must gate it: wait for the turn to end, then retry",
       });
     }
-    // ---- 闸 6：检查点新鲜度（latestCheckpoint 的 createdAt：front-matter 优先、mtime
-    //      回退——评审 F25：与 xc_overview status/handoff 展示的检查点年龄同一真源，
-    //      不再另取 stat().mtimeMs 两口径；文件被外部触碰/复制时分叉的是展示自洽性
-    //      不是本闸；force 可跳过）----
-    const latest = await latestCheckpoint(stateRoot, key, now);
-    const checkpointPath = latest !== null ? latest.path : undefined;
-    const checkpointAgeMin = latest !== null ? Math.max(0, Math.round((now - latest.createdAt) / 60_000)) : undefined;
+    // ---- 闸 6：检查点新鲜度 + 归属核验（v0.10.13：时刻归属 + 身份归属；两条都成立
+    //      才算有效检查点。createdAt 仍取 front-matter 优先、mtime 回退——评审 F25：
+    //      与 xc_overview status/handoff 展示的检查点年龄同一真源。目录里最新一份不
+    //      属于当前会话时，向前找更旧但仍在新鲜窗内的一份；都没有则走既有
+    //      checkpoint_required 路径。force 可跳过，但不得引用归属不符的检查点路径）----
     const maxAgeMinutes = compactCheckpointMaxAgeMinutes(env);
+    const candidates = await listCheckpoints(stateRoot, key, now, {
+      currentSessionId: member.sessionId,
+      ...(record?.startedAt !== undefined ? { sessionStartedAt: record.startedAt } : {}),
+      ...(member.provisionedAt !== undefined ? { provisionedAt: member.provisionedAt } : {}),
+      joinedAt: member.joinedAt,
+    });
+    const checkpointIsFresh = (createdAt: number): boolean =>
+      checkpointAgeTrustworthy(createdAt, now) && now - createdAt <= maxAgeMinutes * 60_000;
+    const ownedFresh = candidates.find((c) => c.ownership === "matched" && checkpointIsFresh(c.createdAt));
+    const considered = ownedFresh ?? candidates[0];
+    const checkpointOwnership: CheckpointOwnership = ownedFresh !== undefined
+      ? "matched"
+      : considered?.ownership ?? "unknown";
+    const checkpointFresh = ownedFresh !== undefined;
+    // 可引用的检查点：新鲜且归属成立的一份；否则仅当目录最新一份归属成立（如超龄但
+    // 属于当前会话）才可引用。归属不符或无法确认（mismatch/unknown）时不得引用其路径
+    // （force:true 跳过闸时同样不引用）。
+    const referenced = ownedFresh ?? (considered?.ownership === "matched" ? considered : undefined);
+    const checkpointPath = referenced?.path;
+    const checkpointAgeMin = referenced !== undefined ? Math.max(0, Math.round((now - referenced.createdAt) / 60_000)) : undefined;
     // 对抗检验 3a/3b：未来时刻守卫——createdAt/mtime 晚于 now 超 60s 容差 = 不可信时刻
     // （负年龄会让 ≤窗宽 判据恒真；时钟回拨可无伪造触发）→ 按超窗处理（判不新鲜，
-    // 要求重落 / force），payload 与审计如实披露 skew。
-    const checkpointTsFutureSkewMs = latest !== null && !checkpointAgeTrustworthy(latest.createdAt, now)
-      ? Math.round(latest.createdAt - now)
+    // 要求重落 / force），payload 与审计如实披露 skew。取目录最新一份（considered）披露。
+    const checkpointTsFutureSkewMs = considered !== undefined && !checkpointAgeTrustworthy(considered.createdAt, now)
+      ? Math.round(considered.createdAt - now)
       : undefined;
-    const checkpointFresh = latest !== null
-      && checkpointTsFutureSkewMs === undefined
-      && now - latest.createdAt <= maxAgeMinutes * 60_000;
     if (!checkpointFresh && args.force !== true) {
       // 命中闸 6：给成员发一条**会唤醒**的消息（要求立刻落检查点），然后如实拒绝。
       const instructions = buildCompactInstructions(args.note, args.force);
@@ -3352,20 +3388,29 @@ export async function handleTeamCompact(
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
         ...(checkpointAgeMin !== undefined ? { checkpointAgeMin } : {}),
         ...(checkpointTsFutureSkewMs !== undefined ? { checkpointTsFutureSkewMs } : {}),
+        checkpointOwnership,
         delivered,
         maxAgeMinutes,
       });
+      const checkpointDetail = checkpointPath !== undefined
+        ? `(latest: ${checkpointPath})`
+        : checkpointOwnership === "mismatch"
+          ? "(the newest checkpoint on disk does not belong to the current session or predates its tenure)"
+          : checkpointOwnership === "unknown"
+            ? "(the newest checkpoint on disk has no verifiable owner)"
+            : "(no checkpoint on disk)";
       throw new ToolError({
         error: "checkpoint_required",
         name: key,
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
         ...(checkpointAgeMin !== undefined ? { checkpointAgeMin } : {}),
         ...(checkpointTsFutureSkewMs !== undefined ? { checkpointTsFutureSkewMs } : {}),
+        checkpointOwnership,
         maxAgeMinutes,
         checkpointRequested: true,
         checkpointRequestDelivered: delivered,
         message: `member "${key}" has no checkpoint written within ${maxAgeMinutes} min `
-          + `${checkpointPath === undefined ? "(no checkpoint on disk)" : `(latest: ${checkpointPath})`}; `
+          + `${checkpointDetail}; `
           + (checkpointTsFutureSkewMs !== undefined
             ? `its timestamp reads ${Math.round(checkpointTsFutureSkewMs / 1000)}s in the future (clock skew or untrusted stamp) and is treated as stale; `
             : "")
@@ -3506,6 +3551,7 @@ export async function handleTeamCompact(
         by: me.agentKey,
         error: detail.slice(0, 500),
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
+        checkpointOwnership,
         ...(args.force === true ? { force: true } : {}),
       });
       throw new ToolError({
@@ -3604,6 +3650,7 @@ export async function handleTeamCompact(
       ...(outcome.truePostCompactTokenCount !== undefined ? { truePostCompactTokenCount: outcome.truePostCompactTokenCount } : {}),
       ...(outcome.operationId !== undefined ? { operationId: outcome.operationId } : {}),
       ...(checkpointPath !== undefined ? { checkpointPath } : {}),
+      checkpointOwnership,
       ...(args.force === true ? { force: true } : {}),
     });
     return okResult(
@@ -3622,6 +3669,7 @@ export async function handleTeamCompact(
         ...(outcome.truePostCompactTokenCount !== undefined ? { truePostCompactTokenCount: outcome.truePostCompactTokenCount } : {}),
         ...(outcome.operationId !== undefined ? { operationId: outcome.operationId } : {}),
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
+        checkpointOwnership,
         ...(args.force === true ? { force: true } : {}),
         ...(noticeMessageId !== undefined ? { noticeMessageId } : {}),
         ...(catchUpResult !== undefined ? { catchUpWake: catchUpResult } : {}),
@@ -3713,7 +3761,7 @@ export function registerTeamTools(
     "action=init becomes lead (takeover:true ONLY on explicit user instruction); v0.10.0 removed-member identity checks reject an in-roster removed caller with member_removed; transfer/release move/drop the metadata lead role (a committed transfer whose new-lead notice fails returns notice_delivery_failed); " +
     "member-add provisions an engine member (lead only; duty (optional, v0.10.0) declares what the member is responsible for — one line, <=120 chars, kept on the team.json member row and shown on xc_overview member rows / the xc_read handoff roster); member-stop removes a member, requeues its open tasks and returns its unclaimed dispatches (pending tasks reserved via `to`) to the shared pending pool — both with creator receipts — and (default archive:true) writes .crosschat/archive/<name>/ first (C4); the stop fact commits before notices, and retries repair missing notices by their preallocated ids without rewriting the archive (noticeDelivery complete/repaired/unknown); " +
     "idle reports idleness to the lead; cancel cancels a task (lead or creator), and cancelling an already-cancelled task reissues any missing manual or dependency-deadlock receipts; unblock restores a blocked task: when the member has executing tasks it defaults to claimed and queues behind them (the member may explicitly xc_report(in_progress) to run in parallel; lead/creator/claimant); otherwise it returns to the preBlocked status, with an unblock-notice to the claimant; a committed board change whose notice fails returns notice_delivery_failed; " +
-    "checkpoint writes the 7-section handoff checkpoint to .crosschat/checkpoints/<you>/<ISO>.md server-side (keeps the newest 20 per member; note goes into section 7; capacity is fully sampled without writing its cache), plus an optional section 8 with read-only worktree branch/commit and uncommitted counts/paths for git workspaces; this display is not a clean-or-safe guarantee, and path names come from version-control status without file contents; " +
+    "checkpoint writes the 7-section handoff checkpoint to .crosschat/checkpoints/<you>/<ISO>.md server-side (keeps the newest 20 per member; note goes into section 7; capacity is fully sampled without writing its cache), plus an optional section 8 with read-only worktree branch/commit and current-directory uncommitted counts for git workspaces (the persisted checkpoint does not list file paths or run a repository-wide stash listing; the handoff view may show paths); this display is not a clean-or-safe guarantee, and path names come from version-control status without file contents; " +
     "there is no PreCompact hook on this platform, so use it before accepting compression or handing over; " +
     "compact (lead only, v0.10.1) compacts an idle engine member's context via a transient app-server (session/resume + session/compact): gates run in order not_lead/unknown_member/self_not_allowed/member_removed/interactive_unsupported (state=provisioning/failed reports member_provisioning instead)/compact_opted_out/member_busy/checkpoint_required (a fresh checkpoint within XC_COMPACT_CHECKPOINT_MAX_AGE_MIN, default 30 min, else a wake asking the member to run xc_team checkpoint first — force:true skips this gate)/compact_failed; success returns pre/post token counts and the checkpoint path used, the member gets a mailbox notice (no wake) and a catch-up wake (scene compact-resume) for messages that arrived during the compact window.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>

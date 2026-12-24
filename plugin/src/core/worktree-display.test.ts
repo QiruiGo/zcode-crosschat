@@ -39,7 +39,8 @@ describe('worktree display integration', () => {
     expect(h.text.indexOf('工作树：feat-x @ 00bb898c（整仓）')).toBeLessThan(h.text.indexOf('## 7. 建议下一步'));
     expect(h.payload.worktree).toEqual(gitFacts);
     const md = buildCheckpointMarkdown(checkpoint(gitFacts));
-    expect(md).toContain('## 8. 工作树\n- 工作树：feat-x @ 00bb898c（整仓）；本目录未提交 12 处（已暂存 2 / 未暂存 7 / 未跟踪 3）；stash 2 条（整仓）');
+    expect(md).toContain('## 8. 工作树\n- 工作树：feat-x @ 00bb898c（整仓）；本目录未提交 12 处（已暂存 2 / 未暂存 7 / 未跟踪 3）\n');
+    expect(md).not.toContain('stash');
     expect(md).not.toContain('主要：');
     expect(md).not.toContain('src/a.ts');
   });

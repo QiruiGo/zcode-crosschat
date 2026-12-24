@@ -11,17 +11,17 @@
  * - 工具面不新增：注册器只注册 xc_team 一个工具（精确集合 = 恰 10 由 legacy-removal.test.ts 断言）；
  * - 未知 action 走 zod 拒（`action:"checkpoint"` 之外的拼写错值）。
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { payloadOf } from "./protocol.js";
 import { handleTeam, registerTeamTools, TeamShape, type ToolDepsLike } from "./tools-team.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
 import { appendMailbox, createMessage } from "../core/mailbox.js";
-import { engineLogFile } from "../core/paths.js";
+import { engineLogFile, lockFile, teamLockNames } from "../core/paths.js";
 import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
 import type { Task, TeamMember, TeamState } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
@@ -29,7 +29,6 @@ import * as worktree from "../core/worktree.js";
 import * as mailbox from "../core/mailbox.js";
 import * as capacity from "../core/capacity.js";
 import * as checkpoint from "../core/checkpoint.js";
-import * as memberBinding from "./member-binding.js";
 
 let workDir: string;
 let stateRoot: string;
@@ -210,45 +209,153 @@ describe("xc_team action=checkpoint：服务端落盘（临时 stateRoot 端到�
     bind("alice", "conn-alice");
     const res = await handleTeam(deps, { action: "checkpoint" }, "conn-alice");
     const payload = payloadOf(res) as { path: string; worktree: Record<string, unknown> };
-    expect(payload.worktree).toMatchObject({ kind: "git", branch: "feat-x", staged: 0, unstaged: 1, untracked: 0, paths: ["tracked.txt"] });
+    expect(payload.worktree).toMatchObject({ kind: "git", branch: "feat-x", staged: 0, unstaged: 1, untracked: 0, paths: ["tracked.txt"], stashCount: null });
     const md = await readFile(payload.path, "utf8");
     expect(md).toContain("## 8. 工作树\n- 工作树：feat-x @");
     expect(md).toContain("本目录未提交 1 处");
-    expect(md).toContain("stash 0 条（整仓）");
+    // v0.10.13：持久检查点不列路径，也不再为它跑整仓 git stash list
+    expect(md).not.toContain("stash");
     expect(md).not.toContain("主要：");
     expect(md).not.toContain("tracked.txt");
   });
 
-  it("all slow sampling precedes validation and the commit segment writes immediately", async () => {
+  it("持久检查点不为整仓 git stash list 采样（读工作树时关闭 stash；交接包保留这一步）", async () => {
     await seedTeam();
-    const order: string[] = [];
-    vi.spyOn(worktree, "readWorktreeFacts").mockImplementation(async () => {
-      order.push("git");
-      return { kind: "not-git" };
-    });
-    vi.spyOn(mailbox, "readMailbox").mockImplementation(async () => {
-      order.push("mailbox");
-      return [];
-    });
-    vi.spyOn(capacity, "sampleCapacityWithoutCache").mockImplementation(async (_env, _cache, now) => {
-      order.push("capacity");
-      return { sampledAt: now, totalBytes: 32, freeBytes: 24, watermark: 0.75, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null };
-    });
-    const validate = memberBinding.requireCurrentMemberRead;
-    vi.spyOn(memberBinding, "requireCurrentMemberRead").mockImplementation((...args) => {
-      order.push("validate");
-      return validate(...args);
-    });
-    const write = checkpoint.writeCheckpoint;
-    vi.spyOn(checkpoint, "writeCheckpoint").mockImplementation(async (root, data) => {
-      order.push("write");
-      return write(root, data);
-    });
+    bind("alice", "conn-alice");
+    const spy = vi.spyOn(worktree, "readWorktreeFacts").mockImplementation(async () => ({ kind: "not-git" }));
     const res = await handleTeam(deps, { action: "checkpoint" }, "conn-alice");
     expect(res.isError).toBeUndefined();
-    expect(order).toEqual(["git", "mailbox", "capacity", "validate", "write"]);
-    expect(order.slice(order.indexOf("validate") + 1)).toEqual(["write"]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]![1]).toMatchObject({ includeStash: false });
   });
+
+  it("被接管淘汰的旧会话请求 checkpoint：在任何采样之前按当前成员身份拒绝（identity_stale）", async () => {
+    await seedTeam([task()]);
+    identityStore.bind("conn-old", bindIdentity("alice", "sess-old-superseded"));
+    const git = vi.spyOn(worktree, "readWorktreeFacts");
+    const mail = vi.spyOn(mailbox, "readMailbox");
+    const cap = vi.spyOn(capacity, "sampleCapacityWithoutCache");
+    const res = await handleTeam(deps, { action: "checkpoint" }, "conn-old");
+    expect(res.isError).toBe(true);
+    expect(payloadOf(res)).toMatchObject({
+      error: "identity_stale",
+      agentKey: "alice",
+      boundSessionId: "sess-old-superseded",
+      currentSessionId: "sess-alice",
+    });
+    expect(git).not.toHaveBeenCalled();
+    expect(mail).not.toHaveBeenCalled();
+    expect(cap).not.toHaveBeenCalled();
+  });
+
+  it("锁边界：日志尾部读取与目录清扫都在锁外；锁内只重读任务板、核验身份并写盘，写盘内容取自锁内任务板", async () => {
+    await seedTeam([task()]);
+    bind("alice", "conn-alice");
+    // 预置目录维护目标：一份超 60s 的残留 .tmp + 超出保留数的 20 份旧检查点。
+    // 锁内写盘回调执行期间它们必须原样在场（清扫未在锁内发生）；工具返回时被清掉。
+    const ckptDir = join(stateRoot, "checkpoints", "alice");
+    await mkdir(ckptDir, { recursive: true });
+    const staleTmp = `${checkpoint.checkpointStamp(T0 - 180 * MIN)}.md.999.deadbeef.tmp`;
+    await writeFile(join(ckptDir, staleTmp), "stale-tmp", "utf8");
+    const oldTmpTime = new Date(Date.now() - 10 * 60_000);
+    await utimes(join(ckptDir, staleTmp), oldTmpTime, oldTmpTime);
+    const oldNames: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const name = `${checkpoint.checkpointStamp(T0 - (120 + i) * MIN)}.md`;
+      oldNames.push(name);
+      await writeFile(join(ckptDir, name), `---\ncreatedAt: ${new Date(T0 - (120 + i) * MIN).toISOString()}\n---\n# old\n`, "utf8");
+    }
+    const oldestName = oldNames[oldNames.length - 1]!;
+    const order: string[] = [];
+    let writeJournalTails: unknown;
+    let lockWriteSawTmp = false;
+    let lockWriteSawAllOld = false;
+    let lockWriteSawUnpruned = false;
+    const journalOriginal = checkpoint.readTaskJournalTail;
+    const journal = vi.spyOn(checkpoint, "readTaskJournalTail").mockImplementation(async (...args) => {
+      order.push("journal");
+      return journalOriginal(...args);
+    });
+    const write = checkpoint.writeCheckpoint;
+    vi.spyOn(checkpoint, "writeCheckpoint").mockImplementation(async (root, data, options) => {
+      order.push("write-start");
+      writeJournalTails = data.journalTails;
+      const out = await write(root, data, options);
+      // 真实写盘函数返回前（仍持团队锁）：残留 .tmp 与超帽旧检查点必须都还在。
+      // 若 deferMaintenance 被回退为 false，清扫会在锁内发生，此处会看到 .tmp 已消失。
+      const namesAfterWrite = await readdir(ckptDir);
+      lockWriteSawTmp = namesAfterWrite.includes(staleTmp);
+      lockWriteSawAllOld = oldNames.every((name) => namesAfterWrite.includes(name));
+      lockWriteSawUnpruned = namesAfterWrite.filter((name) => name.endsWith(".md")).length === 21;
+      order.push("write-end");
+      return out;
+    });
+    const maintain = checkpoint.maintainCheckpointDir;
+    vi.spyOn(checkpoint, "maintainCheckpointDir").mockImplementation(async (...args) => {
+      order.push("maintain-start");
+      const out = await maintain(...args);
+      order.push("maintain-end");
+      return out;
+    });
+    let preflightDone!: () => void;
+    const ready = new Promise<void>((resolve) => { preflightDone = resolve; });
+    vi.spyOn(capacity, "sampleCapacityWithoutCache").mockImplementation(async (_env, _cache, now) => {
+      preflightDone();
+      return { sampledAt: now, totalBytes: 32, freeBytes: 24, watermark: 0.75, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null };
+    });
+
+    // 外部活进程占住团队锁：预检全部跑完后，提交段必须等锁。
+    const holder = spawn(process.execPath, ["-e", "setInterval(()=>{},1000000)"], { stdio: "ignore", windowsHide: true });
+    const lockName = teamLockNames(stateRoot, "default").file;
+    try {
+      await mkdir(join(stateRoot, "locks"), { recursive: true });
+      await writeFile(lockFile(stateRoot, lockName), JSON.stringify({ pid: holder.pid, ts: Date.now(), token: "boundary" }));
+      const pending = handleTeam(deps, { action: "checkpoint" }, "conn-alice");
+      await ready;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      // 锁仍被占：慢采样（journal 读取）已在锁外完成；写盘与清扫还没发生。
+      expect(order).toContain("journal");
+      expect(order).not.toContain("write-start");
+      expect(order).not.toContain("maintain-start");
+      const journalCallsBeforeLock = journal.mock.calls.length;
+      const namesBeforeLock = await readdir(ckptDir);
+      expect(namesBeforeLock).toContain(staleTmp);
+      expect(namesBeforeLock.filter((name) => name.endsWith(".md"))).toHaveLength(20);
+      // 锁外读之后、加锁之前任务板被改：写盘必须用锁内重读的版本。
+      const current = (await readTeam(stateRoot, "default"))!;
+      current.tasks[0]!.title = "锁内重读后的标题";
+      current.tasks.push(task({ id: "t-locked", title: "锁内新任务", status: "claimed", assignee: "alice", attempt: 1 }));
+      await writeTeam(stateRoot, current);
+      await rm(lockFile(stateRoot, lockName), { force: true });
+      const res = await pending;
+      expect(res.isError).toBeUndefined();
+      const payload = payloadOf(res) as { path: string; tasks: Array<{ taskId: string }> };
+      expect(writeJournalTails).toBeDefined();
+      expect(journal.mock.calls.length).toBe(journalCallsBeforeLock); // 锁内零 journal 读取
+      expect(order.filter((step) => step === "journal").length).toBe(journalCallsBeforeLock);
+      expect(order.indexOf("write-start")).toBeLessThan(order.indexOf("write-end"));
+      expect(order.indexOf("write-end")).toBeLessThan(order.indexOf("maintain-start"));
+      expect(payload.tasks.map((t) => t.taskId)).toEqual(["86e8b61a-t1", "t-locked"]);
+      // 锁内写盘回调执行期间目录维护目标都还在（清扫未在锁内发生）。
+      expect(lockWriteSawTmp).toBe(true);
+      expect(lockWriteSawAllOld).toBe(true);
+      expect(lockWriteSawUnpruned).toBe(true);
+      // 工具调用返回时：残留 .tmp 已清、超帽最旧检查点已删、新检查点在。
+      expect((payloadOf(res) as { pruned: number }).pruned).toBe(1);
+      const finalNames = await readdir(ckptDir);
+      expect(finalNames).not.toContain(staleTmp);
+      expect(finalNames.filter((name) => name.endsWith(".md"))).toHaveLength(20);
+      expect(finalNames).not.toContain(oldestName);
+      expect(finalNames).toContain(basename(payload.path));
+      const md = await readFile(payload.path, "utf8");
+      expect(md).toContain("锁内重读后的标题");
+      expect(md).toContain("锁内新任务");
+      expect(md).not.toContain("落盘脚本改造");
+    } finally {
+      holder.kill();
+      await rm(lockFile(stateRoot, lockName), { force: true });
+    }
+  }, 20_000);
 
   it("每 agent 保留最近 20 份：连写 21 次后恰 20 份、最旧被删", async () => {
     await seedTeam([task()]);

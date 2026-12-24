@@ -2,7 +2,9 @@
  * 交接包与检查点的只读工作树事实。
  *
  * 状态事实只来自一个限定当前目录的 `git status --porcelain=v2 -z --branch -- .`
- * 子进程；仓库前缀与 stash 计数来自另两个并行子进程，各自使用同一 3 秒启动超时预算。
+ * 子进程；仓库前缀与 stash 计数来自另两个并行子进程（`includeStash:false` 时跳过
+ * 整仓 `git stash list`，持久检查点用它——检查点既不列路径也不展示 stash），各自使用
+ * 同一 3 秒启动超时预算。
  * `--no-optional-locks` 防止 Git 刷新 `.git/index`。不输出文件内容，
  * 但 Git 为判定变更可能读取并哈希已修改文件；失败均安静降级并给出稳定判别。
  */
@@ -17,6 +19,8 @@ export type WorktreeFacts =
   | { kind: 'error'; code: string };
 export interface ReadWorktreeOptions {
   timeoutMs?: number; maxPaths?: number; maxOutputBytes?: number;
+  /** 是否运行整仓 `git stash list`（缺省 true；持久检查点传 false）。 */
+  includeStash?: boolean;
 }
 const DEFAULT_TIMEOUT_MS = 3_000;
 const DEFAULT_MAX_PATHS = 8;
@@ -195,7 +199,9 @@ export async function readWorktreeFacts(
   const maxOutputBytes = positiveInt(options.maxOutputBytes, MAX_OUTPUT_BYTES);
   const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0' };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[key];
-  const stashCount = readStashCount(workspace, env, timeoutMs, maxOutputBytes);
+  const stashCount = options.includeStash === false
+    ? Promise.resolve<number | null>(null)
+    : readStashCount(workspace, env, timeoutMs, maxOutputBytes);
   const workspacePrefix = readWorkspacePrefix(workspace, env, timeoutMs);
   return new Promise((resolve) => {
     const finish = (facts: WorktreeFacts) => {

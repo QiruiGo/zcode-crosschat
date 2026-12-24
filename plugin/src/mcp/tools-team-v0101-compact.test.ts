@@ -39,7 +39,7 @@
  * 测试模式）。
  */
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -101,6 +101,7 @@ let stateRoot: string;
 let deps: ToolDeps;
 /** 检查点种子的基准时刻 = 真实时钟（处理器用 Date.now() 判新鲜度，种子必须同基准）。 */
 const NOW = () => Date.now();
+const MIN = 60_000;
 
 beforeEach(async () => {
   workDir = await mkdtemp(join(tmpdir(), "xc-v0101-compact-"));
@@ -159,7 +160,7 @@ async function bindIdentity(conn: string, agentKey: string): Promise<void> {
 }
 
 /** 成员行的无头持有者证据（engineHolderIsHeadless 判据：记录 boundName === 本名）。 */
-async function bindMemberSession(key: string, record: Partial<{ liveness: "running" | "idle" | "dead"; livenessTs: number; boundName: string }> = {}): Promise<void> {
+async function bindMemberSession(key: string, record: Partial<{ liveness: "running" | "idle" | "dead"; livenessTs: number; boundName: string; startedAt: number }> = {}): Promise<void> {
   await writeSession(stateRoot, {
     sessionId: `sess_${key}`,
     cwd: workDir,
@@ -170,27 +171,57 @@ async function bindMemberSession(key: string, record: Partial<{ liveness: "runni
   });
 }
 
+/** 检查点正文的身份章（与 writeCheckpoint 生成形态一致：第 1 章 + sessionId 行）。 */
+function identitySection(key: string, sessionId: string, at: number): string {
+  return `## 1. 身份\n- agent: ${key} | role: worker | state: ready | lead: ldr1 | team: default\n`
+    + `- sessionId: ${sessionId} | lastSeen: ${new Date(at).toISOString()}（0min 前）\n`;
+}
+
 /**
  * 落一份检查点。createdAt 写进 front-matter（latestCheckpoint.createdAt 的第一真源），
  * offsetMs>0 时再把文件 mtime 一并回溯（F25 之后 mtime 只是回退口径）。
+ * sessionId 缺省写成员行当前会话号；传 null 时省略身份章（旧格式/解析不出形态）。
  */
-async function seedCheckpoint(key: string, offsetMs = 0): Promise<string> {
+async function seedCheckpoint(key: string, offsetMs = 0, sessionId: string | null = `sess_${key}`): Promise<string> {
   await mkdir(join(stateRoot, "checkpoints", key), { recursive: true });
   const writtenAt = NOW() - offsetMs;
   const stamp = checkpointStamp(writtenAt);
   const path = checkpointFile(stateRoot, key, stamp);
-  await writeFile(path, `---\ncreatedAt: ${new Date(writtenAt).toISOString()}\n---\n# checkpoint\n`);
+  const identity = sessionId === null ? "# checkpoint\n" : identitySection(key, sessionId, writtenAt);
+  await writeFile(path, `---\ncreatedAt: ${new Date(writtenAt).toISOString()}\n---\n${identity}`);
   if (offsetMs > 0) {
     await utimes(path, new Date(writtenAt), new Date(writtenAt));
   }
   return path;
 }
 
+/** 落一份指定 createdAt / sessionId / 文件名 stamp 的检查点（归属判据用例直构）。 */
+async function seedOwnedCheckpoint(
+  key: string,
+  opts: { createdAt: number; sessionId?: string | null; stampAt?: number },
+): Promise<string> {
+  await mkdir(join(stateRoot, "checkpoints", key), { recursive: true });
+  const path = checkpointFile(stateRoot, key, checkpointStamp(opts.stampAt ?? opts.createdAt));
+  const identity = opts.sessionId === undefined || opts.sessionId === null
+    ? "# checkpoint\n"
+    : identitySection(key, opts.sessionId, opts.createdAt);
+  await writeFile(path, `---\ncreatedAt: ${new Date(opts.createdAt).toISOString()}\n---\n${identity}`);
+  return path;
+}
+
+/** 改成员行（归属判据的 tenure 时刻：joinedAt/provisionedAt/sessionId）。 */
+async function patchMember(key: string, overrides: Partial<TeamMember>): Promise<void> {
+  const team = (await readTeam(stateRoot, "default"))!;
+  const row = team.members.find((m) => m.key === key)!;
+  Object.assign(row, overrides);
+  await writeTeam(stateRoot, team);
+}
+
 /** 对抗检验 3a：落一份 front-matter createdAt 写在指定时刻（可为未来）的检查点。 */
 async function seedCheckpointWithCreatedAt(key: string, createdAtMs: number): Promise<string> {
   await mkdir(join(stateRoot, "checkpoints", key), { recursive: true });
   const path = checkpointFile(stateRoot, key, checkpointStamp(createdAtMs));
-  await writeFile(path, `---\ncreatedAt: ${new Date(createdAtMs).toISOString()}\n---\n# checkpoint\n`);
+  await writeFile(path, `---\ncreatedAt: ${new Date(createdAtMs).toISOString()}\n---\n${identitySection(key, `sess_${key}`, createdAtMs)}`);
   return path;
 }
 
@@ -424,7 +455,8 @@ describe("v0.10.1 G-26：checkpoint_required 闸（唤醒去落检查点，不�
   });
 
   it("7b. 检查点超龄（> XC_COMPACT_CHECKPOINT_MAX_AGE_MIN）同闸；env 可调窗；非法 env 回落缺省", async () => {
-    // 40 分钟前写的检查点，默认窗 30 分钟 → 不新鲜
+    // 40 分钟前写的检查点，默认窗 30 分钟 → 不新鲜（会话 tenure 早于检查点，归属成立）
+    await bindMemberSession("m1", { startedAt: NOW() - 60 * 60_000 });
     await seedCheckpoint("m1", 40 * 60_000);
     const { payload } = await compact("m1");
     expect(payload).toMatchObject({ error: "checkpoint_required", maxAgeMinutes: 30 });
@@ -448,6 +480,7 @@ describe("v0.10.1 G-26：checkpoint_required 闸（唤醒去落检查点，不�
 
   it("7c（评审 F25）. 新鲜度取 latestCheckpoint 的 createdAt（front-matter 优先）：mtime 新但 front-matter 旧 → 仍 checkpoint_required", async () => {
     // front-matter createdAt = 40 分钟前；文件 mtime 被 utimes 拨到现在（外部触碰形态）
+    await bindMemberSession("m1", { startedAt: NOW() - 60 * 60_000 });
     const path = await seedCheckpoint("m1", 40 * 60_000);
     await utimes(path, new Date(), new Date());
     const { payload } = await compact("m1");
@@ -506,6 +539,122 @@ describe("v0.10.1 G-26：checkpoint_required 闸（唤醒去落检查点，不�
     expect(checkpointAgeTrustworthy(nowFixed - 40 * 60_000, nowFixed)).toBe(true); // 过去时刻不归本守卫管
   });
 
+});
+
+describe("v0.10.13：compact 对检查点归属的独立核验", () => {
+  async function switchMemberToNewSession(key: string, newSid: string, startedAt: number): Promise<void> {
+    await patchMember(key, { sessionId: newSid, joinedAt: startedAt, provisionedAt: startedAt });
+    await writeSession(stateRoot, { sessionId: newSid, cwd: workDir, startedAt, lastSeen: NOW(), boundName: key });
+  }
+
+  it("同名换会话：旧会话 30 分钟内的检查点不算新持有者的（mismatch → checkpoint_required）；新会话自己落一份后通过", async () => {
+    const started = NOW() - 2 * MIN;
+    await switchMemberToNewSession("m1", "sess_new_holder", started);
+    // 旧会话 1 分钟前落的检查点：时刻晚于新 tenure 起点（时刻归属成立），身份仍是旧会话
+    const oldPath = await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: "sess_m1" });
+    const { payload } = await compact("m1");
+    expect(payload).toMatchObject({ error: "checkpoint_required", checkpointOwnership: "mismatch" });
+    expect(payload["checkpointPath"]).toBeUndefined();
+    expect(await compactCalls()).toHaveLength(0);
+    const required = auditOf(await auditEvents(), "member-compact-checkpoint-required");
+    expect(required).toHaveLength(1);
+    expect(required[0]).toMatchObject({ name: "m1", checkpointOwnership: "mismatch" });
+    expect(required[0]["checkpointPath"]).not.toBe(oldPath);
+    // 新会话自己落一份（身份 = 当前 sessionId）
+    vi.mocked(compactMemberSession).mockImplementation(async () => ({ preCompactTokenCount: 7, postCompactTokenCount: 3, durationMs: 1 }));
+    const newPath = await seedOwnedCheckpoint("m1", { createdAt: NOW(), sessionId: "sess_new_holder" });
+    const { result, payload: ok } = await compact("m1");
+    expect(result.isError).toBeFalsy();
+    expect(ok).toMatchObject({ checkpointPath: newPath, checkpointOwnership: "matched" });
+    const compacted = auditOf(await auditEvents(), "member-compacted");
+    expect(compacted).toHaveLength(1);
+    expect(compacted[0]).toMatchObject({ name: "m1", checkpointPath: newPath, checkpointOwnership: "matched" });
+  });
+
+  it("最新一份不属于当前会话时，向前找更旧但仍在新鲜窗内的一份", async () => {
+    const started = NOW() - 10 * MIN;
+    await switchMemberToNewSession("m1", "sess_new_holder", started);
+    const olderOwned = await seedOwnedCheckpoint("m1", { createdAt: NOW() - 5 * MIN, sessionId: "sess_new_holder" });
+    await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: "sess_m1" }); // 更新但属于旧会话
+    vi.mocked(compactMemberSession).mockImplementation(async () => ({ preCompactTokenCount: 4, postCompactTokenCount: 2, durationMs: 1 }));
+    const { result, payload } = await compact("m1");
+    expect(result.isError).toBeFalsy();
+    expect(payload).toMatchObject({ checkpointPath: olderOwned, checkpointOwnership: "matched" });
+  });
+
+  it("复制旧检查点到新文件名：内容身份未变，仍不通过", async () => {
+    const started = NOW() - 2 * MIN;
+    await switchMemberToNewSession("m1", "sess_new_holder", started);
+    const oldPath = await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: "sess_m1" });
+    const text = await readFile(oldPath, "utf8");
+    const copied = await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: null, stampAt: NOW() });
+    await writeFile(copied, text); // 只换文件名（stamp 新），正文原样
+    const { payload } = await compact("m1");
+    expect(payload).toMatchObject({ error: "checkpoint_required", checkpointOwnership: "mismatch" });
+    expect(await compactCalls()).toHaveLength(0);
+  });
+
+  it("只改修改时间：front-matter createdAt 早于当前 tenure，仍不通过（时刻归属）", async () => {
+    const tenure = NOW() - MIN;
+    await patchMember("m1", { joinedAt: tenure, provisionedAt: tenure });
+    await bindMemberSession("m1", { startedAt: NOW() - 10 * MIN }); // 会话记录更早，卡点在供给时刻
+    const path = await seedOwnedCheckpoint("m1", { createdAt: NOW() - 10 * MIN, sessionId: "sess_m1" });
+    await utimes(path, new Date(), new Date()); // mtime 拨到现在
+    const { payload } = await compact("m1");
+    expect(payload).toMatchObject({ error: "checkpoint_required", checkpointOwnership: "mismatch" });
+    expect(await compactCalls()).toHaveLength(0);
+  });
+
+  it("正文伪造身份行：sessionId 改成当前会话，但 createdAt 早于当前 tenure，仍不通过（时刻归属）", async () => {
+    const tenure = NOW() - MIN;
+    await patchMember("m1", { joinedAt: tenure, provisionedAt: tenure });
+    await bindMemberSession("m1", { startedAt: NOW() - 20 * MIN });
+    const old = await seedOwnedCheckpoint("m1", { createdAt: NOW() - 10 * MIN, sessionId: "sess_old_holder" });
+    const text = await readFile(old, "utf8");
+    await writeFile(old, text.replace("- sessionId: sess_old_holder |", "- sessionId: sess_m1 |"));
+    const { payload } = await compact("m1");
+    expect(payload).toMatchObject({ error: "checkpoint_required", checkpointOwnership: "mismatch" });
+    expect(await compactCalls()).toHaveLength(0);
+  });
+
+  it("同一会话的旧格式短 id 检查点仍可用（前缀匹配，matched）", async () => {
+    const fullSid = "sess_m1_0123456789abcdef";
+    const started = NOW() - 5 * MIN;
+    await patchMember("m1", { sessionId: fullSid, joinedAt: started, provisionedAt: started });
+    await writeSession(stateRoot, { sessionId: fullSid, cwd: workDir, startedAt: started, lastSeen: NOW(), boundName: "m1" });
+    const path = await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: fullSid.slice(0, 8) });
+    vi.mocked(compactMemberSession).mockImplementation(async () => ({ preCompactTokenCount: 2, postCompactTokenCount: 1, durationMs: 1 }));
+    const { result, payload } = await compact("m1");
+    expect(result.isError).toBeFalsy();
+    expect(payload).toMatchObject({ checkpointPath: path, checkpointOwnership: "matched" });
+  });
+
+  it("旧格式/解析不出身份章 → unknown 保守不通过", async () => {
+    await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: null });
+    const { payload } = await compact("m1");
+    expect(payload).toMatchObject({ error: "checkpoint_required", checkpointOwnership: "unknown" });
+    expect(await compactCalls()).toHaveLength(0);
+  });
+
+  it("force:true 可跳过归属闸，但返回与通知不引用归属不符的检查点路径", async () => {
+    const started = NOW() - 2 * MIN;
+    await switchMemberToNewSession("m1", "sess_new_holder", started);
+    const oldPath = await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: "sess_m1" });
+    vi.mocked(compactMemberSession).mockImplementation(async () => ({ preCompactTokenCount: 9, postCompactTokenCount: 4, durationMs: 1 }));
+    const { result, payload } = await compact("m1", { force: true });
+    expect(result.isError).toBeFalsy();
+    expect(payload).toMatchObject({ checkpointOwnership: "mismatch", force: true });
+    expect(payload["checkpointPath"]).toBeUndefined();
+    expect(String(result.content[0]?.text)).not.toContain(oldPath);
+    const mail = await mailboxOf("m1");
+    expect(mail).toHaveLength(1);
+    expect(mail[0]!.content).not.toContain(oldPath);
+    expect(mail[0]!.content).toContain("未依据检查点");
+    const compacted = auditOf(await auditEvents(), "member-compacted");
+    expect(compacted).toHaveLength(1);
+    expect(compacted[0]).toMatchObject({ checkpointOwnership: "mismatch" });
+    expect(compacted[0]["checkpointPath"]).toBeUndefined();
+  });
 });
 
 describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互斥解除）", () => {
@@ -608,7 +757,8 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
   });
 
   it("9. force 成功路径（检查点超龄）→ 协议被调、说明带 force 前缀、审计记 force:true、邮箱收通知且 attemptWake 不被调（F23）", async () => {
-    await seedCheckpoint("m1", 40 * 60_000); // 超龄（默认窗 30min）
+    await bindMemberSession("m1", { startedAt: NOW() - 60 * 60_000 });
+    await seedCheckpoint("m1", 40 * 60_000); // 超龄（默认窗 30min），归属成立
     vi.mocked(compactMemberSession).mockImplementation(async (input) => {
       expect((input as { instructions?: string }).instructions).toContain("该成员未落新检查点——");
       expect((input as { instructions?: string }).instructions).toContain("摘要必须保留");

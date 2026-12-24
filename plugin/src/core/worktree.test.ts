@@ -87,6 +87,15 @@ describe('worktree facts: v2 status parsing and read-only behavior', () => {
     expect(await readWorktreeFacts(dir)).toMatchObject({ kind: 'git', stashCount: 2 });
     expect(await readWorktreeFacts(dir, { maxOutputBytes: 80 })).toMatchObject({ kind: 'git', stashCount: null });
   });
+  it('includeStash:false skips the repository-wide git stash list', async () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'a.txt'), 'one\n'); git(dir, ['stash', 'push', '-m', 'one']);
+    vi.mocked(childProcess.spawn).mockClear();
+    const facts = await readWorktreeFacts(dir, { includeStash: false });
+    expect(facts).toMatchObject({ kind: 'git', stashCount: null });
+    const spawnArgs = vi.mocked(childProcess.spawn).mock.calls.map((call) => (call[1] as string[]).join(' '));
+    expect(spawnArgs.some((line) => line.includes('stash'))).toBe(false);
+  });
   it('initial repository reports an empty head', async () => {
     const dir = temp();
     git(dir, ['init', '-b', 'feat-x']);
