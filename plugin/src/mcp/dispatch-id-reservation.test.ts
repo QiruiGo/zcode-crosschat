@@ -329,7 +329,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect((await engineEvents()).filter((e) => e["event"] === "dispatch-delivery-state-failed")).toHaveLength(1);
 
     const messageId = payloadOf(first)["messageId"];
-    expect(inject.wakeHits).toBe(1);
+    expect(inject.wakeHits).toBe(0); // 状态仍待落，本次不唤醒
 
     const retry = await dispatch("state-write-failure", OLD_PROMPT);
     expect(retry.isError).toBeFalsy();
@@ -339,7 +339,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect((await readTeam(stateRoot, "default"))!.tasks).toHaveLength(1);
     expect((await readTeam(stateRoot, "default"))!.tasks[0]!.dispatchDelivery).toBe("sent");
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
-    expect(inject.wakeHits).toBe(2);
+    expect(inject.wakeHits).toBe(1); // 首次补写失败不唤醒，仅本次补写成功后唤醒
   });
 
   it("R16 来源尝试已换：不复用失效信封，新信封送达且旧信封留箱待丢弃", async () => {
@@ -356,6 +356,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     inject.failBoard = null;
     expect(first.isError).toBeFalsy();
     expect(payloadOf(first)["deliveryState"]).toBe("pending");
+    expect(inject.wakeHits).toBe(0);
     const taskId = payloadOf(first)["taskId"];
     const oldMessageId = payloadOf(first)["messageId"];
     const teamBeforeRetry = (await readTeam(stateRoot, "default"))!;
@@ -374,7 +375,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(payloadOf(retry)).toMatchObject({ taskId, recovered: true, envelopeReused: false, delivered: "mailbox" });
     expect(payloadOf(retry)["messageId"]).not.toBe(oldMessageId);
     expect(payloadOf(retry)["deliveryState"]).toBeUndefined();
-    expect(inject.wakeHits).toBe(2);
+    expect(inject.wakeHits).toBe(1); // 失效信封改落新信封后唤醒一次
     const sent = (await readTeam(stateRoot, "default"))!;
     expect(sent.tasks.find((item) => item.id === taskId)!.dispatchDelivery).toBe("sent");
     const box = await readMailbox(stateRoot, "default", "b");

@@ -645,6 +645,11 @@ export function releaseUnclaimedTask(
   if (task.status !== 'pending' || task.assignee !== null || task.to === undefined) return false;
   const now = options.now ?? Date.now();
   delete task.to; // 引擎回池 = 共享待领池（与 graph.revokeAttempt 同口径）
+  if (task.dispatchDelivery === 'pending') {
+    // 原定向投递义务随受领人一起终止；共享池任务不必等原收方补落信封。
+    delete task.dispatchDelivery;
+    appendTaskHistory(task, 'dispatch-delivery-repooled', options.by ?? 'engine', undefined, now);
+  }
   appendTaskHistory(task, options.event ?? 'released-unclaimed', options.by ?? 'engine', undefined, now);
   return true;
 }
@@ -854,6 +859,26 @@ export function findActiveDuplicateTask(
     )
     .sort((a, b) => (a.createdAt === b.createdAt ? (a.id < b.id ? -1 : 1) : a.createdAt - b.createdAt));
   return hits[0];
+}
+
+/**
+ * v0.10.13：同票、同受领人的全部投递待落候选（纯函数；锁内调用）。
+ * 与活任务查重正交：较早的已投递活任务不能遮住后建的待落任务。
+ */
+export function findDispatchRecoveryTasks(
+  team: TeamState,
+  input: { to: string; title: string; prompt: string; acceptance?: string },
+): Task[] {
+  const fingerprint = taskTicketFingerprint(input);
+  return team.tasks
+    .filter(
+      (task) =>
+        task.to === input.to
+        && task.status === 'pending'
+        && task.dispatchDelivery === 'pending'
+        && taskTicketFingerprint(task) === fingerprint,
+    )
+    .sort((a, b) => (a.createdAt === b.createdAt ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.createdAt - b.createdAt));
 }
 
 // ---------------------------------------------------------------------------

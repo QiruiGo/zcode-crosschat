@@ -51,6 +51,7 @@ import {
   applyReport,
   beginTaskAttempt,
   findActiveDuplicateTask,
+  findDispatchRecoveryTasks,
   getTask,
   leadKeyOf,
   makeTask,
@@ -735,23 +736,49 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // 旧实现把 `m.from === me.agentKey` 与「发送方当前开放 attempt 快照」也算进键，
             // 于是两个会话把同一张票派给同一目标各建一单、各投一条（红队 b3scale 实测
             // team.json 2 单 / inbox 2 行）；同发送方换一条在途任务重派也会漏判。
+            const ticketFingerprint = taskTicketFingerprint({
+              title: args.title,
+              prompt: args.prompt,
+              acceptance: args.acceptance,
+            });
+            // v0.10.13：先找全部待落候选，避免未读信封或较早的活任务遮住补偿对象。
+            const recoveryTasks = findDispatchRecoveryTasks(team, {
+              to: toKey,
+              title: args.title,
+              prompt: args.prompt,
+              acceptance: args.acceptance,
+            });
+            if (recoveryTasks.length > 1) {
+              throw new ToolError({
+                error: "dispatch_recovery_ambiguous",
+                taskIds: recoveryTasks.map((candidate) => candidate.id),
+                ticketFingerprint,
+                message:
+                  `member "${toKey}" has multiple pending-delivery tasks for the exact same ticket: `
+                  + `${recoveryTasks.map((candidate) => candidate.id).join(", ")}; `
+                  + "dispatch refused without writing. Reconcile these tasks before retrying.",
+              });
+            }
+            const recoveryTask = recoveryTasks[0];
             const existing = await readMailbox(stateRoot, me.teamId, toKey);
             // 发送方当前开放 attempt 快照（source 字段透传；**不参与**去重键——见上）。
             // v0.10.10（补认暂停任务）：名下开放任务恰一张且带尝试才取——多任务
             // 发件人的派单信封不再猜绑数组第一张（soleOpenTaskWithAttempt）。
             const myOpen = soleOpenTaskWithAttempt(team.tasks, me.agentKey);
-            const dup = existing.find(
-              (m) =>
-                m.to === toKey &&
-                m.content === ticket &&
-                m.attemptId === undefined &&
-                isCurrentMail(team, m) &&
-                m.readAt === undefined,
-            );
+            const dup = existing.find((m) => {
+              if (
+                m.to !== toKey || m.content !== ticket || m.attemptId !== undefined
+                || !isCurrentMail(team, m) || m.readAt !== undefined
+              ) return false;
+              // 回池后旧信封可能仍未读且现行，但原定向投递义务已终止；终态历史单同理。
+              const assignedTask = getTask(team, m.taskId ?? "");
+              return assignedTask !== undefined && assignedTask.to === m.to
+                && !TERMINAL_TASK_STATUSES.includes(assignedTask.status);
+            });
             if (dup !== undefined) {
               const task = getTask(team, dup.taskId ?? "");
-              // v0.10.13：仅 pending 且信封待落的任务走补落；已认领/进行中仍返回 duplicate。
-              if (task?.status !== "pending" || task.dispatchDelivery !== "pending") {
+              // v0.10.13：仅 pending 且信封待落的任务走补落；已有唯一候选时不得被旧信封挡成 duplicate。
+              if (recoveryTask === undefined && (task?.status !== "pending" || task.dispatchDelivery !== "pending")) {
                 const overlap = task?.writeKeys === undefined
                   ? { writeOverlap: [], writeOverlapOmitted: 0 }
                   : dispatchWriteOverlaps(team.tasks, task.id);
@@ -778,19 +805,12 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             //
             // 判据与 force 语义见 core/teamstate.ts 的 findActiveDuplicateTask /
             // ACTIVE_DUPLICATE_TASK_STATUSES；force 只越本层，不越信封层。
-            const ticketFingerprint = taskTicketFingerprint({
-              title: args.title,
-              prompt: args.prompt,
-              acceptance: args.acceptance,
-            });
             const activeDup = findActiveDuplicateTask(team, {
               to: toKey,
               title: args.title,
               prompt: args.prompt,
               acceptance: args.acceptance,
             });
-            // v0.10.13：仅 pending 投递状态是「已建单、信封待补」的恢复凭据，优先于查重拒绝。
-            const recoveryTask = activeDup?.status === "pending" && activeDup.dispatchDelivery === "pending" ? activeDup : undefined;
             if (activeDup !== undefined && recoveryTask === undefined && args.force !== true) {
               // 观测面留痕：谁在何时试图给同一成员派同一张票（与 dispatch-refused
               // member_removed 同族同事件名、不同 reason）。
@@ -850,12 +870,15 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             let writeOverlap: ReturnType<typeof dispatchWriteOverlaps>["writeOverlap"];
             let writeOverlapOmitted = 0;
             let deliveryStateWarning: string | undefined;
+            let deliveryStateNote: string | undefined;
             let recovered = false;
             let envelopeReused = false;
             let skipWake = false;
             let declarationMismatch = false;
+            let priority = args.priority;
             if (recoveryTask !== undefined) {
               task = recoveryTask;
+              priority = task.priority;
               recovered = true;
               const overlap = task.writeKeys === undefined
                 ? { writeOverlap: [], writeOverlapOmitted: 0 }
@@ -946,7 +969,11 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             } catch (err) {
               // 信封已落；状态补写失败只披露，不谎称未送达，同票重派会复用原信封补写。
               const detail = String(err instanceof Error ? err.message : err);
-              deliveryStateWarning = `任务板已建单且信封已落，但投递状态补写失败；同票重派可补写状态。dispatch delivery state update failed: ${detail}`;
+              deliveryStateNote = skipWake
+                ? "投递状态待补落；原信封已读，重派只补写投递状态、不再唤醒"
+                : "投递状态待补落，重派成功后才唤醒";
+              deliveryStateWarning = `任务板已建单且信封已落，但投递状态补写失败；${deliveryStateNote}；同票重派可补写状态。dispatch delivery state update failed: ${detail}`;
+              skipWake = true;
               await logEngineEvent(stateRoot, {
                 event: "dispatch-delivery-state-failed", teamId: me.teamId, taskId: task.id,
                 from: task.createdBy, to: toKey, committed: true, error: detail,
@@ -998,6 +1025,11 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               envelopeReused,
               skipWake,
               deliveryStateWarning,
+              deliveryStateNote,
+              priority,
+              title: task.title,
+              prompt: task.prompt,
+              acceptance: task.acceptance,
             };
           }), { waitMs: 15_000 });
 
@@ -1041,7 +1073,12 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             });
           }
           let sent: WakeReceipt;
-          if (prepared.skipWake) {
+          if (prepared.deliveryStateWarning !== undefined) {
+            sent = {
+              delivered: "mailbox",
+              note: `${prepared.deliveryStateNote}；按需用 xc_read({scope:"mail", id, statusOnly:true}) 查询`,
+            };
+          } else if (prepared.skipWake) {
             sent = {
               delivered: "mailbox",
               note: "派单信封已读，本次只补写投递状态、不重复唤醒；按需用 xc_read({scope:\"mail\", id, statusOnly:true}) 查询",
@@ -1058,7 +1095,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               ? { delivered: "mailbox", note: NO_SESSION_NOTE }
               : { delivered: "mailbox" };
           } else {
-            sent = await wake(toKey, prepared.toSessionId, "dispatch", [prepared.messageId], ticketText(args));
+            sent = await wake(toKey, prepared.toSessionId, "dispatch", [prepared.messageId], ticketText({
+              to: toKey, title: prepared.title, prompt: prepared.prompt, acceptance: prepared.acceptance,
+            }));
           }
           await logEngineEvent(stateRoot, {
             event: "dispatch",
@@ -1097,7 +1136,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             ...(prepared.writeOverlapOmitted > 0 ? { writeOverlapOmitted: prepared.writeOverlapOmitted } : {}),
             ...(prepared.declarationMismatch ? { declarationMismatch: true } : {}),
             ...(prepared.recovered ? { recovered: true, envelopeReused: prepared.envelopeReused } : {}),
-            ...(args.priority !== undefined ? { priority: args.priority } : {}),
+            ...(prepared.priority !== undefined ? { priority: prepared.priority } : {}),
             ...(prepared.teamResetWarning !== undefined ? { teamResetWarning: prepared.teamResetWarning } : {}),
             ...(deliveryWarning !== undefined ? { deliveryState: "pending", warnings: [deliveryWarning] } : {}),
             ...(sent.wakeLog ? { wakeLog: sent.wakeLog } : {}),
@@ -1937,7 +1976,7 @@ export function registerTaskTools(
   };
   reg(
     "xc_dispatch",
-    "Dispatch a verifiable task to a registered member (commits the pending task with dispatchDelivery:pending, then appends the mailbox message, marks dispatchDelivery:sent, and finally optionally wakes the target outside the lock). If the board commit fails, no mailbox message or wake is attempted. receipt_delivery_failed with committed:true means the task exists but its assignment envelope did not land; re-dispatch the same ticket to recover that task and append the envelope instead of creating a duplicate. A successful recovery returns recovered:true and envelopeReused; only a still-current envelope is reused. A reused unread envelope may be woken normally, while an already-read envelope only repairs delivery state and is not woken again. If the source attempt changed or the old envelope is otherwise stale, recovery creates a new envelope with the current source snapshot and leaves the stale envelope for recipient-side inbox discard. If the post-append delivery-state write fails, the receipt keeps deliveryState:pending and warnings, and the same-ticket retry repairs state without appending another envelope when the existing envelope is still current. priority (high/normal/low, default normal) only orders presentation/claim suggestions - it never preempts. writeKeys optionally declares team-visible non-secret resource keys (non-empty strings, each 1-160 chars after trim, no control characters or root-only keys, exact deduplication). Non-string elements are rejected by the input schema; item-count overflow, empty strings, control characters, and root-only keys are rejected by business validation with invalid_write_keys; both reject the whole dispatch with zero task-board writes. Matching keys or directory-prefix pairs on unfinished tasks produce advisory writeOverlap entries (capped with writeOverlapOmitted), and team overview reports writeConflicts/undeclaredCount; each group includes true pairs and omission counts, and taskIds within a group are not necessarily pairwise overlapping. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem). Keys are team-visible: never include credentials or private content. Hints never reject, lock, or authorize work. When a same-ticket re-dispatch hits an existing task whose writeKeys declaration differs, the receipt carries declarationMismatch:true and the existing declaration is left unchanged. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}.",
+    "Dispatch a verifiable task to a registered member (commits the pending task with dispatchDelivery:pending, then appends the mailbox message, marks dispatchDelivery:sent, and finally optionally wakes the target outside the lock). If the board commit fails, no mailbox message or wake is attempted. receipt_delivery_failed with committed:true means the task exists but its assignment envelope did not land; re-dispatch the same ticket to recover that task and append the envelope instead of creating a duplicate. Repooling a reserved task clears its directed recipient and terminates any pending delivery obligation. If multiple same-ticket pending-delivery candidates exist, dispatch returns dispatch_recovery_ambiguous with all taskIds and makes no writes. A successful recovery returns recovered:true and envelopeReused; only a still-current envelope is reused. A reused unread envelope may be woken normally, while an already-read envelope only repairs delivery state and is not woken again. If the source attempt changed or the old envelope is otherwise stale, recovery creates a new envelope with the current source snapshot and leaves the stale envelope for recipient-side inbox discard. If the post-append delivery-state write fails, the receipt keeps deliveryState:pending and warnings and does not wake the recipient. With an unread original envelope, a successful same-ticket retry is required before waking; that retry repairs state without appending another envelope when the existing envelope is still current. With an already-read original envelope, retry only repairs delivery state and never wakes again. priority (high/normal/low, default normal) only orders presentation/claim suggestions - it never preempts. writeKeys optionally declares team-visible non-secret resource keys (non-empty strings, each 1-160 chars after trim, no control characters or root-only keys, exact deduplication). Non-string elements are rejected by the input schema; item-count overflow, empty strings, control characters, and root-only keys are rejected by business validation with invalid_write_keys; both reject the whole dispatch with zero task-board writes. Matching keys or directory-prefix pairs on unfinished tasks produce advisory writeOverlap entries (capped with writeOverlapOmitted), and team overview reports writeConflicts/undeclaredCount; each group includes true pairs and omission counts, and taskIds within a group are not necessarily pairwise overlapping. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem). Keys are team-visible: never include credentials or private content. Hints never reject, lock, or authorize work. When a same-ticket re-dispatch hits an existing task whose writeKeys declaration differs, the receipt carries declarationMismatch:true and the existing declaration is left unchanged. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}.",
     DispatchShape,
     async (args, extra) => taskCore.xc_dispatch(args as unknown as DispatchArgs, connectionKeyOf(extra)),
   );

@@ -92,6 +92,8 @@ export interface HandoffTask {
   unmetDependsOn: string[];
   /** input-only：派发受领人（claim 可达性用；**不进 payload**）。 */
   to?: string;
+  /** input-only：投递待落任务不可认领（**不进 payload**）。 */
+  dispatchDelivery?: Task['dispatchDelivery'];
 }
 
 export interface HandoffPoolItem {
@@ -103,6 +105,8 @@ export interface HandoffPoolItem {
   unmetDependsOn: string[];
   /** input-only：派发受领人（认领可达性用；**不进 payload**）。 */
   to?: string;
+  /** input-only：投递待落任务不可认领（**不进 payload**）。 */
+  dispatchDelivery?: Task['dispatchDelivery'];
 }
 
 export interface HandoffUnreadTop {
@@ -335,6 +339,7 @@ export function handoffUnreadView(filter: HandoffFilter, current: readonly TeamM
 /** 池里第一个**可认领**项（pending 且依赖满足且无他人受领指定）；无则 null。 */
 function firstClaimable(pool: readonly HandoffPoolItem[], me: string): string | null {
   for (const p of pool) {
+    if (p.dispatchDelivery === 'pending') continue;
     if (p.unmetDependsOn.length > 0) continue;
     if (p.to !== undefined && p.to !== me) continue;
     return p.taskId;
@@ -368,7 +373,9 @@ function buildHandoffSuggestions(input: HandoffInput): string[] {
     }
     if (input.filter.kind === 'task') {
       // 单任务视角：按任务真实状态给可达指引——不得给出走不通的指令（C9-B5）。
-      if (OPEN_TASK_STATUSES.includes(t.status) && t.assignee !== null && t.assignee !== me) {
+      if (t.status === 'pending' && t.dispatchDelivery === 'pending') {
+        items.push(`${t.taskId}：投递待补落，等派单方同票重派`);
+      } else if (OPEN_TASK_STATUSES.includes(t.status) && t.assignee !== null && t.assignee !== me) {
         items.push(
           `${t.taskId}：他人（${t.assignee}）${t.status} 中 → 需 xc_identify({takeover:true}) 接管`
           + `或等 stale 清扫回池后再 claim（现在 claim 会得 task_not_pending）`,

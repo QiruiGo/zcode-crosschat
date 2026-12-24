@@ -1193,10 +1193,11 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     ...(t.blockedReason !== undefined ? { blockedReason: t.blockedReason } : {}),
     unmetDependsOn: unsatisfiedDependencies(team.tasks, t.dependsOn),
     ...(t.to !== undefined ? { to: t.to } : {}),
+    dispatchDelivery: t.dispatchDelivery,
   }));
 
-  // 3. 待领池（pending ∧ sortTasksForBoard 前 10；三视角同源——接手决策需要备选池）
-  const pendingAll = team.tasks.filter((t) => t.status === "pending");
+  // 3. 待领池（pending ∧ 非投递待落 ∧ sortTasksForBoard 前 10；三视角同源）
+  const pendingAll = team.tasks.filter((t) => t.status === "pending" && t.dispatchDelivery !== "pending");
   const pool: HandoffPoolItem[] = sortTasksForBoard(pendingAll)
     .slice(0, HANDOFF_POOL_MAX)
     .map((t) => ({
@@ -1206,6 +1207,7 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
       dependsOn: t.dependsOn,
       unmetDependsOn: unsatisfiedDependencies(team.tasks, t.dependsOn),
       ...(t.to !== undefined ? { to: t.to } : {}),
+      dispatchDelivery: t.dispatchDelivery,
     }));
 
   // 4. 未读（分视角；freshness 裁决与 overview 板面同口径：未读 ∧ 未丢弃 ∧ isCurrentMail）

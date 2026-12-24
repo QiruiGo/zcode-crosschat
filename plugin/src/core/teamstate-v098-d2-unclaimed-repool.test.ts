@@ -194,6 +194,24 @@ describe("v0.9.8 D2：repoolUnclaimedTasksForFailedMember（锁内回池 + 创�
     expect(readEngineEvents().filter((e) => e["event"] === "member-unclaimed-repooled")).toHaveLength(1);
   });
 
+  it("supply-failure repool clears a pending delivery marker and records its terminated obligation", async () => {
+    const team = seedTeam();
+    const stranded = makeTask(team, { title: "pending delivery", prompt: "p", to: "b", createdBy: "a" }, 1_000);
+    stranded.dispatchDelivery = "pending";
+    await writeTeam(root, team);
+
+    const released = await repoolUnclaimedTasksForFailedMember(root, "default", "b", {
+      reason: "provision-failed", detail: "injected supply failure",
+    });
+    expect(released.map((item) => item.taskId)).toEqual([stranded.id]);
+    const task = (await readTeam(root, "default"))!.tasks.find((item) => item.id === stranded.id)!;
+    expect(task.dispatchDelivery).toBeUndefined();
+    expect(task.to).toBeUndefined();
+    expect(task.history).toEqual(expect.arrayContaining([
+      expect.objectContaining({ event: "dispatch-delivery-repooled", by: "engine" }),
+    ]));
+  });
+
   it("无未认领单 = 零写零审计（正常失败不惊动观测面）", async () => {
     const team = seedTeam();
     await writeTeam(root, team);

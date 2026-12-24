@@ -409,6 +409,7 @@ export function normalizeCheckpointNote(note: string | undefined): string {
 export function buildCheckpointMarkdown(data: CheckpointData): string {
   const now = data.now;
   const key = safeCheckpointSegment(data.agentKey);
+  const claimablePool = data.pool.filter((task) => task.dispatchDelivery !== 'pending');
   const counts = { claimed: 0, in_progress: 0, blocked: 0 };
   for (const t of data.openTasks) {
     if (t.status === 'claimed' || t.status === 'in_progress' || t.status === 'blocked') counts[t.status] += 1;
@@ -461,10 +462,10 @@ export function buildCheckpointMarkdown(data: CheckpointData): string {
   out.push('');
 
   // 3. 待领池（前 10，priority → createdAt）
-  const pool = data.pool.slice(0, CHECKPOINT_POOL_MAX);
+  const pool = claimablePool.slice(0, CHECKPOINT_POOL_MAX);
   out.push('## 3. 待领池（前 10，priority → createdAt）');
   out.push('| taskId | 优先级 | 标题 | 依赖 |');
-  if (data.pool.length === 0) {
+  if (claimablePool.length === 0) {
     out.push('（待领池为空）');
   } else {
     const unmet = new Map<string, string[]>();
@@ -476,8 +477,8 @@ export function buildCheckpointMarkdown(data: CheckpointData): string {
         : deps.map((d) => (unmet.get(t.id)?.includes(d) ? `${d}!` : d)).join(', ');
       out.push(`| ${t.id} | ${t.priority ?? 'normal'} | ${foldLine(t.title)} | ${depCell} |`);
     }
-    if (data.pool.length > pool.length) {
-      out.push(`（待领池共 ${data.pool.length} 个，列前 ${CHECKPOINT_POOL_MAX}）`);
+    if (claimablePool.length > pool.length) {
+      out.push(`（待领池共 ${claimablePool.length} 个，列前 ${CHECKPOINT_POOL_MAX}）`);
     }
   }
   out.push('');
@@ -580,9 +581,10 @@ function buildCheckpointSuggestions(data: CheckpointData): string[] {
   if (data.capacity?.level === 'RED') {
     items.push('容量 RED → 先按 longtask checklist 落盘再接受压缩');
   }
-  if (data.openTasks.length === 0 && data.pool.length > 0) {
+  const claimable = data.pool.find((task) => task.dispatchDelivery !== 'pending');
+  if (data.openTasks.length === 0 && claimable !== undefined) {
     items.push(
-      `无在途任务且有待领 → 可认领 ${data.pool[0]!.id}（注意单在途任务规则：认领前先 xc_report 收尾当前任务）`,
+      `无在途任务且有待领 → 可认领 ${claimable.id}（注意单在途任务规则：认领前先 xc_report 收尾当前任务）`,
     );
   }
   if (items.length === 0) return ['（暂无：按 journal 指针继续）'];
