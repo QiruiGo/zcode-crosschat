@@ -143,7 +143,7 @@ const GIT_LF = ["-c", "core.autocrlf=false", "-c", "core.eol=lf"];
 run("git", [...GIT_LF, "worktree", "prune"], { cwd: repoRoot });
 run("git", [...GIT_LF, "worktree", "add", "--detach", stage, tag], { cwd: repoRoot });
 // worktree 根必有一个 .git 指针文件（内容 gitdir:<打包机绝对路径>）。设计称「worktree 导出天然无 .git」
-// 与实测不符（v0.3.0 实跑取证：tgz 内 .git 含 gitdir: D:/tools/... 路径泄漏）——打包前显式删除。
+// 与实测不符（v0.3.0 实跑取证：tgz 内 .git 含 gitdir: <本机工作区>/... 路径泄漏）——打包前显式删除。
 rmSync(join(stage, ".git"), { force: true });
 
 // 2. 版本一致性断言（§3.2 冻结清单的机器护栏；读 stage，不打工作区）

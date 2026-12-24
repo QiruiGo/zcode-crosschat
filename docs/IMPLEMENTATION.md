@@ -456,7 +456,7 @@ W3/W7 环节的记录（§8.4）提到「若同事最终导出的名字与签名
 
 ### 11.2 本机敏感信息核查（零本机路径）
 
-- 核查口径：全仓（排除 `.gitignore` 覆盖的 `.scratch-*`/`.crosschat/`/node_modules）扫描 `qdqir`、`E:\ZCode`、`D:\tools`、`C:\Users` 四类本机路径标记。
+- 核查口径：全仓（排除 `.gitignore` 覆盖的 `.scratch-*`/`.crosschat/`/node_modules）扫描 `<用户名>`、`<安装目录>`、`<本机工作区>`、`<用户主目录>` 四类本机路径标记。
 - 实测结论：入库前**全仓 14 个文件命中**（含 v0.4.0 时代遗留的 `DESIGN*.md`/`FEASIBILITY*.md`/`PLATFORM.md`/`RELEASE-RECON.md`/`IMPLEMENTATION.md`/源码注释/打包脚本注释）；本环节统一替换为占位符 `<仓库路径>`/`<安装目录>`/`<证据仓>`/`<本机工作区>`/`<用户主目录>`，替换后**仅剩 2 处元描述**（`docs/DESIGN-V0.4.md:804/828` 的「零本机信息」规则条文本身，需保留被禁字符串的字面样例）。
 - `plugin/run-lead.log`（一次失败验收跑留下的本机绝对路径日志，无任何内容被引用）已删除；根 `.gitignore` 增 `*.log`（含本机绝对路径与会话 id 的运行日志一律不入库）。
 - **仍存在且如实声明**：历史文档（`docs/PLATFORM.md:151/182-197/249`、`docs/FEASIBILITY-V0.2.md`、`docs/FEASIBILITY-V0.3.md`）保留 v0.1-v0.3 期实测会话 id（`sess_*`）作为实验证据引文——它们是本机局部标识符，远程读者无法据此访问任何本机状态，且属已随 v0.4.0 发布的既有内容；本环节不做抹除性改写（会破坏历史实验记录的可核查性）。
@@ -526,7 +526,7 @@ W3/W7 环节的记录（§8.4）提到「若同事最终导出的名字与签名
 |---|---|---|
 | 1 | `cd plugin && npm run typecheck` | **exit 0 零报错**（修复交付态、版本递增后、CONC-3 补修后共三轮全绿） |
 | 2 | `cd plugin && npm test` | **48 文件 / 757 例全绿**（版本递增后复跑同结果）。基线核对：v0.5.0 = 42 文件 / 681 例 → 新增 6 测试文件（evidence-gate 5、fault-injection 8、injection-budget 7、peer-inbox-count 5、stale-sweep 9、mcpstdio 7 = 41 例）+ 既有测试文件新增 35 例 = **+76 例**；681+76=757 ✓（CONC-3 补修后再 +1 = 758，见 §12.6） |
-| 3 | `ELECTRON_RUN_AS_NODE=1 <安装目录>/ZCode.exe <安装目录>/resources/<variant>/zcode.cjs plugins validate "D:/tools/zcode-crosschat/plugin"` | **`Plugin manifest is valid`**，exit 0 |
+| 3 | `ELECTRON_RUN_AS_NODE=1 <安装目录>/ZCode.exe <安装目录>/resources/<variant>/zcode.cjs plugins validate "<仓库路径>/plugin"` | **`Plugin manifest is valid`**，exit 0 |
 | 4 | `cd plugin && npm run build` | `build ok`，5 产物齐；`SERVER_VERSION = "0.5.1"` 在 dist bundle 内 grep 命中，`"0.5.0"` 零命中 |
 | 5 | 红队原始复现黑盒回归（evidence/adversarial/fix-verify/，本环节对**最终 dist** 实跑） | `repro-group.mjs`：CONC-2（10~24MiB 正常入队、40MiB 显式拒收且 server 存活）/ SCALE-1（poll1 17,494 字符、25/300 窗口消费、12 轮排空 300/300）/ SCALE-2（claim 4,420 字符、promptTruncated.sha256 分页拼回一致）/ P3（count=envelopes=真实呈现数、15/15 对账 lost=0）；`fix-v051-case-evi.mjs` 11/11（不存在文件拒收/伪造 sha256 拒收/缺省落现算值）；`fix-v051-case-fi8.mjs` 7/7（75s 实测窗内清扫回 pending + 派发方回执 + task-swept 审计 + 第三人可认领）。三脚本全绿 |
 
@@ -576,7 +576,7 @@ W3/W7 环节的记录（§8.4）提到「若同事最终导出的名字与签名
 
 ### 13.3 本机敏感信息核查
 
-对全部 130 个 tracked 文件扫描 `C:\Users` / `D:\tools` / `E:\` / `sess-` / `qdqir` / `/d/tools` 等模式（`git ls-files -z | xargs -0 grep -nEI …`，含 package-lock.json 单独复核）：**零命中**。`.gitignore` 已排除 `.crosschat/`、`.scratch-*/`、`evidence/`、`*.log` 等含本机路径与会话 id 的运行数据。
+对全部 130 个 tracked 文件扫描 `<用户主目录>` / `<本机工作区>` / `<安装目录>` / `sess-` / `<用户名>` / `<本机工作区>` 等模式（`git ls-files -z | xargs -0 grep -nEI …`，含 package-lock.json 单独复核）：**零命中**。`.gitignore` 已排除 `.crosschat/`、`.scratch-*/`、`evidence/`、`*.log` 等含本机路径与会话 id 的运行数据。
 
 ### 13.4 发布说明
 
@@ -646,7 +646,7 @@ W3/W7 环节的记录（§8.4）提到「若同事最终导出的名字与签名
 |---|---|---|
 | 1 | `cd plugin && npm run typecheck` | **exit 0 零报错**（交付态、版本递增后、R2-5 补修后共三轮全绿） |
 | 2 | `cd plugin && npm test` | **53 文件 / 821 例全绿**（版本递增后复跑同结果；R2-5 补修后 53 文件 / **824 例**全绿，+3 例遏制用例）。基线核对：v0.5.1 = 48 文件 / 758 例 → 交付态 +5 新测试文件 / +63 例 = 821 → 遏制 +3 = 824，零删除 |
-| 3 | `ELECTRON_RUN_AS_NODE=1 <安装目录>/ZCode.exe <安装目录>/resources/<variant>/zcode.cjs plugins validate "D:/tools/zcode-crosschat/plugin"` | **`Plugin manifest is valid`**，exit 0 |
+| 3 | `ELECTRON_RUN_AS_NODE=1 <安装目录>/ZCode.exe <安装目录>/resources/<variant>/zcode.cjs plugins validate "<仓库路径>/plugin"` | **`Plugin manifest is valid`**，exit 0 |
 | 4 | `cd plugin && npm run build` | `build ok`，5 产物齐；版本递增后 dist bundle 内 `"0.5.2"` 命中 1 处、`"0.5.1"` 0 处 |
 
 ### 14.4 版本递增（五处 + RELEASING「当前实例」，RELEASING §2）

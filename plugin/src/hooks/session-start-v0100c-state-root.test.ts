@@ -23,7 +23,7 @@
  * 依赖隔离：shared.js 的 stdin/发射面 mock（session-start-v094-a6.test.ts 同款），
  * resolveHookContext / auditStateRootResolution 走**真实现**（正是被测面）；
  * registry/teamstate/peerdir/lock/log 全真跑临时 stateRoot 与临时 peer 根
- * （XC_MESSAGING_DIR / ZCODE_PLUGIN_DATA 双钉，绝不写真实 ~/.zcode 或 D:\tools）。
+ * （XC_MESSAGING_DIR / ZCODE_PLUGIN_DATA 双钉，绝不写真实 ~/.zcode 或 <本机工作区>）。
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,7 +59,7 @@ vi.mock("./shared.js", async (importOriginal) => {
 
 /**
  * session-start.ts 模块加载即自启一次钩子（文件尾部 `void runSessionStartHookGuarded()`）。
- * 本测试进程继承了宿主真实 env（ZCODE_PROJECT_DIR=D:\tools、CLAUDE_SESSION_ID=…），
+ * 本测试进程继承了宿主真实 env（ZCODE_PROJECT_DIR=<本机工作区>、CLAUDE_SESSION_ID=…），
  * 若不让自启跑先变成 no-op，它会往**真实协作根**写会话记录。中和手段：模块作用域先删掉
  * 这两个键、h.sessionId 保持 undefined（钩子无 sid 即静默返回），再一次性 import
  * （后续 runHook() 复用同一模块实例，自启跑只发生一次且零写盘）。

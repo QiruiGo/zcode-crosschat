@@ -7,16 +7,16 @@
 
 | 输入 | 位置 | 本文引用方式 |
 |---|---|---|
-| 批准方案 | `D:/tools/deepseek-crosschat/reports/21-v060方案.md`（§1 功能矩阵 / §2 工具面 / §4 验收 / §5 风险） | 「方案 §x」 |
-| E1 介入链路 | `D:/tools/deepseek-crosschat/evidence/21-v060/e1/E1-介入链路实验报告.md` | 「E1 §x」 |
-| E2 MCP 作用域 | `D:/tools/deepseek-crosschat/evidence/21-v060/e2/e2-mcp-scope-report.md` | 「E2 §x」 |
-| E3 卸载与内存 | `D:/tools/deepseek-crosschat/evidence/21-v060/e3/E3-实验报告.md` | 「E3 §x」 |
+| 批准方案 | `<证据仓>/reports/21-v060方案.md`（§1 功能矩阵 / §2 工具面 / §4 验收 / §5 风险） | 「方案 §x」 |
+| E1 介入链路 | `<证据仓>/evidence/21-v060/e1/E1-介入链路实验报告.md` | 「E1 §x」 |
+| E2 MCP 作用域 | `<证据仓>/evidence/21-v060/e2/e2-mcp-scope-report.md` | 「E2 §x」 |
+| E3 卸载与内存 | `<证据仓>/evidence/21-v060/e3/E3-实验报告.md` | 「E3 §x」 |
 | 现状代码 | 本仓 `plugin/src/`（v0.5.3，HEAD `6129885`） | `path:line` |
 | 历史回归用例 | `evidence/17-v051/reverify`（18 例）、`18-v052/reverify`（19 例）、`19-v053/reverify`（12 例） | §5-2a |
 
 本设计写作时实测的基线（本会话执行，非转述）：
 
-- `cd D:/tools/zcode-crosschat/plugin && npm test` → **61 个测试文件 / 952 例全绿，exit 0**（v0.5.3 HEAD `6129885`）。这就是 §5-2b 的回归底座。
+- `cd <仓库路径>/plugin && npm test` → **61 个测试文件 / 952 例全绿，exit 0**（v0.5.3 HEAD `6129885`）。这就是 §5-2b 的回归底座。
 - `wc -l README.md` → **285 行**（≤300 的红线意味着 v0.6 重写时只有 ~15 行余量，必须把协议细节全部下沉）。
 - MCP SDK 实测版本 `@modelcontextprotocol/sdk@1.32.2`（`plugin/node_modules/@modelcontextprotocol/sdk/package.json`）；`dist/esm/shared/protocol.js` 的 `setRequestHandler` 用 `this._requestHandlers.set(method, …)` 按 method 字面量**整体替换**（后设者赢）；`dist/esm/server/index.js:110-138` 对 tools/call 结果做 CallToolResultSchema 校验；`dist/esm/server/mcp.js:117,150` 在构造期安装 ListTools/CallTool 处理器。→ **§1.3 的弃用 alias 机制（tools/list 恰 10 个 + 旧名仍可调）在该 SDK 上可实现**，见 §4.2-M1。
 - 历史用例总数盘点：18+19+12 = **49 例**（清单见 §5-2a）。任务书写的「48 个」与逐文件清点差 1，§5-2a 如实列出全部 49 个并说明处置——重放集合取**并集**（宁多勿漏），不做删减。
