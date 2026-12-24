@@ -2097,3 +2097,13 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 - 合法 `policy.json` 优先于环境值；文件不存在才读环境值。非法环境值一律 `hold` 并审计 `policy-invalid{source:"env",reason:"not-an-enum-value",raw}`；若合法策略文件覆盖它，仍写同事件并带 `shadowedBy:"policy"`。损坏、非模式记录或不可读的策略文件一律 `hold` 并审计 `policy-invalid{source:"policy",reason:"not-a-mode-record"|"unreadable"}`，不回落合法环境值；策略文件损坏或不可读时，非法环境值同样写该环境值事件并带 `shadowedBy:"policy"`。审计只在裁决入口写一次：守卫层（`guards.ts`）与内核前置裁决（`tools-relay.ts`）各在其裁决入口写；守卫放行后内核的二次读取若仍为 `accept` 则不写，若得到非 `accept`（如策略文件在两次读取之间损坏或改判导致隔离）则照常写该次隔离对应的审计；快照读取不写。裁决结论只经进程内私有标记传递，不认入参里的普通字段。因此一次裁决里的非法环境值审计恰好一条（带 `shadowedBy:"policy"` 时也是同一条），快照刷新不追加。
 - 因配置异常被隔离的回执（非法环境值、策略文件损坏或不可读）一律带 `policyReason` 与修复指引；按配置正常 hold 的回执不带这两项，回执文本写明来源与处置办法。有诊断展示值时带 `policyRaw`，不可读时不带。`policyRaw` 的展示规则（环境值非法与策略文件损坏/非模式记录两个来源统一）：原值去首尾空白后不超过 16 个 Unicode 码点且只含字母、数字、连字符、下划线、点，就原样展示；否则写成 `<redacted: N chars>`，`N` 为去首尾空白后的码点数。审计事件、回执字段与提示文案只用这一产出，不落原文。快照与运行时读取同一策略解析器（`inboundSource` 标明来源），避免展示面与裁决面分叉。
 - **升级提示**：若升级后发现队内自由消息被隔离，按原因处置：环境值非法就把配置值改成 `accept` / `hold` / `refuse` 之一；策略文件损坏或不可读就修好或删除该文件（损坏文件改成 `{"mode":"accept"}`、`{"mode":"hold"}` 或 `{"mode":"refuse"}`）。已隔离消息可在 `xc_review` 查看并处置。协议帧不受自由消息入站模式影响。
+
+### 24.3 体检的只读密钥形状扫描
+
+`xc_doctor({action:"secret-scan"})` 按需只读遍历插件状态根与 peer 根（peer 根仍按 `XC_MESSAGING_DIR` > `ZCODE_PLUGIN_DATA/peers` > 默认插件数据目录解析），不扫描用户工作区，不跟随符号链接或目录联接，不写盘、不写审计、不发消息、不唤醒。两个根都必须已存在且为绝对路径；相对路径不按当前目录解析，状态根不满足时 `ok:false`。遍历跳过名为 `node_modules`、`.git`、`dist` 的目录，总文件数上限 5000、总读取字节上限 64 MiB，单文件上限 2 MiB；达到总上限即停止，以 `stoppedAt:{root,file,limit}` 披露停点且 `ok:false`。文本文件逐行做高置信度凭据形状匹配：PEM 私钥头、`sk-`、`ghp_`、`github_pat_`、`AKIA`、`xox[baprs]-`、三段式 JWT、`api_key`/`secret`/`token`/`password` 赋值与 `Authorization: Bearer`。同一处重叠规则合并为一条，保留更具体的包围命中（如 Bearer 中的 JWT 只计 `bearer-token`）。命中是形状线索，不等于凭据仍然有效。
+
+每条规则统一提取值（前缀类取前缀之后的部分，赋值与 Bearer 类取捕获组）后豁免：仅由 `test`/`dummy`/`example`/`redacted`/`placeholder`/`sample`/`fake`/`changeme`/`xxx`/`your`/`api`/`key`/`here` 与连字符、下划线、数字组成，全是星号，`${…}` 模板，字面量 `undefined`/`null`，或 40/64 位十六进制；Bearer 值不足 8 字符也不报。十六进制以外的低熵重复串仍按可疑形状报告。
+
+返回 `{ok,roots,scannedFiles,skippedFiles,hitCount,byRule,hits,skipped,stoppedAt?}`；`roots` 分别给出 `state`/`peer` 的 `scanned`/`missing`/`relative-root`/`unreadable`/`stopped`/`not-scanned` 状态。`hits` 每项为 `{root,file,line,column,ruleId,maskedPreview?}`，`root` 仅为 `state` 或 `peer`，`file` 相对于该根，`column` 为一基 UTF-16 列号。每行仅第一条命中给 `maskedPreview`：只保留命中前最多 24 字符，对这段前缀重新执行全部规则并打码，命中处写成 `[redacted: N chars]`，其后内容一律省略；其余命中仍各自成条并带不同列号，但不给预览。命中原文不出现在返回或文本面。
+
+单文件超过 2 MiB、二进制、不可读文件或目录、符号链接、缺失根、相对根与排除目录计入 `skippedFiles` 并在 `skipped` 中披露 `{root,file,reason}`。状态根缺失、相对或不可读，任一扫描读取失败，或达到遍历上限时 `ok:false`；peer 根缺失计入披露但不使 `ok:false`，它表示没有 peer 数据而非读取失败。不能把读不到解释成干净。缺省体检、`prune-preview` 与 `repair-team` 的行为不变。

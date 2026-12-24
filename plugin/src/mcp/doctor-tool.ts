@@ -12,7 +12,8 @@
  * 「不挂载」，体检其余面不受影响。
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readdir } from "node:fs/promises";
+import { lstat, readdir, readFile } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 // v0.8.1（M01 修复）：zod **只作类型**导入（编译期擦除，不进 bundle）。
 // 刻意不在本模块 import zod 运行时：doctor-tool 是 server.ts 静态导入链的末端，新增
 // zod 主入口的运行时依赖边会翻转 esbuild 的模块初始化次序，使 SDK types.js 的模块体
@@ -24,6 +25,8 @@ import { engineLogFile, sessionsDir } from "../core/paths.js";
 import { readSession } from "../core/registry.js";
 import { readTimelineTailWindow } from "../core/timeline.js";
 import { DEFAULT_TEAM_ID } from "../core/types.js";
+import { scanTextSecrets } from "../core/sanitize.js";
+import { peerRootFromEnv } from "../core/peerdir.js";
 import {
   capacityCacheFile,
   formatCapacityLines,
@@ -489,6 +492,257 @@ export function prunePreviewToolResult(preview: DoctorPrunePreview): {
  */
 export type DoctorActionShape = z.ZodRawShape;
 
+// ---------------------------------------------------------------------------
+// 按需只读密钥形状扫描：只遍历状态根与 peer 根，不跟随链接，不写盘、不审计。
+// ---------------------------------------------------------------------------
+
+const SECRET_SCAN_MAX_BYTES = 2 * 1024 * 1024;
+const SECRET_SCAN_MAX_FILES = 5000;
+const SECRET_SCAN_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+const SECRET_PREVIEW_CONTEXT = 24;
+const SECRET_SCAN_EXCLUDED_DIRS = new Set(["node_modules", ".git", "dist"]);
+
+type SecretScanRoot = "state" | "peer";
+type SecretScanRootStatus = "scanned" | "missing" | "relative-root" | "unreadable" | "stopped" | "not-scanned";
+
+export interface DoctorSecretHit {
+  root: SecretScanRoot;
+  /** Relative to the identified state or peer root. */
+  file: string;
+  line: number;
+  /** One-based UTF-16 column. */
+  column: number;
+  ruleId: string;
+  /** Present only for the first hit on a line; never includes following text. */
+  maskedPreview?: string;
+}
+
+export interface DoctorSecretScan {
+  ok: boolean;
+  roots: Record<SecretScanRoot, SecretScanRootStatus>;
+  scannedFiles: number;
+  skippedFiles: number;
+  hitCount: number;
+  byRule: Record<string, number>;
+  hits: DoctorSecretHit[];
+  skipped: Array<{
+    root: SecretScanRoot;
+    file: string;
+    reason: "too-large" | "binary" | "unreadable" | "symbolic-link" | "missing" | "relative-root" | "excluded-directory";
+  }>;
+  stoppedAt?: { root: SecretScanRoot; file: string; limit: "files" | "bytes" };
+}
+
+/** Keep only pre-match context, rescan and redact that prefix, then stop at the match. */
+function secretPreview(line: string, matches: ReturnType<typeof scanTextSecrets>): string {
+  const first = matches[0]!;
+  const prefix = line.slice(0, first.start);
+  const priorMatches = scanTextSecrets(prefix);
+  let cursor = 0;
+  let safePrefix = "";
+  for (const match of priorMatches) {
+    safePrefix += `${prefix.slice(cursor, match.start)}[redacted: ${match.end - match.start} chars]`;
+    cursor = match.end;
+  }
+  safePrefix += prefix.slice(cursor);
+  return `${safePrefix.slice(-SECRET_PREVIEW_CONTEXT)}[redacted: ${first.end - first.start} chars]...`;
+}
+
+function configuredPeerRoot(env: NodeJS.ProcessEnv): string {
+  const messaging = env["XC_MESSAGING_DIR"]?.trim();
+  if (messaging) return messaging;
+  const pluginData = env["ZCODE_PLUGIN_DATA"]?.trim();
+  if (pluginData) return join(pluginData, "peers");
+  return peerRootFromEnv(env);
+}
+
+/** Scan only existing absolute plugin-owned roots, with hard traversal budgets. */
+export async function runSecretScan(
+  stateRoot: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DoctorSecretScan> {
+  const report: DoctorSecretScan = {
+    ok: true,
+    roots: { state: "not-scanned", peer: "not-scanned" },
+    scannedFiles: 0, skippedFiles: 0, hitCount: 0, byRule: {}, hits: [], skipped: [],
+  };
+  let seenFiles = 0;
+  let readBytes = 0;
+  let stopped = false;
+  const skip = (
+    root: SecretScanRoot,
+    file: string,
+    reason: DoctorSecretScan["skipped"][number]["reason"],
+    failsOk = true,
+  ): void => {
+    report.skippedFiles += 1;
+    report.skipped.push({ root, file, reason });
+    if (failsOk) report.ok = false;
+  };
+  const stop = (root: SecretScanRoot, file: string, limit: "files" | "bytes"): void => {
+    stopped = true;
+    report.ok = false;
+    report.roots[root] = "stopped";
+    report.stoppedAt = { root, file, limit };
+  };
+  const walk = async (absolute: string, base: string, root: SecretScanRoot, isRoot: boolean): Promise<void> => {
+    if (stopped) return;
+    const identity = resolve(absolute);
+    if (visited.has(identity)) {
+      if (isRoot) report.roots[root] = "scanned";
+      return;
+    }
+    visited.add(identity);
+    const file = relative(base, absolute).split("\\").join("/") || ".";
+    let stat;
+    try {
+      stat = await lstat(absolute);
+    } catch (error) {
+      const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable";
+      report.roots[root] = reason;
+      skip(root, file, reason, reason !== "missing" || root === "state");
+      return;
+    }
+    if (stat.isSymbolicLink()) {
+      report.roots[root] = "unreadable";
+      skip(root, file, "symbolic-link");
+      return;
+    }
+    if (isRoot && !stat.isDirectory()) {
+      report.roots[root] = "unreadable";
+      skip(root, file, "unreadable");
+      return;
+    }
+    if (stat.isDirectory()) {
+      if (SECRET_SCAN_EXCLUDED_DIRS.has(basename(absolute))) {
+        skip(root, file, "excluded-directory", false);
+        return;
+      }
+      let entries;
+      try {
+        entries = await readdir(absolute, { withFileTypes: true });
+      } catch (error) {
+        const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable";
+        if (isRoot) report.roots[root] = reason;
+        skip(root, file, reason, !isRoot || reason !== "missing" || root === "state");
+        return;
+      }
+      if (isRoot) report.roots[root] = "scanned";
+      entries.sort((left, right) => left.name.localeCompare(right.name));
+      for (const entry of entries) {
+        await walk(join(absolute, entry.name), base, root, false);
+        if (stopped) return;
+      }
+      return;
+    }
+    if (!stat.isFile()) {
+      skip(root, file, "unreadable");
+      return;
+    }
+    seenFiles += 1;
+    if (seenFiles >= SECRET_SCAN_MAX_FILES) {
+      // The current file is still scanned; the next one is beyond the budget.
+      if (seenFiles > SECRET_SCAN_MAX_FILES) {
+        seenFiles -= 1;
+        stop(root, file, "files");
+        return;
+      }
+    }
+    if (stat.size > SECRET_SCAN_MAX_BYTES) {
+      skip(root, file, "too-large");
+      return;
+    }
+    if (readBytes + stat.size > SECRET_SCAN_MAX_TOTAL_BYTES) {
+      stop(root, file, "bytes");
+      return;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(absolute);
+    } catch {
+      skip(root, file, "unreadable");
+      return;
+    }
+    readBytes += bytes.length;
+    if (readBytes > SECRET_SCAN_MAX_TOTAL_BYTES) {
+      stop(root, file, "bytes");
+      return;
+    }
+    if (bytes.length > SECRET_SCAN_MAX_BYTES) {
+      skip(root, file, "too-large");
+      return;
+    }
+    const text = bytes.toString("utf8");
+    if (text.includes("\0") || text.includes("\ufffd")) {
+      skip(root, file, "binary");
+      return;
+    }
+    report.scannedFiles += 1;
+    let lineIndex = 0;
+    for (const line of text.split(/\r?\n/)) {
+      const matches = scanTextSecrets(line);
+      for (const [matchIndex, match] of matches.entries()) {
+        report.hitCount += 1;
+        report.byRule[match.ruleId] = (report.byRule[match.ruleId] ?? 0) + 1;
+        report.hits.push({
+          root, file, line: lineIndex + 1, column: match.start + 1, ruleId: match.ruleId,
+          ...(matchIndex === 0 ? { maskedPreview: secretPreview(line, matches) } : {}),
+        });
+      }
+      lineIndex += 1;
+    }
+    if (seenFiles >= SECRET_SCAN_MAX_FILES) stop(root, file, "files");
+  };
+  const visited = new Set<string>();
+  const roots: Array<[SecretScanRoot, string | undefined]> = [
+    ["state", stateRoot], ["peer", configuredPeerRoot(env)],
+  ];
+  for (const [root, configured] of roots) {
+    if (stopped) break;
+    if (configured === undefined || configured.trim() === "") {
+      report.roots[root] = "missing";
+      skip(root, ".", "missing", root === "state");
+      continue;
+    }
+    if (!isAbsolute(configured)) {
+      report.roots[root] = "relative-root";
+      skip(root, ".", "relative-root", root === "state");
+      continue;
+    }
+    const absolute = resolve(configured);
+    await walk(absolute, absolute, root, true);
+  }
+  return report;
+}
+
+export function renderSecretScanText(report: DoctorSecretScan): string {
+  const lines = [
+    "secret-scan (read-only; credential-shaped matches, not proof of a live credential):",
+    `roots: state=${report.roots.state}; peer=${report.roots.peer}`,
+    `scannedFiles: ${report.scannedFiles}; skippedFiles: ${report.skippedFiles}; hitCount: ${report.hitCount}`,
+    `ok: ${report.ok}`,
+  ];
+  if (report.stoppedAt !== undefined) {
+    lines.push(`stoppedAt: ${report.stoppedAt.root}/${report.stoppedAt.file} (${report.stoppedAt.limit})`);
+  }
+  for (const hit of report.hits) {
+    lines.push(`- ${hit.root}/${hit.file}:${hit.line}:${hit.column} [${hit.ruleId}] ${hit.maskedPreview ?? "(preview omitted)"}`);
+  }
+  for (const entry of report.skipped) lines.push(`- skipped ${entry.root}/${entry.file}: ${entry.reason}`);
+  return lines.join("\n");
+}
+
+export function secretScanToolResult(report: DoctorSecretScan): {
+  content: Array<{ type: "text"; text: string }>;
+} {
+  return {
+    content: [
+      { type: "text" as const, text: renderSecretScanText(report) },
+      { type: "text" as const, text: JSON.stringify(report) },
+    ],
+  };
+}
+
 /** 注册（server.ts 调用；与 tools.ts 的 server.tool 形态一致）。 */
 export function registerDoctorTool(server: McpServer, input: {
   version: string;
@@ -503,9 +757,12 @@ export function registerDoctorTool(server: McpServer, input: {
   const shape = input.actionShape ?? {};
   server.tool(
     "xc_doctor",
-    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
+    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"secret-scan\" scans only the plugin state and peer roots for high-confidence credential shapes and returns masked findings without writing or auditing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
     shape,
-    async (args: { action?: "repair-team" | "prune-preview" }) => {
+    async (args: { action?: "repair-team" | "prune-preview" | "secret-scan" }) => {
+      if (args.action === "secret-scan") {
+        return secretScanToolResult(await runSecretScan(input.stateRoot, input.env));
+      }
       if (args.action === "repair-team") {
         if (input.stateRoot === undefined) {
           return teamRepairToolResult({

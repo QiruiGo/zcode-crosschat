@@ -189,3 +189,77 @@ export function sanitizeKey(name: string): string {
   }
   return cleaned;
 }
+
+/** A credential-shaped match; deliberately contains no matched text. */
+export interface TextSecretMatch {
+  ruleId: string;
+  /** UTF-16 offsets into the input, suitable for String.slice. */
+  start: number;
+  end: number;
+}
+
+interface SecretRule {
+  ruleId: string;
+  pattern: RegExp;
+  valueGroup?: number;
+  /** Prefix rules exempt the portion following this fixed prefix. */
+  prefixLength?: number;
+}
+
+const SECRET_RULES: readonly SecretRule[] = [
+  { ruleId: "pem-private-key", pattern: /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----/g },
+  { ruleId: "openai-secret-key", pattern: /\bsk-[A-Za-z0-9_-]{16,}/g, prefixLength: 3 },
+  { ruleId: "github-token", pattern: /\bghp_[A-Za-z0-9]{30,}/g, prefixLength: 4 },
+  { ruleId: "github-fine-grained-token", pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}/g, prefixLength: 11 },
+  { ruleId: "aws-access-key", pattern: /\bAKIA[0-9A-Z]{16}\b/g, prefixLength: 4 },
+  { ruleId: "slack-token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}/g, prefixLength: 5 },
+  { ruleId: "jwt", pattern: /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, prefixLength: 3 },
+  ...(["api_key", "secret", "token", "password"] as const).map((key) => ({
+    ruleId: `assignment-${key.replace("_", "-")}`,
+    pattern: new RegExp(`\\b(?:[a-z][a-z0-9]*_)*${key}\\b\\s*["']?\\s*[:=]\\s*["']?([^"'\\s,;}&]{6,})`, "gi"),
+    valueGroup: 1,
+  })),
+  {
+    ruleId: "bearer-token",
+    pattern: /\bAuthorization\s*:\s*Bearer\s+([A-Za-z0-9._~+/-]+=*)/gi,
+    valueGroup: 1,
+  },
+];
+
+function isPlaceholderSecret(value: string): boolean {
+  const trimmed = value.trim();
+  return /^(?:test|dummy|example|redacted|placeholder|sample|fake|changeme|xxx|your|api|key|here|[\d_-])+$/i.test(trimmed)
+    || /^\*+$/.test(trimmed)
+    || /^\$\{[^}]+\}$/.test(trimmed)
+    || /^(?:undefined|null)$/i.test(trimmed)
+    || /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(trimmed);
+}
+
+/**
+ * High-confidence credential shapes in free text. Pure and read-only: returns
+ * only rule ids and offsets, never matched text. Overlapping rules are merged
+ * by keeping the earliest (usually more specific) enclosing match.
+ */
+export function scanTextSecrets(text: string): TextSecretMatch[] {
+  const candidates: TextSecretMatch[] = [];
+  for (const rule of SECRET_RULES) {
+    rule.pattern.lastIndex = 0;
+    for (let match = rule.pattern.exec(text); match !== null; match = rule.pattern.exec(text)) {
+      const value = rule.valueGroup === undefined
+        ? rule.prefixLength === undefined ? undefined : match[0].slice(rule.prefixLength)
+        : match[rule.valueGroup];
+      if (value !== undefined && isPlaceholderSecret(value)) continue;
+      if (rule.ruleId === "bearer-token" && value !== undefined && value.length < 8) continue;
+      candidates.push({ ruleId: rule.ruleId, start: match.index, end: match.index + match[0].length });
+    }
+  }
+  candidates.sort((left, right) => left.start - right.start || right.end - left.end);
+  const matches: TextSecretMatch[] = [];
+  let coveredEnd = -1;
+  for (const candidate of candidates) {
+    if (candidate.start < coveredEnd) continue;
+    matches.push(candidate);
+    coveredEnd = candidate.end;
+  }
+  return matches;
+}

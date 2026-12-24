@@ -62,8 +62,9 @@ const SERVER_VERSION = PLUGIN_VERSION;
 // 语义：缺省调用 = 纯只读体检；action="prune-preview"（v0.10.9-02）= 清理只读预览；
 // action="repair-team" = 自愈双重复员键中毒的 team.json。导出供工具层测试用真形状。
 export const DOCTOR_ACTION_SHAPE = {
-  action: z.enum(["repair-team", "prune-preview"]).optional().describe(
-    '缺省 = 纯只读体检（不写任何字节）。"prune-preview" = 只读预览死登记清理：'
+  action: z.enum(["repair-team", "prune-preview", "secret-scan"]).optional().describe(
+    '缺省 = 纯只读体检（不写任何字节）。"secret-scan" = 只读扫描插件状态根与 peer 根的凭据形状，返回打码命中；'
+    + '不写盘、不写审计、不发消息、不唤醒。"prune-preview" = 只读预览死登记清理：'
     + '按当前保留判据有多少登记/见证可删（不持锁、不写盘）。'
     + '"repair-team" = 自愈被双重复员键中毒的 team.json'
     + '（M01 的持久伤害：names 权威索引保留原持有者行、丢弃改名残留行，残损字节保全为 team.json.corrupt，'
@@ -312,11 +313,14 @@ export async function main(options: MainOptions = {}): Promise<void> {
   // v0.10.9-02：`action:"prune-preview"` = 清理只读预览（与注册面同一 handler 形状）。
   registry.set("xc_doctor", {
     description:
-      "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
+      "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"secret-scan\" scans only the plugin state and peer roots for high-confidence credential shapes and returns masked findings without writing or auditing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
     shape: DOCTOR_ACTION_SHAPE,
     handler: async (args: Record<string, unknown>) => {
-      const { buildDoctorReport, sampleDoctorCapacity, doctorToolResult, inspectDoctorHooks, runTeamRepair, teamRepairToolResult, runPrunePreview, prunePreviewToolResult } =
+      const { buildDoctorReport, sampleDoctorCapacity, doctorToolResult, inspectDoctorHooks, runTeamRepair, teamRepairToolResult, runPrunePreview, prunePreviewToolResult, runSecretScan, secretScanToolResult } =
         await import("./doctor-tool.js");
+      if (args["action"] === "secret-scan") {
+        return secretScanToolResult(await runSecretScan(deps.stateRoot, process.env));
+      }
       if (args["action"] === "repair-team") {
         return teamRepairToolResult(await runTeamRepair(deps.stateRoot));
       }
