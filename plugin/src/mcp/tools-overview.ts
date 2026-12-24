@@ -1132,7 +1132,9 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
         `[窗口内 ${result.skippedEvents} 行未能归一化（坏行/缺 ts/缺 event）已跳过——total 只计成功事件]`,
       );
     }
-    if (wakeSummary !== undefined) parts.push(renderWakeSummary(wakeSummary));
+    if (wakeSummary !== undefined) {
+      parts.push(renderWakeSummary(wakeSummary, Math.max(200, Math.min(1000, budget.total))));
+    }
     return okResult(parts.join("\n"), {
       count: result.events.length,
       events: result.events,

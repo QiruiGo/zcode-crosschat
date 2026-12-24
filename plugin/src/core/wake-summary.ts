@@ -116,21 +116,37 @@ export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
     ...(uncorrelatedEvents > 0 ? { uncorrelatedEvents } : {}),
   };
 }
-export function renderWakeSummary(summary: WakeSummary): string {
+export function renderWakeSummary(summary: WakeSummary, maxChars?: number): string {
   if (!summary.available) return `[唤醒失败归并不可用：${summary.note ?? "引擎日志不可读"}]`;
   const range = summary.observedFrom === null || summary.observedTo === null
     ? "尾窗无事件"
     : `${new Date(summary.observedFrom).toISOString()}..${new Date(summary.observedTo).toISOString()}`;
-  const lines = [
+  const header = [
     `唤醒失败归并（${range}；${summary.groups.length} 组）`,
-    summary.counting === "nonce-or-event" ? "计数口径：同 nonce 同原因去重；缺 nonce 按事件计" : "计数口径：同 nonce 同原因去重",
+    summary.counting === "nonce-or-event" ? "计数口径：同 nonce 同原因去重；缺 nonce 按事件计" : "计数口径：同 nonce 同原因去重"
   ];
-  for (const group of summary.groups) {
-    lines.push(`${timelineTextField(group.to).slice(0, 48)} | ${group.reason} | ${group.class} | ${group.count} | last ${new Date(group.lastAt).toISOString()}`
-      + (group.retryAfterMs === undefined ? "" : ` | retryAfterMs ${group.retryAfterMs}`));
+  const groupLines = summary.groups.map((group) =>
+    `${timelineTextField(group.to).slice(0, 48)} | ${group.reason} | ${group.class} | ${group.count} | last ${new Date(group.lastAt).toISOString()}`
+    + (group.retryAfterMs === undefined ? "" : ` | retryAfterMs ${group.retryAfterMs}`));
+  const footer: string[] = [];
+  if (summary.omittedGroups !== undefined) footer.push(`[省略 ${summary.omittedGroups} 组（最多展示 20 组）]`);
+  if (summary.olderEventsOmitted) footer.push("[更早事件未读入（olderEventsOmitted）]");
+  if (summary.skippedEvents > 0) footer.push(`[${summary.skippedEvents} 行未能归一化，已跳过]`);
+  if (maxChars === undefined || !Number.isFinite(maxChars)) return [...header, ...groupLines, ...footer].join("\n");
+  const limit = Math.max(200, Math.floor(maxChars));
+  const complete = [...header, ...groupLines, ...footer].join("\n");
+  if (complete.length <= limit) return complete;
+  const disclosure = (shown: number): string => `[唤醒摘要按预算截断：展示 ${shown}/${summary.groups.length} 组]`;
+  const render = (shown: number, notes: readonly string[]): string =>
+    [...header, ...groupLines.slice(0, shown), ...notes, disclosure(shown)].join("\n");
+  // 标题与计数口径常驻；空间不足时省略附加尾注，也要为截断披露留位。
+  const notes = render(0, footer).length <= limit ? footer : [];
+  let low = 0;
+  let high = groupLines.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (render(middle, notes).length <= limit) low = middle;
+    else high = middle - 1;
   }
-  if (summary.omittedGroups !== undefined) lines.push(`[省略 ${summary.omittedGroups} 组（最多展示 20 组）]`);
-  if (summary.olderEventsOmitted) lines.push("[更早事件未读入（olderEventsOmitted）]");
-  if (summary.skippedEvents > 0) lines.push(`[${summary.skippedEvents} 行未能归一化，已跳过]`);
-  return lines.join("\n");
+  return render(low, notes);
 }
