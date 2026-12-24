@@ -89,6 +89,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete process.env["CLAUDE_SESSION_ID"];
   delete process.env["XC_ADOPT_BY_PPID"];
 });
 
@@ -161,6 +162,7 @@ function readEngineEvents(): Array<Record<string, unknown>> {
 
 async function runHook(sessionId: string): Promise<void> {
   h.sessionId = sessionId;
+  process.env["CLAUDE_SESSION_ID"] = sessionId;
   const { runSessionStartHook } = await importHook();
   await runSessionStartHook();
 }

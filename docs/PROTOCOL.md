@@ -1736,7 +1736,7 @@ v0.10.10 起，`xc_team({action:"unblock"})` 在 `unblock-notice` 入箱后直�
 
 ### 16.5 协作状态根向上归并（R1/G-27）：`state-root-resolved` 与 `state-root-drift`
 
-`resolveStateRoot` 不再裸拼 `<cwd>/.crosschat`：改为 `resolveStateRootWithDiscovery`——从起点目录**向上 ≤12 层**找既存根（判据 = 该目录含 `.crosschat` 且其下有 `registry`/`teams`/`logs` 之一），命中最近祖先即用它；起点本身在 `.crosschat` 内时向内归一（绝不产生嵌套根）；向上找不到才裸拼（起点目录不存在时同样直接裸拼，保持既有测试口径）。全插件唯一构造点，MCP/hooks/peer 面同一规则。
+`resolveStateRoot` 不再裸拼 `<cwd>/.crosschat`：改为 `resolveStateRootWithDiscovery`——从起点目录**向上 ≤12 层**找既存根（判据 = 该目录含 `.crosschat` 且其下有 `registry`/`teams`/`logs` 之一），命中最近祖先即用它；起点本身在 `.crosschat` 内时向内归一（绝不产生嵌套根）；向上找不到才裸拼（起点目录不存在时同样直接裸拼，保持既有测试口径）。全插件唯一构造点，MCP/hooks/peer 面同一规则。进程钩子入口（SessionStart、UserPromptSubmit、Stop）在没有会话号时不解析状态根，直接静默返回。
 
 **engine 事件 `state-root-resolved`**（钩子侧键集不变：`ts, event, via, root, sessionId`；仅解析结果**不是**裸拼时落，`via` 取值域 `ancestor`/`inside-root`〔`anchored` 由 v0.10.8 状态根锚定新增，见 §20.7〕，`sessionId` 仅钩子面可得时在场）：
 

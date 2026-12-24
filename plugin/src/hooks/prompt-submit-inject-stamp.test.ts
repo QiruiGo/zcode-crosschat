@@ -17,7 +17,13 @@ vi.mock('./shared.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./shared.js')>();
   return {
     ...actual,
-    readStdinPayload: () => ({ prompt: 'go' }),
+    readStdinPayload: () => ({
+      raw: { prompt: 'go', session_id: hookState.sessionId },
+      str: (keySnake: string, keyCamel: string) => {
+        if (keySnake === 'session_id' || keyCamel === 'sessionId') return hookState.sessionId;
+        return keySnake === 'prompt' ? 'go' : undefined;
+      },
+    }),
     resolveHookContext: () => ({
       workspace: hookState.workspace,
       stateRoot: hookState.stateRoot,

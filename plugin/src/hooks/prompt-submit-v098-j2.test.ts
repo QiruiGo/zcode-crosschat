@@ -13,7 +13,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamMessage } from "../core/types.js";
 
 const sharedMocks = vi.hoisted(() => ({
-  readStdinPayload: vi.fn((): import("./shared.js").HookStdin | undefined => undefined),
+  readStdinPayload: vi.fn(() => ({
+    raw: { session_id: "sess-a" },
+    str: (keySnake: string, keyCamel: string) => keySnake === "session_id" || keyCamel === "sessionId" ? "sess-a" : undefined,
+  })),
   resolveHookContext: vi.fn(() => ({
     workspace: "ws",
     stateRoot: "<stateRoot>",

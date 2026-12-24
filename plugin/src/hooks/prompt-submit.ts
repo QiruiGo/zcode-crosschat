@@ -82,6 +82,8 @@ import {
 
 async function main(): Promise<void> {
   const stdin = readStdinPayload();
+  const sessionId = process.env['CLAUDE_SESSION_ID']?.trim() || stdin?.str('session_id', 'sessionId');
+  if (sessionId === undefined) return;
   const ctx = resolveHookContext('UserPromptSubmit', stdin);
 
   // v0.9.2（A3）：**先**取上一回合的开始时刻（registry 的 lastTurnTs）——下面的

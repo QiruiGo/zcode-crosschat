@@ -44,7 +44,7 @@ describe('v0.10.8-06 real hook re-registration', () => {
       encoding: 'utf8', timeout: 15_000, windowsHide: true,
       env: {
         PATH: process.env['PATH'], SystemRoot: process.env['SystemRoot'], TEMP: root, TMP: root,
-        XC_MESSAGING_DIR: peerRoot, ZCODE_PLUGIN_DATA: peerRoot, XC_STATE_ROOT: stateRoot,
+        XC_MESSAGING_DIR: peerRoot, ZCODE_PLUGIN_DATA: peerRoot,
         CLAUDE_SESSION_ID: 'sess-reborn', XC_CONTEXT_NUDGE: '1',
       },
     });

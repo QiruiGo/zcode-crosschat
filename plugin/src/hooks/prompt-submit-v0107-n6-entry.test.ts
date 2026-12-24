@@ -47,7 +47,7 @@ describe('v0.10.7 N6：真实 prompt-submit 入口注入积压提醒', () => {
       encoding: 'utf8', timeout: 15_000, windowsHide: true,
       env: {
         ...process.env, CLAUDE_SESSION_ID: 'sess-alice', ZCODE_PROJECT_DIR: root,
-        XC_MESSAGING_DIR: peerRoot, XC_STATE_ROOT: stateRoot, XC_CONTEXT_NUDGE: '1',
+        XC_MESSAGING_DIR: peerRoot, XC_CONTEXT_NUDGE: '1',
         XC_WATCHDOG_WAKE_LEAD: '0',
       },
     });

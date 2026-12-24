@@ -41,13 +41,14 @@ async function blockForReadFailure(stateRoot: string, sessionId: string, error: 
 
 export async function runStopHook(): Promise<void> {
   const stdin = readStdinPayload();
+  const sessionId = process.env['CLAUDE_SESSION_ID']?.trim() || stdin?.str('session_id', 'sessionId');
+  if (sessionId === undefined) return;
   const ctx = resolveHookContext('Stop', stdin);
   await logHookEvent(ctx.stateRoot, {
     event: 'hook-stop-probe',
     sessionId: ctx.sessionId ?? null,
     note: 'v0.10.4 delivery guard',
   });
-  if (ctx.sessionId === undefined) return;
 
   // v0.10.8（-07）：锚失效时的**重钉面**（与 SessionStart/UserPromptSubmit 同一首写
   // 锚定口径）——本钩子原本不刷基记录，只有看到失效锚才写这一笔：先落只读审计
@@ -70,7 +71,6 @@ export async function runStopHook(): Promise<void> {
   // Binding is resolved only from this hook payload's session id. No parent lookup.
   // Resolve it before taking the turn lock: an unbound subagent must stay silent,
   // not turn lock contention into a mailbox-read block.
-  const sessionId = ctx.sessionId;
   const boundNames = await boundOrStoppedNamesForSession(ctx.stateRoot, sessionId);
   if (boundNames.length === 0) {
     try {

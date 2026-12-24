@@ -59,6 +59,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete process.env["CLAUDE_SESSION_ID"];
   delete process.env["XC_ADOPT_BY_PPID"];
 });
 
@@ -117,6 +118,7 @@ async function readNonceUsed(token: string): Promise<boolean | undefined> {
 
 async function runHook(sessionId: string): Promise<void> {
   h.sessionId = sessionId;
+  process.env["CLAUDE_SESSION_ID"] = sessionId;
   const { runSessionStartHook } = await importHook();
   await runSessionStartHook();
 }

@@ -57,12 +57,18 @@ vi.mock("../core/mailbox.js", async (importOriginal) => {
 });
 vi.mock("../core/lock.js", () => lockMocks);
 
+function useSession(sessionId: string): void {
+  process.env["CLAUDE_SESSION_ID"] = sessionId;
+  sharedMocks.resolveHookContext.mockReturnValue({ workspace: "ws", stateRoot: "<stateRoot>", sessionId, event: "Stop" });
+}
+
 async function importStop(): Promise<typeof import("./stop.js")> {
   return await import("./stop.js");
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  delete process.env["CLAUDE_SESSION_ID"];
   sharedMocks.resolveHookContext.mockReturnValue({
     workspace: "ws",
     stateRoot: "<stateRoot>",
@@ -93,19 +99,12 @@ describe("stop hook: 回合收尾快照刷新（§7.3.1 机制 2）", () => {
     await runStopHook();
     expect(sharedMocks.boundNamesForSession).not.toHaveBeenCalled();
     expect(snapshotMocks.refreshSnapshot).not.toHaveBeenCalled();
-    // v0.1.0 探针行保留（模块加载自启 + 本次显式调用都会写探针，只断言发生过）。
-    expect(sharedMocks.logHookEvent).toHaveBeenCalled();
-    expect(sharedMocks.logHookEvent.mock.calls.every((c) => c[1]?.["event"] === "hook-stop-probe")).toBe(true);
+    expect(sharedMocks.logHookEvent).not.toHaveBeenCalled();
   });
 
   it("花名册未命中本 sid → 不刷新快照", async () => {
     const { runStopHook } = await importStop();
-    sharedMocks.resolveHookContext.mockReturnValue({
-      workspace: "ws",
-      stateRoot: "<stateRoot>",
-      sessionId: "sess-x",
-      event: "Stop",
-    });
+    useSession("sess-x");
     sharedMocks.boundNamesForSession.mockResolvedValue([]);
     await runStopHook();
     expect(sharedMocks.boundNamesForSession).toHaveBeenCalledWith("<stateRoot>", "sess-x");
@@ -114,12 +113,7 @@ describe("stop hook: 回合收尾快照刷新（§7.3.1 机制 2）", () => {
 
   it("本会话在花名册中（成员或 lead；readNames 命中）→ 刷新快照一次（stateRoot，缺省队）", async () => {
     const { runStopHook } = await importStop();
-    sharedMocks.resolveHookContext.mockReturnValue({
-      workspace: "ws",
-      stateRoot: "<stateRoot>",
-      sessionId: "sess-lead",
-      event: "Stop",
-    });
+    useSession("sess-lead");
     sharedMocks.boundNamesForSession.mockResolvedValue(["a"]); // leadKey 亦是 roster 成员
     await runStopHook();
     expect(snapshotMocks.refreshSnapshot).toHaveBeenCalledTimes(1);
@@ -129,12 +123,7 @@ describe("stop hook: 回合收尾快照刷新（§7.3.1 机制 2）", () => {
   // v0.9（G-9，PROTOCOL §12.4）：回合结束 → 活性标 idle（best-effort，锁预算随钩子）。
   it("回合结束（有 sessionId）→ markSessionIdle 恰一次（2s 钩子锁预算）", async () => {
     const { runStopHook } = await importStop();
-    sharedMocks.resolveHookContext.mockReturnValue({
-      workspace: "ws",
-      stateRoot: "<stateRoot>",
-      sessionId: "sess-a",
-      event: "Stop",
-    });
+    useSession("sess-a");
     await runStopHook();
     expect(registryMocks.markSessionIdle).toHaveBeenCalledTimes(1);
     // v0.10.6（B1）：Stop 正常结束显式写 idleReason:"stop"（与中断恢复的
@@ -150,12 +139,7 @@ describe("stop hook: 回合收尾快照刷新（§7.3.1 机制 2）", () => {
 
   it("refreshSnapshot 抛错 → runStopHook 向上抛（调用方决定降级）", async () => {
     const { runStopHook } = await importStop();
-    sharedMocks.resolveHookContext.mockReturnValue({
-      workspace: "ws",
-      stateRoot: "<stateRoot>",
-      sessionId: "sess-a",
-      event: "Stop",
-    });
+    useSession("sess-a");
     sharedMocks.boundNamesForSession.mockResolvedValue(["a"]);
     snapshotMocks.refreshSnapshot.mockRejectedValue(new Error("disk full"));
     await expect(runStopHook()).rejects.toThrow("disk full");
@@ -165,12 +149,7 @@ describe("stop hook: 回合收尾快照刷新（§7.3.1 机制 2）", () => {
 describe("stop hook: 失败降级（hooks 永不阻断会话）", () => {
   it("runStopHookGuarded 吞掉刷新错误 → auditHookFailure 且不再抛出", async () => {
     const { runStopHookGuarded } = await importStop();
-    sharedMocks.resolveHookContext.mockReturnValue({
-      workspace: "ws",
-      stateRoot: "<stateRoot>",
-      sessionId: "sess-a",
-      event: "Stop",
-    });
+    useSession("sess-a");
     sharedMocks.boundNamesForSession.mockResolvedValue(["a"]);
     snapshotMocks.refreshSnapshot.mockRejectedValue(new Error("boom"));
     await expect(runStopHookGuarded()).resolves.toBeUndefined();
@@ -180,12 +159,7 @@ describe("stop hook: 失败降级（hooks 永不阻断会话）", () => {
 
   it("runStopHookGuarded 正常路径不产生审计", async () => {
     const { runStopHookGuarded } = await importStop();
-    sharedMocks.resolveHookContext.mockReturnValue({
-      workspace: "ws",
-      stateRoot: "<stateRoot>",
-      sessionId: "sess-a",
-      event: "Stop",
-    });
+    useSession("sess-a");
     sharedMocks.boundNamesForSession.mockResolvedValue(["a"]);
     await runStopHookGuarded();
     expect(snapshotMocks.refreshSnapshot).toHaveBeenCalledTimes(1);
@@ -195,12 +169,7 @@ describe("stop hook: 失败降级（hooks 永不阻断会话）", () => {
   // v0.9（G-9）：活性标记失败同样降级（hook 永不因 idle 标记失败）。
   it("markSessionIdle 抛错 → auditHookFailure('stop-liveness') 且钩子不抛", async () => {
     const { runStopHookGuarded } = await importStop();
-    sharedMocks.resolveHookContext.mockReturnValue({
-      workspace: "ws",
-      stateRoot: "<stateRoot>",
-      sessionId: "sess-a",
-      event: "Stop",
-    });
+    useSession("sess-a");
     sharedMocks.boundNamesForSession.mockResolvedValue(["a"]);
     registryMocks.markSessionIdle.mockRejectedValue(new Error("lock busy"));
     await expect(runStopHookGuarded()).resolves.toBeUndefined();
@@ -212,7 +181,7 @@ describe('v0.10.4 Stop delivery guard', () => {
   const urgent = { id: 'u1', from: 'alice', to: 'lead', content: 'urgent body', ts: 1, urgent: true };
   const ordinary = { id: 'c1', from: 'alice', to: 'lead', content: 'chat body', ts: 2 };
   async function setup(messages: Array<Record<string, unknown>>, names = ['lead']): Promise<{ stdout: ReturnType<typeof vi.spyOn> }> {
-    sharedMocks.resolveHookContext.mockReturnValue({ workspace: 'ws', stateRoot: '<stateRoot>', sessionId: 'sess-lead', event: 'Stop' });
+    useSession('sess-lead');
     sharedMocks.boundNamesForSession.mockResolvedValue(names);
     sharedMocks.collectBoundUnread.mockResolvedValue({ names, messages, history: messages, team: undefined, peers: [] });
     sharedMocks.summarizeBoundUnread.mockImplementation((_c, options) => ({
@@ -293,7 +262,7 @@ describe('v0.10.4 Stop delivery guard', () => {
   });
 
   it('F11 unbound session stays silent even when the turn lock is busy', async () => {
-    sharedMocks.resolveHookContext.mockReturnValue({ workspace: 'ws', stateRoot: '<stateRoot>', sessionId: 'sess-subagent', event: 'Stop' });
+    useSession('sess-subagent');
     sharedMocks.boundNamesForSession.mockResolvedValue([]);
     lockMocks.withSessionTurnLock.mockRejectedValueOnce(new lockMocks.SessionTurnBusyError('busy'));
     const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
@@ -325,7 +294,7 @@ describe('v0.10.4 Stop delivery guard', () => {
   });
 
   it('stop-guard-mailbox-read-failure-blocks-without-idle', async () => {
-    sharedMocks.resolveHookContext.mockReturnValue({ workspace: 'ws', stateRoot: '<stateRoot>', sessionId: 'sess-lead', event: 'Stop' });
+    useSession('sess-lead');
     sharedMocks.boundNamesForSession.mockResolvedValue(['lead']);
     sharedMocks.collectBoundUnread.mockRejectedValue(new sharedMocks.MailboxReadError('EACCES'));
     const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);

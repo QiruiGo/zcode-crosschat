@@ -623,6 +623,8 @@ export async function writeSessionPeerBaseRecord(input: {
  */
 export async function runSessionStartHook(): Promise<void> {
   const stdin = readStdinPayload();
+  const sessionId = process.env['CLAUDE_SESSION_ID']?.trim() || stdin?.str('session_id', 'sessionId');
+  if (sessionId === undefined) return;
   const ctx = resolveHookContext('SessionStart', stdin);
 
   if (ctx.sessionId === undefined) return;

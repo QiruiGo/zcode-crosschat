@@ -85,6 +85,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete process.env["CLAUDE_SESSION_ID"];
   delete process.env["XC_ADOPT_BY_PPID"];
 });
 
@@ -135,6 +136,7 @@ async function seedTicket(agentKey: string, sid: string): Promise<string> {
 
 async function runHook(sessionId: string): Promise<void> {
   h.sessionId = sessionId;
+  process.env["CLAUDE_SESSION_ID"] = sessionId;
   const { runSessionStartHook } = await import("./session-start.js");
   await runSessionStartHook();
 }

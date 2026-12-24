@@ -73,7 +73,10 @@ async function runPromptSubmit(stateRoot: string, workspace: string, sessionId: 
   vi.resetModules();
   process.env.XC_MESSAGING_DIR = peerRoot;
   const sharedFresh = await import('./shared.js');
-  vi.spyOn(sharedFresh, 'readStdinPayload').mockReturnValue(undefined);
+  vi.spyOn(sharedFresh, 'readStdinPayload').mockReturnValue({
+    raw: { session_id: sessionId },
+    str: (keySnake, keyCamel) => keySnake === 'session_id' || keyCamel === 'sessionId' ? sessionId : undefined,
+  });
   vi.spyOn(sharedFresh, 'resolveHookContext').mockReturnValue({ workspace, stateRoot, sessionId, event: 'UserPromptSubmit' });
   const writes: string[] = [];
   const spy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => {
@@ -100,7 +103,10 @@ describe('v0.10.6 L3：真实钩子入口（Stop/UserPromptSubmit）', () => {
     });
     // 先以「无 sessionId」的上下文导入（stop.ts 模块体自启一次），再换成真实 sid 调入口。
     const ctx = { workspace: root, stateRoot: root, sessionId: undefined as string | undefined, event: 'Stop' as const };
-    vi.spyOn(shared, 'readStdinPayload').mockReturnValue(undefined);
+    vi.spyOn(shared, 'readStdinPayload').mockImplementation(() => ({
+      raw: { session_id: ctx.sessionId },
+      str: () => ctx.sessionId,
+    }));
     const ctxSpy = vi.spyOn(shared, 'resolveHookContext').mockReturnValue(ctx);
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const { runStopHook } = await import('./stop.js');

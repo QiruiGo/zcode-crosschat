@@ -10,7 +10,10 @@ vi.mock('./shared.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./shared.js')>();
   return {
     ...actual,
-    readStdinPayload: vi.fn(() => undefined),
+    readStdinPayload: vi.fn(() => ({
+      raw: { session_id: h.sessionId },
+      str: (keySnake: string, keyCamel: string) => keySnake === "session_id" || keyCamel === "sessionId" ? h.sessionId : undefined,
+    })),
     resolveHookContext: vi.fn(() => ({ workspace: h.workspace, stateRoot: h.stateRoot, sessionId: h.sessionId, event: 'UserPromptSubmit' })),
     peerRootFromEnv: vi.fn(() => h.peerRoot),
     logHookEvent: vi.fn(async () => {}),

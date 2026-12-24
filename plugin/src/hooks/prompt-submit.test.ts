@@ -13,7 +13,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const sharedMocks = vi.hoisted(() => ({
-  readStdinPayload: vi.fn((): import("./shared.js").HookStdin | undefined => undefined),
+  readStdinPayload: vi.fn((): import("./shared.js").HookStdin | undefined => ({
+    raw: { session_id: "sess-a" },
+    str: (keySnake, keyCamel) => keySnake === "session_id" || keyCamel === "sessionId" ? "sess-a" : undefined,
+  })),
   resolveHookContext: vi.fn(() => ({
     workspace: "ws",
     stateRoot: "<stateRoot>",
@@ -254,7 +257,6 @@ describe("UserPromptSubmit 钩子：stdout 契约（§11.3 硬约束 1）", () =
 
 describe("UserPromptSubmit 钩子：v0.5 盖章记录与预算排布", () => {
   it("载荷无提示文本键 → 审计 hook-uservoice-no-prompt 且不写 uservoice 记录（V-4 回落安全方向）", async () => {
-    sharedMocks.readStdinPayload.mockReturnValueOnce(undefined);
     await runHook();
     expect(uservoiceMocks.uservoiceWrite).not.toHaveBeenCalled();
     const events = sharedMocks.logHookEvent.mock.calls.map((call) => call[1] as { event?: string });
@@ -264,7 +266,10 @@ describe("UserPromptSubmit 钩子：v0.5 盖章记录与预算排布", () => {
   it("载荷带 prompt 键 → uservoiceWrite 以（root, sessionId, 原文, now）被调用", async () => {
     sharedMocks.readStdinPayload.mockReturnValueOnce({
       raw: { prompt: "把我的话带给 bob" },
-      str: (keySnake: string) => (keySnake === "prompt" ? "把我的话带给 bob" : undefined),
+      str: (keySnake: string, keyCamel: string) => {
+        if (keySnake === "session_id" || keyCamel === "sessionId") return "sess-a";
+        return keySnake === "prompt" ? "把我的话带给 bob" : undefined;
+      },
     });
     await runHook();
     expect(uservoiceMocks.uservoiceWrite).toHaveBeenCalledWith(

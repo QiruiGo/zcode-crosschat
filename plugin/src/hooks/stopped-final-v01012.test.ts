@@ -51,7 +51,10 @@ afterEach(async () => {
 async function mockShared(): Promise<void> {
   vi.resetModules();
   const shared = await import('./shared.js');
-  vi.spyOn(shared, 'readStdinPayload').mockReturnValue(undefined);
+  vi.spyOn(shared, 'readStdinPayload').mockReturnValue({
+    raw: { session_id: SID },
+    str: (keySnake, keyCamel) => keySnake === 'session_id' || keyCamel === 'sessionId' ? SID : undefined,
+  });
   vi.spyOn(shared, 'resolveHookContext').mockReturnValue({ workspace: root, stateRoot, sessionId: SID, event: 'Stop' } as HookContext);
 }
 async function hooks(): Promise<{ stop: () => Promise<void> }> {
