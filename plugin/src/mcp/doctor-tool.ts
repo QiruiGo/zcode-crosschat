@@ -533,6 +533,32 @@ export interface DoctorSecretScan {
   stoppedAt?: { root: SecretScanRoot; file: string; limit: "files" | "bytes" };
 }
 
+/** Replace terminal controls and Unicode line separators before displaying scan output. */
+function sanitizeSecretScanText(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+}
+
+/** Use one sanitized report for both the human-readable and structured output blocks. */
+function sanitizeSecretScanReport(report: DoctorSecretScan): DoctorSecretScan {
+  return {
+    ...report,
+    hits: report.hits.map((hit) => ({
+      ...hit,
+      file: sanitizeSecretScanText(hit.file),
+      ...(hit.maskedPreview !== undefined
+        ? { maskedPreview: sanitizeSecretScanText(hit.maskedPreview) }
+        : {}),
+    })),
+    skipped: report.skipped.map((entry) => ({
+      ...entry,
+      file: sanitizeSecretScanText(entry.file),
+    })),
+    ...(report.stoppedAt !== undefined
+      ? { stoppedAt: { ...report.stoppedAt, file: sanitizeSecretScanText(report.stoppedAt.file) } }
+      : {}),
+  };
+}
+
 /** Keep only pre-match context, rescan and redact that prefix, then stop at the match. */
 function secretPreview(line: string, matches: ReturnType<typeof scanTextSecrets>): string {
   const first = matches[0]!;
@@ -588,11 +614,6 @@ export async function runSecretScan(
   const walk = async (absolute: string, base: string, root: SecretScanRoot, isRoot: boolean): Promise<void> => {
     if (stopped) return;
     const identity = resolve(absolute);
-    if (visited.has(identity)) {
-      if (isRoot) report.roots[root] = "scanned";
-      return;
-    }
-    visited.add(identity);
     const file = relative(base, absolute).split("\\").join("/") || ".";
     let stat;
     try {
@@ -613,6 +634,16 @@ export async function runSecretScan(
       skip(root, file, "unreadable");
       return;
     }
+    if (isRoot && stat.isDirectory() && SECRET_SCAN_EXCLUDED_DIRS.has(basename(identity))) {
+      report.roots[root] = "not-scanned";
+      skip(root, ".", "excluded-directory");
+      return;
+    }
+    if (visited.has(identity)) {
+      if (isRoot) report.roots[root] = "scanned";
+      return;
+    }
+    visited.add(identity);
     if (stat.isDirectory()) {
       if (SECRET_SCAN_EXCLUDED_DIRS.has(basename(absolute))) {
         skip(root, file, "excluded-directory", false);
@@ -716,6 +747,7 @@ export async function runSecretScan(
 }
 
 export function renderSecretScanText(report: DoctorSecretScan): string {
+  report = sanitizeSecretScanReport(report);
   const lines = [
     "secret-scan (read-only; credential-shaped matches, not proof of a live credential):",
     `roots: state=${report.roots.state}; peer=${report.roots.peer}`,
@@ -735,10 +767,11 @@ export function renderSecretScanText(report: DoctorSecretScan): string {
 export function secretScanToolResult(report: DoctorSecretScan): {
   content: Array<{ type: "text"; text: string }>;
 } {
+  const sanitized = sanitizeSecretScanReport(report);
   return {
     content: [
-      { type: "text" as const, text: renderSecretScanText(report) },
-      { type: "text" as const, text: JSON.stringify(report) },
+      { type: "text" as const, text: renderSecretScanText(sanitized) },
+      { type: "text" as const, text: JSON.stringify(sanitized) },
     ],
   };
 }

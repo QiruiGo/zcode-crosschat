@@ -8,7 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { DOCTOR_ACTION_SHAPE } from "./server.js";
-import { registerDoctorTool, runSecretScan, secretScanToolResult } from "./doctor-tool.js";
+import { registerDoctorTool, renderSecretScanText, runSecretScan, secretScanToolResult } from "./doctor-tool.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -292,6 +292,149 @@ describe("xc_doctor secret-scan", () => {
     const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
     expect(report.scannedFiles).toBe(0);
     expect(report.skipped.map((entry) => entry.reason)).toEqual(["excluded-directory", "excluded-directory", "excluded-directory"]);
+  });
+
+  it.each(["dist", "node_modules", ".git"])("reports %s itself as an unscanned excluded root", async (name) => {
+    for (const excluded of ["state", "peer"] as const) {
+      const base = tempDir("xc-secret-excluded-root-");
+      const stateRoot = join(base, excluded === "state" ? name : "state");
+      const peerRoot = join(base, excluded === "peer" ? name : "peer");
+      const normalRoot = excluded === "state" ? peerRoot : stateRoot;
+      mkdirSync(stateRoot, { recursive: true });
+      mkdirSync(peerRoot, { recursive: true });
+      const secret = "sk-" + "A".repeat(16);
+      writeFileSync(join(base, name, "hidden.txt"), secret);
+      writeFileSync(join(normalRoot, "visible.txt"), secret);
+
+      const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+      expect(report.ok).toBe(false);
+      expect(report.roots).toEqual({ state: "scanned", peer: "scanned", [excluded]: "not-scanned" });
+      expect(report.scannedFiles).toBe(1);
+      expect(report.hitCount).toBe(1);
+      expect(report.hits[0]!.root).not.toBe(excluded);
+      expect(report.skipped).toEqual([{ root: excluded, file: ".", reason: "excluded-directory" }]);
+      expect(renderSecretScanText(report)).toContain(`${excluded}=not-scanned`);
+    }
+  });
+
+  it.each(["dist", "node_modules", ".git"])("keeps a missing peer root named %s missing without failing ok", async (name) => {
+    const stateRoot = tempDir("xc-secret-missing-peer-state-");
+    const peerRoot = join(tempDir("xc-secret-missing-peer-base-"), name);
+    writeFileSync(join(stateRoot, "visible.txt"), "visible");
+
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.ok).toBe(true);
+    expect(report.roots).toEqual({ state: "scanned", peer: "missing" });
+    expect(report.skipped).toEqual([{ root: "peer", file: ".", reason: "missing" }]);
+  });
+
+  it.each(["dist", "node_modules", ".git"])("reports a regular file root named %s as unreadable", async (name) => {
+    const stateRoot = join(tempDir("xc-secret-file-root-base-"), name);
+    const peerRoot = tempDir("xc-secret-file-root-peer-");
+    writeFileSync(stateRoot, "not a directory");
+    writeFileSync(join(peerRoot, "visible.txt"), "visible");
+
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.ok).toBe(false);
+    expect(report.roots).toEqual({ state: "unreadable", peer: "scanned" });
+    expect(report.skipped).toEqual([{ root: "state", file: ".", reason: "unreadable" }]);
+  });
+
+  it.each(["dist", "node_modules", ".git"])("reports a directory junction root named %s as a symbolic link without following it", async (name) => {
+    const base = tempDir("xc-secret-junction-root-base-");
+    const target = join(base, "target");
+    const stateRoot = join(base, name);
+    const peerRoot = tempDir("xc-secret-junction-root-peer-");
+    const secret = "sk-" + "A".repeat(16);
+    mkdirSync(target);
+    writeFileSync(join(target, "hidden.txt"), secret);
+    writeFileSync(join(peerRoot, "visible.txt"), "visible");
+    symlinkSync(target, stateRoot, "junction");
+
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.ok).toBe(false);
+    expect(report.roots).toEqual({ state: "unreadable", peer: "scanned" });
+    expect(report.hitCount).toBe(0);
+    expect(report.skipped).toEqual([{ root: "state", file: ".", reason: "symbolic-link" }]);
+  });
+
+  it.each(["dist", "node_modules", ".git"])("reports an excluded peer root nested under the state root separately for %s", async (name) => {
+    const stateRoot = tempDir("xc-secret-nested-root-");
+    const peerRoot = join(stateRoot, name);
+    mkdirSync(peerRoot);
+    writeFileSync(join(stateRoot, "visible.txt"), "visible");
+    writeFileSync(join(peerRoot, "hidden.txt"), "hidden");
+
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.ok).toBe(false);
+    expect(report.roots).toEqual({ state: "scanned", peer: "not-scanned" });
+    expect(report.scannedFiles).toBe(1);
+    expect(report.skippedFiles).toBe(2);
+    expect(report.skipped).toEqual([
+      { root: "state", file: name, reason: "excluded-directory" },
+      { root: "peer", file: ".", reason: "excluded-directory" },
+    ]);
+  });
+
+  it.each(["dist", "node_modules", ".git"])("records a separate skip for each root sharing excluded directory %s", async (name) => {
+    const excludedRoot = join(tempDir("xc-secret-shared-root-"), name);
+    mkdirSync(excludedRoot);
+    writeFileSync(join(excludedRoot, "hidden.txt"), "hidden");
+
+    const report = await runSecretScan(excludedRoot, { XC_MESSAGING_DIR: excludedRoot });
+    expect(report.ok).toBe(false);
+    expect(report.roots).toEqual({ state: "not-scanned", peer: "not-scanned" });
+    expect(report.scannedFiles).toBe(0);
+    expect(report.skippedFiles).toBe(2);
+    expect(report.skipped).toEqual([
+      { root: "state", file: ".", reason: "excluded-directory" },
+      { root: "peer", file: ".", reason: "excluded-directory" },
+    ]);
+  });
+
+  it("removes terminal controls from previews and hit paths in both content blocks", async () => {
+    const stateRoot = tempDir("xc-secret-controls-");
+    const peerRoot = tempDir("xc-secret-controls-peer-");
+    const secret = "sk-" + "A".repeat(16);
+    const file = "control\u0085name.txt";
+    writeFileSync(join(stateRoot, file), `visible \u001b[2J\u0007\u009b\u2028\u2029 ${secret}`);
+
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.hitCount).toBe(1);
+    const result = secretScanToolResult(report);
+    for (const block of result.content) {
+      expect(block.text).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/u);
+      expect(block.text).toContain("visible");
+      expect(block.text).not.toContain(secret);
+    }
+    expect(result.content[0]!.text).toContain("control name.txt");
+  });
+
+  it("removes terminal controls from skipped and stopped file paths in both content blocks", async () => {
+    const stateRoot = tempDir("xc-secret-output-paths-");
+    const peerRoot = tempDir("xc-secret-output-paths-peer-");
+    writeFileSync(join(stateRoot, "bad\u0085\u009b.txt"), Buffer.from([0, 1]));
+    writeFileSync(join(stateRoot, "u2028\u2028u2029\u2029.dat"), Buffer.from([0, 1]));
+    for (let index = 0; index < 4997; index += 1) {
+      writeFileSync(join(stateRoot, `a${String(index).padStart(4, "0")}.txt`), "x");
+    }
+    writeFileSync(join(stateRoot, "z\u0085\u2028.txt"), "x");
+
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.stoppedAt?.file).toBe("z\u0085\u2028.txt");
+    const result = secretScanToolResult(report);
+    const structured = JSON.parse(result.content[1]!.text);
+    expect(structured.skipped).toEqual([
+      { root: "state", file: "bad  .txt", reason: "binary" },
+      { root: "state", file: "u2028 u2029 .dat", reason: "binary" },
+    ]);
+    expect(structured.stoppedAt.file).toBe("z  .txt");
+    for (const block of result.content) {
+      expect(block.text).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/u);
+      expect(block.text).toContain("bad  .txt");
+      expect(block.text).toContain("u2028 u2029 .dat");
+      expect(block.text).toContain("z  .txt");
+    }
   });
 
   it("scan stops at the 5000-file limit and discloses the stopping point", async () => {

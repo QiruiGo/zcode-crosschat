@@ -2100,7 +2100,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 
 ### 24.3 体检的只读密钥形状扫描
 
-`xc_doctor({action:"secret-scan"})` 按需只读遍历插件状态根与 peer 根（peer 根仍按 `XC_MESSAGING_DIR` > `ZCODE_PLUGIN_DATA/peers` > 默认插件数据目录解析），不扫描用户工作区，不跟随符号链接或目录联接，不写盘、不写审计、不发消息、不唤醒。两个根都必须已存在且为绝对路径；相对路径不按当前目录解析，状态根不满足时 `ok:false`。遍历跳过名为 `node_modules`、`.git`、`dist` 的目录，总文件数上限 5000、总读取字节上限 64 MiB，单文件上限 2 MiB；达到总上限即停止，以 `stoppedAt:{root,file,limit}` 披露停点且 `ok:false`。文本文件逐行做高置信度凭据形状匹配：PEM 私钥头、`sk-`、`ghp_`、`github_pat_`、`AKIA`、`xox[baprs]-`、三段式 JWT、`api_key`/`secret`/`token`/`password` 赋值与 `Authorization: Bearer`。同一处重叠规则合并为一条，保留更具体的包围命中（如 Bearer 中的 JWT 只计 `bearer-token`）。命中是形状线索，不等于凭据仍然有效。
+`xc_doctor({action:"secret-scan"})` 按需只读遍历插件状态根与 peer 根（peer 根仍按 `XC_MESSAGING_DIR` > `ZCODE_PLUGIN_DATA/peers` > 默认插件数据目录解析），不扫描用户工作区，不跟随符号链接或目录联接，不写盘、不写审计、不发消息、不唤醒。两个根都必须已存在且为绝对路径；相对路径不按当前目录解析，状态根不满足时 `ok:false`。遍历跳过名为 `node_modules`、`.git`、`dist` 的目录；若配置根本身存在且为目录、并使用这些排除名，则每个被排除的配置根各报一条跳过项（`file:"."`、`reason:"excluded-directory"`）并令 `ok:false`，该根状态为 `not-scanned`；嵌套或相同的配置根也各自披露。总文件数上限 5000、总读取字节上限 64 MiB，单文件上限 2 MiB；达到总上限即停止，以 `stoppedAt:{root,file,limit}` 披露停点且 `ok:false`。文本文件逐行做高置信度凭据形状匹配：PEM 私钥头、`sk-`、`ghp_`、`github_pat_`、`AKIA`、`xox[baprs]-`、三段式 JWT、`api_key`/`secret`/`token`/`password` 赋值与 `Authorization: Bearer`。同一处重叠规则合并为一条，保留更具体的包围命中（如 Bearer 中的 JWT 只计 `bearer-token`）。命中是形状线索，不等于凭据仍然有效。
 
 每条规则统一提取值（前缀类取前缀之后的部分，赋值与 Bearer 类取捕获组）后豁免：仅由 `test`/`dummy`/`example`/`redacted`/`placeholder`/`sample`/`fake`/`changeme`/`xxx`/`your`/`api`/`key`/`here` 与连字符、下划线、数字组成，全是星号，`${…}` 模板，字面量 `undefined`/`null`，或 40/64 位十六进制；Bearer 值不足 8 字符也不报。十六进制以外的低熵重复串仍按可疑形状报告。
 
