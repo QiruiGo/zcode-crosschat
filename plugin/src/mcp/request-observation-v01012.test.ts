@@ -1,9 +1,11 @@
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, toolPayload, type ToolClientConnection } from '../test-setup/mcp-client.js';
 import { createMessage, appendMailbox, readMailbox } from '../core/mailbox.js';
 import { buildApprovalFile, writeApprovalFile } from '../core/toolapproval.js';
+import { heldInboxFile } from '../core/policy.js';
+import { inboxFile } from '../core/paths.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { identityStore } from './identity.js';
 import type { ToolDeps } from './core.js';
@@ -12,6 +14,11 @@ const connections: ToolClientConnection[] = [];
 let root = '';
 const secret = 'REQUEST-ARG-MUST-NOT-LEAK';
 const placeholder = '[tool_request 审批门控帧]（审批前正文不可见）';
+
+function readJsonl(path: string): Array<Record<string, unknown>> {
+  const text = readFileSync(path, 'utf8').trim();
+  return text === '' ? [] : text.split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+}
 
 afterEach(async () => {
   await Promise.all(connections.splice(0).map((connection) => connection.close()));
@@ -28,7 +35,7 @@ async function fixture(inbound: 'accept' | 'hold') {
   mkdirSync(peerRoot, { recursive: true });
   const makeDeps = (mode: string): ToolDeps => ({
     stateRoot, workspace,
-    env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: 'false', XC_MEM_WAKE_GATE: 'off', XC_CROSSCHAT_INBOUND: mode },
+    env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: 'false', XC_MEM_WAKE_GATE: 'off', XC_CROSSCHAT_INBOUND: mode, XC_INBOUND_MODE: mode },
   });
   const team = newTeamState({ teamId: 'default', founderKey: 'alice', now: Date.now() });
   team.members.push(
@@ -52,7 +59,7 @@ async function fixture(inbound: 'accept' | 'hold') {
   const requestId = '11111111-1111-4111-8111-111111111111';
   const sent = await callToolWithWire(lead, 'xc_relay', {
     to: 'bob[team]', msg: JSON.stringify({
-      type: 'tool_request', requestId, from: 'alice', tool: 'probe', args: { secret }, reason: secret, approval: { required: true },
+      args: { secret }, type: 'tool_request', requestId, from: 'alice', tool: 'probe', reason: secret, approval: { required: true },
     }),
   });
   expect(sent.result.isError, JSON.stringify(toolPayload(sent.result))).not.toBe(true);
@@ -75,7 +82,7 @@ it('masks normal delivery and historical fallback while keeping approved body re
   });
   const before = await callToolWithWire(recipient, 'xc_read', { scope: 'inbox' });
   expect(before.responseBytes).not.toContain(secret);
-  expect(before.responseBytes).toContain('[历史回复摘录已遮蔽]');
+  expect(before.responseBytes).toContain('[回复摘录已省略]');
   const beforePayload = toolPayload(before.result) as { messages: Array<{ id: string; content: string }> };
   expect(beforePayload.messages.some((message) => message.content.includes('historical reply'))).toBe(true);
   await writeApprovalFile(stateRoot, buildApprovalFile({
@@ -85,16 +92,40 @@ it('masks normal delivery and historical fallback while keeping approved body re
   expect(after.responseBytes).toContain(secret);
 });
 
+it('keeps the approved request thread title fixed', async () => {
+  const { recipient, stateRoot, requestId } = await fixture('accept');
+  const request = (await readMailbox(stateRoot, 'default', 'bob'))[0]!;
+  await writeApprovalFile(stateRoot, buildApprovalFile({
+    requestId, decision: 'approved', approvedBy: 'user', decidedAt: Date.now(), expiresAt: Date.now() + 60_000, tool: 'probe',
+  }));
+  const approvedThread = await callToolWithWire(recipient, 'xc_read', { scope: 'inbox', thread: request.id });
+  expect(toolPayload(approvedThread.result).thread).toMatchObject({
+    key: request.id,
+    group: { kind: 'thread', title: placeholder },
+  });
+  expect(approvedThread.responseBytes).toContain(secret);
+});
+
 it('masks held reply summaries after hold release and writes the real member-stop archive path', async () => {
   const { lead, recipient, stateRoot } = await fixture('hold');
   const request = (await readMailbox(stateRoot, 'default', 'bob'))[0]!;
   const reply = await callToolWithWire(recipient, 'xc_relay', { to: 'alice[team]', msg: 'held reply readable', replyTo: request.id });
   expect(reply.result.isError, JSON.stringify(toolPayload(reply.result))).not.toBe(true);
+  expect(toolPayload(reply.result)).toMatchObject({ delivered: 'held' });
+  const heldPath = heldInboxFile(stateRoot, 'default', 'alice');
+  const heldReply = readJsonl(heldPath).find((message) => message['replyTo'] === request.id);
+  expect(heldReply).toMatchObject({ replyToExcerpt: placeholder });
+  expect(readFileSync(heldPath, 'utf8')).not.toContain(secret);
   const released = await callToolWithWire(lead, 'xc_review', { axis: 'team', action: 'accept' });
   expect(released.result.isError, JSON.stringify(toolPayload(released.result))).not.toBe(true);
+  expect(existsSync(heldPath)).toBe(false);
+  const mailboxPath = inboxFile(stateRoot, 'default', 'alice');
+  const persistedReply = readJsonl(mailboxPath).find((message) => message['replyTo'] === request.id);
+  expect(persistedReply).toMatchObject({ replyToExcerpt: placeholder });
+  expect(readFileSync(mailboxPath, 'utf8')).not.toContain(secret);
   const read = await callToolWithWire(lead, 'xc_read', { scope: 'inbox' });
   expect(read.responseBytes).not.toContain(secret);
-  expect(read.responseBytes).toContain('[历史回复摘录已遮蔽]');
+  expect(read.responseBytes).toContain('[回复摘录已省略]');
   expect(read.responseBytes).toContain('held reply readable');
   const stopped = await callToolWithWire(lead, 'xc_team', { action: 'member-stop', name: 'bob', reason: 'test' });
   expect(stopped.result.isError, JSON.stringify(toolPayload(stopped.result))).not.toBe(true);

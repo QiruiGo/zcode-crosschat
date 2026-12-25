@@ -8,7 +8,7 @@ export const THREAD_MAX_DEPTH = 32;
 /** Fixed observation text for approval-gated requests; never derived from their body. */
 export const TOOL_REQUEST_OBSERVATION_PLACEHOLDER = '[tool_request 审批门控帧]（审批前正文不可见）';
 /** Persisted excerpts cannot prove which frame they came from; do not replay them. */
-export const HISTORICAL_REPLY_EXCERPT_PLACEHOLDER = '[历史回复摘录已遮蔽]';
+export const HISTORICAL_REPLY_EXCERPT_PLACEHOLDER = '[回复摘录已省略]';
 
 /** Recognize request frames before any title, preview or reply excerpt is clipped. */
 export function toolRequestObservationMask(content: string): string | undefined {

@@ -48,7 +48,6 @@ async function main(): Promise<void> {
         wireRequestId: exchange.request.id,
         wireResponseId: exchange.response.id,
         wireSha256: createHash('sha256').update(exchange.responseBytes).digest('hex'),
-        wireMatched: true,
       };
     }
   } catch (error) {

@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { writeSession } from '../core/registry.js';
+import { appendMailbox, createMessage } from '../core/mailbox.js';
+import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { writePeerBaseRecord } from '../core/peerdir.js';
 import { identityStore } from '../mcp/identity.js';
 import { clearPeerSessionContext, getPeerSessionContext, setPeerSessionContext } from '../mcp/peer-drain.js';
@@ -112,8 +114,42 @@ it('keeps two same-process team connections distinct and correlates concurrent c
   expect(identityStore.get('fixture-second')?.sessionId).toBe('sess_fixture_second');
 }, 30000);
 
+it('matches production pending-interrupt decoration by default and supports explicit opt-out', async () => {
+  const defaultConnection = await connect('fixture-default');
+  const optOutConnection = await connectToolClient(deps, {
+    transportSessionId: 'fixture-optout', decoratePendingNotices: false,
+  });
+  connections.push(optOutConnection);
+  await anchor('sess_fixture_default');
+  await anchor('sess_fixture_optout');
+  const now = Date.now();
+  const team = newTeamState({ teamId: 'default', founderKey: 'fixture-default', now });
+  team.leadKey = 'fixture-default';
+  team.members.push(
+    { key: 'fixture-default', sessionId: 'sess_fixture_default', role: 'worker', joinedAt: now, lastSeen: now },
+    { key: 'fixture-optout', sessionId: 'sess_fixture_optout', role: 'peer', joinedAt: now, lastSeen: now },
+  );
+  await writeTeam(deps.stateRoot, team);
+  for (const [connection, name, sessionId] of [
+    [defaultConnection, 'fixture-default', 'sess_fixture_default'],
+    [optOutConnection, 'fixture-optout', 'sess_fixture_optout'],
+  ] as const) {
+    const identified = await callToolWithWire(connection, 'xc_identify', { name, sessionId });
+    expect(identified.result.isError, JSON.stringify(toolPayload(identified.result))).not.toBe(true);
+    await appendMailbox(deps.stateRoot, 'default', name, createMessage('fixture-peer', name, 'interrupt', { interrupt: true }));
+  }
+  const decorated = await callToolWithWire(defaultConnection, 'xc_doctor', {});
+  expect(toolPayload(decorated.result)).toMatchObject({ pendingInterrupt: 1 });
+  const plain = await callToolWithWire(optOutConnection, 'xc_doctor', {});
+  expect(toolPayload(plain.result)).not.toHaveProperty('pendingInterrupt');
+}, 30000);
+
 it('close releases streams and identity before the caller removes its explicit root', async () => {
   const connection = await connect('fixture-close');
+  await anchor('sess_fixture_close');
+  const identified = await callToolWithWire(connection, 'xc_identify', { name: 'fixture-close', sessionId: 'sess_fixture_close' });
+  expect(identified.result.isError, JSON.stringify(toolPayload(identified.result))).not.toBe(true);
+  expect(identityStore.get('fixture-close')).toMatchObject({ name: 'fixture-close', sessionId: 'sess_fixture_close' });
   setPeerSessionContext({ sessionId: 'sess_fixture_close', root });
   expect(getPeerSessionContext()?.sessionId).toBe('sess_fixture_close');
   await connection.close();

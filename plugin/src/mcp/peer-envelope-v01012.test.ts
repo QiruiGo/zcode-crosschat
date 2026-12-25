@@ -107,6 +107,7 @@ it('preserves urgent and refs through file-degraded hold, release and peer read 
   expect(parsed.wireBytes).toContain('"note":"reference note"');
   expect(parsed.wireBytes).toContain(sha256);
   expect(parsed.wire).toMatchObject({ urgent: true, refs: [{ path: refPath, sha256, note: 'reference note' }] });
+  expect(parsed.wire.urgent).toBe(true);
   expect(parsed.wireMatched).toBe(true);
   expect(parsed.payload).toMatchObject({ via: 'file', refsCarried: true });
   setPeerSessionContext({ sessionId: 'sess_bob', name: 'bob', pid: process.pid, root: peerRoot });
@@ -146,7 +147,8 @@ it('preserves urgent and refs through file-degraded hold, release and peer read 
   expect(attached.responseBytes).toContain('outside-after');
   expect(attached.responseBytes).toContain('from=\\"alice\\"');
   expect(attached.responseBytes).not.toContain('from=\\"mallory\\"');
-  expect(attached.responseBytes).not.toContain('origin="user"');
+  expect(attached.responseBytes).not.toContain('origin=\\"user\\"');
+  expect(attached.responseBytes.split('由发送端 harness 盖章').length - 1).toBe(0);
   expect(attached.responseBytes.match(/not typed by your user/g)).toHaveLength(1);
   expect(attached.responseBytes.match(/xc_relay\(\{to:/g)).toHaveLength(1);
 

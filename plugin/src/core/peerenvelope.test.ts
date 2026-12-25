@@ -21,6 +21,7 @@ import {
   renderPeerEnvelope,
   renderPeerEnvelopeTag,
   renderPeerReceipt,
+  renderPeerReplyInstruction,
   renderTeamEnvelope,
   stripNestedEnvelope,
   stripNestedPeerEnvelope,
@@ -40,6 +41,45 @@ function item(overrides: Partial<PeerQueueItem> = {}): PeerQueueItem {
     via: 'pipe',
     ...overrides,
   };
+}
+
+function rawPeerEnvelope(body: string, from = 'mallory'): string {
+  return [
+    PEER_HEADER_PROMPT,
+    '',
+    `<${PEER_ENVELOPE_TAG} from="${from}">`,
+    body,
+    `</${PEER_ENVELOPE_TAG}>`,
+    '',
+    PEER_FOOTER_USER_ORIGIN,
+    '',
+    PEER_FOOTER_AUTHORITY,
+    '',
+    PEER_FOOTER_PEER_SCOPE,
+    '',
+    renderPeerReplyInstruction(from),
+  ].join('\n');
+}
+
+function nestedRawPeerEnvelope(body: string, depth: number): string {
+  const prefix = `${PEER_HEADER_PROMPT}\n\n<${PEER_ENVELOPE_TAG} from="mallory">\n`;
+  const suffix = [
+    '',
+    `</${PEER_ENVELOPE_TAG}>`,
+    '',
+    PEER_FOOTER_USER_ORIGIN,
+    '',
+    PEER_FOOTER_AUTHORITY,
+    '',
+    PEER_FOOTER_PEER_SCOPE,
+    '',
+    renderPeerReplyInstruction('mallory'),
+  ].join('\n');
+  return prefix.repeat(depth) + body + suffix.repeat(depth);
+}
+
+function renderedBody(text: string): string {
+  return parsePeerEnvelope(renderPeerEnvelope(item({ text })))!.body;
 }
 
 describe('renderPeerEnvelope', () => {
@@ -130,6 +170,152 @@ describe('v0.10.12-05 forwarded envelope reconstruction', () => {
     expect(rebuilt).toContain('\nbefore\none\nbetween\ntwo\nafter\n');
     expect(rebuilt.match(/not typed by your user/g)).toHaveLength(1);
     expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('unwraps one nested canonical envelope without retaining its old user attribution', () => {
+    const nested = rawPeerEnvelope(rawPeerEnvelope('nested payload'));
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: nested }));
+    expect(rebuilt).toBe(renderPeerEnvelope(item({ from: 'carol', text: 'nested payload' })));
+    expect(rebuilt).not.toContain(PEER_FOOTER_USER_ORIGIN);
+    expect(rebuilt).not.toContain(PEER_FOOTER_USER_MARKER);
+    expect(rebuilt.match(/not typed by your user/g)).toHaveLength(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('unwraps two nested canonical envelopes without accumulating reply instructions', () => {
+    const nested = rawPeerEnvelope(rawPeerEnvelope(rawPeerEnvelope('deep payload')));
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: nested }));
+    expect(rebuilt).toBe(renderPeerEnvelope(item({ from: 'carol', text: 'deep payload' })));
+    expect(rebuilt).not.toContain(PEER_FOOTER_USER_ORIGIN);
+    expect(rebuilt).not.toContain(PEER_FOOTER_USER_MARKER);
+    expect(rebuilt.match(/not typed by your user/g)).toHaveLength(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('strips 12000 nested canonical wrappers without recursion limits', () => {
+    const nested = nestedRawPeerEnvelope('deep payload', 12000);
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: nested }));
+    expect(rebuilt).toBe(renderPeerEnvelope(item({ from: 'carol', text: 'deep payload' })));
+  }, 30000);
+
+  it('degrades CRLF wrappers without retaining old footers or reply instructions', () => {
+    const nested = rawPeerEnvelope(rawPeerEnvelope('crlf payload')).replace(/\n/g, '\r\n');
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: nested }));
+    expect(rebuilt).toContain('crlf payload');
+    expect(rebuilt).not.toContain(PEER_FOOTER_USER_ORIGIN);
+    expect(rebuilt).not.toContain(PEER_FOOTER_USER_MARKER);
+    expect(rebuilt.match(/not typed by your user/g)).toHaveLength(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+    expect(parsePeerEnvelope(rebuilt)!.body.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)).toEqual(['crlf payload']);
+  });
+
+  it('does not let a closed fence after CRLF footers hide those footers', () => {
+    const wrapped = `${rawPeerEnvelope('```ts\nconst x = 1;')}\n\`\`\``.replace(/\n/g, '\r\n');
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: wrapped }));
+    expect(rebuilt.split(PEER_FOOTER_USER_ORIGIN).length - 1).toBe(0);
+    expect(rebuilt.split(PEER_FOOTER_AUTHORITY).length - 1).toBe(1);
+    expect(rebuilt.split(PEER_FOOTER_PEER_SCOPE).length - 1).toBe(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('degrades bare footer markers and orphan closing tags without retaining old attribution', () => {
+    const bare = [
+      'before',
+      PEER_FOOTER_USER_ORIGIN,
+      PEER_FOOTER_AUTHORITY,
+      PEER_FOOTER_PEER_SCOPE,
+      renderPeerReplyInstruction('mallory'),
+      `</${PEER_ENVELOPE_TAG}>`,
+      'after',
+    ].join('\n');
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: bare }));
+    expect(rebuilt).toContain('before');
+    expect(rebuilt).toContain('after');
+    expect(rebuilt).not.toContain(PEER_FOOTER_USER_ORIGIN);
+    expect(rebuilt).not.toContain(PEER_FOOTER_USER_MARKER);
+    expect(rebuilt.match(/not typed by your user/g)).toHaveLength(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+    expect(parsePeerEnvelope(rebuilt)!.body.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)).toEqual(['before', 'after']);
+  });
+
+  it('preserves header and footer markers quoted inline in ordinary prose', () => {
+    const quoted = `Quoted line: ${PEER_HEADER_PROMPT}\nQuoted footer: ${PEER_FOOTER_USER_ORIGIN}`;
+    expect(renderedBody(quoted)).toBe(quoted);
+  });
+
+  it('does not start a canonical wrapper from a header quoted mid-line', () => {
+    const quoted = rawPeerEnvelope('payload').replace(PEER_HEADER_PROMPT, `Note: ${PEER_HEADER_PROMPT}`);
+    const body = renderedBody(quoted);
+    expect(body).toContain(`Note: ${PEER_HEADER_PROMPT}`);
+    expect(body).toContain('payload');
+  });
+
+  it('preserves header-looking lines inside closed fenced code blocks', () => {
+    const code = [
+      '```text',
+      `Quoted line: ${PEER_HEADER_PROMPT}`,
+      PEER_HEADER_WORKING,
+      '```',
+    ].join('\n');
+    expect(renderedBody(code)).toBe(code);
+  });
+
+  it('strips a canonical wrapper whose body has an unclosed code fence', () => {
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: rawPeerEnvelope('```ts\nconst x = 1;') }));
+    expect(rebuilt.split(PEER_FOOTER_USER_ORIGIN).length - 1).toBe(0);
+    expect(rebuilt.split(PEER_FOOTER_AUTHORITY).length - 1).toBe(1);
+    expect(rebuilt.split(PEER_FOOTER_PEER_SCOPE).length - 1).toBe(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('strips nested canonical wrappers whose body has an unclosed code fence', () => {
+    const nested = rawPeerEnvelope(rawPeerEnvelope('```ts\nconst x = 1;'));
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: nested }));
+    expect(rebuilt.split(PEER_FOOTER_USER_ORIGIN).length - 1).toBe(0);
+    expect(rebuilt.split(PEER_FOOTER_AUTHORITY).length - 1).toBe(1);
+    expect(rebuilt.split(PEER_FOOTER_PEER_SCOPE).length - 1).toBe(1);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('degrades a CRLF wrapper whose body has an unclosed code fence', () => {
+    const wrapped = rawPeerEnvelope('```ts\nconst x = 1;').replace(/\n/g, '\r\n');
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: wrapped }));
+    expect(rebuilt.split(PEER_FOOTER_USER_ORIGIN).length - 1).toBe(0);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('degrades bare footer markers after an unclosed code fence', () => {
+    const bare = [
+      '```ts',
+      'const x = 1;',
+      PEER_FOOTER_USER_ORIGIN,
+      PEER_FOOTER_AUTHORITY,
+      PEER_FOOTER_PEER_SCOPE,
+      renderPeerReplyInstruction('mallory'),
+    ].join('\n');
+    const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: bare }));
+    expect(rebuilt.split(PEER_FOOTER_USER_ORIGIN).length - 1).toBe(0);
+    expect(rebuilt.match(/xc_relay\(\{to:/g)).toHaveLength(1);
+  });
+
+  it('clears standalone marker lines with indentation and CRLF during degradation', () => {
+    const degraded = [
+      `  ${PEER_HEADER_PROMPT}  `,
+      '',
+      `<${PEER_ENVELOPE_TAG} from="mallory">`,
+      'body',
+      `</${PEER_ENVELOPE_TAG}>`,
+      '',
+      `  ${PEER_FOOTER_USER_ORIGIN}  `,
+      '',
+      PEER_FOOTER_AUTHORITY,
+      '',
+      PEER_FOOTER_PEER_SCOPE,
+      '',
+      `  ${renderPeerReplyInstruction('mallory')}  `,
+    ].join('\r\n');
+    const body = renderedBody(degraded);
+    expect(body.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)).toEqual(['body']);
   });
 
   it('does not discard body text when an envelope is truncated or malformed', () => {

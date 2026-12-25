@@ -51,6 +51,7 @@ export interface ToolClientConnection {
 }
 
 export interface ConnectToolClientOptions {
+  /** Match production pending-interrupt decoration by default; false opts out. */
   decoratePendingNotices?: boolean;
   /** The connection identity forwarded as SDK extra.sessionId; omitted keeps the stdio fallback key. */
   transportSessionId?: string;
@@ -118,7 +119,7 @@ export async function connectToolClient(
   let server: McpServer;
   try {
     server = new McpServer({ name: 'xc-real-chain-test', version: '0.10.12' });
-    if (options.decoratePendingNotices === true) decorateToolCallsWithPendingInterruptNotice(server, deps);
+    if (options.decoratePendingNotices !== false) decorateToolCallsWithPendingInterruptNotice(server, deps);
     const registry: PrimaryRegistry = new Map();
     const core = composeCore(deps);
     registerIdentifyTools(server, deps, core, registry);
