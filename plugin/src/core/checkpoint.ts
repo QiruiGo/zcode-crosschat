@@ -897,11 +897,11 @@ export function checkpointSessionIdFromMarkdown(text: string): string | undefine
   return value === '' || value === '(unknown)' ? undefined : value;
 }
 
-/** 检查点归属裁决（v0.10.13）：matched / mismatch / unknown。
- *  - 身份归属：第 1 章 sessionId 与成员行当前 sessionId 一致；旧格式写前缀时按前缀匹配；
+/** 检查点归属裁决（v0.10.13）：matched / mismatch / unknown / none。
+ *  - 身份归属：第 1 章 sessionId 与成员行当前 sessionId 完整相等；旧格式恰好 8 字符的短 id 可作为当前会话号前缀；
  *  - 时刻归属：createdAt 不早于「会话记录开始时刻、成员行供给时刻、成员行加入时刻」三者最大值；
- *  - 任一判据解析不出（缺身份章、缺会话记录）→ unknown，调用方保守按不满足处理。 */
-export type CheckpointOwnership = 'matched' | 'mismatch' | 'unknown';
+ *  - 任一判据解析不出（缺身份章、缺会话记录）→ unknown；目录无检查点 → none；调用方保守按不满足处理。 */
+export type CheckpointOwnership = 'matched' | 'mismatch' | 'unknown' | 'none';
 
 export interface CheckpointOwnershipInput {
   createdAt: number;
@@ -922,7 +922,7 @@ export function checkpointOwnershipVerdict(input: CheckpointOwnershipInput): Che
   const recorded = typeof input.checkpointSessionId === 'string' ? input.checkpointSessionId.trim() : '';
   if (current === '' || recorded === '' || recorded === '(unknown)') return 'unknown';
   const identityMatches = recorded === current
-    || (recorded.length < current.length && current.startsWith(recorded));
+    || (recorded.length === 8 && current.startsWith(recorded));
   if (!identityMatches) return 'mismatch';
   if (!Number.isFinite(input.createdAt) || !Number.isFinite(input.sessionStartedAt)) return 'unknown';
   const floors = [input.sessionStartedAt!, input.joinedAt, input.provisionedAt]

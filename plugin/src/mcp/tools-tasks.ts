@@ -973,7 +973,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 ? "投递状态待补落；原信封已读，重派只补写投递状态、不再唤醒"
                 : "投递状态待补落；同票重派复用仍现行的原信封、只补写状态而不追加信封，成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒";
               deliveryStateWarning = `任务板已建单且信封已落，但投递状态补写失败；${deliveryStateNote}；同票重派可补写状态。dispatch delivery state update failed: ${detail}`;
-              skipWake = true;
               await logEngineEvent(stateRoot, {
                 event: "dispatch-delivery-state-failed", teamId: me.teamId, taskId: task.id,
                 from: task.createdBy, to: toKey, committed: true, error: detail,

@@ -26,12 +26,13 @@ export interface ReadWorktreeOptions {
 const DEFAULT_TIMEOUT_MS = 3_000;
 const DEFAULT_MAX_PATHS = 8;
 const MAX_OUTPUT_BYTES = 1024 * 1024; const MAX_STDERR_BYTES = 4 * 1024;
-/** 状态根位于工作区内或工作区位于状态根内时，优先使用工具依赖的工作区；无目录关系返回 undefined。 */
+/** 状态根位于工作区内或工作区位于状态根父目录内时，优先使用工具依赖的工作区；无目录关系返回 undefined。
+ *  状态根的父目录被当作项目根，其下的目录都算相关；未提供工作区时回退到状态根所在目录。 */
 export function worktreeWorkspace(stateRoot: string, workspace?: string): string | undefined {
   if (workspace !== undefined && workspace !== '') {
     const root = resolve(stateRoot);
     const ws = resolve(workspace);
-    if (within(ws, root) || within(root, ws)) return workspace;
+    if (within(ws, root) || within(dirname(root), ws)) return workspace;
     return undefined;
   }
   return dirname(stateRoot);

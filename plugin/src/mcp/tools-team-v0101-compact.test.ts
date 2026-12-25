@@ -428,8 +428,10 @@ describe("v0.10.1 G-26：checkpoint_required 闸（唤醒去落检查点，不�
       name: "m1",
       checkpointRequested: true,
       checkpointRequestDelivered: "wake",
+      checkpointOwnership: "none",
       maxAgeMinutes: 30,
     });
+    expect(String(result.content[0]?.text)).toContain("(no checkpoint on disk)");
     // 协议客户端零调用
     expect(await compactCalls()).toHaveLength(0);
     // 会唤醒的消息：attemptWake 被调（场景 compact-checkpoint）+ 邮箱有要求 xc_team checkpoint 的原文
@@ -451,7 +453,7 @@ describe("v0.10.1 G-26：checkpoint_required 闸（唤醒去落检查点，不�
     // 审计：member-compact-checkpoint-required
     const events = auditOf(await auditEvents(), "member-compact-checkpoint-required");
     expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ name: "m1", by: "ldr1", delivered: "wake", maxAgeMinutes: 30 });
+    expect(events[0]).toMatchObject({ name: "m1", by: "ldr1", delivered: "wake", checkpointOwnership: "none", maxAgeMinutes: 30 });
   });
 
   it("7b. 检查点超龄（> XC_COMPACT_CHECKPOINT_MAX_AGE_MIN）同闸；env 可调窗；非法 env 回落缺省", async () => {
@@ -629,10 +631,22 @@ describe("v0.10.13：compact 对检查点归属的独立核验", () => {
     expect(payload).toMatchObject({ checkpointPath: path, checkpointOwnership: "matched" });
   });
 
+  it("任意非空前缀不构成旧格式身份：截断会话号仍 mismatch", async () => {
+    const fullSid = "sess_m1_0123456789abcdef";
+    const started = NOW() - 5 * MIN;
+    await patchMember("m1", { sessionId: fullSid, joinedAt: started, provisionedAt: started });
+    await writeSession(stateRoot, { sessionId: fullSid, cwd: workDir, startedAt: started, lastSeen: NOW(), boundName: "m1" });
+    await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: "s" });
+    const { payload } = await compact("m1");
+    expect(payload).toMatchObject({ error: "checkpoint_required", checkpointOwnership: "mismatch" });
+    expect(await compactCalls()).toHaveLength(0);
+  });
+
   it("旧格式/解析不出身份章 → unknown 保守不通过", async () => {
     await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: null });
-    const { payload } = await compact("m1");
+    const { result, payload } = await compact("m1");
     expect(payload).toMatchObject({ error: "checkpoint_required", checkpointOwnership: "unknown" });
+    expect(String(result.content[0]?.text)).toContain("(the newest checkpoint on disk has no verifiable owner)");
     expect(await compactCalls()).toHaveLength(0);
   });
 

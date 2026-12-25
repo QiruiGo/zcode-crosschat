@@ -293,6 +293,35 @@ describe("xc_overview timeline summary=wake", () => {
     expect(text.length).toBeLessThanOrEqual(2000);
     expect(text).toContain("[唤醒摘要未展示：预算余量不足]");
   });
+  it("总预算为 20 时仍保留短披露", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "20", XC_INJECT_TOTAL_CHARS: "20" };
+    await writeLog([{ ts: 1, event: "wake-deferred", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" }]);
+    const text = textOf(await view({ view: "timeline", summary: "wake" }));
+    expect(text.length).toBeLessThanOrEqual(20);
+    expect(text).toContain("[唤醒摘要未展示：预算余量不足]");
+  });
+  it("总预算小于短披露时返回截断的披露行而不是换行", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1", XC_INJECT_TOTAL_CHARS: "1" };
+    await writeLog([{ ts: 1, event: "wake-deferred", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" }]);
+    const text = textOf(await view({ view: "timeline", summary: "wake" }));
+    expect(text).toHaveLength(1);
+    expect(text).toBe("[");
+    expect(text).not.toBe("\n");
+  });
+  it("总预算恰等于短披露长度时返回完整披露且不加前导换行", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "16", XC_INJECT_TOTAL_CHARS: "16" };
+    await writeLog([{ ts: 1, event: "wake-deferred", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" }]);
+    const text = textOf(await view({ view: "timeline", summary: "wake" }));
+    expect(text).toBe("[唤醒摘要未展示：预算余量不足]");
+    expect(text).not.toMatch(/^\n/);
+    expect(text.endsWith("]")).toBe(true);
+  });
+  it("总预算为短披露长度加 1 时保留原分支的前导换行", async () => {
+    deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "17", XC_INJECT_TOTAL_CHARS: "17" };
+    await writeLog([{ ts: 1, event: "wake-deferred", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" }]);
+    const text = textOf(await view({ view: "timeline", summary: "wake" }));
+    expect(text).toBe("\n[唤醒摘要未展示：预算余量不足]");
+  });
   it("摘要上限大于文本长度时不披露截断，默认渲染不设上限", async () => {
     deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1000", XC_INJECT_TOTAL_CHARS: "1000" };
     await writeLog([

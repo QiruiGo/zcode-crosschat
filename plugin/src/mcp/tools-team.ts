@@ -3319,7 +3319,7 @@ export async function handleTeamCompact(
       });
     }
     // ---- 闸 6：检查点新鲜度 + 归属核验（v0.10.13：时刻归属 + 身份归属；两条都成立
-    //      才算有效检查点。createdAt 仍取 front-matter 优先、mtime 回退——评审 F25：
+    //      才算有效检查点。createdAt 仍取 front-matter 优先、mtime 回退（v0.10.13）：
     //      与 xc_overview status/handoff 展示的检查点年龄同一真源。目录里最新一份不
     //      属于当前会话时，向前找更旧但仍在新鲜窗内的一份；都没有则走既有
     //      checkpoint_required 路径。force 可跳过，但不得引用归属不符的检查点路径）----
@@ -3336,7 +3336,7 @@ export async function handleTeamCompact(
     const considered = ownedFresh ?? candidates[0];
     const checkpointOwnership: CheckpointOwnership = ownedFresh !== undefined
       ? "matched"
-      : considered?.ownership ?? "unknown";
+      : considered?.ownership ?? "none";
     const checkpointFresh = ownedFresh !== undefined;
     // 可引用的检查点：新鲜且归属成立的一份；否则仅当目录最新一份归属成立（如超龄但
     // 属于当前会话）才可引用。归属不符或无法确认（mismatch/unknown）时不得引用其路径

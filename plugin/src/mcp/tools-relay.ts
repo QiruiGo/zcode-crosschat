@@ -508,7 +508,7 @@ export interface SteerAuthorizedFlag {
 export type StampOutcome = UservoiceMatch | { hit: false; reason: string };
 
 /**
- * 入站策略「守卫已裁决」结论的内部承载（v0.10.13 第四代 I 线评审修订）：
+ * 入站策略「守卫已裁决」结论的内部承载（v0.10.13）：
  * 以入参对象为键的模块私有 WeakSet。守卫层（guards.ts）裁决放行后调用
  * {@link markInboundPolicyAdjudicated} 标记实际传给内核的入参对象；内核只认
  * WeakSet 成员，不认入参里的任何普通字段——外部调用方无法通过入参伪造。

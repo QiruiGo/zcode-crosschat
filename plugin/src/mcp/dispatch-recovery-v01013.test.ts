@@ -319,7 +319,9 @@ describe("v0.10.13 dispatch recovery gaps", () => {
     expect(result.isError).toBeFalsy();
     expect(inject.wakeHits).toBe(0);
     expect(payloadOf(result)).toMatchObject({ deliveryState: "pending" });
+    const expected = "投递状态待补落；同票重派复用仍现行的原信封、只补写状态而不追加信封，成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒";
     expect(String(payloadOf(result)["message"] ?? textOf(result))).toContain("成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒");
+    expect(payloadOf(result)["note"]).toBe(`${expected}；按需用 xc_read({scope:"mail", id, statusOnly:true}) 查询`);
     expect((await readTeam(stateRoot, "default"))!.tasks[0]!.dispatchDelivery).toBe("pending");
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
   });
@@ -336,8 +338,9 @@ describe("v0.10.13 dispatch recovery gaps", () => {
     inject.failBoard = null;
     expect(retry.isError).toBeFalsy();
     expect(payloadOf(retry)).toMatchObject({ recovered: true, envelopeReused: true, deliveryState: "pending" });
-    expect((payloadOf(retry)["warnings"] as string[])[0]).toContain("投递状态待补落；同票重派复用仍现行的原信封、只补写状态而不追加信封，成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒");
-    expect(payloadOf(retry)["note"]).toContain("投递状态待补落；同票重派复用仍现行的原信封、只补写状态而不追加信封，成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒");
+    const expected = "投递状态待补落；同票重派复用仍现行的原信封、只补写状态而不追加信封，成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒";
+    expect((payloadOf(retry)["warnings"] as string[])[0]).toContain(expected);
+    expect(payloadOf(retry)["note"]).toBe(`${expected}；按需用 xc_read({scope:"mail", id, statusOnly:true}) 查询`);
     expect(inject.wakeHits).toBe(0);
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
   });

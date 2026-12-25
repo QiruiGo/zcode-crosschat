@@ -129,10 +129,12 @@ describe('worktree facts: v2 status parsing and read-only behavior', () => {
   it('selects related dependency workspaces and rejects unrelated or sibling directories', () => {
     const base = temp();
     const workspace = join(base, 'subrepo');
-    expect(worktreeWorkspace(join(base, '.crosschat'), workspace)).toBeUndefined();
+    expect(worktreeWorkspace(join(base, '.crosschat'), workspace)).toBe(workspace);
     expect(worktreeWorkspace(join(workspace, '.crosschat'), workspace)).toBe(workspace);
     expect(worktreeWorkspace(join(base, 'anchor', '.crosschat'), workspace)).toBeUndefined();
     expect(worktreeWorkspace(join(base, 'other', '.crosschat'), workspace)).toBeUndefined();
+    const unrelatedBase = temp();
+    expect(worktreeWorkspace(join(unrelatedBase, 'x', '.crosschat'), join(unrelatedBase, 'elsewhere', 'other'))).toBeUndefined();
     expect(worktreeWorkspace(join(base, '.crosschat'))).toBe(base);
   });
   it('counts untracked directories once and sanitizes control characters in JSON paths', async () => {

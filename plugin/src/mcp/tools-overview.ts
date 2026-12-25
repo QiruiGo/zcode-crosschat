@@ -1139,6 +1139,7 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
       const disclosure = "[唤醒摘要未展示：预算余量不足]";
       if (rendered.length + 1 <= remaining) text += `\n${rendered}`;
       else if (disclosure.length + 1 <= remaining) text += `\n${disclosure}`;
+      else if (budget.total < disclosure.length + 1) text = disclosure.slice(0, budget.total);
       else text = `${text.slice(0, Math.max(0, budget.total - disclosure.length - 1))}\n${disclosure}`;
     }
     return okResult(wakeSummary === undefined ? text : text.slice(0, budget.total), {

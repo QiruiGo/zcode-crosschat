@@ -100,7 +100,7 @@ describe("xc_doctor secret-scan", () => {
     ["sk-plus-slash", "sk-" + "A".repeat(16) + "+/BBBB"],
     ["password-comma", "password=abcdefgh,ijklmnop"],
     ["token-semicolon", "token=abcdefgh;ijklmnop"],
-  ])("P1 preview truncation: %s", async (_name, text) => {
+  ])("first-hit preview is truncated: %s", async (_name, text) => {
     const stateRoot = tempDir("xc-secret-preview-");
     const peerRoot = tempDir("xc-secret-preview-peer-");
     writeFileSync(join(stateRoot, "probe.txt"), text);
@@ -112,7 +112,7 @@ describe("xc_doctor secret-scan", () => {
     expect(report.hits[0]!.maskedPreview).toMatch(/\.\.\.$/);
   });
 
-  it("P1 only the first same-line hit gets a preview and later hits keep distinct columns", async () => {
+  it("only the first same-line hit gets a preview and later hits keep distinct columns", async () => {
     const stateRoot = tempDir("xc-secret-first-preview-");
     const peerRoot = tempDir("xc-secret-first-preview-peer-");
     const first = "sk-" + "A".repeat(16);
@@ -125,7 +125,7 @@ describe("xc_doctor secret-scan", () => {
     expect(report.hits[1]!.column).toBeGreaterThan(report.hits[0]!.column);
   });
 
-  it("P1 previews redact earlier matches inside the retained prefix", async () => {
+  it("previews redact earlier matches inside the retained prefix", async () => {
     const stateRoot = tempDir("xc-secret-prefix-");
     const peerRoot = tempDir("xc-secret-prefix-peer-");
     const first = "sk-" + "A".repeat(16);
@@ -136,7 +136,7 @@ describe("xc_doctor secret-scan", () => {
     expect(report.hits[0]!.maskedPreview).toContain("[redacted:");
   });
 
-  it("P5 overlapping bearer JWT is counted once", async () => {
+  it("overlapping bearer JWT is counted once", async () => {
     const stateRoot = tempDir("xc-secret-overlap-");
     const peerRoot = tempDir("xc-secret-overlap-peer-");
     const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJhIn0', 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'].join('.');
@@ -240,7 +240,7 @@ describe("xc_doctor secret-scan", () => {
     expect(report.skipped).toEqual([{ root: "state", file: "escape", reason: "symbolic-link" }]);
   });
 
-  it("P2 missing roots are disclosed and only a missing state root fails ok", async () => {
+  it("missing roots are disclosed and only a missing state root fails ok", async () => {
     const base = tempDir("xc-secret-missing-");
     const stateRoot = join(base, "state-missing");
     const peerRoot = join(base, "peer-missing");
@@ -259,7 +259,7 @@ describe("xc_doctor secret-scan", () => {
     expect(peerMissing.skipped).toEqual([{ root: "peer", file: ".", reason: "missing" }]);
   });
 
-  it("P3 relative roots are never resolved against the workspace", async () => {
+  it("relative roots are never resolved against the workspace", async () => {
     const stateRoot = tempDir("xc-secret-relative-state-");
     const peerRoot = tempDir("xc-secret-relative-peer-");
     writeFileSync(join(stateRoot, "state.txt"), "safe");
@@ -282,7 +282,7 @@ describe("xc_doctor secret-scan", () => {
     ]);
   });
 
-  it("P3 excluded directory names are skipped", async () => {
+  it("excluded directory names are skipped", async () => {
     const stateRoot = tempDir("xc-secret-excluded-");
     const peerRoot = tempDir("xc-secret-excluded-peer-");
     for (const name of ["node_modules", ".git", "dist"]) {
@@ -294,7 +294,7 @@ describe("xc_doctor secret-scan", () => {
     expect(report.skipped.map((entry) => entry.reason)).toEqual(["excluded-directory", "excluded-directory", "excluded-directory"]);
   });
 
-  it("P3 stops at the 5000-file limit and discloses the stopping point", async () => {
+  it("scan stops at the 5000-file limit and discloses the stopping point", async () => {
     const stateRoot = tempDir("xc-secret-budget-");
     const peerRoot = tempDir("xc-secret-budget-peer-");
     for (let index = 0; index < 5001; index += 1) writeFileSync(join(stateRoot, `f${index}.txt`), "x");
@@ -304,7 +304,7 @@ describe("xc_doctor secret-scan", () => {
     expect(report.stoppedAt).toEqual({ root: "state", file: expect.any(String), limit: "files" });
   });
 
-  it("P6 a child directory readdir EACCES is counted and disclosed", async () => {
+  it("a child directory readdir EACCES is counted and disclosed", async () => {
     const stateRoot = tempDir("xc-secret-eacces-");
     const peerRoot = tempDir("xc-secret-eacces-peer-");
     const denied = join(stateRoot, "denied");
@@ -320,7 +320,7 @@ describe("xc_doctor secret-scan", () => {
     expect(report.skipped).toEqual([{ root: "state", file: "denied", reason: "unreadable" }]);
   });
 
-  it("P7 equal relative paths retain their state and peer root identity", async () => {
+  it("equal relative paths retain their state and peer root identity", async () => {
     const stateRoot = tempDir("xc-secret-roots-state-");
     const peerRoot = tempDir("xc-secret-roots-peer-");
     writeFileSync(join(stateRoot, "same.txt"), "sk-" + "A".repeat(16));
