@@ -105,6 +105,27 @@ test('--only selects generic checks without starting unselected checks', (t) => 
   assert.deepEqual(a00.report.results.map((item) => item.id), ['A00']);
 });
 
+test('requiresA00 gates only dependent external checks', (t) => {
+  const parent = temp(t, 'verify-kit-dependency-');
+  const root = join(parent, 'root');
+  mkdirSync(root);
+  const extra = join(parent, 'extra.mjs');
+  writeFileSync(extra, `export function createChecks({lib}) { return [{id:'SYNTH_REQUIRED',requiresA00:true,run:()=>lib.result('SYNTH_REQUIRED','pass','required fixture')},{id:'SYNTH_PLAIN',run:()=>lib.result('SYNTH_PLAIN','pass','plain fixture')}]; }`);
+  const runKit = (only) => {
+    const json = join(parent, `${only}.json`);
+    const spawned = spawnSync(process.execPath, [new URL('./verify-kit/run.mjs', import.meta.url).pathname.replace(/^\/(\w:)/, '$1'), '--root', root, '--extra-config', extra, '--only', only, '--skip-tests', '--json', json], { encoding: 'utf8' });
+    return { spawned, report: existsSync(json) ? JSON.parse(readFileSync(json, 'utf8')) : null };
+  };
+  const dependent = runKit('SYNTH_REQUIRED');
+  assert.equal(dependent.spawned.status, 0, dependent.spawned.stderr);
+  assert.deepEqual(dependent.report.results.map((item) => item.id), ['A00', 'SYNTH_REQUIRED']);
+  assert.equal(dependent.report.results[0].status, 'unverified');
+  assert.equal(dependent.report.results[1].status, 'pass');
+  const plain = runKit('SYNTH_PLAIN');
+  assert.equal(plain.spawned.status, 0, plain.spawned.stderr);
+  assert.deepEqual(plain.report.results.map((item) => item.id), ['SYNTH_PLAIN']);
+});
+
 test('A19 decodes BOM UTF-16 before scanning', (t) => {
   const root = temp(t, 'verify-kit-utf16-');
   mkdirSync(join(root, 'plugin/src'), { recursive: true });
