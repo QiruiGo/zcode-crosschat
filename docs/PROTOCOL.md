@@ -477,10 +477,10 @@ payload 标注 `wake:"suppressed (approval-gate bypass guard)"`）。理由：wa
   （`now > expiresAt`——安全边界，批准窗不可能同时满足「> now」与「≤ 请求 expiresAt」）与已终态
   executed/error（回投已发生，请求帧照常带头全文）。
 - **工具轨审批动作的边界**（v0.7.2 修复 C7-B6/C7-B7）：`xc_review({action:"approve"|"deny", axis:"approval"})`
-  对**已终态**（executed/error/expired，或 refused 且已有 resultMessageId）台账显式拒绝 `request_already_finalized`——不写审批文件、不发
-  `approval_result` 回执、不改台账（旧实现静默放弃台账迁移却照写文件照发回执并回报 ok）；无结果的 refused 仍可重新审批。pending 与无结果 refused 任何现任成员可 deny；已有有效批准仅现任 lead 可撤销（非 lead 得 `not_lead`），文件轨用户直接改文件不受此限。可审批的
+  对**已回答或已过期**（executed/error/expired，或 refused 且 `decidedBy !== "gate"` 且已有 resultMessageId；无来源 refused 按已回答保守处理）台账显式拒绝 `request_already_finalized`——不写审批文件、不发
+  `approval_result` 回执、不改台账（旧实现静默放弃台账迁移却照写文件照发回执并回报 ok）；门的无结果拒绝不算回答，批准后可复活。审批写前复验 from/to 仍在册且未停员，否则返回 `request_party_not_member`。pending 与无结果门拒 refused 任何现任成员可 deny；已有有效批准仅现任 lead 可撤销（非 lead 得 `not_lead`），文件轨用户直接改文件不受此限。可审批的
   台账态 = pending/approved/refused/denied（后者写者胜）。`xc_review({axis:"approval", action:"list"})`
-  的**可批清单**只含「pending ∧ 无审批文件 ∧ 未过 `expiresAt`」的请求；已过 `expiresAt`、尚未被
+  的规范路径**可批清单**只含「pending ∧ 无审批文件 ∧ 未过 `expiresAt`」的请求；旧自定义路径不因文件存在而消失，另披露真实路径状态。已过 `expiresAt`、尚未被
   sweeper 标记 expired 的 pending **不进清单**（旧实现照列并附 `approveHow`，按建议 approve 只得到
   `approval_window_closed`——观测面误导），另以 `lapsedWindowClosed` 计数 + 说明行披露「批准窗已关，
   需请求方重发」。
@@ -2023,9 +2023,10 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 ### 23.1 审阅、审批与请求观察面
 
 - `xc_review` 的 `ids` 省略与显式空数组不再同义：省略时处理所选轴全部，显式 `ids:[]` 零操作、零审计。两执行门同时要求所选轴与「ids 省略或该轴路由非空」；单轴调用不修改另一轴文件或审计。省略 `axis` 的既有兼容口径不变，显式非法轴仍拒绝。
-- 队内 held list 在读取前后复验当前成员与 SID；同名新供给取代旧持有者后，旧连接不返回新持有者 held 正文。peer 轴不加队内闸，仍独立审阅。
-- 新请求只接受 `approvals/<requestId>.json`，写入点独立复验规范目标与 requestId。旧自定义审批路径保留只读兼容，工具轨拒绝写入，不自动迁移、不静默改投。
-- 「已回答」谓词为 executed/error，或 refused 且已有 resultMessageId；approve/deny 写前拒绝。pending 与无结果门拒 refused 可重新审批或 deny；已有有效批准仅现任 lead 可撤销。文件轨由用户直接改文件，不受工具轨角色门限制。
+- 队内 held list 在读取前后复验当前成员与 SID；同名新供给取代旧持有者后，旧连接不返回新持有者 held 正文。已捕获的队内身份错误先于 peer 列表、显式 ID 路由与任何 peer 修改返回；peer 轴不加队内闸，仍独立审阅。
+- 队内 held 的 list/accept/discard 响应只作观测：兼容 `team.messages` 与顶层 `messages` 中的所有持久 `replyToExcerpt` 一律替换为共享固定占位，旧 held `tool_request` 正文（含 args）替换为审批门控固定占位；普通 held 正文保持可审阅。accept/discard 移动的是原消息，不写回遮蔽值，获批后的门后正文读取行为不变。
+- 新请求只接受 `approvals/<requestId>.json`，写入点独立复验规范目标与 requestId。旧自定义审批路径保留只读兼容，工具轨拒绝写入，不自动迁移、不静默改投；待批清单始终保留这类旧数据行，并以 `approvalPathCanonical:false`、`approvalPathStatus`（missing/malformed/ok）与 `approvalDecision`（仅 ok 时）如实披露路径状态。
+- 「已回答」谓词为 executed/error，或 refused 且 `decidedBy` 不是门（`gate`）且已有 `resultMessageId`；无来源 refused 按已回答保守处理。门的拒绝（审批缺失、被拒、过期）不算回答，批准后可以复活。approve/deny 写前拒绝已回答请求，并复验 from/to 双方仍在册且未停员；缺席或停员返回 `request_party_not_member`，零审批文件、台账与回执写入。pending 与无结果门拒 refused 可重新审批或 deny；无有效批准时任何现任成员可 deny，已有有效批准仅现任 lead 可撤销。文件轨由用户直接改文件，不受工具轨角色门限制。
 - 请求帧先于截断与一般秘密遮蔽识别：审批前线程组标题、停员留档预览与两处回复父件摘录统一使用固定占位。读取面对持久 `replyToExcerpt` 使用保守占位，不宣称历史数据已修复；获批全文仍只从门后正文读取。
 
 ### 23.2 回投、唤醒与 peer 信封

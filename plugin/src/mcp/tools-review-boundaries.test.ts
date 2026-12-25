@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -12,6 +12,7 @@ import { readApprovalFile, writeApprovalFile } from '../core/toolapproval.js';
 import { listHeldPeerMessages, writeHeldPeerMessage } from '../core/peermsg.js';
 import { peerAuditLogFile } from '../core/peerdir.js';
 import { engineLogFile } from '../core/paths.js';
+import { HISTORICAL_REPLY_EXCERPT_PLACEHOLDER, TOOL_REQUEST_OBSERVATION_PLACEHOLDER } from '../core/mail-summary.js';
 
 let root: string;
 let stateRoot: string;
@@ -241,12 +242,122 @@ describe('v0.10.12-01 real-link selected-axis gates', () => {
     expect(toolPayload(all.result)['peerError']).toMatchObject({ error: 'not_registered' });
     expect(String(all.result.content[0]?.text)).toContain('peer 轴不可用');
   });
+
+  it('stale team identity rejects an explicit peer id before the peer axis can modify its queue', async () => {
+    const connection = await connect('alice');
+    await registerPeer();
+    await seedPeerHeld('peer-before-identity', 'peer must remain held');
+    const team = await readTeam(stateRoot, 'default');
+    team!.members.find((m) => m.key === 'alice')!.sessionId = 'sess-review-new-alice';
+    await writeTeam(stateRoot, team!);
+    const peerAuditBefore = await peerAuditBytes();
+    const result = await callToolWithWire(connection, 'xc_review', {
+      action: 'accept', axis: 'all', ids: ['peer-before-identity'],
+    });
+    expect(toolPayload(result.result)).toMatchObject({ error: 'identity_stale' });
+    expect((await listHeldPeerMessages(peerRoot, sid('alice'))).map((m) => m.item.msgId)).toEqual(['peer-before-identity']);
+    expect(await peerAuditBytes()).toBe(peerAuditBefore);
+  });
+
+  it('stale team identity returns identity_stale for an old held id instead of unknown_id', async () => {
+    const connection = await connect('alice');
+    const oldHeldId = '11111111-1111-4111-8111-111111111111';
+    await seedTeamHeld(oldHeldId, 'old holder held body');
+    const team = await readTeam(stateRoot, 'default');
+    team!.members.find((m) => m.key === 'alice')!.sessionId = 'sess-review-new-alice';
+    await writeTeam(stateRoot, team!);
+    const result = await callToolWithWire(connection, 'xc_review', {
+      action: 'accept', axis: 'team', ids: [oldHeldId],
+    });
+    expect(toolPayload(result.result)).toMatchObject({ error: 'identity_stale' });
+    expect(toolPayload(result.result)['error']).not.toBe('unknown_id');
+  });
+
+  it('list redacts every persisted reply excerpt and legacy held tool_request body', async () => {
+    const { appendHeldMessage } = await import('../core/policy.js');
+    const requestBody = JSON.stringify({
+      type: 'tool_request', requestId: 'held-request', from: 'bob', to: 'alice',
+      tool: 'mcp__probe__ping', args: { secret: 'held-args-secret' }, reason: 'held-reason-secret',
+    });
+    await appendHeldMessage(stateRoot, 'default', 'alice', {
+      ...held('11111111-1111-4111-8111-111111111111', requestBody),
+      replyToExcerpt: 'persisted-reply-secret',
+    });
+    await seedTeamHeld('22222222-2222-4222-8222-222222222222', 'ordinary held body');
+    const result = await review('alice', { action: 'list', axis: 'team' });
+    const payload = toolPayload(result.result);
+    const messages = payload['team'] as { messages: Array<Record<string, unknown>> };
+    expect(messages.messages[0]).toMatchObject({
+      content: TOOL_REQUEST_OBSERVATION_PLACEHOLDER,
+      replyToExcerpt: HISTORICAL_REPLY_EXCERPT_PLACEHOLDER,
+    });
+    expect(JSON.stringify(payload)).not.toContain('held-args-secret');
+    expect(JSON.stringify(payload)).not.toContain('held-reason-secret');
+    expect(JSON.stringify(payload)).not.toContain('persisted-reply-secret');
+    expect(messages.messages[1]).toMatchObject({ content: 'ordinary held body' });
+  });
+
+  it('accept and discard responses redact held excerpts and request bodies while approved delivery keeps the original', async () => {
+    const { appendHeldMessage } = await import('../core/policy.js');
+    const connection = await connect('alice');
+    for (const action of ['accept', 'discard'] as const) {
+      const requestId = `echo-${action}`;
+      const msgId = action === 'accept'
+        ? '11111111-1111-4111-8111-111111111111'
+        : '22222222-2222-4222-8222-222222222222';
+      const argsSecret = `${action}-args-secret`;
+      const excerptSecret = `${action}-excerpt-secret`;
+      const reasonSecret = `${action}-reason-secret`;
+      const content = JSON.stringify({
+        type: 'tool_request', requestId, from: 'bob', to: 'alice',
+        tool: 'mcp__probe__ping', args: { secret: argsSecret }, reason: reasonSecret,
+      });
+      await createToolRequest(stateRoot, {
+        requestId, from: 'bob', to: 'alice', tool: 'mcp__probe__ping', reason: reasonSecret,
+        ttlMs: 60_000, maxResultChars: 1_000, state: 'pending', createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      });
+      await appendHeldMessage(stateRoot, 'default', 'alice', {
+        ...held(msgId, content), replyToExcerpt: excerptSecret,
+      });
+      const mailboxBefore = await readMailbox(stateRoot, 'default', 'alice');
+      const result = await callToolWithWire(connection, 'xc_review', { action, axis: 'team', ids: [msgId] });
+      expect(result.responseBytes).not.toContain(argsSecret);
+      expect(result.responseBytes).not.toContain(excerptSecret);
+      expect(result.responseBytes).not.toContain(reasonSecret);
+      const payload = toolPayload(result.result);
+      expect(JSON.stringify(payload)).not.toContain(argsSecret);
+      expect(JSON.stringify(payload)).not.toContain(excerptSecret);
+      expect(JSON.stringify(payload)).not.toContain(reasonSecret);
+      const topLevel = payload['messages'] as Array<Record<string, unknown>>;
+      const team = payload['team'] as { messages: Array<Record<string, unknown>> };
+      for (const message of [topLevel[0], team.messages[0]]) {
+        expect(message).toMatchObject({
+          content: TOOL_REQUEST_OBSERVATION_PLACEHOLDER,
+          replyToExcerpt: HISTORICAL_REPLY_EXCERPT_PLACEHOLDER,
+        });
+      }
+      expect(await readHeldMessages(stateRoot, 'default', 'alice')).toEqual([]);
+      if (action === 'discard') {
+        expect(await readMailbox(stateRoot, 'default', 'alice')).toEqual(mailboxBefore);
+        continue;
+      }
+      const delivered = await readMailbox(stateRoot, 'default', 'alice');
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.content).toContain(argsSecret);
+      const gated = await callToolWithWire(connection, 'xc_read', { scope: 'inbox' });
+      expect(gated.responseBytes).not.toContain(argsSecret);
+      expect(gated.responseBytes).not.toContain(excerptSecret);
+      await seedApproval(requestId);
+      const approved = await callToolWithWire(connection, 'xc_read', { scope: 'mail', id: delivered[0]!.id });
+      expect(approved.responseBytes).toContain(argsSecret);
+    }
+  });
 });
 
 describe('v0.10.12-01 real-link approval matrix', () => {
   it('refused with a resultMessageId is final for approve and deny with zero writes', async () => {
     await seedRequest('answered', 'refused');
-    await updateToolRequest(stateRoot, 'answered', (l) => ({ ...l, resultMessageId: 'result-one' }));
+    await updateToolRequest(stateRoot, 'answered', (l) => ({ ...l, decidedBy: 'bob', resultMessageId: 'result-one' }));
     const before = await readToolRequest(stateRoot, 'answered');
     for (const action of ['approve', 'deny']) {
       const result = await review('lead', { action, axis: 'approval', id: 'answered' });
@@ -257,7 +368,17 @@ describe('v0.10.12-01 real-link approval matrix', () => {
     }
   });
 
-  it('refused without a stored result id fails closed for approve and deny', async () => {
+  it('an executor refusal without a stored result can be approved again', async () => {
+    await seedRequest('executor-reopen', 'refused');
+    await updateToolRequest(stateRoot, 'executor-reopen', (l) => ({
+      ...l, decidedBy: 'bob', decisionReason: 'declined', resultMessageId: undefined,
+    }));
+    const result = await review('lead', { action: 'approve', axis: 'approval', id: 'executor-reopen' });
+    expect(toolPayload(result.result)).toMatchObject({ decision: 'approved', approvedBy: 'lead', ledgerState: 'approved' });
+    expect(await readToolRequest(stateRoot, 'executor-reopen')).toMatchObject({ state: 'approved', decidedBy: 'lead' });
+  });
+
+  it('refused without provenance or a stored result fails closed for approve and deny', async () => {
     await seedRequest('reopen');
     await updateToolRequest(stateRoot, 'reopen', (l) => ({ ...l, state: 'refused', resultMessageId: undefined }));
     const before = await readToolRequest(stateRoot, 'reopen');
@@ -267,6 +388,19 @@ describe('v0.10.12-01 real-link approval matrix', () => {
     expect(toolPayload((await review('bob', { action: 'deny', id: 'reopen-deny' })).result)).toMatchObject({ error: 'request_already_finalized', ledgerState: 'refused' });
     expect(await readToolRequest(stateRoot, 'reopen')).toEqual(before);
     expect(await readToolRequest(stateRoot, 'reopen-deny')).toEqual(deniedBefore);
+  });
+
+  it('a gate refusal without a stored result remains reopenable for approve and deny', async () => {
+    await seedRequest('gate-reopen', 'refused');
+    await updateToolRequest(stateRoot, 'gate-reopen', (l) => ({
+      ...l, decidedBy: 'gate', decisionReason: 'approval missing', resultMessageId: undefined,
+    }));
+    expect(toolPayload((await review('lead', { action: 'approve', id: 'gate-reopen' })).result)).toMatchObject({ decision: 'approved', ledgerState: 'approved' });
+    await seedRequest('gate-reopen-deny', 'refused');
+    await updateToolRequest(stateRoot, 'gate-reopen-deny', (l) => ({
+      ...l, decidedBy: 'gate', decisionReason: 'approval missing', resultMessageId: undefined,
+    }));
+    expect(toolPayload((await review('bob', { action: 'deny', id: 'gate-reopen-deny' })).result)).toMatchObject({ decision: 'denied', ledgerState: 'denied' });
   });
 
   it('pending may be denied by a member but an existing valid approval requires the current lead to revoke', async () => {
@@ -324,6 +458,105 @@ describe('v0.10.12-01 real-link approval matrix', () => {
     const result = await review('lead', { action: 'deny', id: 'legacy' });
     expect(toolPayload(result.result)['error']).toBe('invalid_approval_path');
     expect(readFileSync(legacy, 'utf8')).toBe(before);
+  });
+
+  it('a gate refusal without a stored result lets a non-lead member deny', async () => {
+    await seedRequest('gate-refused-deny', 'refused');
+    await updateToolRequest(stateRoot, 'gate-refused-deny', (l) => ({
+      ...l, decidedBy: 'gate', decisionReason: 'approval missing', resultMessageId: undefined,
+    }));
+    const result = await review('bob', { action: 'deny', id: 'gate-refused-deny' });
+    expect(toolPayload(result.result)).toMatchObject({ decision: 'denied', approvedBy: 'bob', ledgerState: 'denied' });
+  });
+
+  it('approved ledger with an expired approval lets a non-lead member deny', async () => {
+    await seedRequest('approved-expired-deny', 'approved');
+    await writeApprovalFile(stateRoot, {
+      requestId: 'approved-expired-deny', decision: 'approved', approvedBy: 'lead', decidedAt: Date.now() - 60_000,
+      expiresAt: Date.now() - 1_000, tool: 'mcp__probe__ping',
+    });
+    const result = await review('bob', { action: 'deny', id: 'approved-expired-deny' });
+    expect(toolPayload(result.result)).toMatchObject({ decision: 'denied', approvedBy: 'bob', ledgerState: 'denied' });
+  });
+
+  it('approved ledger with a missing approval file lets a non-lead member deny', async () => {
+    await seedRequest('approved-missing-deny', 'approved');
+    const result = await review('bob', { action: 'deny', id: 'approved-missing-deny' });
+    expect(toolPayload(result.result)).toMatchObject({ decision: 'denied', approvedBy: 'bob', ledgerState: 'denied' });
+  });
+
+  it('approved ledger with a malformed approval file lets a non-lead member deny', async () => {
+    await seedRequest('approved-malformed-deny', 'approved');
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    writeFileSync(join(stateRoot, 'approvals', 'approved-malformed-deny.json'), '{not-json', 'utf8');
+    const result = await review('bob', { action: 'deny', id: 'approved-malformed-deny' });
+    expect(toolPayload(result.result)).toMatchObject({ decision: 'denied', approvedBy: 'bob', ledgerState: 'denied' });
+  });
+
+  it('approved ledger with a valid approval still requires the current lead to deny', async () => {
+    await seedRequest('approved-valid-deny', 'approved');
+    await seedApproval('approved-valid-deny');
+    const result = await review('bob', { action: 'deny', id: 'approved-valid-deny' });
+    expect(toolPayload(result.result)).toMatchObject({ error: 'not_lead', leadKey: 'lead' });
+    expect((await readToolRequest(stateRoot, 'approved-valid-deny'))?.state).toBe('approved');
+  });
+});
+
+describe('v0.10.12-01 real-link approval party membership', () => {
+  it('approve and deny refuse when either request party is absent or removed', async () => {
+    const baseTeam = await readTeam(stateRoot, 'default');
+    for (const party of ['from', 'to'] as const) {
+      for (const lifecycle of ['absent', 'removed'] as const) {
+        for (const action of ['approve', 'deny'] as const) {
+          const requestId = `${party}-${lifecycle}-${action}`;
+          await seedRequest(requestId);
+          const team = structuredClone(baseTeam!);
+          const memberKey = party === 'from' ? 'alice' : 'bob';
+          if (lifecycle === 'absent') team!.members = team!.members.filter((m) => m.key !== memberKey);
+          else team!.members.find((m) => m.key === memberKey)!.state = 'removed';
+          await writeTeam(stateRoot, team!);
+          const before = await readToolRequest(stateRoot, requestId);
+          const result = await review('lead', { action, axis: 'approval', id: requestId });
+          expect(toolPayload(result.result)).toMatchObject({ error: 'request_party_not_member', requestId, party, memberKey });
+          expect(await readToolRequest(stateRoot, requestId)).toEqual(before);
+          expect((await readApprovalFile(stateRoot, requestId)).status).toBe('missing');
+        }
+      }
+    }
+  });
+});
+
+describe('v0.10.12-01 real-link legacy approval path listing', () => {
+  it('keeps legacy custom-path rows and reports missing, malformed, approved, or denied status', async () => {
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    const cases = [
+      { id: 'legacy-missing', status: 'missing' },
+      { id: 'legacy-malformed', status: 'malformed', bytes: '{not-json' },
+      { id: 'legacy-approved', status: 'ok', decision: 'approved' },
+      { id: 'legacy-denied', status: 'ok', decision: 'denied' },
+    ] as const;
+    for (const item of cases) {
+      await seedRequest(item.id);
+      const file = join(stateRoot, 'approvals', `${item.id}-custom.json`);
+      await updateToolRequest(stateRoot, item.id, (l) => ({ ...l, approvalFile: file }));
+      if ('bytes' in item) writeFileSync(file, item.bytes, 'utf8');
+      if ('decision' in item) writeFileSync(file, JSON.stringify({
+        requestId: item.id, decision: item.decision, approvedBy: 'lead', decidedAt: Date.now(),
+        expiresAt: Date.now() + 30_000, tool: 'mcp__probe__ping',
+      }), 'utf8');
+    }
+    const result = await review('alice', { action: 'list', axis: 'approval' });
+    const rows = toolPayload(result.result)['rows'] as Array<Record<string, unknown>>;
+    for (const item of cases) {
+      const row = rows.find((candidate) => candidate['requestId'] === item.id);
+      expect(row, item.id).toMatchObject({
+        requestId: item.id,
+        approvalPathCanonical: false,
+        approvalPathStatus: item.status,
+        ...('decision' in item ? { approvalDecision: item.decision } : {}),
+      });
+      expect(String(row!['approveHow'])).toContain('file-track');
+    }
   });
 });
 

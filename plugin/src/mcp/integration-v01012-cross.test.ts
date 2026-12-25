@@ -239,7 +239,7 @@ describe('v0.10.12 cross-lane interactions', () => {
     expect(await readMailbox(stateRoot, 'default', 'a')).toEqual(mailboxBefore);
   });
 
-  it('P1: A01 and B03 disagree when an answered refusal has an empty resultMessageId', async () => {
+  it('P1: A01 and B03 agree when an answered refusal has an empty resultMessageId', async () => {
     await issueRequest();
     await approve();
     await callToolWithWire(b, 'xc_read', { scope: 'mail', id: (await readMailbox(stateRoot, 'default', 'b'))[0]!.id });
