@@ -312,19 +312,19 @@ describe("v0.10.13 dispatch recovery gaps", () => {
     expect(persisted.acceptance).toBe(TICKET.acceptance);
   });
 
-  it("delivery-state write failure does not wake and tells the caller to retry before waking", async () => {
+  it("delivery-state write failure does not wake and distinguishes retry from watchdog wake", async () => {
     inject.failBoard = "second";
     const result = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
     inject.failBoard = null;
     expect(result.isError).toBeFalsy();
     expect(inject.wakeHits).toBe(0);
     expect(payloadOf(result)).toMatchObject({ deliveryState: "pending" });
-    expect(String(payloadOf(result)["message"] ?? textOf(result))).toContain("重派成功后才唤醒");
+    expect(String(payloadOf(result)["message"] ?? textOf(result))).toContain("成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒");
     expect((await readTeam(stateRoot, "default"))!.tasks[0]!.dispatchDelivery).toBe("pending");
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
   });
 
-  it("unread-envelope recovery write failure says wake waits for a successful retry", async () => {
+  it("unread-envelope recovery write failure says dispatch-path wake waits for a successful retry", async () => {
     inject.failBoard = "second";
     const first = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
     inject.failBoard = null;
@@ -336,8 +336,8 @@ describe("v0.10.13 dispatch recovery gaps", () => {
     inject.failBoard = null;
     expect(retry.isError).toBeFalsy();
     expect(payloadOf(retry)).toMatchObject({ recovered: true, envelopeReused: true, deliveryState: "pending" });
-    expect((payloadOf(retry)["warnings"] as string[])[0]).toContain("投递状态待补落，重派成功后才唤醒");
-    expect(payloadOf(retry)["note"]).toContain("投递状态待补落，重派成功后才唤醒");
+    expect((payloadOf(retry)["warnings"] as string[])[0]).toContain("投递状态待补落；同票重派复用仍现行的原信封、只补写状态而不追加信封，成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒");
+    expect(payloadOf(retry)["note"]).toContain("投递状态待补落；同票重派复用仍现行的原信封、只补写状态而不追加信封，成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒");
     expect(inject.wakeHits).toBe(0);
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
   });
@@ -358,7 +358,7 @@ describe("v0.10.13 dispatch recovery gaps", () => {
     const expected = "投递状态待补落；原信封已读，重派只补写投递状态、不再唤醒";
     expect((payloadOf(retry)["warnings"] as string[])[0]).toContain(expected);
     expect(payloadOf(retry)["note"]).toContain(expected);
-    expect(payloadOf(retry)["note"]).not.toContain("重派成功后才唤醒");
+    expect(payloadOf(retry)["note"]).not.toContain("看门狗仍可能按未读派单补醒");
     expect(inject.wakeHits).toBe(0);
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
   });

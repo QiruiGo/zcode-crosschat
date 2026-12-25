@@ -520,7 +520,7 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.13；REA
     expect(readme).toContain('delivery:"mailbox"');
     expect(readme).toContain('status:"continuation"');
     expect(readme).toContain('field:"evidence"');
-    expect(readme).toContain('48 条已知限制');
+    expect(readme).toContain('49 条已知限制');
     for (const text of ['至多每 5 分钟认领一轮', '认领后进程崩溃', '最近一次回报', '伪造的逐条头行', 'dispatch-deferred-busy', 'continuationCount']) {
       expect(protocol).toContain(text);
     }
@@ -587,7 +587,7 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.13；REA
     expect(protocol).toContain('下一次提交重新出示');
 
     const limitations = readRel('docs/LIMITATIONS.md');
-    expect(limitations.match(/^\d+\. \*\*/gm)).toHaveLength(48);
+    expect(limitations.match(/^\d+\. \*\*/gm)).toHaveLength(49);
     expect(limitations).toContain('MCP 服务进程内按每个发送方 30 条/10 秒接入');
     expect(limitations).toContain('每次运行每发送方至多 30 条');
     expect(limitations).toContain('工具回执是投递时刻的状态');
@@ -616,7 +616,7 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.13；REA
     expect(entry).not.toMatch(/v0\.10\.11-\d|B\d+|[A-Za-z]:[\\/]/);
   });
 
-  it('三处 0.10.11 终审遗留清零，包体积不写死且限制仍 48 条', () => {
+  it('三处 0.10.11 终审遗留清零，包体积不写死且限制仍 49 条', () => {
     expect(readRel('docs/PROTOCOL.md')).not.toContain('同名新进程取代');
     expect(readRel('docs/PROTOCOL.md')).toContain('同名新供给取代');
     expect(readRel('docs/PROTOCOL.md')).toContain('## 23. v0.10.12 增量');
@@ -630,7 +630,7 @@ describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.13；REA
     expect(readme).not.toContain('约 1.9MB');
     expect(readme.split(/\r?\n/)[22]).not.toMatch(/\d+(?:\.\d+)?\s*MB/);
     expect((readme.match(/\n/g) ?? []).length).toBeLessThanOrEqual(220);
-    expect(readRel('docs/LIMITATIONS.md').match(/^\d+\. \*\*/gm)).toHaveLength(48);
+    expect(readRel('docs/LIMITATIONS.md').match(/^\d+\. \*\*/gm)).toHaveLength(49);
   });
 
   it('公开清单禁词与工具/命令/钩子数量门保持', () => {
