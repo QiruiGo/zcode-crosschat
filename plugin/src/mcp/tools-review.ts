@@ -13,7 +13,9 @@
  * 恰 10）：
  * - `action:"approve"|"deny"` + `axis:"approval"` + `id:<requestId>`：对 tool_request
  *   台账的批准/拒绝。**approve 仅限现任 lead**（not_lead 闸；lead 恰为请求双方时
- *   走文件轨——自批闸）；deny 不设 lead 门（拒绝无放行效力，任何成员可代拒）。
+ *   走文件轨——自批闸）；无有效批准时 deny 不设 lead 门，撤销已有有效批准仅现任 lead。
+ *   两者写前都复验请求双方仍在册；是否已回答统一见 isApprovalAnswered（门拒可重开，
+ *   无来源 refused 保守按已回答）。
  * - 落地 = 写同一格式审批文件（core/toolapproval.ts）+ 台账迁移 + 审计 +
  *   向请求方回投 approval_result 通知帧（授权效力在审批文件里，帧只做回执）。
  * - `list axis:"approval"`：待批清单（台账 pending 且无审批文件的请求）。
@@ -46,6 +48,23 @@ import { getPeerServices } from "./peer-services.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
 import type { TeamMessage } from "../core/types.js";
+import { HISTORICAL_REPLY_EXCERPT_PLACEHOLDER, toolRequestObservationMask } from "../core/mail-summary.js";
+
+const TEAM_IDENTITY_ERRORS = new Set(["identity_stale", "member_removed", "not_a_member"]);
+
+function isTeamIdentityError(error: { error: string } | undefined): boolean {
+  return error !== undefined && TEAM_IDENTITY_ERRORS.has(error.error);
+}
+
+/** Review responses are observation surfaces: never replay persisted excerpts or gated request bodies. */
+function heldMessageForResponse(message: TeamMessage): TeamMessage {
+  const requestMask = toolRequestObservationMask(message.content);
+  return {
+    ...message,
+    ...(requestMask !== undefined ? { content: requestMask } : {}),
+    ...(message.replyToExcerpt !== undefined ? { replyToExcerpt: HISTORICAL_REPLY_EXCERPT_PLACEHOLDER } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // zod 入参 schema（§1.2 T9 + v0.7 C7 §3.2 审批增量）
@@ -71,7 +90,11 @@ export type ReviewArgs = {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Approval expiry is handled separately; execution answers and executor refusals are final. */
+/**
+ * Approval-final means isToolRequestAnswered or expired. The shared predicate counts
+ * executed/error; for refused it excludes gate provenance, requires a stored result for
+ * known non-gate provenance, and fails closed for missing provenance.
+ */
 function isApprovalAnswered(ledger: { state: string; decidedBy?: string }): boolean {
   return isToolRequestAnswered(ledger) || ledger.state === 'expired';
 }
@@ -127,13 +150,13 @@ function routeIds(args: ReviewArgs, teamIds: readonly string[], peerIds: readonl
  * （core/toolapproval.ts 同格式）+ 台账 approved + 审计 tool-approval + 向请求方
  * 回投 approval_result 通知帧（帧只做回执，授权效力在审批文件里）。
  *
- * deny：不设 lead 门（拒绝无放行效力，任何成员可代拒；审计留痕）。
+ * deny：请求尚无有效批准时任何成员可拒；撤销已有有效批准仅现任 lead。
  *
  * 状态迁移口径（§3.1 同一套枚举）：approve 可从 pending/refused/denied/approved
- * 转入（后者写者胜，§10.3-4）；deny 从 pending/approved/refused 转入；终态
- * （executed/error/expired）不被审批动作改写（请求已有结果或已过期）。
+ * 转入（后者写者胜，§10.3-4）；deny 从 pending/approved/refused 转入；isApprovalAnswered
+ * 为真的请求不被审批动作改写（已回答口径见该函数，expired 亦为真）。
  *
- * v0.7.2（C7-B6 修复）：终态（executed/error/expired）在**写审批文件之前**就显式
+ * v0.7.2（C7-B6 修复）：isApprovalAnswered 为真（含 expired）在**写审批文件之前**就显式
  * 拒绝。旧实现在 mutate 里静默放弃台账迁移，却仍然落盘审批文件、照发
  * approval_result 回执并回报 ok（`ledgerState:"executed"`）——对已执行完的请求
  * 「再批准一次」在语义与通知上都造成混乱（裁决日志 c7b6.jsonl）。
@@ -163,8 +186,8 @@ async function handleApprovalDecision(
         message: `no tool_request ledger for "${requestId}" — the request may have expired and been cleaned up`,
       });
     }
-    // 终态闸（§3.1；v0.7.2 C7-B6）：已回投（executed/error）或已过期（expired）的
-    // 请求不再接受任何审批动作——不写审批文件、不发回执、不改台账。
+    // 终态闸（§3.1；v0.7.2 C7-B6）：isApprovalAnswered 为真的请求不再接受任何审批动作
+    // ——不写审批文件、不发回执、不改台账。无来源 refused 保守按已回答；门拒即使带结果也可重开。
     if (isApprovalAnswered(ledger)) {
       throw new ToolError({
         error: "request_already_finalized",
@@ -174,6 +197,21 @@ async function handleApprovalDecision(
           + "an approval cannot be added after the request has been answered or has expired — "
           + "ask the requester to send a fresh request",
       });
+    }
+
+    for (const party of ["from", "to"] as const) {
+      const memberKey = ledger[party];
+      const member = team.members.find((candidate) => candidate.key === memberKey);
+      if (member === undefined || (member.state ?? "ready") === "removed") {
+        throw new ToolError({
+          error: "request_party_not_member",
+          requestId,
+          party,
+          memberKey,
+          message: `tool-transfer request "${requestId}" ${party} "${memberKey}" is no longer an active team member; `
+            + "the request cannot be approved or denied through the tool track",
+        });
+      }
     }
 
     assertCanonicalApprovalTarget(stateRoot, requestId, ledger.approvalFile);
@@ -327,6 +365,7 @@ async function handleApprovalDecision(
 
 /** v0.7 C7（§3.2）：axis:"approval" 待批清单——台账 pending 且无审批文件的请求。
  *  身份闸已由 handleReview 的 identityStore.require 承担（本清单不跨人）。
+ *  旧自定义路径始终保留并行披露真实读取状态，不因文件存在、畸形或拒绝而消失。
  *
  *  v0.7.2（C7-B7 修复）：已过 expiresAt 的 pending **不进可批清单**（旧实现照列，
  *  附 remainingTtlMs:0 与 approveHow，按建议 approve 只得到 approval_window_closed
@@ -337,7 +376,10 @@ async function listApprovalQueue(deps: ToolDeps): Promise<ToolResult> {
   const rows: Array<Record<string, unknown>> = [];
   let lapsed = 0;
   for (const l of await listPendingToolRequests(deps.stateRoot)) {
-    if (await approvalFileExists(deps.stateRoot, l.requestId, l.approvalFile)) continue;
+    const canonicalPath = l.approvalFile === undefined
+      || isCanonicalApprovalPath(deps.stateRoot, l.requestId, l.approvalFile);
+    const legacyRead = canonicalPath ? undefined : await readApprovalFile(deps.stateRoot, l.requestId, l.approvalFile);
+    if (canonicalPath && await approvalFileExists(deps.stateRoot, l.requestId, l.approvalFile)) continue;
     if (l.expiresAt <= now) {
       lapsed += 1;
       continue;
@@ -351,14 +393,24 @@ async function listApprovalQueue(deps: ToolDeps): Promise<ToolResult> {
       createdAt: l.createdAt,
       expiresAt: l.expiresAt,
       remainingTtlMs: Math.max(0, l.expiresAt - now),
-      approveHow:
-        'xc_review({action:"approve", axis:"approval", id:"' + l.requestId + '"}) (lead only), '
-        + "or write the approval file " + approvalsFile(deps.stateRoot, l.requestId),
+      approveHow: canonicalPath
+        ? 'xc_review({action:"approve", axis:"approval", id:"' + l.requestId + '"}) (lead only), '
+          + "or write the approval file " + approvalsFile(deps.stateRoot, l.requestId)
+        : "legacy custom approval path: file-track repair is required; the tool track neither writes nor migrates it",
+      ...(legacyRead !== undefined ? {
+        approvalFile: l.approvalFile,
+        approvalPathCanonical: false,
+        approvalPathStatus: legacyRead.status,
+        ...(legacyRead.status === "ok" ? { approvalDecision: legacyRead.approval.decision } : {}),
+      } : {}),
     });
   }
   rows.sort((a, b) => (a["createdAt"] as number) - (b["createdAt"] as number));
   const lines = rows.map((r) =>
-    `- ${r["requestId"]} from ${r["from"]} → ${r["to"]} tool=${r["tool"]} 剩余 ${Math.round((r["remainingTtlMs"] as number) / 1000)}s：${r["reason"]}`,
+    `- ${r["requestId"]} from ${r["from"]} → ${r["to"]} tool=${r["tool"]} 剩余 ${Math.round((r["remainingTtlMs"] as number) / 1000)}s：${r["reason"]}`
+      + (r["approvalPathStatus"] !== undefined
+        ? `；legacy 审批路径=${r["approvalPathStatus"]}${r["approvalDecision"] !== undefined ? `（${r["approvalDecision"]}）` : ""}`
+        : ""),
   );
   const lapsedNote = lapsed > 0
     ? `\n（另有 ${lapsed} 条已过 expiresAt、尚未被 sweeper 标记 expired 的请求，不在可批清单内；批准窗已关，需请求方重发）`
@@ -422,6 +474,12 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
       teamError = { error, message: err instanceof Error ? err.message : String(err) };
     }
   }
+
+  // A captured team identity failure precedes peer listing/routing: no peer read or
+  // mutation may mask it, and an explicit peer id cannot bypass the stale-holder gate.
+  if (isTeamIdentityError(teamError)) {
+    return errorResult({ error: teamError!.error, message: teamError!.message });
+  }
   let peerView: Awaited<ReturnType<typeof services.review>> | undefined;
   let peerError: { error: string; message: string } | undefined;
   if (axis === "all" || axis === "peer") {
@@ -438,9 +496,6 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
   }
 
   if (action === "list") {
-    if (teamError !== undefined && ["identity_stale", "member_removed", "not_a_member"].includes(teamError.error)) {
-      return errorResult({ error: teamError.error, message: teamError.message });
-    }
     const teamRows = teamHeld.map((m) => ({ axis: "team" as const, msgId: m.id, from: m.from, ts: m.ts }));
     const peerRows = (peerView?.held ?? []).map((h) => ({ axis: "peer" as const, msgId: h.msgId, from: h.from, ts: h.ts }));
     const rows = [...teamRows, ...peerRows];
@@ -465,7 +520,7 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
         rows,
         // 兼容键（旧入站审阅的 list 形状：count + messages）。
         messages: rows,
-        team: { count: teamHeld.length, messages: teamHeld },
+        team: { count: teamHeld.length, messages: teamHeld.map(heldMessageForResponse) },
         peer: peerView !== undefined ? { held: peerView.held, ...(peerView.corrupted !== undefined ? { corrupted: peerView.corrupted } : {}) } : undefined,
         ...(peerError !== undefined ? { peerError } : {}),
         ...(teamError !== undefined ? { teamError } : {}),
@@ -536,18 +591,17 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
   }
 
   const teamMovedCount = teamResult?.count ?? 0;
+  const teamResponse = teamResult === undefined
+    ? undefined
+    : { ...teamResult, messages: teamResult.messages.map(heldMessageForResponse) };
   const peerSummary = peerActionResult !== undefined ? renderReviewSummary(peerActionResult) : "peer 轴不可用";
-  if (teamError !== undefined
-      && ["identity_stale", "member_removed", "not_a_member"].includes(teamError.error)) {
-    return errorResult({ error: teamError.error, message: teamError.message });
-  }
   const failNotes: string[] = [];
   if (teamError !== undefined) failNotes.push(`team 轴失败：${teamError.error}（${teamError.message}）`);
   if (peerError !== undefined && peerError.error !== "not_registered") {
     failNotes.push(`peer 轴失败：${peerError.error}（${peerError.message}）`);
   }
   if (failNotes.length > 0) {
-    return errorResult({ error: "review_partial_failure", team: teamResult, peer: peerActionResult, failures: failNotes });
+    return errorResult({ error: "review_partial_failure", team: teamResponse, peer: peerActionResult, failures: failNotes });
   }
   return okResult(
     `Held inbox: ${teamMovedCount} team message(s) ${action === "accept" ? "accepted into your mailbox" : "discarded"}; peer axis: ${peerSummary}`,
@@ -556,8 +610,8 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
       axis,
       // 兼容键（旧入站审阅的 accept/discard 形状：count + messages）。
       count: teamMovedCount,
-      messages: teamResult?.messages ?? [],
-      team: teamResult ?? { action, count: 0, messages: [] },
+      messages: teamResponse?.messages ?? [],
+      team: teamResponse ?? { action, count: 0, messages: [] },
       peer: peerActionResult,
     },
   );

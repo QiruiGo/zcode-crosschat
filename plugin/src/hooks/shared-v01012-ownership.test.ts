@@ -1,13 +1,16 @@
 /** v0.10.12-06: consumption stamps require the calling session's current member binding. */
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { watch } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { boundNameStillOwned, finalMessageIdsForStoppedMember, markInjectedConsumed, readStoppedMemberFinalMessages } from './shared.js';
+import { boundNameStillOwned, finalMessageIdsForStoppedMember, markInjectedConsumed, markStoppedMemberFinalMessagesShown, readBoundStoppedMemberFinalMessages, readStoppedMemberFinalMessages } from './shared.js';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
 import { bindName, writeNames } from '../core/registry.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
-import { withTeamLock } from '../core/lock.js';
+import { withRegistryLock, withTeamLock } from '../core/lock.js';
+import { lockFile, locksDir, teamLockNames } from '../core/paths.js';
+import type { TeamState } from '../core/types.js';
 
 let root: string;
 beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'xc-v01012-consume-')); });
@@ -22,6 +25,85 @@ async function seed(): Promise<string> {
   const message = createMessage('peer', 'm', 'finish explicitly');
   await appendMailbox(root, 'default', 'm', message);
   return message.id;
+}
+
+async function seedStoppedFinal(): Promise<{ id: string; otherId: string }> {
+  const id = await seed();
+  const other = createMessage('peer', 'm', 'not authorized for display');
+  await appendMailbox(root, 'default', 'm', other);
+  const team = (await readTeam(root, 'default'))!;
+  team.members[0]!.state = 'removed';
+  const final = (await readMailbox(root, 'default', 'm')).find((message) => message.id === id)!;
+  team.stopNotices = [{ stopId: 's', targetKey: 'm', targetSessionId: 'sid-new', leadKey: 'm',
+    stoppedAt: 1, taskIds: [], revokedReceiptMessageIds: [], shutdownMessageId: id, notices: [final] }];
+  await writeTeam(root, team);
+  return { id, otherId: other.id };
+}
+
+interface TeamLockWatch {
+  cycle: Promise<void>;
+  close: () => void;
+}
+
+async function startTeamLockWatch(): Promise<TeamLockWatch> {
+  const dir = locksDir(root);
+  await mkdir(dir, { recursive: true });
+  const target = basename(lockFile(root, teamLockNames(root, 'default').file));
+  let resolveCycle!: () => void;
+  let rejectCycle!: (error: Error) => void;
+  const cycle = new Promise<void>((resolve, reject) => {
+    resolveCycle = resolve;
+    rejectCycle = reject;
+  });
+  // The caller may still be awaiting watcher readiness when an error occurs;
+  // observe the deferred rejection here, then await the original below.
+  void cycle.catch(() => {});
+  let acquired = false;
+  let settled = false;
+  let timer: NodeJS.Timeout | undefined;
+  const finish = (error?: Error): void => {
+    if (settled) return;
+    settled = true;
+    if (timer !== undefined) clearTimeout(timer);
+    watcher.close();
+    if (error === undefined) resolveCycle();
+    else rejectCycle(error);
+  };
+  const watcher = watch(dir, (_event, filename) => {
+    if (String(filename) !== target) return;
+    if (!acquired) {
+      acquired = true;
+      return;
+    }
+    finish();
+  });
+  timer = setTimeout(() => finish(new Error('timed out waiting for the stop-fact whitelist lock cycle')), 3_000);
+  watcher.on('error', (error) => finish(error));
+  return { cycle, close: () => finish() };
+}
+
+async function expectLockRecheckRefusal(mutate: (team: TeamState) => void): Promise<void> {
+  const { id } = await seedStoppedFinal();
+  expect(await finalMessageIdsForStoppedMember(root, 'sid-new', 'm')).toEqual([id]);
+  let pending: Promise<void> | undefined;
+  let watch: TeamLockWatch | undefined;
+  try {
+    await withRegistryLock(root, async () => {
+      watch = await startTeamLockWatch();
+      pending = markStoppedMemberFinalMessagesShown(root, 'sid-new', 'm', [id], 42);
+      // The whitelist has finished its team-lock read; the display call is now
+      // blocked on our registry lock. Change the member before its lock recheck.
+      await watch.cycle;
+      const team = (await readTeam(root, 'default'))!;
+      mutate(team);
+      await writeTeam(root, team);
+    });
+  } finally {
+    watch?.close();
+    // A timeout must not leave the display call blocked or rejected unobserved.
+    await pending;
+  }
+  expect((await readMailbox(root, 'default', 'm')).every((message) => message.guardAt === undefined)).toBe(true);
 }
 
 describe('v0.10.12-06 current-holder consumption', () => {
@@ -99,6 +181,70 @@ describe('v0.10.12-06 current-holder consumption', () => {
     expect(await finalMessageIdsForStoppedMember(root, 'sid-new', 'm')).toEqual([]);
     expect(await readStoppedMemberFinalMessages(root, 'sid-new', 'm')).toEqual([]);
     expect(id).not.toBe(final.id);
+  });
+
+  it('stopped final display stamps only authorized mail and hides it from later hook reads', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[0]!.state = 'removed';
+    const final = (await readMailbox(root, 'default', 'm'))[0]!;
+    team.stopNotices = [{ stopId: 's', targetKey: 'm', targetSessionId: 'sid-new', leadKey: 'm',
+      stoppedAt: 1, taskIds: [], revokedReceiptMessageIds: [], shutdownMessageId: id, notices: [final] }];
+    await writeTeam(root, team);
+    await markStoppedMemberFinalMessagesShown(root, 'sid-new', 'm', [id], 42);
+    const stored = (await readMailbox(root, 'default', 'm'))[0]!;
+    expect(stored.guardAt).toBe(42);
+    expect(stored.readAt).toBeUndefined();
+    expect(stored.consumedAt).toBeUndefined();
+    expect(await readBoundStoppedMemberFinalMessages(root, 'sid-new', ['m'])).toEqual({ names: ['m'], messages: [] });
+    expect((await readStoppedMemberFinalMessages(root, 'sid-new', 'm', [id])).map((message) => message.id)).toEqual([id]);
+  });
+
+  it('stopped final display rejects an unauthorized message id', async () => {
+    const { otherId } = await seedStoppedFinal();
+    await markStoppedMemberFinalMessagesShown(root, 'sid-new', 'm', [otherId], 42);
+    expect((await readMailbox(root, 'default', 'm')).every((message) => message.guardAt === undefined)).toBe(true);
+  });
+
+  it('stopped final display rejects a mismatched session id', async () => {
+    const { id } = await seedStoppedFinal();
+    await markStoppedMemberFinalMessagesShown(root, 'sid-old', 'm', [id], 42);
+    expect((await readMailbox(root, 'default', 'm')).every((message) => message.guardAt === undefined)).toBe(true);
+  });
+
+  it('stopped final display rejects a mismatched names binding', async () => {
+    const { id } = await seedStoppedFinal();
+    await bindName(root, 'm', { sessionId: 'sid-other', role: 'worker', registeredAt: 1 });
+    await markStoppedMemberFinalMessagesShown(root, 'sid-new', 'm', [id], 42);
+    expect((await readMailbox(root, 'default', 'm')).every((message) => message.guardAt === undefined)).toBe(true);
+  });
+
+  it('stopped final display rejects a member that is not stopped', async () => {
+    const { id } = await seedStoppedFinal();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[0]!.state = 'ready';
+    await writeTeam(root, team);
+    await markStoppedMemberFinalMessagesShown(root, 'sid-new', 'm', [id], 42);
+    expect((await readMailbox(root, 'default', 'm')).every((message) => message.guardAt === undefined)).toBe(true);
+  });
+
+  it('stopped final display lock recheck rejects a member that became active after the whitelist', async () => {
+    await expectLockRecheckRefusal((team) => { team.members[0]!.state = 'ready'; });
+  });
+
+  it('stopped final display lock recheck rejects an empty member session after the whitelist', async () => {
+    await expectLockRecheckRefusal((team) => { team.members[0]!.sessionId = ''; });
+  });
+
+  it('stopped final display lock recheck rejects a changed member session after the whitelist', async () => {
+    await expectLockRecheckRefusal((team) => { team.members[0]!.sessionId = 'sid-other'; });
+  });
+
+  it('stopped final display is idempotent and never rewrites the first receipt', async () => {
+    const { id } = await seedStoppedFinal();
+    await markStoppedMemberFinalMessagesShown(root, 'sid-new', 'm', [id], 42);
+    await markStoppedMemberFinalMessagesShown(root, 'sid-new', 'm', [id], 99);
+    expect((await readMailbox(root, 'default', 'm')).find((message) => message.id === id)?.guardAt).toBe(42);
   });
 
   it('missing members, empty member sids, and missing names fail closed', async () => {

@@ -381,8 +381,13 @@ export function renderMessage(
   startConfirmed?: boolean,
   wake?: WakeReceiptState,
   steer?: SteerReceiptState,
+  frame?: string,
 ): string {
   const steerPhrase = steerReceiptPhrase(steer);
+  if (delivered === "not_delivered") {
+    return `Message ${from} → ${to} 未投递（请求方已停员，无法读取邮箱；执行结果已记入台账）`
+      + (steerPhrase !== undefined ? `；${steerPhrase}` : "") + ".";
+  }
   if (delivered === "mailbox") {
     const hasSnapshotNote = note?.includes(MAILBOX_RECEIPT_PHRASE) === true;
     const reason = note !== undefined && note.trim() !== "" ? `：${note}` : "";
@@ -393,7 +398,10 @@ export function renderMessage(
       + (steerPhrase !== undefined ? `；${steerPhrase}` : "") + ".";
   }
   if (delivered === "duplicate") {
-    return `Message ${shortId(messageId)} ${from} → ${to} 未重发（已存在同文未读件，duplicate；pull 兜底可读）`
+    const detail = frame === "tool_result"
+      ? `已有同文结果，messageId=${messageId}`
+      : "已存在同文未读件，duplicate；pull 兜底可读";
+    return `Message ${shortId(messageId)} ${from} → ${to} 未重发（${detail}）`
       + (steerPhrase !== undefined ? `；${steerPhrase}` : "") + ".";
   }
   const reason = note !== undefined && note.trim() !== "" ? `：${note}` : "";

@@ -44,7 +44,6 @@ import {
   markInjectedConsumed,
   peerRootFromEnv,
   readHookPermissionMode,
-  readBoundStoppedMemberFinalMessages,
   readStdinPayload,
   refreshPeerBaseRecord,
   refreshSessionRegistration,
@@ -211,26 +210,19 @@ async function main(): Promise<void> {
   if (names.length > 0) {
     try {
       const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId!);
-      const stoppedCandidates = names.filter((name) => !collection.names.includes(name));
-      names = collection.names;
       const ownedNames: string[] = [];
       for (const name of collection.names) {
         if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
       }
+      // Removed members' final mail belongs exclusively to the one-time Stop
+      // display; PromptSubmit must not replay it on every turn.
       names = ownedNames;
-      const stopped = await readBoundStoppedMemberFinalMessages(
-        ctx.stateRoot, ctx.sessionId!, stoppedCandidates,
-      );
-      const visibleNames = [...ownedNames, ...stopped.names];
-      const visibleMessages = [
-        ...collection.messages.filter((message) => ownedNames.includes(message.to)),
-        ...stopped.messages,
-      ];
+      const visibleMessages = collection.messages.filter((message) => ownedNames.includes(message.to));
       const visible: typeof collection = {
         ...collection,
-        names: visibleNames,
+        names: ownedNames,
         messages: visibleMessages,
-        history: [...collection.history.filter((message) => ownedNames.includes(message.to)), ...stopped.messages],
+        history: collection.history.filter((message) => ownedNames.includes(message.to)),
       };
       const summary = summarizeBoundUnread(visible);
       let unrelayed: Array<{ id: string; title: string }> = [];
@@ -241,11 +233,13 @@ async function main(): Promise<void> {
         const handoff = unrelayed.length > 0
           ? `\n另有 ${unrelayed.length} 个已完成任务尚未被你接力：${unrelayed.map((task) => `${task.id}「${task.title}」`).join('、')}。`
           : '';
-        if (visibleNames.length > 0) blocks.unshift(summary.text + handoff);
-        if (visibleNames.length > 0 && summary.text.startsWith('⛔')) {
-          const [banner, ...rest] = summary.text.split('\n');
-          interruptBanner = banner;
-          blocks[0] = rest.join('\n') + handoff;
+        if (ownedNames.length > 0) {
+          blocks.unshift(summary.text + handoff);
+          if (summary.text.startsWith('⛔')) {
+            const [banner, ...rest] = summary.text.split('\n');
+            interruptBanner = banner;
+            blocks[0] = rest.join('\n') + handoff;
+          }
         }
         await logHookEvent(ctx.stateRoot, {
           event: 'hook-prompt-submit-unread',

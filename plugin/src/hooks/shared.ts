@@ -33,7 +33,7 @@ import { readFileSync } from 'node:fs';
 import { isSameAbsolutePath, isUsableStateRootAnchor, resolveStateRootWithDiscovery, workspaceFromEnv, type StateRootVia } from '../core/paths.js';
 import { readPeerStateRootAnchorSync } from '../core/peerdir.js';
 import { readNames, namesBoundToSession, readSession, refreshSessionLastSeen } from '../core/registry.js';
-import { readMailboxStrict, readUnreadMailbox, urgentFirst, markMailboxConsumed } from '../core/mailbox.js';
+import { readMailboxStrict, readUnreadMailbox, urgentFirst, markMailboxConsumed, markMailboxGuarded } from '../core/mailbox.js';
 import { scanPeers } from '../core/peerregistry.js';
 import { renderMailSummary, type MailSummary } from '../core/mail-summary.js';
 import { withRegistryLock, withRegistryThenTeamLocks, withTeamLock, LockBusyError } from '../core/lock.js';
@@ -522,9 +522,39 @@ export async function readBoundStoppedMemberFinalMessages(
   const messages: TeamMessage[] = [];
   for (const name of names) {
     const ids = await finalMessageIdsForStoppedMember(stateRoot, sessionId, name);
-    messages.push(...await readStoppedMemberFinalMessages(stateRoot, sessionId, name, ids));
+    messages.push(...(await readStoppedMemberFinalMessages(stateRoot, sessionId, name, ids))
+      .filter((message) => message.guardAt === undefined));
   }
   return { names, messages };
+}
+
+/**
+ * Record the one-time, non-blocking Stop display of authorized final mail.
+ * guardAt is only a display receipt here: readAt/consumedAt stay untouched, and
+ * the caller never turns these messages into a blocking delivery-guard set.
+ */
+export async function markStoppedMemberFinalMessagesShown(
+  stateRoot: string,
+  sessionId: string,
+  agentKey: string,
+  messageIds: readonly string[],
+  now: number = Date.now(),
+): Promise<void> {
+  if (sessionId.trim() === '' || messageIds.length === 0) return;
+  const requestedIds = new Set(messageIds);
+  const allowedIds = new Set(await finalMessageIdsForStoppedMember(stateRoot, sessionId, agentKey));
+  await withRegistryThenTeamLocks(stateRoot, DEFAULT_TEAM_ID, async () => {
+    const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+    const member = team?.members.find((row) => row.key === agentKey);
+    if (member?.state !== 'removed' || member.sessionId === '' || member.sessionId !== sessionId) return;
+    const names = await readNames(stateRoot);
+    const binding = names[agentKey];
+    if (binding !== undefined && binding.sessionId !== sessionId) return;
+    const ids = (await readMailboxStrict(stateRoot, DEFAULT_TEAM_ID, agentKey))
+      .filter((message) => message.to === agentKey && requestedIds.has(message.id) && allowedIds.has(message.id))
+      .map((message) => message.id);
+    if (ids.length > 0) await markMailboxGuarded(stateRoot, DEFAULT_TEAM_ID, agentKey, ids, now);
+  }, { waitMs: HOOK_LOCK_WAIT_MS });
 }
 
 /**
@@ -561,7 +591,7 @@ export async function readStoppedMemberFinalMessages(
 /** One summary call site policy for both hooks; rendering itself lives in core. */
 export function summarizeBoundUnread(
   collection: BoundUnreadCollection,
-  options: { twoStepAction?: boolean; messages?: readonly TeamMessage[] } = {},
+  options: { twoStepAction?: boolean; messages?: readonly TeamMessage[]; stoppedNames?: readonly string[] } = {},
 ): MailSummary {
   return renderMailSummary({
     messages: options.messages ?? collection.messages,
@@ -569,6 +599,7 @@ export function summarizeBoundUnread(
     ...(collection.team !== undefined ? { team: collection.team } : {}),
     peers: collection.peers,
     ...(options.twoStepAction === true ? { twoStepAction: true } : {}),
+    ...(options.stoppedNames !== undefined ? { stoppedNames: options.stoppedNames } : {}),
   });
 }
 

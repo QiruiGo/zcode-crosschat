@@ -27,7 +27,6 @@ it('runs multiple peers in isolated processes with independent explicit roots', 
         name: input.name,
         sessionId: input.sessionId,
         sessionKey: `xc:default:${input.name}`,
-        wireMatched: true,
       });
       expect(result.wireResponseId).toBe(result.wireRequestId);
       expect(result.wireSha256).toMatch(/^[a-f0-9]{64}$/);

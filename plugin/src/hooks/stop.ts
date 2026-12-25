@@ -6,7 +6,7 @@
 import { refreshSnapshot } from '../core/snapshot.js';
 import { markSessionIdle } from '../core/registry.js';
 import { markMailboxGuarded } from '../core/mailbox.js';
-import { compactStopReason, mustProcessMessage } from '../core/mail-summary.js';
+import { compactStopReasonWithDisplay, mustProcessMessage } from '../core/mail-summary.js';
 import { DEFAULT_TEAM_ID } from '../core/types.js';
 import { SessionTurnBusyError, withSessionTurnLock, withTeamLock } from '../core/lock.js';
 import {
@@ -19,6 +19,7 @@ import {
   HOOK_LOCK_WAIT_MS,
   logHookEvent,
   MailboxReadError,
+  markStoppedMemberFinalMessagesShown,
   peerRootFromEnv,
   readStdinPayload,
   readBoundStoppedMemberFinalMessages,
@@ -37,6 +38,26 @@ async function blockForReadFailure(stateRoot: string, sessionId: string, error: 
   process.stdout.write(`${JSON.stringify({
     decision: 'block', reason: `邮箱读取失败，无法确认须处理消息${detail}；请用 xc_read 核对。`,
   })}\n`);
+}
+
+async function recordStoppedFinalDisplay(
+  stateRoot: string,
+  sessionId: string,
+  stopped: { names: string[]; messages: Array<{ id: string; to: string }> },
+): Promise<void> {
+  for (const name of stopped.names) {
+    try {
+      await markStoppedMemberFinalMessagesShown(stateRoot, sessionId, name,
+        stopped.messages.filter((message) => message.to === name).map((message) => message.id));
+    } catch (error) {
+      await auditHookFailure(stateRoot, 'stop-stopped-final-display', error);
+    }
+  }
+  await logHookEvent(stateRoot, {
+    event: 'stop-stopped-final-displayed',
+    sessionId,
+    messageIds: stopped.messages.map((message) => message.id),
+  });
 }
 
 export async function runStopHook(): Promise<void> {
@@ -113,9 +134,22 @@ export async function runStopHook(): Promise<void> {
         }
         return;
       }
-      const blocking = collection.messages.filter((message) => mustProcessMessage(message) && message.guardAt === undefined);
+      const blocking = collected.messages.filter((message) =>
+        ownedNames.includes(message.to) && mustProcessMessage(message) && message.guardAt === undefined);
+      const summaryOptions = { twoStepAction: true, stoppedNames: stopped.names };
       if (blocking.length === 0) {
-        if (collection.messages.length > 0) {
+        if (stopped.messages.length > 0) {
+          const stoppedSummary = summarizeBoundUnread(collection, {
+            ...summaryOptions,
+            messages: stopped.messages,
+          });
+          const displayedIds = new Set(stoppedSummary.renderedLines.map((line) => line.id));
+          await recordStoppedFinalDisplay(ctx.stateRoot, sessionId, {
+            ...stopped,
+            messages: stopped.messages.filter((message) => displayedIds.has(message.id)),
+          });
+          emitAdditionalContext(stoppedSummary.text);
+        } else if (collection.messages.length > 0) {
           emitAdditionalContext(summarizeBoundUnread(collection).text);
         }
         try {
@@ -129,7 +163,7 @@ export async function runStopHook(): Promise<void> {
 
       // Counts and source context cover all unread mail; only guardAt selection
       // is restricted to the currently blocking subset.
-      const summary = summarizeBoundUnread(collection, { twoStepAction: true });
+      const summary = summarizeBoundUnread(collection, summaryOptions);
       let guardRecorded = true;
       try {
         await withTeamLock(ctx.stateRoot, DEFAULT_TEAM_ID, async () => {
@@ -149,6 +183,15 @@ export async function runStopHook(): Promise<void> {
         guardRecorded = false;
         await auditHookFailure(ctx.stateRoot, 'stop-guardat-write', error);
       }
+      const compact = compactStopReasonWithDisplay(summary.text, summary.renderedLines,
+        stopped.messages.map((message) => message.id));
+      if (stopped.messages.length > 0) {
+        const displayedIds = new Set(compact.messageIds);
+        await recordStoppedFinalDisplay(ctx.stateRoot, sessionId, {
+          ...stopped,
+          messages: stopped.messages.filter((message) => displayedIds.has(message.id)),
+        });
+      }
       await logHookEvent(ctx.stateRoot, {
         event: 'stop-guard-block',
         sessionId,
@@ -156,7 +199,7 @@ export async function runStopHook(): Promise<void> {
         threadKeys: summary.groups.map((group) => group.key),
         guardRecorded,
       });
-      process.stdout.write(`${JSON.stringify({ decision: 'block', reason: compactStopReason(summary.text) })}\n`);
+      process.stdout.write(`${JSON.stringify({ decision: 'block', reason: compact.text })}\n`);
     });
   } catch (error) {
     if (error instanceof MailboxReadError) {

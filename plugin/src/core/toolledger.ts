@@ -83,6 +83,16 @@ export interface ToolRequestLedger {
   resultChars?: number;
   /** 回投帧落箱后的 messageId（可按 id 检索）。 */
   resultMessageId?: string;
+  /** 引擎门/清扫器写的拒绝回执号集合；不是执行方答案，不参与已回答判定。 */
+  gateReceiptMessageIds?: string[];
+}
+
+/** 追加门回执号，按值去重并只保留最新 16 个；旧台账缺字段或类型错误时按空集合处理。 */
+export function appendGateReceiptMessageId(ledger: ToolRequestLedger, messageId: string): string[] {
+  const current = Array.isArray(ledger.gateReceiptMessageIds)
+    ? ledger.gateReceiptMessageIds.filter((id): id is string => typeof id === 'string')
+    : [];
+  return (current.includes(messageId) ? current : [...current, messageId]).slice(-16);
 }
 
 function isLedgerShape(value: unknown): value is ToolRequestLedger {

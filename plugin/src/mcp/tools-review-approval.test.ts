@@ -2,12 +2,13 @@
  * v0.7 C7（M3）单测：xc_review 审批轨（DESIGN-V0.7 §3.2/§3.3）。
  *
  * 覆盖面：
- * - list axis:"approval"：待批清单（pending 且无审批文件；有审批文件/已拒不在列）；
+ * - list axis:"approval"：待批清单（规范路径 pending 且无审批文件；旧自定义路径保留并披露状态）；
  * - approve：仅现任 lead（not_lead）；自批闸（lead=from/to 仍拒）；批准窗缺省=剩余 ttl、
  *   显式 ttl 超请求窗时钳制并披露；审批文件落地 + 台账 approved + 审计 tool-approval +
- *   请求方收 approval_result 回执帧；approve 可从 refused 转入（后者写者胜）；
+ *   请求方收 approval_result 回执帧；approve 可从无结果门拒 refused 转入（后者写者胜）；
  * - approve 请求已过期 → approval_window_closed；requestId 未知 → tool_request_not_found；
- * - deny：无 lead 门（任何成员可代拒）；台账 denied + 审批文件 decision=denied + 回执；
+ * - deny：无有效批准时任何成员可代拒；撤销有效批准仅现任 lead；台账 denied + 审批文件
+ *   decision=denied + 回执；带结果的辞谢与执行终态不可重开；
  * - axis:"approval" + accept/discard → invalid_params（轴用错显式拒）；
  * - 旧 list/accept/discard 路径零影响（回归抽查）。
  */
@@ -70,7 +71,7 @@ async function seedRequest(state: 'pending' | 'refused' = 'pending', ttlMs = 3_6
 }
 
 describe('xc_review v0.7: axis approval 待批清单', () => {
-  it('pending 且无审批文件 → 在列；有审批文件/已拒 → 不在列', async () => {
+  it('pending 且无审批文件 → 在列；规范路径有审批文件/已拒 → 不在列', async () => {
     await seedRequest('pending');
     const { createToolRequest } = await import('../core/toolledger.js');
     await createToolRequest(stateRoot, {
@@ -164,7 +165,7 @@ describe('xc_review v0.7: approve（lead 轨）', () => {
     expect(payloadOf(result)).toMatchObject({ error: 'self-approval refused' });
   });
 
-  it('approve 可从 refused 转入（后者写者胜）；请求已过期 → approval_window_closed', async () => {
+  it('approve 可从无结果门拒 refused 转入（后者写者胜）；请求已过期 → approval_window_closed', async () => {
     await seedRequest('refused');
     const revived = await review(
       { action: 'approve', axis: 'approval', id: REQUEST_ID },
@@ -199,7 +200,7 @@ describe('xc_review v0.7: approve（lead 轨）', () => {
   });
 });
 
-describe('xc_review v0.7: deny（无 lead 门）', () => {
+describe('xc_review v0.7: deny（无有效批准时无 lead 门）', () => {
   it('任何成员可代拒：台账 denied + 审批文件 denied + 回执帧', async () => {
     await seedRequest('pending');
     const result = await review(
@@ -285,15 +286,24 @@ describe('xc_review v0.7.2 (C7-B6): 终态台账不接受审批动作', () => {
     expect(await readMailbox(stateRoot, 'default', 'bee')).toHaveLength(0);
   });
 
-  it('非终态（pending/approved/refused/denied）仍可被 approve/deny（合法流程不破坏）', async () => {
+  it('非终态（pending/approved/无结果门拒 refused/denied）仍可被 approve 或 deny（合法流程不破坏）', async () => {
     for (const state of ['pending', 'approved', 'refused', 'denied'] as const) {
-      await seedRequest('pending');
-      const { updateToolRequest } = await import('../core/toolledger.js');
-      await updateToolRequest(stateRoot, REQUEST_ID, (l) => ({ ...l, state, ...(state === 'refused' ? { decidedBy: 'gate', decisionReason: 'approval missing' } : {}) }));
-      const result = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
-      expect(payloadOf(result), state).toMatchObject({ decision: 'approved', ledgerState: 'approved' });
-      rmSync(join(stateRoot, 'toolrequests'), { recursive: true, force: true });
-      rmSync(join(stateRoot, 'approvals'), { recursive: true, force: true });
+      for (const action of ['approve', 'deny'] as const) {
+        await seedRequest('pending');
+        const { updateToolRequest } = await import('../core/toolledger.js');
+        await updateToolRequest(stateRoot, REQUEST_ID, (l) => ({
+          ...l, state,
+          ...(state === 'refused' ? { decidedBy: 'gate', decisionReason: 'approval missing', resultMessageId: undefined } : {}),
+        }));
+        const result = await review({ action, axis: 'approval', id: REQUEST_ID }, action === 'approve' ? 'conn-lead' : 'conn-aye');
+        expect(payloadOf(result), `${state}/${action}`).toMatchObject({
+          decision: action === 'approve' ? 'approved' : 'denied',
+          ledgerState: action === 'approve' ? 'approved' : 'denied',
+        });
+        rmSync(join(stateRoot, 'toolrequests'), { recursive: true, force: true });
+        rmSync(join(stateRoot, 'approvals'), { recursive: true, force: true });
+        rmSync(join(stateRoot, 'inbox'), { recursive: true, force: true });
+      }
     }
   });
 });

@@ -8,7 +8,7 @@ export const THREAD_MAX_DEPTH = 32;
 /** Fixed observation text for approval-gated requests; never derived from their body. */
 export const TOOL_REQUEST_OBSERVATION_PLACEHOLDER = '[tool_request 审批门控帧]（审批前正文不可见）';
 /** Persisted excerpts cannot prove which frame they came from; do not replay them. */
-export const HISTORICAL_REPLY_EXCERPT_PLACEHOLDER = '[历史回复摘录已遮蔽]';
+export const HISTORICAL_REPLY_EXCERPT_PLACEHOLDER = '[回复摘录已省略]';
 
 /** Recognize request frames before any title, preview or reply excerpt is clipped. */
 export function toolRequestObservationMask(content: string): string | undefined {
@@ -27,6 +27,8 @@ export interface MailSummaryInput {
   peers?: readonly SummaryPeer[];
   /** Stop reasons contain the two-step, per-thread action. */
   twoStepAction?: boolean;
+  /** Removed recipients: final mail is display-only and never gets an xc_read action. */
+  stoppedNames?: readonly string[];
 }
 
 export interface MailSummaryGroup {
@@ -43,6 +45,8 @@ export interface MailSummary {
   count: number;
   urgentCount: number;
   mustProcessCount: number;
+  /** Message rows that survived the summary budget, before Stop compaction. */
+  renderedLines: Array<{ id: string; text: string }>;
 }
 
 function frameOf(message: TeamMessage | string): Record<string, unknown> | undefined {
@@ -278,7 +282,7 @@ function clipSuffix(action: string, sources: string, budget: number): string {
 /** The single renderer for Stop, UserPromptSubmit, report, alerts and notify. */
 export function renderMailSummary(input: MailSummaryInput): MailSummary {
   const unique = [...new Map(input.messages.map((message) => [message.id, message])).values()];
-  if (unique.length === 0) return { text: '', groups: [], count: 0, urgentCount: 0, mustProcessCount: 0 };
+  if (unique.length === 0) return { text: '', groups: [], count: 0, urgentCount: 0, mustProcessCount: 0, renderedLines: [] };
   const history = input.history ?? unique;
   const groups = groupMailByThread(unique, history, input.team);
   const urgentCount = unique.filter((message) => message.urgent === true).length;
@@ -297,6 +301,7 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
   let omittedChat = 0;
   const chatSenders = new Set<string>();
   const renderedMessageIds = new Set<string>();
+  const renderedLines: Array<{ id: string; text: string }> = [];
   const omitChat = (message: TeamMessage): void => {
     omittedChat += 1;
     chatSenders.add(message.from);
@@ -322,9 +327,11 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
           continue;
         }
       }
-      if (!addLine(renderMessageLine(message, input.team, history))) {
+      const renderedLine = renderMessageLine(message, input.team, history);
+      if (!addLine(renderedLine)) {
         if (!mustProcessMessage(message)) omitChat(message);
       } else {
+        renderedLines.push({ id: message.id, text: renderedLine });
         renderedMessageIds.add(message.id);
         if (!mustProcessMessage(message)) renderedChat += 1;
       }
@@ -340,16 +347,27 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
   if (omittedChat > 0 && contentLines.length < SUMMARY_MAX_LINES) {
     addLine(`其余 ${omittedChat} 条普通消息，来自 ${[...chatSenders].join('、')}`);
   }
-  const action = input.twoStepAction === true
-    ? '按组处理：对每个须处理的组调 xc_read({scope:"inbox", thread:"<线索键>"}) 取正文，处理完再进下一组；不要一次取全部'
-    : '本回合已经开始；请先按组调用 xc_read({scope:"inbox", thread:"<线索键>"}) 读取正文，再处理下一组。';
-  const keys = groups.map((group) => group.key);
+  const stoppedNames = new Set(input.stoppedNames ?? []);
+  const activeGroups = groups.filter((group) => group.messages.some((message) => !stoppedNames.has(message.to)));
+  const stoppedOnly = stoppedNames.size > 0 && activeGroups.length === 0;
+  const action = stoppedOnly
+    ? '本会话的成员身份已停用，队内工具不可用，不要重试。以上收尾消息仅展示一次。'
+    : input.twoStepAction === true
+      ? '按组处理：对每个须处理的组调 xc_read({scope:"inbox", thread:"<线索键>"}) 取正文，处理完再进下一组；不要一次取全部'
+      : '本回合已经开始；请先按组调用 xc_read({scope:"inbox", thread:"<线索键>"}) 读取正文，再处理下一组。';
+  const keys = activeGroups.map((group) => group.key);
   const shownKeys = keys.slice(0, 12);
-  const readCalls = groups.slice(0, 12)
+  const readCalls = activeGroups.slice(0, 12)
     .map((group) => `xc_read({scope:"inbox", thread:${JSON.stringify(group.key)}})`)
     .join('\n');
-  const actionText = `行动提示：${action}\n${readCalls}${keys.length > shownKeys.length ? `\n其余 ${keys.length - shownKeys.length} 组见 xc_read` : ''}。`
-    + '平台边界：本提醒只能注入上下文，不能否决或拦截任何工具调用；未消费前重复注入。';
+  const stoppedAction = !stoppedOnly && stoppedNames.size > 0
+    ? '\n本会话的成员身份已停用，队内工具不可用，不要重试；已停用成员的收尾消息仅展示一次，不要调用 xc_read。'
+    : '';
+  const readAction = readCalls === ''
+    ? ''
+    : `\n${readCalls}${keys.length > shownKeys.length ? `\n其余 ${keys.length - shownKeys.length} 组见 xc_read` : ''}。`;
+  const actionText = `行动提示：${action}${stoppedAction}${readAction}`
+    + (stoppedOnly ? '' : '平台边界：本提醒只能注入上下文，不能否决或拦截任何工具调用；未消费前重复注入。');
   const prefixLines = [...(banner === undefined ? [] : [banner]), header, ...contentLines];
 
   const members = new Map((input.team?.members ?? []).map((member) => [member.key, member]));
@@ -374,31 +392,58 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
     count: unique.length,
     urgentCount,
     mustProcessCount,
+    renderedLines,
   };
 }
 
 /** Stop reason 的最终行数预算：包含横幅、正文与行动提示，整体不超过 10 行。 */
 export function compactStopReason(text: string): string {
+  return compactStopReasonWithDisplay(text).text;
+}
+
+/** Compact a Stop reason while reporting which rendered message rows survived. */
+export function compactStopReasonWithDisplay(
+  text: string,
+  renderedLines: readonly { id: string; text: string }[] = [],
+  stoppedMessageIds: readonly string[] = [],
+): { text: string; messageIds: string[] } {
   const lines = text.split(/\r?\n/).map((line) => clip(line, SUMMARY_MAX_LINE_CHARS));
   const actionIndex = lines.findIndex((line) => line.startsWith('行动提示：'));
-  if (actionIndex < 0) return lines.slice(0, SUMMARY_MAX_LINES).join('\n');
+  if (actionIndex < 0) return { text: lines.slice(0, SUMMARY_MAX_LINES).join('\n'), messageIds: [] };
   const beforeAction = lines.slice(0, actionIndex);
   const banner = beforeAction.find((line) => line.startsWith('⛔'));
   const header = beforeAction.find((line) => line.startsWith('[zcode-crosschat]'));
-  const body = beforeAction.filter((line) => !line.startsWith('[zcode-crosschat]') && !line.startsWith('⛔'));
+  const idsByLine = new Map<string, string[]>();
+  for (const line of renderedLines) {
+    const ids = idsByLine.get(line.text) ?? [];
+    ids.push(line.id);
+    idsByLine.set(line.text, ids);
+  }
+  const body = beforeAction
+    .filter((line) => !line.startsWith('[zcode-crosschat]') && !line.startsWith('⛔'))
+    .map((line) => ({ text: line, ids: idsByLine.get(line)?.splice(0, 1) ?? [] }));
   const actionLines = lines.slice(actionIndex);
   const actionIntro = actionLines[0] ?? '';
+  const stoppedAction = actionLines.find((line) => line.startsWith('本会话的成员身份已停用'));
   const calls = actionLines.slice(1)
     .map((line) => line.split('。平台边界：')[0] ?? line)
     .filter((line) => line.startsWith('xc_read('));
-  const fixedPrefix = [...(banner === undefined ? [] : [banner]), ...(header === undefined ? [] : [header])];
+  const fixedPrefix = [...(banner === undefined ? [] : [banner]), ...(header === undefined ? [] : [header]),
+    ...(stoppedAction === undefined ? [] : [stoppedAction])];
   const bodyBudget = SUMMARY_MAX_LINES - fixedPrefix.length - (calls.length === 0 ? 1 : 2);
   let keptBody = body.slice(0, bodyBudget);
   if (body.length > bodyBudget) {
     keptBody = body.slice(0, bodyBudget - 1);
-    keptBody.push(`其余 ${body.length - bodyBudget + 1} 行摘要见 xc_read`);
+    const keptIds = new Set(keptBody.flatMap((line) => line.ids));
+    const hasOmittedStopped = stoppedMessageIds.some((id) => !keptIds.has(id));
+    keptBody.push({
+      text: hasOmittedStopped
+        ? `其余 ${body.length - bodyBudget + 1} 行摘要：已停用成员的收尾消息下次 Stop 继续展示，其余见 xc_read`
+        : `其余 ${body.length - bodyBudget + 1} 行摘要见 xc_read`,
+      ids: [],
+    });
   }
-  const result = [...fixedPrefix, ...keptBody, actionIntro];
+  const result = [...fixedPrefix, ...keptBody.map((line) => line.text), actionIntro];
   if (calls.length > 0) {
     let callLine = '';
     let used = 0;
@@ -412,7 +457,7 @@ export function compactStopReason(text: string): string {
     if (used < calls.length) callLine += `${callLine === '' ? '' : '；'}其余 ${calls.length - used} 组见 xc_read`;
     result.push(clip(callLine, SUMMARY_MAX_LINE_CHARS));
   }
-  return result.slice(0, SUMMARY_MAX_LINES).join('\n');
+  return { text: result.slice(0, SUMMARY_MAX_LINES).join('\n'), messageIds: keptBody.flatMap((line) => line.ids) };
 }
 
 /** Wake scenes without a message id still map to the same category predicate. */

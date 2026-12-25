@@ -25,7 +25,7 @@ describe('v0.10.12-02 request observation masking', () => {
   const secret = 'REQUEST-ARG-MUST-NOT-LEAK';
   const request = (): TeamMessage => msg({
     id: 'request', from: 'alice', to: 'bob',
-    content: JSON.stringify({ type: 'tool_request', requestId: 'req-1', tool: 'probe', args: { secret }, reason: secret }),
+    content: JSON.stringify({ args: { secret }, type: 'tool_request', requestId: 'req-1', tool: 'probe', reason: secret }),
   });
   const placeholder = '[tool_request 审批门控帧]（审批前正文不可见）';
 
@@ -46,7 +46,7 @@ describe('v0.10.12-02 request observation masking', () => {
     const persisted = msg({ replyTo: 'missing', replyToFrom: 'alice', replyToExcerpt: secret, content: 'persisted reply' });
     const summary = renderMailSummary({ messages: [live, persisted], history: [parent] });
     expect(summary.text).toContain(placeholder);
-    expect(summary.text).toContain('[历史回复摘录已遮蔽]');
+    expect(summary.text).toContain('[回复摘录已省略]');
     expect(summary.text).not.toContain(secret);
   });
 

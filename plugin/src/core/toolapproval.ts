@@ -18,14 +18,17 @@ import { approvalsDir, approvalsFile } from './paths.js';
 import { sanitizeKey } from './sanitize.js';
 
 /**
- * Requests with a terminal execution/refusal answer cannot be reopened or re-claimed.
- * A gate refusal is deliberately reopenable: toolgate writes decidedBy:'gate', while an
- * executor's refusal is finalized by relay with decidedBy:ledger.to. Missing provenance
- * fails closed. resultMessageId is not authoritative because it may later be cleared.
+ * A request is answered only by a terminal execution/error, by an executor's refusal that
+ * carries a result, or by a refusal of unknown provenance (fails closed). A gate refusal is
+ * not an answer — approval may arrive later — and an executor's refusal without a result
+ * stays reopenable. Every caller (relay submission check, file gate, rename guard) shares
+ * this one predicate; resultMessageId is authoritative only next to non-gate provenance.
  */
-export function isToolRequestAnswered(ledger: { state: string; decidedBy?: string }): boolean {
+export function isToolRequestAnswered(ledger: { state: string; decidedBy?: string; resultMessageId?: string }): boolean {
   if (ledger.state === 'executed' || ledger.state === 'error') return true;
-  return ledger.state === 'refused' && ledger.decidedBy !== 'gate';
+  if (ledger.state !== 'refused') return false;
+  if (ledger.decidedBy === undefined) return true;
+  return ledger.decidedBy !== 'gate' && ledger.resultMessageId !== undefined;
 }
 
 /** 审批文件格式（E4 §5 原型形态，v0.7 落地同款）。 */

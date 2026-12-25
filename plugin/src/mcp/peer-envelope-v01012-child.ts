@@ -34,10 +34,10 @@ async function main(): Promise<void> {
     }
     const to = input.to ?? 'bob[peer]';
     const refs = [{ path: input.refPath, sha256: input.sha256, note: 'reference note' }];
+    if (input.withNormal === true) await callToolWithWire(connection, 'xc_relay', { to, msg: 'FILE-HOLD-NORMAL' });
     const sent = await callToolWithWire(connection, 'xc_relay', {
       to, msg: input.msg ?? 'FILE-HOLD-PAYLOAD', urgent: true, refs,
     });
-    if (input.withNormal === true) await callToolWithWire(connection, 'xc_relay', { to, msg: 'FILE-HOLD-NORMAL' });
     const wireBytes = connection.requests.find((entry) => entry.message.id === sent.request.id)?.bytes;
     if (wireBytes === undefined) throw new Error('Sender wire bytes missing');
     const wireArgs = (JSON.parse(wireBytes) as { params: { arguments: Record<string, unknown> } }).params.arguments;

@@ -24,7 +24,6 @@ export type IsolatedPeerResult =
       wireRequestId: string | number;
       wireResponseId: string | number;
       wireSha256: string;
-      wireMatched: boolean;
     };
 
 export interface IsolatedPeerRunner {

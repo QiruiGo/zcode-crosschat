@@ -239,7 +239,7 @@ describe('v0.10.12 cross-lane interactions', () => {
     expect(await readMailbox(stateRoot, 'default', 'a')).toEqual(mailboxBefore);
   });
 
-  it('P1: A01 and B03 disagree when an answered refusal has an empty resultMessageId', async () => {
+  it('P1: A01 and B03 agree when an answered refusal has an empty resultMessageId', async () => {
     await issueRequest();
     await approve();
     await callToolWithWire(b, 'xc_read', { scope: 'mail', id: (await readMailbox(stateRoot, 'default', 'b'))[0]!.id });
@@ -275,11 +275,11 @@ describe('v0.10.12 cross-lane interactions', () => {
     expect(await readToolRequest(stateRoot, requestId)).toMatchObject({ state: 'denied' });
   });
 
-  it('D12 terminal transfer set allows rename while B03 stale-result errors follow state precedence', async () => {
+  it('D12 terminal non-refusal states allow rename while gate refusal blocks and answered executor refusal allows', async () => {
     await issueRequest();
     await callToolWithWire(b, 'xc_read', { scope: 'mail', id: (await readMailbox(stateRoot, 'default', 'b'))[0]!.id });
     await callToolWithWire(a, 'xc_read', { scope: 'inbox' });
-    for (const state of ['executed', 'error', 'refused', 'denied', 'expired'] as const) {
+    for (const state of ['executed', 'error', 'denied', 'expired'] as const) {
       await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state }));
       const renamed = await callToolWithWire(a, 'xc_identify', { name: `a-${state}`, sessionId: 'sid-a' });
       expect(renamed.result.isError, JSON.stringify(toolPayload(renamed.result))).not.toBe(true);
@@ -293,6 +293,16 @@ describe('v0.10.12 cross-lane interactions', () => {
       const restored = await callToolWithWire(a, 'xc_identify', { name: 'a', sessionId: 'sid-a' });
       expect(restored.result.isError, JSON.stringify(toolPayload(restored.result))).not.toBe(true);
     }
+
+    await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing' }));
+    const gateRefused = await callToolWithWire(a, 'xc_identify', { name: 'a-gate-refused', sessionId: 'sid-a' });
+    expect(gateRefused.result.isError).toBe(true);
+    expect(toolPayload(gateRefused.result)).toMatchObject({ error: 'team_rename_blocked' });
+
+    await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state: 'refused', decidedBy: 'b', resultMessageId: 'executor-refusal-result' }));
+    const answeredRefusal = await callToolWithWire(a, 'xc_identify', { name: 'a-answered-refused', sessionId: 'sid-a' });
+    expect(answeredRefusal.result.isError, JSON.stringify(toolPayload(answeredRefusal.result))).not.toBe(true);
+    expect((await readNames(stateRoot))['a-answered-refused']?.sessionId).toBe('sid-a');
   });
 
   it('D12 pending transfer blocks both parties from rename with team_rename_blocked', async () => {

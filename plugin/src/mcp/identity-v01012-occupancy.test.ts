@@ -1,14 +1,17 @@
 /** v0.10.12-06/12: ticket authorization, occupied names, and conditional rollback. */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { callToolWithWire, connectToolClient, toolPayload, type ToolClientConnection } from '../test-setup/mcp-client.js';
-import { xcRegister } from './identity.js';
+import { wakeTicketAuthorizationMessage, xcRegister } from './identity.js';
 import { bindName, createWakeNonce, readNames, readWakeNonce, writeSession } from '../core/registry.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
-import { readToolRequest, updateToolRequest } from '../core/toolledger.js';
+import { readToolRequest, updateToolRequest, type ToolRequestLedger } from '../core/toolledger.js';
 import { markMailboxConsumed, readMailbox } from '../core/mailbox.js';
+import { logEngineEvent } from '../core/log.js';
+import { createDefaultPeerServices, resetPeerServicesForTests, setPeerServicesForTests } from './peer-services.js';
+import { ToolError } from './protocol.js';
 import type { TeamMember } from '../core/types.js';
 import type { ToolDeps } from './core.js';
 
@@ -28,12 +31,14 @@ beforeEach(async () => {
     process.env[key] = join(root, 'home');
   }
   clients = [];
+  resetPeerServicesForTests();
 });
 afterEach(async () => {
   for (const client of clients) await client.close();
   for (const [key, value] of saved) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
+  resetPeerServicesForTests();
   await rm(root, { recursive: true, force: true });
 });
 
@@ -56,24 +61,59 @@ async function identify(client: ToolClientConnection, name: string, sessionId: s
   return toolPayload(exchange.result);
 }
 
+async function engineEvents(): Promise<Array<Record<string, unknown>>> {
+  const text = await readFile(join(stateRoot, 'logs/engine.jsonl'), 'utf8').catch(() => '');
+  return text.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function renameWithTransferState(patch: Partial<ToolRequestLedger>) {
+  const alpha = await connect('rename-state-alpha');
+  const beta = await connect('rename-state-beta');
+  await writeSession(stateRoot, { sessionId: 'rename-state-sid', cwd: root, startedAt: 1, lastSeen: Date.now() });
+  await writeSession(stateRoot, { sessionId: 'rename-state-beta-sid', cwd: root, startedAt: 1, lastSeen: Date.now() });
+  await identify(alpha, 'alpha', 'rename-state-sid');
+  await identify(beta, 'beta', 'rename-state-beta-sid');
+  const requestId = 'rename-state-transfer';
+  const relay = await callToolWithWire(alpha, 'xc_relay', {
+    to: 'beta[team]',
+    msg: JSON.stringify({ type: 'tool_request', requestId, from: 'alpha', tool: 'mcp__probe__ping', args: {}, reason: 'rename state guard', approval: { required: true } }),
+  });
+  expect(relay.result.isError, JSON.stringify(toolPayload(relay.result))).toBeFalsy();
+  const mail = await readMailbox(stateRoot, 'default', 'beta');
+  await markMailboxConsumed(stateRoot, 'default', 'beta', mail.map((message) => message.id), Date.now());
+  await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, ...patch }));
+  const namesBefore = await readNames(stateRoot);
+  const ledgerBefore = await readFile(join(stateRoot, 'toolrequests', `${requestId}.json`), 'utf8');
+  const renamed = await callToolWithWire(alpha, 'xc_identify', { name: 'renamed', sessionId: 'rename-state-sid' });
+  return { renamed, namesBefore, ledgerBefore, requestId };
+}
+
 describe('v0.10.12-06 ticket authorization', () => {
   it('ordinary ticket cannot occupy a provisioning member; a current welcome ticket can', async () => {
-    await seedMember({ sessionId: 'sid-old', state: 'provisioning', provisionAttemptId: 'attempt-1' });
-    await writeSession(stateRoot, { sessionId: 'sid-old', cwd: root, startedAt: 1, lastSeen: Date.now() });
-    const ordinary = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-old' });
-    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-old', wakeToken: ordinary.token }, 'ordinary')).rejects.toMatchObject({
-      payload: expect.objectContaining({ error: 'wake_ticket_not_authorized' }),
+    await seedMember({ sessionId: '', state: 'provisioning', provisionAttemptId: 'attempt-1' });
+    await writeSession(stateRoot, { sessionId: 'sid-current', cwd: root, startedAt: 1, lastSeen: Date.now() });
+    const ordinary = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current' });
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ordinary.token }, 'ordinary')).rejects.toMatchObject({
+      payload: expect.objectContaining({
+        error: 'wake_ticket_not_authorized', reason: 'empty-session-id',
+        message: expect.stringContaining('member "m" has no session id yet'),
+      }),
     });
     expect((await readWakeNonce(stateRoot, ordinary.token))?.used).toBeUndefined();
-    expect((await readTeam(stateRoot, 'default'))!.members[0]).toMatchObject({ sessionId: 'sid-old', state: 'provisioning' });
+    expect((await readTeam(stateRoot, 'default'))!.members[0]).toMatchObject({ sessionId: '', state: 'provisioning' });
 
-    const welcomeTeam = (await readTeam(stateRoot, 'default'))!;
-    welcomeTeam.members[0]!.sessionId = 'sid-old';
-    await writeTeam(stateRoot, welcomeTeam);
-    const welcome = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-old', provisionAttemptId: 'attempt-1' });
-    const outcome = await xcRegister(stateRoot, { name: 'm', sessionId: 'sid-old', wakeToken: welcome.token }, 'welcome');
+    const welcome = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    const outcome = await xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: welcome.token }, 'welcome');
     expect(outcome.via).toBe('wake');
-    expect((await readTeam(stateRoot, 'default'))!.members[0]!.sessionId).toBe('sid-old');
+    expect((await readTeam(stateRoot, 'default'))!.members[0]!.sessionId).toBe('sid-current');
+  });
+
+  it('empty-session-id diagnostics distinguish an empty ticket target from an empty member row', () => {
+    const member: TeamMember = { key: 'm', sessionId: '', role: 'worker', joinedAt: 1, lastSeen: 1 };
+    expect(wakeTicketAuthorizationMessage('m', 'empty-session-id', member, 'sid-current'))
+      .toContain('member "m" has no session id yet');
+    expect(wakeTicketAuthorizationMessage('m', 'empty-session-id', member, ''))
+      .toContain('wake ticket for "m" has no target session id');
   });
 
   it('an empty welcome attempt is refused without consuming the ticket', async () => {
@@ -83,6 +123,37 @@ describe('v0.10.12-06 ticket authorization', () => {
       payload: expect.objectContaining({ error: 'member_provision_superseded' }),
     });
     expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+  });
+
+  it('a failed provisioning row refuses its welcome ticket with the failed reason and no superseded audit', async () => {
+    await seedMember({ sessionId: '', state: 'failed', provisionAttemptId: 'attempt-1' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ticket.token }, 'failed-welcome')).rejects.toMatchObject({
+      payload: expect.objectContaining({ error: 'wake_ticket_not_authorized', reason: 'failed', message: expect.stringContaining('failed') }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+    expect(await readNames(stateRoot)).toEqual({});
+    expect((await engineEvents()).filter((event) => event.event === 'member-add-superseded')).toEqual([]);
+  });
+
+  it('a mismatched member SID refuses its welcome ticket without claiming the attempt is superseded', async () => {
+    await seedMember({ sessionId: 'sid-holder', state: 'provisioning', provisionAttemptId: 'attempt-1' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ticket.token }, 'mismatched-welcome')).rejects.toMatchObject({
+      payload: expect.objectContaining({ error: 'wake_ticket_not_authorized', reason: 'session-mismatch', message: expect.stringContaining('does not match') }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+    expect((await readTeam(stateRoot, 'default'))!.members[0]!.sessionId).toBe('sid-holder');
+    expect((await engineEvents()).filter((event) => event.event === 'member-add-superseded')).toEqual([]);
+  });
+
+  it('a missing member row reports membership rather than a superseded attempt', async () => {
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ticket.token }, 'missing-welcome')).rejects.toMatchObject({
+      payload: expect.objectContaining({ error: 'wake_ticket_not_authorized', reason: 'member-missing', message: expect.stringContaining('no roster row') }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+    expect((await engineEvents()).filter((event) => event.event === 'member-add-superseded')).toEqual([]);
   });
 
   it('a ticket without any member row is refused, including first-team bootstrap', async () => {
@@ -148,17 +219,70 @@ describe('v0.10.12-12 registration occupancy and rollback', () => {
     expect((await readTeam(stateRoot, 'default'))!.members[0]!.sessionId).toBe('sid-new');
   });
 
-  it('rollback does not overwrite a new holder', async () => {
+  it('real identify rollback does not overwrite a new holder and discloses the failure', async () => {
     await seedMember({ sessionId: '' });
     await writeSession(stateRoot, { sessionId: 'sid-new', cwd: root, startedAt: 1, lastSeen: Date.now() });
-    const outcome = await xcRegister(stateRoot, { name: 'm', sessionId: 'sid-new' }, 'rollback');
-    const team = (await readTeam(stateRoot, 'default'))!;
-    team.members[0]!.sessionId = 'sid-replacement';
-    await writeTeam(stateRoot, team);
-    await bindName(stateRoot, 'm', { sessionId: 'sid-replacement', role: 'worker', registeredAt: Date.now() });
-    await expect(outcome.rollback()).resolves.toMatchObject({ ok: false });
+    const client = await connect('rollback-client');
+    setPeerServicesForTests({
+      ...createDefaultPeerServices(deps),
+      async register() {
+        const team = (await readTeam(stateRoot, 'default'))!;
+        team.members[0]!.sessionId = 'sid-replacement';
+        await writeTeam(stateRoot, team);
+        await bindName(stateRoot, 'm', { sessionId: 'sid-replacement', role: 'worker', registeredAt: Date.now() });
+        throw new ToolError({ error: 'name_taken', message: 'peer name is occupied' }, 'peer name is occupied');
+      },
+    });
+    const exchange = await callToolWithWire(client, 'xc_identify', { name: 'm', sessionId: 'sid-new' });
+    expect(exchange.result.isError).toBe(true);
+    expect(toolPayload(exchange.result)).toMatchObject({
+      error: 'peer_axis_failed', teamAxis: { registered: true, rolledBack: false },
+    });
     expect((await readTeam(stateRoot, 'default'))!.members[0]!.sessionId).toBe('sid-replacement');
     expect((await readNames(stateRoot)).m?.sessionId).toBe('sid-replacement');
+    expect((await engineEvents()).some((event) => event.event === 'identify-peer-axis-rollback-failed')).toBe(true);
+  });
+});
+
+describe('v0.10.12-12 rename guard answered-state matrix', () => {
+  it('a gate refusal remains in flight and blocks rename', async () => {
+    const { renamed, namesBefore, ledgerBefore, requestId } = await renameWithTransferState({
+      state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing',
+    });
+    expect(renamed.result.isError).toBe(true);
+    expect(toolPayload(renamed.result)).toMatchObject({ error: 'team_rename_blocked' });
+    expect(await readNames(stateRoot)).toEqual(namesBefore);
+    expect(await readFile(join(stateRoot, 'toolrequests', `${requestId}.json`), 'utf8')).toBe(ledgerBefore);
+  });
+
+  it('an executor refusal without a result remains in flight and blocks rename', async () => {
+    const { renamed, namesBefore, ledgerBefore, requestId } = await renameWithTransferState({
+      state: 'refused', decidedBy: 'beta', decisionReason: 'declined',
+    });
+    expect(renamed.result.isError).toBe(true);
+    expect(toolPayload(renamed.result)).toMatchObject({ error: 'team_rename_blocked' });
+    expect(await readNames(stateRoot)).toEqual(namesBefore);
+    expect(await readFile(join(stateRoot, 'toolrequests', `${requestId}.json`), 'utf8')).toBe(ledgerBefore);
+  });
+
+  it('an executor refusal with a result is answered and allows rename', async () => {
+    const { renamed } = await renameWithTransferState({
+      state: 'refused', decidedBy: 'beta', decisionReason: 'declined', resultMessageId: 'refusal-result',
+    });
+    expect(renamed.result.isError, JSON.stringify(toolPayload(renamed.result))).toBeFalsy();
+    expect(toolPayload(renamed.result)).toMatchObject({ renamed: { team: true } });
+  });
+
+  it.each(['denied', 'expired'] as const)('%s is terminal and allows rename', async (state) => {
+    const { renamed } = await renameWithTransferState({ state });
+    expect(renamed.result.isError, JSON.stringify(toolPayload(renamed.result))).toBeFalsy();
+    expect(toolPayload(renamed.result)).toMatchObject({ renamed: { team: true } });
+  });
+
+  it('a legacy refusal without provenance is answered and allows rename', async () => {
+    const { renamed } = await renameWithTransferState({ state: 'refused' });
+    expect(renamed.result.isError, JSON.stringify(toolPayload(renamed.result))).toBeFalsy();
+    expect(toolPayload(renamed.result)).toMatchObject({ renamed: { team: true } });
   });
 });
 
@@ -194,6 +318,12 @@ describe('v0.10.12-12 in-flight tool transfer rename guard', () => {
       expect(await readFile(join(stateRoot, 'teams', 'default', 'team.json'), 'utf8')).toBe(teamBefore);
       expect((await readToolRequest(stateRoot, requestId))?.state).toBe('pending');
     }
+
+    await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing' }));
+    const gateRefused = await callToolWithWire(alpha, 'xc_identify', { name: 'renamed', sessionId: 'rename-sid' });
+    expect(gateRefused.result.isError).toBe(true);
+    expect(toolPayload(gateRefused.result)).toMatchObject({ error: 'team_rename_blocked' });
+    expect(await readNames(stateRoot)).toEqual(namesBefore);
 
     await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state: 'approved' }));
     const approved = await callToolWithWire(beta, 'xc_identify', { name: 'beta-renamed', sessionId: 'beta-sid' });
