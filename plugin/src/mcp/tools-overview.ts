@@ -461,7 +461,7 @@ export const OverviewShape = {
     "分页起点：team=任务板自头部偏移；peers=清单自头部偏移；timeline=自最新往回跳过 N 条的位置游标（语义不同，防误用；实时追加下会漂移）",
   ),
   limit: z.number().int().min(1).optional().describe("仅 view=timeline：单页事件条数（缺省 20，上限 100，超限钳制并披露 limitClamped）"),
-  summary: z.enum(["wake"]).optional().describe("仅 view=timeline：附唤醒失败归并只读摘要（按目标与稳定原因代码分组，同 nonce 同原因去重）"),
+  summary: z.enum(["wake"]).optional().describe("仅 view=timeline：附唤醒失败归并只读摘要（按目标与稳定原因代码分组，同目标同 nonce 合并且具体原因优先）"),
 } as const;
 
 export type OverviewArgs = {

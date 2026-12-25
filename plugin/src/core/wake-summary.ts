@@ -4,7 +4,7 @@ export type WakeReasonClass =
   | "auth" | "quota" | "rate-limit" | "transport" | "capacity" | "busy" | "disabled" | "unknown";
 /** wake.ts/watchdog.ts 的稳定 reason 代码 → 固定类别；未收录代码归 unknown。 */
 export const WAKE_REASON_CLASS = {
-  "provider-rate-limit": "rate-limit", "provider-http-502": "transport", "provider-timeout": "transport", "provider-connect": "transport",
+  "provider-rate-limit": "rate-limit", "provider-auth": "auth", "provider-quota": "quota", "provider-http-502": "transport", "provider-timeout": "transport", "provider-connect": "transport",
   "capacity-red": "capacity", "resume-wake-cap": "unknown", "recipient-turn-running": "busy", "owner-present": "unknown",
   "inflight-nonce": "busy", "member-compacting": "unknown", "wake-disabled": "disabled", "provision-failed": "unknown",
   "duplicate": "unknown", "watchdog-alert": "unknown", "wake-child-exit": "unknown", "fake-success-suspected": "unknown",
@@ -78,22 +78,44 @@ export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
     observedFrom = observedFrom === null ? event.ts : Math.min(observedFrom, event.ts);
     observedTo = observedTo === null ? event.ts : Math.max(observedTo, event.ts);
   }
-  const groups = new Map<string, WakeSummaryGroup & { nonces: Set<string>; retryAt?: number }>();
-  let uncorrelatedEvents = 0;
-  for (const record of tail.records) {
-    if (!isRecord(record) || record["teamId"] !== "default") continue;
+  const nonceReasons = new Map<string, string>();
+  const nonc = tail.records.map((record) => {
+    if (!isRecord(record) || record["teamId"] !== "default") return undefined;
     const event = text(record["event"]);
     const to = target(record["to"]);
     const ts = record["ts"];
-    if (event === undefined || !SUMMARY_EVENTS.has(event) || to === undefined || !isTimelineTs(ts)) continue;
+    if (event === undefined || !SUMMARY_EVENTS.has(event) || to === undefined || !isTimelineTs(ts)) return undefined;
+    if (event === "wake-skipped" && text(record["reason"])?.startsWith("suppressed") === true) return undefined;
     const reason = reasonCode(record["reason"]);
+    const failureEvent = event === "wake-degraded" || event === "wake-failed" || event === "wake-retry-failed";
+    const reasonSource = failureEvent && (event === "wake-degraded" || reason !== "unspecified");
+    return { record, reason, reasonSource, failureEvent, to, ts };
+  });
+  // 先按目标+nonce 归并：具体原因覆盖 unspecified，多个具体原因以最后一条为准。
+  for (const row of nonc) {
+    if (row === undefined) continue;
+    if (!row.reasonSource) continue;
+    const nonce = text(row.record["nonce"]);
+    if (nonce === undefined) continue;
+    const key = JSON.stringify([row.to, nonce]);
+    const previous = nonceReasons.get(key);
+    if (previous === undefined || previous === "unspecified" || row.reason !== "unspecified") {
+      nonceReasons.set(key, row.reason);
+    }
+  }
+  const groups = new Map<string, WakeSummaryGroup & { nonces: Set<string>; retryAt?: number }>();
+  let uncorrelatedEvents = 0;
+  for (const row of nonc) {
+    if (row === undefined) continue;
+    const { record, to, ts } = row;
+    const nonce = text(record["nonce"]);
+    const reason = nonce === undefined || !row.failureEvent ? row.reason : nonceReasons.get(JSON.stringify([to, nonce])) ?? row.reason;
     const key = JSON.stringify([to, reason]);
     let group = groups.get(key);
     if (group === undefined) {
       group = { to, reason, class: groupClass(reason), count: 0, lastAt: ts, nonces: new Set() };
       groups.set(key, group);
     }
-    const nonce = text(record["nonce"]);
     if (nonce === undefined) {
       group.count += 1;
       uncorrelatedEvents += 1;
@@ -127,7 +149,7 @@ export function renderWakeSummary(summary: WakeSummary, maxChars?: number): stri
     : `${new Date(summary.observedFrom).toISOString()}..${new Date(summary.observedTo).toISOString()}`;
   const header = [
     `唤醒失败归并（${range}；${summary.groups.length} 组）`,
-    summary.counting === "nonce-or-event" ? "计数口径：同 nonce 同原因去重；缺 nonce 按事件计" : "计数口径：同 nonce 同原因去重"
+    summary.counting === "nonce-or-event" ? "计数口径：同目标同 nonce 合并（具体原因优先）；缺 nonce 按事件计" : "计数口径：同目标同 nonce 合并（具体原因优先）"
   ];
   const groupLines = summary.groups.map((group) =>
     `${targetText(group.to)} | ${group.reason} | ${group.class} | ${group.count} | last ${new Date(group.lastAt).toISOString()}`

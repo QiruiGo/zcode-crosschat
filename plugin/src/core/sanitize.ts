@@ -263,3 +263,14 @@ export function scanTextSecrets(text: string): TextSecretMatch[] {
   }
   return matches;
 }
+
+/** Mask credential-shaped spans while preserving surrounding diagnostic text. */
+export function maskTextSecrets(text: string): string {
+  let masked = "";
+  let cursor = 0;
+  for (const match of scanTextSecrets(text)) {
+    masked += text.slice(cursor, match.start) + "[redacted]";
+    cursor = match.end;
+  }
+  return masked + text.slice(cursor);
+}

@@ -29,6 +29,7 @@ import { createTeamRelayCore, xcRelay, type RelayArgs } from './tools-relay.js';
 import type { WakeRequest } from '../engine/wake.js';
 import { engineLogFile, approvalsFile } from '../core/paths.js';
 import { readJsonl } from '../core/jsonl.js';
+import { handleOverview } from './tools-overview.js';
 
 // attemptWake spy：委托真身（XC_WAKE_ENABLED 未设 → 立即 mailbox 降级，不 spawn）。
 const { attemptWakeSpy, wakeActual } = vi.hoisted(() => ({
@@ -137,6 +138,8 @@ describe('xc_relay v0.7 C6: tool_request 发送侧', () => {
     const log = await events();
     expect(log.some((e) => e['event'] === 'tool-request' && e['requestId'] === REQUEST_ID && e['tool'] === 'mcp__plugin_zcx-probe_zcxprobe__probe_ping')).toBe(true);
     expect(log.some((e) => e['event'] === 'wake-skipped' && e['scene'] === 'tool-request')).toBe(true);
+    const overview = await handleOverview({ stateRoot, workspace: stateRoot, env: {} }, { view: 'timeline', summary: 'wake' }, 'conn-none');
+    expect(payloadOf(overview)['wakeSummary']).toMatchObject({ groups: [] });
     expect(log.some((e) => e['event'] === 'uservoice-hit')).toBe(false);
   });
 

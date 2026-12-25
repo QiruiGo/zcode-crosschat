@@ -69,6 +69,76 @@ async function hashRoot(): Promise<Record<string, string>> {
   await walk(stateRoot);
   return out;
 }
+describe("v0.10.13 wake reason merge", () => {
+  it("non-failure events do not supply a nonce reason to legacy failures", async () => {
+    await writeLog([
+      { ts: 1, event: "wake-failed", teamId: "default", to: "alice", nonce: "n1" },
+      { ts: 2, event: "wake-retry-skipped", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" },
+    ]);
+    const summary = summaryOf(await view({ view: "timeline", summary: "wake" }));
+    expect(summary.groups.find((group) => group.reason === "unspecified"))
+      .toMatchObject({ to: "alice", count: 1, lastAt: 1 });
+  });
+
+  it("non-failure events keep their own group beside a concrete failure reason", async () => {
+    await writeLog([
+      { ts: 1, event: "wake-degraded", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" },
+      { ts: 2, event: "wake-retry-skipped", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" },
+      { ts: 3, event: "wake-degraded", teamId: "default", to: "bob", reason: "provider-rate-limit", nonce: "n2" },
+      { ts: 4, event: "wake-retry-skipped", teamId: "default", to: "bob", reason: "capacity-red", nonce: "n2" },
+    ]);
+    const summary = summaryOf(await view({ view: "timeline", summary: "wake" }));
+    expect(summary.groups.find((group) => group.to === "alice" && group.reason === "capacity-red"))
+      .toMatchObject({ count: 1 });
+    expect(summary.groups.find((group) => group.to === "bob" && group.reason === "provider-rate-limit"))
+      .toMatchObject({ count: 1 });
+    expect(summary.groups.find((group) => group.to === "bob" && group.reason === "capacity-red"))
+      .toMatchObject({ count: 1 });
+  });
+
+  it("same nonce failed after degradation counts once in the concrete group", async () => {
+    await writeLog([
+      { ts: 1, event: "wake-degraded", teamId: "default", to: "alice", reason: "provider-rate-limit", nonce: "n1" },
+      { ts: 2, event: "wake-failed", teamId: "default", to: "alice", reason: "provider-rate-limit", nonce: "n1" },
+    ]);
+    const summary = summaryOf(await view({ view: "timeline", summary: "wake" }));
+    expect(summary.groups).toEqual([
+      { to: "alice", reason: "provider-rate-limit", class: "rate-limit", count: 1, lastAt: 2 },
+    ]);
+  });
+
+  it("legacy reasonless failure stays unspecified but shares nonce with concrete evidence", async () => {
+    await writeLog([
+      { ts: 1, event: "wake-degraded", teamId: "default", to: "alice", reason: "provider-rate-limit", nonce: "n1" },
+      { ts: 2, event: "wake-failed", teamId: "default", to: "alice", nonce: "n1" },
+      { ts: 3, event: "wake-failed", teamId: "default", to: "bob", nonce: "n2" },
+    ]);
+    const summary = summaryOf(await view({ view: "timeline", summary: "wake" }));
+    expect(summary.groups).toHaveLength(2);
+    expect(summary.groups.find((group) => group.reason === "provider-rate-limit")).toMatchObject({ count: 1 });
+    expect(summary.groups.find((group) => group.to === "bob")).toMatchObject({ reason: "unspecified", count: 1 });
+  });
+
+  it.each([
+    ["provider-auth", "auth"],
+    ["provider-quota", "quota"],
+  ])("maps %s to %s", async (reason, reasonClass) => {
+    await writeLog([{ ts: 1, event: "wake-failed", teamId: "default", to: "alice", reason, nonce: "n1" }]);
+    expect(summaryOf(await view({ view: "timeline", summary: "wake" })).groups)
+      .toEqual([{ to: "alice", reason, class: reasonClass, count: 1, lastAt: 1 }]);
+  });
+
+  it("relay approval suppression is not a failure group", async () => {
+    await writeLog([
+      { ts: 1, event: "wake-skipped", teamId: "default", to: "alice", scene: "tool-request", reason: "suppressed (approval-gate bypass guard)" },
+      { ts: 2, event: "wake-skipped", teamId: "default", to: "bob", reason: "capacity-red", nonce: "n2" },
+    ]);
+    const summary = summaryOf(await view({ view: "timeline", summary: "wake" }));
+    expect(summary.groups).toHaveLength(1);
+    expect(summary.groups[0]).toMatchObject({ to: "bob", reason: "capacity-red", count: 1 });
+  });
+});
+
 describe("xc_overview timeline summary=wake", () => {
   it("按目标与原因归并；同 nonce 去重；后续成功不清失败证据", async () => {
     await writeLog([
@@ -227,7 +297,7 @@ describe("xc_overview timeline summary=wake", () => {
     deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1000", XC_INJECT_TOTAL_CHARS: "1000" };
     await writeLog([
       { ts: 1, event: "wake-deferred", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" },
-      { ts: 2, event: "wake-failed", teamId: "default", to: "bob", reason: "provider-timeout", nonce: "n2" },
+      { ts: 2, event: "wake-failed", teamId: "default", to: "bob", nonce: "n2" },
     ]);
     const result = await view({ view: "timeline", summary: "wake" });
     const text = (result.content[0] as { text: string }).text;
@@ -315,7 +385,7 @@ describe("xc_overview timeline summary=wake", () => {
         if ((ts.isPropertyAssignment(node) && name === "reason")
           || (ts.isVariableDeclaration(node) && (name === "reason" || /REASON|REVOKE/.test(name)))
           || (reasonScope && ts.isVariableDeclaration(node))) add(node.initializer);
-        if (ts.isTypeAliasDeclaration(node) && node.name.text === "ProviderTransportReason") add(node.type);
+        if (ts.isTypeAliasDeclaration(node) && (node.name.text === "ProviderTransportReason" || node.name.text === "ProviderFailureReason")) add(node.type);
         if (reasonScope && ts.isReturnStatement(node)) add(node.expression);
         ts.forEachChild(node, (child) => visit(child, reasonScope));
       };
