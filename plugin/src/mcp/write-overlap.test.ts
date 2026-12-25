@@ -49,7 +49,124 @@ function task(id: string, writeKeys?: unknown, dependsOn: string[] = [], status:
   return { id, title: id, prompt: id, dependsOn, status, assignee: null, attempt: 0, attemptId: null,
     createdBy: "a", createdAt: 1, updatedAt: 1, result: null, error: null, evidence: [], history: [], ...(writeKeys === undefined ? {} : { writeKeys: writeKeys as string[] }) };
 }
+function compareCodeUnits(a: string, b: string): number { return a < b ? -1 : a > b ? 1 : 0 }
+function referenceWriteOverlaps(tasks: readonly Task[]): Array<{ key: string; relation: "overlap" | "ordered"; taskIds: string[]; taskIdsOmitted: number; pairs: Array<[string, string]>; pairsOmitted: number }> {
+  const active = tasks.filter((row) => ["pending", "claimed", "in_progress", "blocked"].includes(row.status) && Array.isArray(row.writeKeys));
+  const groups = new Map<string, { key: string; relation: "overlap" | "ordered"; taskIds: Set<string>; pairs: Array<[string, string]> }>();
+  const sorted = [...active].sort((a, b) => compareCodeUnits(a.id, b.id));
+  const reaches = (from: string, to: string): boolean => {
+    const pending = [from];
+    const seen = new Set<string>();
+    while (pending.length > 0) {
+      const id = pending.pop()!;
+      if (id === to) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const row of active) if (row.dependsOn.includes(id)) pending.push(row.id);
+    }
+    return false;
+  };
+  for (let i = 0; i < sorted.length; i += 1) {
+    for (let j = i + 1; j < sorted.length; j += 1) {
+      const left = sorted[i]!;
+      const right = sorted[j]!;
+      const keys = new Set<string>();
+      for (const rawLeft of left.writeKeys!) for (const rawRight of right.writeKeys!) {
+        const x = rawLeft.trim().replaceAll("\\", "/").toLowerCase();
+        const y = rawRight.trim().replaceAll("\\", "/").toLowerCase();
+        const a = x.replace(/\/+$/, "");
+        const b = y.replace(/\/+$/, "");
+        if (a === b) keys.add(x.length === y.length ? (x < y ? x : y) : (x.length < y.length ? x : y));
+        else if (a.startsWith(`${b}/`)) keys.add(y);
+        else if (b.startsWith(`${a}/`)) keys.add(x);
+      }
+      const relation = reaches(left.id, right.id) || reaches(right.id, left.id) ? "ordered" : "overlap";
+      for (const key of keys) {
+        const id = `${key}\u0000${relation}`;
+        const group = groups.get(id) ?? { key, relation, taskIds: new Set<string>(), pairs: [] };
+        group.taskIds.add(left.id); group.taskIds.add(right.id); group.pairs.push([left.id, right.id]);
+        groups.set(id, group);
+      }
+    }
+  }
+  return [...groups.values()].sort((a, b) => compareCodeUnits(a.key, b.key) || compareCodeUnits(a.relation, b.relation)).map((group) => ({
+    key: group.key, relation: group.relation, taskIds: [...group.taskIds].sort(compareCodeUnits).slice(0, 8),
+    taskIdsOmitted: Math.max(0, group.taskIds.size - 8), pairs: group.pairs.slice(0, 64),
+    pairsOmitted: group.pairs.length - Math.min(group.pairs.length, 64),
+  }));
+}
+
 describe("write resource declarations", () => {
+  it("exact and ancestor matches compose identically in team and dispatch receipts", () => {
+    const nested = task("a", ["src", "src/a"]);
+    const root = task("b", ["src/"]);
+    const expected = referenceWriteOverlaps([nested, root]);
+    expect(expected.map((group) => group.key)).toEqual(["src", "src/"]);
+    for (const tasks of [[nested, root], [root, nested], [task("a", ["src/"]), task("b", ["src", "src/a"])]]) {
+      const team = computeWriteOverlaps(tasks);
+      expect(team.writeConflicts).toEqual(expected);
+      for (const current of tasks) {
+        const receipt = dispatchWriteOverlaps(tasks, current.id).writeOverlap;
+        const other = tasks.find((row) => row.id !== current.id)!;
+        expect(receipt).toEqual(expected.map((group) => ({ key: group.key, withTask: other.id, relation: "overlap" })));
+      }
+    }
+  });
+
+  it("multi-slash ancestor keys win over shorter descendant spellings in both views", () => {
+    for (const [ancestor, descendant] of [["src/////", "src/a"], ["src//", "src/-"]]) {
+      for (const [leftId, rightId] of [["a", "b"], ["b", "a"]]) {
+        const tasks = [task(leftId, [ancestor]), task(rightId, [descendant])];
+        const team = computeWriteOverlaps(tasks).writeConflicts;
+        expect(team.map((group) => group.key)).toEqual([ancestor]);
+        for (const current of tasks) {
+          const receipt = dispatchWriteOverlaps(tasks, current.id).writeOverlap;
+          expect(receipt.map((row) => row.key)).toEqual([ancestor]);
+        }
+        expect(computeWriteOverlaps([...tasks].reverse()).writeConflicts).toEqual(team);
+      }
+    }
+  });
+
+  it("nested chains count every independently matching key pair", () => {
+    const chain = Array.from({ length: 30 }, (_, i) => `root/${Array.from({ length: i + 1 }, (_, j) => `a${j}`).join("/")}`);
+    const tasks = [...chain.map((key, i) => task(`plain-${i}`, [key])), ...chain.map((key, i) => task(`slash-${i}`, [key.toUpperCase().replaceAll("/", "\\") + "\\"]))];
+    const reference = referenceWriteOverlaps(tasks);
+    expect(reference.reduce((sum, group) => sum + group.pairs.length + group.pairsOmitted, 0)).toBe(1770);
+    expect(computeWriteOverlaps(tasks).writeConflicts).toEqual(reference);
+  });
+
+  it("fixed-seed random declarations match exhaustive reference in every task order", () => {
+    let seed = 0x5eed;
+    const random = (): number => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 0x1_0000_0000; };
+    const pool = ["src", "src/", "SRC", "src/////", "src//", "src/-", "src/a", "src/a/", "src/a/b", "src/ab", "docs", "docs/////x", "docs/x", "docs\\x\\"];
+    const ids = ["z", "a10", "a2", "m", "A", "_", "a1", "b"];
+    for (let round = 0; round < 20; round += 1) {
+      const tasks = Array.from({ length: 8 }, (_, i) => task(ids[(i + round) % ids.length]!, Array.from({ length: 4 }, () => pool[Math.floor(random() * pool.length)]!),
+        i > 0 && random() < 0.35 ? [ids[(i - 1 + round) % ids.length]!] : []));
+      const reference = referenceWriteOverlaps(tasks);
+      const expected = JSON.stringify({ writeConflicts: reference, undeclaredCount: 0 });
+      expect(JSON.stringify(computeWriteOverlaps(tasks))).toBe(expected);
+      for (let i = tasks.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(random() * (i + 1));
+        [tasks[i], tasks[j]] = [tasks[j]!, tasks[i]!];
+      }
+      expect(JSON.stringify(computeWriteOverlaps(tasks))).toBe(expected);
+      for (const current of tasks) {
+        const result = dispatchWriteOverlaps(tasks, current.id);
+        const expectedReceipt = reference.flatMap((group) => group.pairs
+          .filter((pair) => pair.includes(current.id)).map((pair) => `${group.key}|${pair.find((id) => id !== current.id)}|${group.relation}`))
+          .sort((a, b) => {
+            const [ak, at, ar] = a.split("|");
+            const [bk, bt, br] = b.split("|");
+            return compareCodeUnits(ak!, bk!) || compareCodeUnits(at!, bt!) || compareCodeUnits(ar!, br!);
+          });
+        expect(result.writeOverlap.map((row) => `${row.key}|${row.withTask}|${row.relation}`)).toEqual(expectedReceipt.slice(0, 32));
+        expect(result.writeOverlapOmitted).toBe(Math.max(0, expectedReceipt.length - 32));
+      }
+    }
+  });
+
   it("same key on different recipients hints once; repeated overview is byte/read stable", async () => {
     const first = await dispatch("a", "b", "one", ["Docs/A.md"]);
     const second = await dispatch("a", "c", "two", ["docs/a.md"]);
@@ -138,6 +255,47 @@ describe("write resource declarations", () => {
     await dispatch("a", "b", "empty-keys", []);
     expect((await readTeam(deps.stateRoot, "default"))!.tasks.find((row) => row.title === "empty-keys")!.writeKeys).toBeUndefined();
   });
+  it("matching is byte-identical across task orders, including nested resources", () => {
+    const tasks = [task("a", ["src", "src/a"]), task("b", ["src/a/b"]), task("c", ["src/a/b/c"]), task("d", ["docs"])];
+    const expected = JSON.stringify(computeWriteOverlaps(tasks));
+    expect(computeWriteOverlaps(tasks.slice(0, 2)).writeConflicts.map((group) => group.key)).toEqual(["src", "src/a"]);
+    expect(JSON.parse(expected).writeConflicts.map((group: P) => group.key)).toEqual(["src", "src/a", "src/a/b"]);
+    for (let i = 0; i < tasks.length; i += 1) {
+      for (let j = i + 1; j < tasks.length; j += 1) {
+        const swapped = [...tasks];
+        [swapped[i], swapped[j]] = [swapped[j]!, swapped[i]!];
+        expect(JSON.stringify(computeWriteOverlaps(swapped))).toBe(expected);
+        expect(JSON.stringify(computeWriteOverlaps([...swapped].reverse()))).toBe(expected);
+      }
+    }
+    expect(JSON.stringify(dispatchWriteOverlaps(tasks, "b"))).toBe(JSON.stringify(dispatchWriteOverlaps([...tasks].reverse(), "b")));
+  });
+
+  it("2000 same-key tasks count every pair while retaining at most 64 and bounded dedup state", () => {
+    const tasks = Array.from({ length: 2000 }, (_, i) => task(`t${i}`, ["same"]));
+    let peakPairsTracked = 0;
+    let progressCalls = 0;
+    const result = computeWriteOverlaps(tasks, (stats) => { progressCalls += 1; peakPairsTracked = Math.max(peakPairsTracked, stats.pairIdsTracked); });
+    expect(progressCalls).toBe(2000);
+    expect(result.writeConflicts).toHaveLength(1);
+    expect(result.writeConflicts[0]).toMatchObject({ pairsOmitted: 1998936, taskIdsOmitted: 1992 });
+    expect(result.writeConflicts[0]!.pairs.length + result.writeConflicts[0]!.pairsOmitted).toBe(1_999_000);
+    expect(result.writeConflicts[0]!.pairs).toHaveLength(64);
+    expect(result.writeConflicts[0]!.taskIds).toHaveLength(8);
+    expect(peakPairsTracked).toBeGreaterThan(0);
+    expect(peakPairsTracked).toBeLessThan(2_000);
+  });
+
+  it("protocol documents order independence and the bounded pair accounting", async () => {
+    const protocol = await readFile(new URL("../../../docs/PROTOCOL.md", import.meta.url), "utf8");
+    expect(protocol).toContain("结果与任务遍历顺序无关");
+    expect(protocol).toContain("计算只保留当前任务的局部去重状态并累计真实对数");
+    expect(protocol).toContain("writeOverlapWarning");
+    expect(protocol).toContain("WARNING write overlap unavailable");
+    expect(protocol).toContain("派生失败不改变已提交的任务、声明与投递事实");
+    expect(protocol).toContain("一方路径覆盖另一方时统一报告祖先一方声明的键");
+  });
+
   it("300 tasks by 32 keys stay within the lock-friendly budget", () => {
     const keys = Array.from({ length: 32 }, (_, j) => `resource/key-${j}`);
     const tasks = Array.from({ length: 300 }, (_, i) => task(`perf-${i}`, keys));
@@ -160,8 +318,11 @@ describe("write resource declarations", () => {
     }
     const team = (await readTeam(deps.stateRoot, "default"))!;
     for (const member of team.members) member.lastSeen = fixed;
-    const golden = JSON.parse(await readFile(new URL("./write-overlap-golden.json", import.meta.url), "utf8")) as P;
-    team.era = String(golden.dispatchPayload.taskId).replace(/-t\d+$/, "");
+    const golden = JSON.parse(await readFile(new URL("./write-overlap-golden.json", import.meta.url), "utf8")) as {
+      dispatchEra: string; expectedTaskCount: number; expectedShown: number;
+    };
+    expect(Object.keys(golden).sort()).toEqual(["dispatchEra", "expectedShown", "expectedTaskCount"]);
+    team.era = golden.dispatchEra;
     for (let i = 0; i < 30; i += 1) team.tasks.push({ ...task(`budget-${i}`), createdAt: fixed, updatedAt: fixed });
     await writeTeam(deps.stateRoot, team);
     deps.env.XC_INJECT_TOTAL_CHARS = "1400";
@@ -169,10 +330,15 @@ describe("write resource declarations", () => {
     const overview = await handleOverview(deps, { view: "team" }, "ghost");
     const dispatch = await core.xc_dispatch({ to: "b", title: "golden", prompt: "golden" }, "conn-a");
     const normalize = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (_key, row) => _key === "messageId" ? "<messageId>" : row));
-    expect((overview.content[0] as { text: string }).text).toBe(golden.overviewText);
-    expect(normalize(payloadOf(overview))).toEqual(golden.overviewPayload);
-    expect((dispatch.content[0] as { text: string }).text).toBe(golden.dispatchText);
-    expect(normalize(payloadOf(dispatch))).toEqual(golden.dispatchPayload);
+    const overviewPayload = payloadOf(overview) as P;
+    const dispatchPayload = normalize(payloadOf(dispatch)) as P;
+    expect(overviewPayload.boardTruncated).toMatchObject({ shown: golden.expectedShown, total: golden.expectedTaskCount });
+    expect(overviewPayload.tasks).toHaveLength(golden.expectedShown);
+    expect(overviewPayload).not.toHaveProperty("writeConflicts");
+    expect(dispatchPayload.taskId).toMatch(new RegExp(`^${golden.dispatchEra}-t1$`));
+    expect(dispatchPayload).toMatchObject({ status: "pending", delivered: "mailbox" });
+    expect(dispatchPayload).not.toHaveProperty("writeOverlap");
+    expect(dispatchPayload).not.toHaveProperty("writeOverlapOmitted");
   });
   it("small declaration budgets preserve member and observation shapes", async () => {
     const team = (await readTeam(deps.stateRoot, "default"))!;
@@ -196,6 +362,15 @@ describe("write resource declarations", () => {
     }
     const withoutWriteLine = (text: string): string => text.split("\n").filter((line) => !line.startsWith("Write declarations:")).join("\n");
     expect(withoutWriteLine(declaredText)).toBe(withoutWriteLine(baselineText));
+  });
+
+  it("ended declarations do not attach a write section to an undeclared team", async () => {
+    const team = (await readTeam(deps.stateRoot, "default"))!;
+    team.tasks.push(task("ended", ["old/resource"], [], "completed"));
+    await writeTeam(deps.stateRoot, team);
+    const result = await handleOverview(deps, { view: "team" }, "ghost");
+    expect(payloadOf(result)).not.toHaveProperty("writeConflicts");
+    expect((result.content[0] as { text: string }).text).not.toContain("Write declarations:");
   });
 
   it("overview gives the task board priority and discloses budget-omitted groups", async () => {

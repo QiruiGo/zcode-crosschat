@@ -7,6 +7,9 @@ export const WRITE_OVERLAP_TASK_ID_LIMIT = 8;
 export const DISPATCH_WRITE_OVERLAP_LIMIT = 32;
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const ACTIVE = new Set(['pending', 'claimed', 'in_progress', 'blocked']);
+export function hasWriteDeclarations(tasks: readonly Pick<Task, 'status' | 'writeKeys'>[]): boolean {
+  return tasks.some((task) => ACTIVE.has(task.status) && (task.writeKeys?.length ?? 0) > 0);
+}
 export interface WriteOverlapGroup {
   key: string;
   relation: 'ordered' | 'overlap';
@@ -18,6 +21,7 @@ export interface WriteOverlapGroup {
 export interface WriteOverlapResult { writeConflicts: WriteOverlapGroup[]; undeclaredCount: number }
 export interface DispatchWriteOverlap { key: string; withTask: string; relation: 'ordered' | 'overlap' }
 export interface DispatchWriteOverlapResult { writeOverlap: DispatchWriteOverlap[]; writeOverlapOmitted: number }
+type OverlapTask = Pick<Task, 'id' | 'status' | 'writeKeys' | 'dependsOn'>;
 interface DeclaredTask { id: string; keys: string[]; paths: string[]; byPath: Map<string, string[]> }
 /** 写入侧严格校验；空数组、根键与损坏声明都按未声明处理。 */
 export function parseWriteKeys(value: unknown): string[] | undefined {
@@ -37,6 +41,7 @@ function normalized(key: string): string { return key.trim().replaceAll('\\', '/
 function resourcePath(key: string): string { return key.replace(/\/+$/, '') }
 /** 规范键显式取较短者，同长时按字典序稳定取舍。 */
 function canonicalKey(a: string, b: string): string { return a.length === b.length ? (a < b ? a : b) : (a.length < b.length ? a : b) }
+interface PathIndex { byPath: Map<string, Map<string, string[]>>; sortedPaths: string[] }
 function compareText(a: string, b: string): number { return a < b ? -1 : a > b ? 1 : 0 }
 function declaredTask(task: Pick<Task, 'id' | 'status' | 'writeKeys'>): DeclaredTask | undefined {
   if (!ACTIVE.has(task.status)) return undefined;
@@ -52,8 +57,65 @@ function declaredTask(task: Pick<Task, 'id' | 'status' | 'writeKeys'>): Declared
   }
   return { id: task.id, keys, paths, byPath };
 }
+function buildPathIndex(tasks: readonly DeclaredTask[]): PathIndex {
+  const byPath = new Map<string, Map<string, string[]>>();
+  for (const task of tasks) {
+    for (const [path, keys] of task.byPath) {
+      const rows = byPath.get(path) ?? new Map<string, string[]>();
+      rows.set(task.id, keys);
+      byPath.set(path, rows);
+    }
+  }
+  return { byPath, sortedPaths: [...byPath.keys()].sort(compareText) };
+}
+function lowerBound(paths: readonly string[], target: string): number {
+  let low = 0;
+  let high = paths.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (compareText(paths[middle]!, target) < 0) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+/** 精确表、祖先上溯与后代前缀区间共用一套键选择规则，不扫描对方全部路径。 */
+function matchingKeys(index: PathIndex, current: DeclaredTask, onlyPrevious: boolean): Map<string, Set<string>> {
+  const matched = new Map<string, Set<string>>();
+  const add = (id: string, key: string): void => {
+    if (onlyPrevious && compareText(id, current.id) >= 0) return;
+    const keys = matched.get(id) ?? new Set<string>();
+    keys.add(key);
+    matched.set(id, keys);
+  };
+  for (let i = 0; i < current.keys.length; i += 1) {
+    const path = current.paths[i]!;
+    const key = current.keys[i]!;
+    for (const [id, sameKeys] of index.byPath.get(path) ?? []) {
+      for (const otherKey of sameKeys) add(id, canonicalKey(key, otherKey));
+    }
+    let cursor = path;
+    while (true) {
+      const slash = cursor.lastIndexOf('/');
+      if (slash < 0) break;
+      cursor = cursor.slice(0, slash);
+      if (cursor === '') break;
+      for (const [id, ancestorKeys] of index.byPath.get(cursor) ?? []) {
+        for (const ancestorKey of ancestorKeys) add(id, ancestorKey);
+      }
+    }
+    const prefix = `${path}/`;
+    for (let position = lowerBound(index.sortedPaths, prefix); position < index.sortedPaths.length; position += 1) {
+      const descendantPath = index.sortedPaths[position]!;
+      if (!descendantPath.startsWith(prefix)) break;
+      for (const [id, descendantKeys] of index.byPath.get(descendantPath) ?? []) {
+        for (let k = 0; k < descendantKeys.length; k += 1) add(id, key);
+      }
+    }
+  }
+  return matched;
+}
 /** 依赖图只在确有声明需要比较时构建；闭包按起点缓存，不缓存任务对关系。 */
-function descendantsOf(tasks: readonly Task[]): (id: string) => Set<string> {
+function descendantsOf(tasks: readonly OverlapTask[]): (id: string) => Set<string> {
   const children = new Map<string, string[]>();
   for (const task of tasks) {
     for (const dependency of task.dependsOn) {
@@ -78,21 +140,9 @@ function descendantsOf(tasks: readonly Task[]): (id: string) => Set<string> {
     return found;
   };
 }
-function indexTask(index: Map<string, Map<string, DeclaredTask>>, current: DeclaredTask): void {
-  for (const path of new Set(current.paths)) {
-    let cursor = path;
-    while (cursor !== '') {
-      const rows = index.get(cursor) ?? new Map<string, DeclaredTask>();
-      rows.set(current.id, current);
-      index.set(cursor, rows);
-      const slash = cursor.lastIndexOf('/');
-      if (slash < 0) break;
-      cursor = cursor.slice(0, slash);
-    }
-  }
-}
+export interface WriteOverlapProgress { pairIdsTracked: number }
 /** 全板纯函数；分组保留真实任务对，组内 taskIds 不代表两两交叠。 */
-export function computeWriteOverlaps(tasks: readonly Task[]): WriteOverlapResult {
+export function computeWriteOverlaps(tasks: readonly OverlapTask[], onProgress?: (progress: WriteOverlapProgress) => void): WriteOverlapResult {
   const declared: DeclaredTask[] = [];
   let undeclaredCount = 0;
   for (const task of tasks) {
@@ -101,53 +151,34 @@ export function computeWriteOverlaps(tasks: readonly Task[]): WriteOverlapResult
     if (current === undefined) { undeclaredCount += 1; continue; }
     declared.push(current);
   }
+  declared.sort((a, b) => compareText(a.id, b.id));
   if (declared.length < 2) return { writeConflicts: [], undeclaredCount };
   const descendants = descendantsOf(tasks);
-  const index = new Map<string, Map<string, DeclaredTask>>();
+  const index = buildPathIndex(declared);
   const groups = new Map<string, {
     key: string; relation: 'ordered' | 'overlap'; taskIds: Set<string>;
-    pairs: Array<[string, string]>; pairSeen: Set<string>; pairCount: number;
+    pairs: Array<[string, string]>; pairCount: number;
   }>();
   for (const current of declared) {
-    for (let i = 0; i < current.keys.length; i += 1) {
-      const path = current.paths[i]!;
-      const matched = new Map<string, string>();
-      const addMatch = (previous: DeclaredTask, key: string): void => {
-        if (matched.has(previous.id)) return;
-        matched.set(previous.id, key);
-        const relation = descendants(previous.id).has(current.id) || descendants(current.id).has(previous.id) ? 'ordered' : 'overlap';
+    // 去重只覆盖当前任务：同一资源键与任务对一旦命中即累计，不保存全量对标识。
+    const matched = matchingKeys(index, current, true);
+    for (const [previousId, keys] of matched) {
+      const relation = descendants(previousId).has(current.id) || descendants(current.id).has(previousId) ? 'ordered' : 'overlap';
+      for (const key of keys) {
         const id = `${key}\u0000${relation}`;
-        const group = groups.get(id) ?? { key, relation, taskIds: new Set<string>(), pairs: [], pairSeen: new Set<string>(), pairCount: 0 };
-        group.taskIds.add(previous.id);
+        const group = groups.get(id) ?? { key, relation, taskIds: new Set<string>(), pairs: [], pairCount: 0 };
+        group.taskIds.add(previousId);
         group.taskIds.add(current.id);
-        const pairId = `${previous.id}\u0000${current.id}`;
-        if (!group.pairSeen.has(pairId)) {
-          group.pairSeen.add(pairId);
-          group.pairCount += 1;
-          if (group.pairs.length < WRITE_OVERLAP_PAIR_LIMIT) group.pairs.push([previous.id, current.id]);
-        }
+        group.pairCount += 1;
+        if (group.pairs.length < WRITE_OVERLAP_PAIR_LIMIT) group.pairs.push([previousId, current.id]);
         groups.set(id, group);
-      };
-      for (const previous of index.get(path)?.values() ?? []) {
-        const same = previous.byPath.get(path);
-        if (same === undefined) addMatch(previous, current.keys[i]!);
-        else for (const key of same) addMatch(previous, canonicalKey(current.keys[i]!, key));
-      }
-      let cursor = path;
-      while (true) {
-        const slash = cursor.lastIndexOf('/');
-        if (slash < 0) break;
-        cursor = cursor.slice(0, slash);
-        if (cursor === '') break;
-        for (const previous of index.get(cursor)?.values() ?? []) {
-          for (const key of previous.byPath.get(cursor) ?? []) addMatch(previous, key);
-        }
       }
     }
-    indexTask(index, current);
+    onProgress?.({ pairIdsTracked: [...matched.values()].reduce((sum, keys) => sum + keys.size, 0) });
   }
   const writeConflicts = [...groups.values()].map((group) => {
     const taskIds = [...group.taskIds].sort();
+    group.pairs.sort((a, b) => compareText(a[0], b[0]) || compareText(a[1], b[1]));
     return {
       key: group.key, relation: group.relation,
       taskIds: taskIds.slice(0, WRITE_OVERLAP_TASK_ID_LIMIT),
@@ -159,7 +190,7 @@ export function computeWriteOverlaps(tasks: readonly Task[]): WriteOverlapResult
   return { writeConflicts, undeclaredCount };
 }
 /** 派单只比较本任务与其余开放且已声明的任务；未声明时零扫描、零计算。 */
-export function dispatchWriteOverlaps(tasks: readonly Task[], taskId: string): DispatchWriteOverlapResult {
+export function dispatchWriteOverlaps(tasks: readonly OverlapTask[], taskId: string): DispatchWriteOverlapResult {
   const empty = (): DispatchWriteOverlapResult => ({ writeOverlap: [], writeOverlapOmitted: 0 });
   const task = tasks.find((row) => row.id === taskId);
   const current = task === undefined ? undefined : declaredTask(task);
@@ -172,39 +203,18 @@ export function dispatchWriteOverlaps(tasks: readonly Task[], taskId: string): D
   }
   if (others.length === 0) return empty();
   const descendants = descendantsOf(tasks);
-  const index = new Map<string, Map<string, DeclaredTask>>();
-  for (const other of others) indexTask(index, other);
+  const index = buildPathIndex(others);
   const writeOverlap: DispatchWriteOverlap[] = [];
-  const seen = new Set<string>();
+  const matched = matchingKeys(index, current, false);
   let total = 0;
-  for (let i = 0; i < current.keys.length; i += 1) {
-    const path = current.paths[i]!;
-    const matched = new Map<string, string>();
-    const addMatch = (other: DeclaredTask, key: string): void => {
-      if (matched.has(other.id)) return;
-      matched.set(other.id, key);
-      const id = `${key}\u0000${other.id}`;
-      if (seen.has(id)) return;
-      seen.add(id);
+  for (const [withTask, keys] of matched) {
+    const relation = descendants(withTask).has(current.id) || descendants(current.id).has(withTask) ? 'ordered' : 'overlap';
+    for (const key of keys) {
       total += 1;
-      if (writeOverlap.length >= DISPATCH_WRITE_OVERLAP_LIMIT) return;
-      writeOverlap.push({ key, withTask: other.id, relation: descendants(other.id).has(current.id) || descendants(current.id).has(other.id) ? 'ordered' : 'overlap' });
-    };
-    for (const other of index.get(path)?.values() ?? []) {
-      const same = other.byPath.get(path);
-      if (same === undefined) addMatch(other, current.keys[i]!);
-      else for (const key of same) addMatch(other, canonicalKey(current.keys[i]!, key));
-    }
-    let cursor = path;
-    while (true) {
-      const slash = cursor.lastIndexOf('/');
-      if (slash < 0) break;
-      cursor = cursor.slice(0, slash);
-      if (cursor === '') break;
-      for (const other of index.get(cursor)?.values() ?? []) {
-        for (const key of other.byPath.get(cursor) ?? []) addMatch(other, key);
-      }
+      writeOverlap.push({ key, withTask, relation });
     }
   }
+  writeOverlap.sort((a, b) => compareText(a.key, b.key) || compareText(a.withTask, b.withTask) || compareText(a.relation, b.relation));
+  writeOverlap.splice(DISPATCH_WRITE_OVERLAP_LIMIT);
   return { writeOverlap, writeOverlapOmitted: total - writeOverlap.length };
 }

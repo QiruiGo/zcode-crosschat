@@ -53,7 +53,7 @@ import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
 import { readWatchdogState, residualAuditCounts } from "../engine/watchdog-state.js";
 import { readTeam } from "../core/teamstate.js";
-import { computeWriteOverlaps, type WriteOverlapGroup } from "../core/write-overlap.js";
+import { computeWriteOverlaps, hasWriteDeclarations as hasActiveWriteDeclarations, type WriteOverlapGroup } from "../core/write-overlap.js";
 import { headlessTurnMembers, orderedExecutingTasks, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
 import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
@@ -518,7 +518,7 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
         const now = Date.now();
         // v0.5（R-23）：任务 result/error 观测面截断（磁盘真源 team.json 不动，xc_read scope:"task" 拉全文）。
         const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
-        const hasWriteDeclarations = (team?.tasks ?? []).some((task) => (task.writeKeys?.length ?? 0) > 0);
+        const hasWriteDeclarations = hasActiveWriteDeclarations(team?.tasks ?? []);
         const writeOverlap = hasWriteDeclarations
           ? computeWriteOverlaps(team?.tasks ?? [])
           : { writeConflicts: [], undeclaredCount: 0 };

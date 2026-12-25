@@ -167,7 +167,7 @@ duplicateKey = (to 成员键, 任务票文本) ∧ 该派发信封未被读过(r
 
 参与比较的开放状态为 `pending` / `claimed` / `in_progress` / `blocked`；终态不参与。比较键按路径段归一化：忽略大小写、统一斜杠、忽略末尾斜杠，且必须整段相等（`a/b` 不匹配 `a/bc`）；目录声明覆盖其下文件，如 `docs` 覆盖 `docs/index.md`。两任务间存在直接或传递依赖时记 `ordered`，否则记 `overlap`。
 
-派单回执以 `writeOverlap:[{key,withTask,relation}]` 披露本次任务与其他开放任务的交叠，最多 32 条，超出计 `writeOverlapOmitted`；未声明派单不扫描、不计算，任务板写入优先于交叠预算。同一收方、同一票文本的重复派发若声明不同，返回既有任务并披露 `declarationMismatch:true`，不建新单、不覆盖原声明。团队视图输出 `writeConflicts:[{key,relation,taskIds,taskIdsOmitted,pairs,pairsOmitted}]` 与 `undeclaredCount`，两者只统计开放状态；`pairs` 保留真实任务对，`taskIds` 最多 8、`pairs` 最多 64，组内任务号不代表两两交叠，两个省略数分别披露。`undeclaredCount` 是缺声明或声明损坏的开放任务数。旧数据与损坏声明一律按未声明，不猜补、不迁移。
+派单回执以 `writeOverlap:[{key,withTask,relation}]` 披露本次任务与其他开放任务的交叠，最多 32 条，超出计 `writeOverlapOmitted`；未声明派单不扫描、不计算，任务板写入优先于交叠预算。同一收方、同一票文本的重复派发若声明不同，返回既有任务并披露 `declarationMismatch:true`，不建新单、不覆盖原声明。团队视图输出 `writeConflicts:[{key,relation,taskIds,taskIdsOmitted,pairs,pairsOmitted}]` 与 `undeclaredCount`，两者只统计开放状态；`pairs` 保留真实任务对，`taskIds` 最多 8、`pairs` 最多 64，组内任务号不代表两两交叠，两个省略数分别披露。`undeclaredCount` 是缺声明或声明损坏的开放任务数。交叠匹配按规范化的资源键与任务对共同去重，结果与任务遍历顺序无关；一方路径覆盖另一方时统一报告祖先一方声明的键，只有路径相同而拼写不同时才按较短者、同长按字典序选择，因此同一声明集合可能比旧版多报先前被遍历顺序吞掉的祖先目录键；计算只保留当前任务的局部去重状态并累计真实对数，`pairs` 最多 64、`taskIds` 最多 8，省略数不受展示上限影响。派单交叠在锁外基于不可变快照派生；失败时回执附 `writeOverlapWarning:"write overlap unavailable"` 与文本 `WARNING write overlap unavailable`，派生失败不改变已提交的任务、声明与投递事实。旧数据与损坏声明一律按未声明，不猜补、不迁移。
 
 ## 5. 停滞检测（C5）与容量水位（C3）
 

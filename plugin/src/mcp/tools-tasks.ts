@@ -376,6 +376,19 @@ async function recipientTurnInProgress(
 // 核心实现（SDK 无关；原 tools.ts 平移 + 三处 v0.6 增量）
 // ---------------------------------------------------------------------------
 
+/** 交叠只消费锁内不可变快照；派生失败不影响已经提交的任务与信封。 */
+function deriveDispatchOverlap(tasks: readonly Pick<Task, "id" | "status" | "writeKeys" | "dependsOn">[] | undefined, taskId: string): {
+  writeOverlap: ReturnType<typeof dispatchWriteOverlaps>["writeOverlap"]; writeOverlapOmitted: number; warning?: string;
+} {
+  if (tasks === undefined) return { writeOverlap: [], writeOverlapOmitted: 0 };
+  try {
+    const result = dispatchWriteOverlaps(tasks, taskId);
+    return { writeOverlap: result.writeOverlap, writeOverlapOmitted: result.writeOverlapOmitted };
+  } catch {
+    return { writeOverlap: [], writeOverlapOmitted: 0, warning: "write overlap unavailable" };
+  }
+}
+
 /** 任务票文本：派发消息/唤醒 prompt 共用的稳定载荷（不含 taskId，保证重复派发幂等可判）。 */
 function ticketText(args: DispatchArgs): string {
   return JSON.stringify({
@@ -779,18 +792,14 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               const task = getTask(team, dup.taskId ?? "");
               // v0.10.13：仅 pending 且信封待落的任务走补落；已有唯一候选时不得被旧信封挡成 duplicate。
               if (recoveryTask === undefined && (task?.status !== "pending" || task.dispatchDelivery !== "pending")) {
-                const overlap = task?.writeKeys === undefined
-                  ? { writeOverlap: [], writeOverlapOmitted: 0 }
-                  : dispatchWriteOverlaps(team.tasks, task.id);
                 return {
                   kind: "duplicate" as const,
+                  overlapTasks: task?.writeKeys === undefined ? undefined : team.tasks.map((row) => ({ id: row.id, status: row.status, writeKeys: row.writeKeys, dependsOn: row.dependsOn })),
                   taskId: dup.taskId ?? "",
                   status: task?.status ?? "pending",
                   duplicateKey: dispatchDedupKey(toKey, ticket),
                   originalCreatedBy: task?.createdBy,
                   declarationMismatch: JSON.stringify([...(task?.writeKeys ?? [])].sort()) !== JSON.stringify([...(writeKeys ?? [])].sort()),
-                  writeOverlap: overlap.writeOverlap,
-                  writeOverlapOmitted: overlap.writeOverlapOmitted,
                 };
               }
             }
@@ -867,8 +876,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
 
             let task: Task;
             let message: TeamMessage;
-            let writeOverlap: ReturnType<typeof dispatchWriteOverlaps>["writeOverlap"];
-            let writeOverlapOmitted = 0;
+            let overlapTasks: Array<Pick<Task, "id" | "status" | "writeKeys" | "dependsOn">> | undefined;
             let deliveryStateWarning: string | undefined;
             let deliveryStateNote: string | undefined;
             let recovered = false;
@@ -880,11 +888,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               task = recoveryTask;
               priority = task.priority;
               recovered = true;
-              const overlap = task.writeKeys === undefined
-                ? { writeOverlap: [], writeOverlapOmitted: 0 }
-                : dispatchWriteOverlaps(team.tasks, task.id);
-              writeOverlap = overlap.writeOverlap;
-              writeOverlapOmitted = overlap.writeOverlapOmitted;
+              if (task.writeKeys !== undefined) overlapTasks = team.tasks.map((row) => ({ id: row.id, status: row.status, writeKeys: row.writeKeys, dependsOn: row.dependsOn }));
               declarationMismatch = JSON.stringify([...(task.writeKeys ?? [])].sort()) !== JSON.stringify([...(writeKeys ?? [])].sort());
               const assignment = ticketText({ to: toKey, title: task.title, prompt: task.prompt, acceptance: task.acceptance });
               const priorCandidates = existing.filter((m) => m.taskId === task.id && m.from === task.createdBy
@@ -928,11 +932,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               }, now);
               task.dispatchDelivery = "pending";
               appendTaskHistory(task, "created", me.agentKey, undefined, now);
-              const overlap = writeKeys === undefined
-                ? { writeOverlap: [], writeOverlapOmitted: 0 }
-                : dispatchWriteOverlaps(team.tasks, task.id);
-              writeOverlap = overlap.writeOverlap;
-              writeOverlapOmitted = overlap.writeOverlapOmitted;
+              if (task.writeKeys !== undefined) overlapTasks = team.tasks.map((row) => ({ id: row.id, status: row.status, writeKeys: row.writeKeys, dependsOn: row.dependsOn }));
               // source 字段快照（移植 dsh tools.js:2111-2114：发送者当前开放 attempt）。
               // 忙闲判据与派单追加同在团队锁内：延后标记必须随消息首次落盘，不能锁外
               // mutateMailbox（其整文件读改写会覆盖并发 appendMailbox 追加的消息）。
@@ -1010,6 +1010,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // 消费（不能单独依赖，纳入只会误挡）。
             return {
               kind: "created" as const,
+              overlapTasks,
               taskId: task.id,
               status: task.status,
               messageId: message.id,
@@ -1018,8 +1019,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               busy: openTaskIds.length > 0 || sessionRunning,
               openTaskIds,
               sessionRunning,
-              writeOverlap,
-              writeOverlapOmitted,
               declarationMismatch,
               recovered,
               envelopeReused,
@@ -1034,13 +1033,15 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           }), { waitMs: 15_000 });
 
           if (prepared.kind === "duplicate") {
+            const overlap = deriveDispatchOverlap(prepared.overlapTasks, prepared.taskId);
             // v0.7.1（规模压-B3）：回执披露去重键与首派方——键不含发送方，命中时调用方
             // 看到的可能是**别人**派的那一单，必须能看出「这一单已经有人派过了」。
             const by = prepared.originalCreatedBy;
             return okResult(
               `Task ${prepared.taskId} already dispatched (duplicate); no new task created.`
                 + (by !== undefined && by !== me.agentKey ? ` (first dispatched by "${by}")` : "")
-                + renderDispatchHints(prepared.writeOverlap, prepared.declarationMismatch, prepared.writeOverlapOmitted),
+                + renderDispatchHints(overlap.writeOverlap, prepared.declarationMismatch, overlap.writeOverlapOmitted)
+                + (overlap.warning !== undefined ? ` WARNING ${overlap.warning}` : ""),
               {
                 taskId: prepared.taskId,
                 status: prepared.status,
@@ -1048,10 +1049,13 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 duplicateKey: prepared.duplicateKey,
                 ...(by !== undefined ? { originalCreatedBy: by } : {}),
                 ...(prepared.declarationMismatch ? { declarationMismatch: true } : {}),
-                ...(prepared.writeOverlap.length > 0 ? { writeOverlap: prepared.writeOverlap } : {}), ...(prepared.writeOverlapOmitted > 0 ? { writeOverlapOmitted: prepared.writeOverlapOmitted } : {}),
+                ...(overlap.warning !== undefined ? { writeOverlapWarning: overlap.warning } : {}),
+                ...(overlap.writeOverlap.length > 0 ? { writeOverlap: overlap.writeOverlap } : {}), ...(overlap.writeOverlapOmitted > 0 ? { writeOverlapOmitted: overlap.writeOverlapOmitted } : {}),
               },
             );
           }
+
+          const overlap = deriveDispatchOverlap(prepared.overlapTasks, prepared.taskId);
 
           // 锁外投递（§2.5 三重启用条件由 M2 判定；wake 失败=mailbox，不丢消息）。
           // v0.10.0（R2/G-28）：**忙闲闸**——收方在途（在途任务/回合在跑）则跳过 spawn、
@@ -1121,7 +1125,8 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             ? { reason: "busy", openTaskIds: prepared.openTaskIds }
             : undefined;
           const deliveryWarning = prepared.deliveryStateWarning;
-          return okResult(renderDispatch(prepared.taskId, toKey, sent.delivered, sent, deferred) + renderDispatchHints(prepared.writeOverlap, prepared.declarationMismatch, prepared.writeOverlapOmitted)
+          return okResult(renderDispatch(prepared.taskId, toKey, sent.delivered, sent, deferred) + renderDispatchHints(overlap.writeOverlap, prepared.declarationMismatch, overlap.writeOverlapOmitted)
+            + (overlap.warning !== undefined ? ` WARNING ${overlap.warning}` : "")
             + (deliveryWarning !== undefined ? ` WARNING ${deliveryWarning}` : ""), {
             taskId: prepared.taskId,
             status: prepared.status,
@@ -1132,8 +1137,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             ...(prepared.busy || sent.wakeDeferredReason !== undefined
               ? { wakeDeferred: sent.wakeDeferredReason ?? RECIPIENT_TURN_RUNNING }
               : sent.wakeDeferred !== undefined ? { wakeDeferred: sent.wakeDeferred } : {}),
-            ...(prepared.writeOverlap.length > 0 ? { writeOverlap: prepared.writeOverlap } : {}),
-            ...(prepared.writeOverlapOmitted > 0 ? { writeOverlapOmitted: prepared.writeOverlapOmitted } : {}),
+            ...(overlap.warning !== undefined ? { writeOverlapWarning: overlap.warning } : {}),
+            ...(overlap.writeOverlap.length > 0 ? { writeOverlap: overlap.writeOverlap } : {}),
+            ...(overlap.writeOverlapOmitted > 0 ? { writeOverlapOmitted: overlap.writeOverlapOmitted } : {}),
             ...(prepared.declarationMismatch ? { declarationMismatch: true } : {}),
             ...(prepared.recovered ? { recovered: true, envelopeReused: prepared.envelopeReused } : {}),
             ...(prepared.priority !== undefined ? { priority: prepared.priority } : {}),
