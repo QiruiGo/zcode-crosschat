@@ -164,9 +164,10 @@ describe('v0.10.12-03 locked result recipient and consistency', () => {
     await seed('approved', 'approved');
     const first = await relay(b, 'a', result());
     const id = toolPayload(first.result)['messageId'];
-    await callToolWithWire(a, 'xc_read', { scope: 'mail', id });
+    await callToolWithWire(a, 'xc_read', { scope: 'inbox', id });
     const second = await relay(b, 'a', result({ ts: 999 }));
     expect(toolPayload(second.result)).toMatchObject({ delivered: 'duplicate', messageId: id });
+    expect(second.result.content.some((part) => part.type === 'text' && part.text.includes(`已有同文结果，messageId=${id}`))).toBe(true);
     expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(1);
     const events = await readJsonl<Record<string, unknown>>(engineLogFile(stateRoot), (v): v is Record<string, unknown> => !!v && typeof v === 'object');
     expect(events.filter((event) => event['event'] === 'tool-executed')).toHaveLength(1);
@@ -210,6 +211,7 @@ describe('v0.10.12-03 locked result recipient and consistency', () => {
     });
     const response = await relay(b, 'a', result());
     expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ errorClass: 'result_commit_unknown', submission: 'unknown' });
     expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(1);
   });
 
@@ -337,6 +339,52 @@ describe('v0.10.12-03 locked result recipient and consistency', () => {
     expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(0);
     const events = await readJsonl<Record<string, unknown>>(engineLogFile(stateRoot), (v): v is Record<string, unknown> => !!v && typeof v === 'object');
     expect(events.filter((event) => event['event'] === 'tool-approval')).toHaveLength(0);
+    const retry = await relay(b, 'a', result());
+    expect(retry.result.isError).toBe(true);
+    expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(0);
+  });
+
+  async function refuseApproveAndRevive(): Promise<string> {
+    await callToolWithWire(a, 'xc_relay', { to: 'b', msg: request(), delivery: 'mailbox' });
+    const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    await callToolWithWire(b, 'xc_read', { scope: 'inbox', id: requestMessage.id });
+    expect((await readToolRequest(stateRoot, REQUEST))?.state).toBe('refused');
+    const gateReceipt = (await readMailbox(stateRoot, 'default', 'a'))[0]!;
+    expect(JSON.parse(gateReceipt.content)).toMatchObject({ type: 'tool_result', status: 'refused', reason: 'approval missing' });
+    const team = (await readTeam(stateRoot, 'default'))!;
+    team.leadKey = 'c';
+    await writeTeam(stateRoot, team);
+    const approval = await callToolWithWire(c, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
+    expect(approval.result.isError, JSON.stringify(toolPayload(approval.result))).not.toBe(true);
+    await callToolWithWire(b, 'xc_read', { scope: 'inbox', id: requestMessage.id });
+    expect((await readToolRequest(stateRoot, REQUEST))?.state).toBe('approved');
+    return gateReceipt.id;
+  }
+
+  it('a gate refusal receipt does not block an ok result after approval and mailbox revival', async () => {
+    const gateReceiptId = await refuseApproveAndRevive();
+    const response = await relay(b, 'a', result());
+    expect(response.result.isError, JSON.stringify(toolPayload(response.result))).not.toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ delivered: 'mailbox' });
+    const mail = (await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'tool_result');
+    expect(mail).toHaveLength(2);
+    const ledger = await readToolRequest(stateRoot, REQUEST);
+    expect(ledger).toMatchObject({ state: 'executed', resultMessageId: mail[1]!.id });
+    expect(ledger?.resultMessageId).not.toBe(gateReceiptId);
+  });
+
+  it('a same-shaped executor refusal after revival is a new result, not duplicate compensation', async () => {
+    const gateReceiptId = await refuseApproveAndRevive();
+    const response = await relay(b, 'a', result({ status: 'refused', result: undefined, reason: 'approval missing' }));
+    expect(response.result.isError, JSON.stringify(toolPayload(response.result))).not.toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ delivered: 'mailbox' });
+    const mail = (await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'tool_result');
+    expect(mail).toHaveLength(2);
+    const ledger = await readToolRequest(stateRoot, REQUEST);
+    expect(ledger).toMatchObject({ state: 'refused', decidedBy: 'b', resultMessageId: mail[1]!.id });
+    expect(ledger?.resultMessageId).not.toBe(gateReceiptId);
+    const reread = await callToolWithWire(b, 'xc_read', { scope: 'mail', id: (await readMailbox(stateRoot, 'default', 'b'))[0]!.id });
+    expect(toolPayload(reread.result)['text']).toContain('gated tool_request');
   });
 
   it('an identical retry compensates an orphan result ledger without adding a result', async () => {
@@ -352,6 +400,10 @@ describe('v0.10.12-03 locked result recipient and consistency', () => {
     expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(1);
     expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'executed', resultMessageId: (await readMailbox(stateRoot, 'default', 'a'))[0]!.id });
     expect(await messageEvents()).toHaveLength(0);
+    const events = await readJsonl<Record<string, unknown>>(engineLogFile(stateRoot), (v): v is Record<string, unknown> => !!v && typeof v === 'object');
+    expect(events.filter((event) => event['event'] === 'tool-executed')).toEqual([
+      expect.objectContaining({ requestId: REQUEST, messageId: (await readMailbox(stateRoot, 'default', 'a'))[0]!.id, compensated: true }),
+    ]);
   });
 
   it('a different-body retry cannot create a second result after an orphan append', async () => {
@@ -365,6 +417,29 @@ describe('v0.10.12-03 locked result recipient and consistency', () => {
     expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(1);
     expect((await readToolRequest(stateRoot, REQUEST))?.state).toBe('approved');
     expect(await messageEvents()).toHaveLength(0);
+  });
+
+  it('a sweeper expiration receipt is not claimed as an executor result after clock rollback', async () => {
+    await seed('approved');
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, expiresAt: Date.now() - 1 }));
+    await sweepToolRequestsOnce({ stateRoot, workspace: root, env: {} });
+    const expired = await readToolRequest(stateRoot, REQUEST);
+    expect(expired).toMatchObject({ state: 'expired', gateReceiptMessageIds: expect.any(Array) });
+    const receipt = (await readMailbox(stateRoot, 'default', 'a'))[0]!;
+    expect(expired?.gateReceiptMessageIds).toContain(receipt.id);
+    expect(JSON.parse(receipt.content)).toMatchObject({ type: 'tool_result', status: 'refused', reason: 'request expired' });
+    const now = Date.now();
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, state: 'approved', expiresAt: now + 60_000 }));
+    await mkdir(join(stateRoot, 'approvals'), { recursive: true });
+    await writeFile(approvalsFile(stateRoot, REQUEST), JSON.stringify({
+      requestId: REQUEST, decision: 'approved', approvedBy: 'lead', decidedAt: now, expiresAt: now + 30_000, tool: TOOL,
+    }));
+    const response = await relay(b, 'a', result({ status: 'refused', result: undefined, reason: 'request expired' }));
+    expect(response.result.isError, JSON.stringify(toolPayload(response.result))).not.toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ delivered: 'mailbox' });
+    const ledger = await readToolRequest(stateRoot, REQUEST);
+    expect(ledger).toMatchObject({ state: 'refused', decidedBy: 'b', resultMessageId: expect.any(String) });
+    expect(ledger?.resultMessageId).not.toBe(receipt.id);
   });
 
   it('sweep state transitions and cleanup run while the team lock is held', async () => {

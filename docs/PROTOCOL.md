@@ -464,7 +464,7 @@ payload 标注 `wake:"suppressed (approval-gate bypass guard)"`）。理由：wa
 - 授权文件 `.crosschat/approvals/<requestId>.json`：
   `{requestId, decision:"approved"|"denied", approvedBy, decidedAt, expiresAt, tool, note?}`。
   **谁批准**：用户或 lead（文件轨直接落盘；工具轨 `xc_review({action:"approve",axis:"approval",id})`
-  由插件代写同格式），且工具轨唯一可写 `.crosschat/approvals/<requestId>.json`：写入点独立复验规范目标与 requestId，越界或指向另一请求返回 `invalid_approval_path`，零写入；旧自定义路径仍可供文件轨读取，但工具轨拒绝写、不静默改投、不自动迁移。请求方（from）与执行方（to）均不能自批（`self-approval refused`；
+  由插件代写同格式），且工具轨唯一可写 `.crosschat/approvals/<requestId>.json`：创建侧独立复验规范目标与 requestId，自定义路径、越界或指向另一请求均返回 `invalid_approval_path` 并给出 `expectedApprovalFile`，零写入；写入点也独立复验规范目标与 requestId。旧自定义路径仍可供文件轨读取，但工具轨拒绝写、不静默改投、不自动迁移。请求方（from）与执行方（to）均不能自批（`self-approval refused`；
   lead 恰为双方时也只能走文件轨）。**批多久**：`expiresAt` 必须 > now 且 ≤ 请求 expiresAt
   （批准窗不超出请求窗）。**工具绑定**：`tool` 与请求逐字节相等（`approval tool mismatch`）；
   不设全局禁用品清单（逐请求审批 + reason 必填 + 反洗白纪律承担 R3 缓解）。
@@ -502,7 +502,7 @@ payload 标注 `wake:"suppressed (approval-gate bypass guard)"`）。理由：wa
 核对 `resultMessageId`。已读或时间戳变化的相同结果返回原消息号且不重复审计；同终态的
 不同结果明确冲突。确定未提交只删除本调用刚追加的行；更新抛错按提交未知保留该行，
 不盲删。过期迁移、拒绝态审批收尾与产物清理同在团队锁内，通知在锁外追加。追加到删除
-之间可能被无锁读者短暂观察，删除不保证正文「从未可见」。
+之间可能被无锁读者短暂观察，删除不保证正文「从未可见」。门首拒、门过期与清扫过期在写回执前把回执号追加到台账 `gateReceiptMessageIds`（按值去重，只保留最新 16 个）；台账缺失时只落已关闭的 expired tombstone，不生成可复活授权。孤儿扫描按该集合排除引擎回执，不依赖审计日志是否在场，也不把门回执记作 `resultMessageId`。同文补偿成功补写 `tool-executed`（原消息号、`compensated:true`），仍不写 `message` 审计。请求方已停员时不写其邮箱，回投记 `delivered:"not_delivered"`、`messageId:null`，台账照常记 executed/error/refused。畸形审批文件的公开 `errorClass` 固定为 `approval_file_malformed`，具体原因见 `reason`。
 
 ### 11.3 审批门（读取面单点生效；inbox + mail 双路）
 
@@ -2027,7 +2027,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 - 队内 held list 在读取前后复验当前成员与 SID；同名新供给取代旧持有者后，旧连接不返回新持有者 held 正文。已捕获的队内身份错误先于 peer 列表、显式 ID 路由与任何 peer 修改返回；peer 轴不加队内闸，仍独立审阅。
 - 队内 held 的 list/accept/discard 响应只作观测：兼容 `team.messages` 与顶层 `messages` 中的所有持久 `replyToExcerpt` 一律替换为共享固定占位，旧 held `tool_request` 正文（含 args）替换为审批门控固定占位；普通 held 正文保持可审阅。accept/discard 移动的是原消息，不写回遮蔽值，获批后的门后正文读取行为不变。
 - 新请求只接受 `approvals/<requestId>.json`，写入点独立复验规范目标与 requestId。旧自定义审批路径保留只读兼容，工具轨拒绝写入，不自动迁移、不静默改投；待批清单始终保留这类旧数据行，并以 `approvalPathCanonical:false`、`approvalPathStatus`（missing/malformed/ok）与 `approvalDecision`（仅 ok 时）如实披露路径状态。
-- 「已回答」谓词为 executed/error，或 refused 且 `decidedBy` 不是门（`gate`）且已有 `resultMessageId`；无来源 refused 按已回答保守处理。门的拒绝（审批缺失、被拒、过期）不算回答，批准后可以复活。approve/deny 写前拒绝已回答请求，并复验 from/to 双方仍在册且未停员；缺席或停员返回 `request_party_not_member`，零审批文件、台账与回执写入。pending 与无结果门拒 refused 可重新审批或 deny；无有效批准时任何现任成员可 deny，已有有效批准仅现任 lead 可撤销。文件轨由用户直接改文件，不受工具轨角色门限制。
+- 「已回答」谓词为 executed/error，或 refused 且 `decidedBy` 不是门（`gate`）且已有 `resultMessageId`；无来源 refused 按已回答保守处理。门的拒绝（审批缺失、被拒、过期）不算回答，批准后可以复活。台账不把门写的回执记成 `resultMessageId`。approve/deny 写前拒绝已回答请求，并复验 from/to 双方仍在册且未停员；缺席或停员返回 `request_party_not_member`，零审批文件、台账与回执写入。pending 与无结果门拒 refused 可重新审批或 deny；无有效批准时任何现任成员可 deny，已有有效批准仅现任 lead 可撤销。文件轨由用户直接改文件，不受工具轨角色门限制。
 - 请求帧先于截断与一般秘密遮蔽识别：审批前线程组标题、停员留档预览与两处回复父件摘录统一使用固定占位。读取面对持久 `replyToExcerpt` 使用保守占位，不宣称历史数据已修复；获批全文仍只从门后正文读取。
 
 ### 23.2 回投、唤醒与 peer 信封

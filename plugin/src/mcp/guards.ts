@@ -197,11 +197,19 @@ export function withGuards(core: ToolCore, deps: ToolDeps): ToolCore {
           if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
           await requireCurrentMember(stateRoot, team, me, ck, "team-axis");
           await revalidateSteer(team);
-          await requireCurrentMember(stateRoot, team, {
-            teamId: me.teamId,
-            agentKey: toKey,
-            sessionId: heldTargetSessionId,
-          }, ck, "team-axis");
+          const heldTargetAllowsEmptySession = heldTarget.state === 'provisioning' && heldTarget.sessionId.trim() === '';
+          if (!heldTargetAllowsEmptySession) {
+            await requireCurrentMember(stateRoot, team, {
+              teamId: me.teamId,
+              agentKey: toKey,
+              sessionId: heldTargetSessionId,
+            }, ck, "team-axis");
+          } else {
+            const current = team.members.find((member) => member.key === toKey);
+            if (current?.state !== 'provisioning' || current.sessionId.trim() !== '') {
+              throw new ToolError({ error: "identity_stale", agentKey: toKey, boundSessionId: "", currentSessionId: current?.sessionId ?? "" });
+            }
+          }
           // 与内核正常路径同源：显式来源按任务板复验，只给 task 时补当前 attempt。
           const source: { sourceTaskId?: string; sourceAttemptId?: string; sourceTaskStatus?: TeamMessage['sourceTaskStatus'] } = chatExtrasOf(a);
           if (source.sourceTaskId !== undefined) {

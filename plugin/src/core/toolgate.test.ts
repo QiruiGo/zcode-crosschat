@@ -14,7 +14,7 @@
  * - approved 后审批失效 → 渲染-only（不迁移不重复回投）；
  * - 遮蔽占位不含请求正文（安全方向）；复读不产生第二张回执（防回投风暴）。
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -136,6 +136,13 @@ describe('toolgate v0.7: 早返回与 fail-closed', () => {
     expect(result.text).not.toContain(SECRET_ARG);
   });
 
+  it('missing ledger with an unsafe request id does not create a tombstone outside the ledger directory', async () => {
+    const result = await gateToolRequestRender(toolRequestMessage({ requestId: '../escaped' }), ctx());
+    expect(result.gate).toBe('refuse');
+    expect(result.reason).toBe('request ledger missing');
+    expect(existsSync(join(stateRoot, 'toolrequests', '..', 'escaped.json'))).toBe(false);
+  });
+
   it('帧畸形（不可解析/缺字段）→ 遮蔽 + 审计', async () => {
     const broken = createMessage('bee', 'aye', JSON.stringify({ type: 'tool_request', requestId: 42 }));
     const result = await gateToolRequestRender(broken, ctx());
@@ -152,6 +159,7 @@ describe('toolgate v0.7: 过期与既往拒绝态', () => {
     expect(result.reason).toBe('request expired');
     expect(result.state).toBe('expired');
     expect((await readToolRequest(stateRoot, REQUEST_ID))?.state).toBe('expired');
+    expect((await readToolRequest(stateRoot, REQUEST_ID))?.gateReceiptMessageIds).toContain((await readMailbox(stateRoot, 'default', 'bee'))[0]?.id);
     const receipts = await receiptsIn('bee');
     expect(receipts[0]).toMatchObject({ type: 'tool_result', status: 'refused', reason: 'request expired' });
   });
@@ -195,6 +203,7 @@ describe('toolgate v0.7: 审批缺失首拒三连', () => {
     const ledger = await readToolRequest(stateRoot, REQUEST_ID);
     expect(ledger?.state).toBe('refused');
     expect(ledger?.decidedBy).toBe('gate');
+    expect(ledger?.gateReceiptMessageIds).toContain((await readMailbox(stateRoot, 'default', 'bee'))[0]?.id);
     expect(ledger?.approvalNotifiedAt).toBe(NOW);
 
     // 回执给 bee（tool_result refused），通知给 lead（approval_request）。
@@ -323,7 +332,7 @@ describe('toolgate v0.7.2 (F-01): 拒绝态台账的文件轨复活（写者胜�
   });
 
   it('复活后回投被接受（台账 approved → executed）', async () => {
-    await seedLedger({ state: 'refused', decisionReason: 'approval missing', approvalNotifiedAt: NOW - 900 });
+    await seedLedger({ state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing', approvalNotifiedAt: NOW - 900 });
     await approvalFile();
     expect((await gateToolRequestRender(toolRequestMessage(), ctx())).gate).toBe('pass');
     const { checkToolResultFrame } = await import('./toolrelay.js');
@@ -335,7 +344,7 @@ describe('toolgate v0.7.2 (F-01): 拒绝态台账的文件轨复活（写者胜�
   });
 
   it('拒绝态但磁盘上仍无审批文件 → 继续遮蔽（fail-closed 不被修复破坏）', async () => {
-    await seedLedger({ state: 'refused', decisionReason: 'approval missing', approvalNotifiedAt: NOW - 900 });
+    await seedLedger({ state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing', approvalNotifiedAt: NOW - 900 });
     const result = await gateToolRequestRender(toolRequestMessage(), ctx());
     expect(result.gate).toBe('refuse');
     expect(result.reason).toBe('approval missing'); // 历史理由，不谎报新缺陷
@@ -346,7 +355,7 @@ describe('toolgate v0.7.2 (F-01): 拒绝态台账的文件轨复活（写者胜�
   });
 
   it('拒绝态 + 审批文件在场但非法 → 用本次校验理由（更有信息量）', async () => {
-    await seedLedger({ state: 'refused', decisionReason: 'approval missing', approvalNotifiedAt: NOW - 900 });
+    await seedLedger({ state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing', approvalNotifiedAt: NOW - 900 });
     await approvalFile({ approvedBy: 'BEE' }); // 自批（大小写变体，C7-B2 同批修复）
     const result = await gateToolRequestRender(toolRequestMessage(), ctx());
     expect(result.gate).toBe('refuse');

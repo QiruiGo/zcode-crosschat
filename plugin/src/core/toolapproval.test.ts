@@ -17,6 +17,7 @@ import {
   approvalFileExists,
   buildApprovalFile,
   checkApproval,
+  isToolRequestAnswered,
   isWithinStateRoot,
   readApprovalFile,
   writeApprovalFile,
@@ -33,6 +34,20 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(join(stateRoot, '..'), { recursive: true, force: true });
+});
+
+describe('isToolRequestAnswered', () => {
+  it.each([
+    [{ state: 'executed' }, true],
+    [{ state: 'error' }, true],
+    [{ state: 'refused', decidedBy: 'executor', resultMessageId: 'm1' }, true],
+    [{ state: 'refused', resultMessageId: 'm1' }, true],
+    [{ state: 'refused', decidedBy: 'executor' }, false],
+    [{ state: 'refused', decidedBy: 'gate', resultMessageId: 'gate-m1' }, false],
+    [{ state: 'approved', resultMessageId: 'm1' }, false],
+  ] as const)('%j => %s', (ledger, expected) => {
+    expect(isToolRequestAnswered(ledger)).toBe(expected);
+  });
 });
 
 const NOW = 1_000_000;

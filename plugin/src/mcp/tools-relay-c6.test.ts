@@ -204,7 +204,7 @@ describe('xc_relay v0.7 C6: tool_request 发送侧', () => {
     expect(payloadOf(result)).toMatchObject({ error: 'invalid_request_id' });
   });
 
-  it('approval.file 逃出状态根 → approval_file_outside_state_root', async () => {
+  it('approval.file outside the canonical target → invalid_approval_path', async () => {
     await seedTeam();
     bindIdentity();
     const core = createTeamRelayCore({ stateRoot, workspace: stateRoot, env: {} });
@@ -213,7 +213,7 @@ describe('xc_relay v0.7 C6: tool_request 发送侧', () => {
       'conn-a',
     );
     expect(result.isError).toBe(true);
-    expect(payloadOf(result)).toMatchObject({ error: 'approval_file_outside_state_root' });
+    expect(payloadOf(result)).toMatchObject({ error: 'invalid_approval_path', expectedApprovalFile: approvalsFile(stateRoot, REQUEST_ID) });
   });
 
   it('C6 帧免入站策略：XC_INBOUND_MODE=hold 时 chat 被暂存、tool_request 直投邮箱', async () => {

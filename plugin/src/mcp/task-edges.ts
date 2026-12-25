@@ -96,10 +96,12 @@ import {
 } from "../core/offline.js";
 // v0.7（C6/C7，DESIGN-V0.7.md §2.5/§3.3）：转办台账过期节拍 + 终态清理。
 import {
+  appendGateReceiptMessageId,
   cleanupToolArtifacts,
   expireToolRequests,
   listToolRequests,
   transitionToolRequest,
+  updateToolRequest,
   TOOL_APPROVAL_KEEP_MS,
   type ToolRequestLedger,
 } from "../core/toolledger.js";
@@ -1111,6 +1113,9 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
     for (const ledger of outcome.expiredList) {
       const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
       const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
+      // 先记回执号再落箱：审计日志缺失或随后写入失败都不能把引擎回执变成执行方结果。
+      const recorded = await updateToolRequest(stateRoot, ledger.requestId, (current) => ({ ...current, gateReceiptMessageIds: appendGateReceiptMessageId(current, msg.id) }));
+      if (recorded === undefined) continue;
       try {
         await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
       } catch (error) {

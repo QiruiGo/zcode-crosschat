@@ -82,7 +82,7 @@ import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, delet
 import { getTask, readTeam, leadKeyOf, soleOpenTaskWithAttempt } from "../core/teamstate.js";
 import { appendHeldMessage, readInboundPolicy } from "../core/policy.js";
 import { localPidDomain, peerInboxFile, peerKeyFile, peerRootFromEnv, readPeerBaseRecord } from "../core/peerdir.js";
-import { checkLinkContainment } from "../core/paths.js";
+import { checkLinkContainment, approvalsFile } from "../core/paths.js";
 import { peerRowsFromRecord, resolvePeerTarget, type PeerRow } from "../core/peeraddr.js";
 import { logPeerEvent, readPeerKeyFile, scanPeers, type PeerRecord } from "../core/peerregistry.js";
 import { uservoiceMatchAndConsume, verifyUservoiceStampAuthority, type UservoiceMatch } from "../core/uservoice.js";
@@ -102,7 +102,7 @@ import {
 } from "../core/toolrelay.js";
 import { validateToolResultSubmission } from "../core/toolgate.js";
 import { createToolRequest, readToolRequest, transitionToolRequest } from "../core/toolledger.js";
-import { isToolRequestAnswered, isWithinStateRoot } from "../core/toolapproval.js";
+import { isCanonicalApprovalPath, isToolRequestAnswered } from "../core/toolapproval.js";
 import { sha256File, sanitizeEvidenceNote } from "./tools-tasks.js";
 import type { MessageRef } from "../core/types.js";
 import {
@@ -133,10 +133,11 @@ function sameToolResult(content: string, stored: TeamMessage): boolean {
   }
 }
 
-function resultSubmissionError(errorClass: string, message: string, requestId: string, expectedFrom?: string): ToolError {
+function resultSubmissionError(errorClass: string, message: string, requestId: string, expectedFrom?: string, evidence?: Record<string, unknown>): ToolError {
   return new ToolError({
     error: "tool_result_rejected", errorClass, requestId, message,
     ...(expectedFrom !== undefined ? { expectedFrom } : {}),
+    ...evidence,
     submission: errorClass === "result_commit_unknown" ? "unknown" : "not_committed",
   });
 }
@@ -899,10 +900,10 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           if (!check.ok) throw invalidParamsError(check.message, { error: check.error });
           const requestId = check.frame.frame.requestId;
           const approvalFile = check.frame.frame.approval.file;
-          if (approvalFile !== undefined && !isWithinStateRoot(stateRoot, approvalFile)) {
+          if (approvalFile !== undefined && !isCanonicalApprovalPath(stateRoot, requestId, approvalFile)) {
             throw invalidParamsError(
-              `tool_request.approval.file must stay inside the state root "${stateRoot}" (got ${approvalFile})`,
-              { error: "approval_file_outside_state_root" },
+              `tool_request.approval.file must be the canonical approvals/<requestId>.json for this request (expected ${approvalsFile(stateRoot, requestId)})`,
+              { error: "invalid_approval_path", expectedApprovalFile: approvalsFile(stateRoot, requestId) },
             );
           }
           const existing = await readToolRequest(stateRoot, requestId);
@@ -1057,11 +1058,19 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             if (heldTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
             await requireCurrentMember(stateRoot, heldTeam, me, connectionKey, "team-axis");
             await revalidateSteer(heldTeam);
-            await requireCurrentMember(stateRoot, heldTeam, {
-              teamId: me.teamId,
-              agentKey: toKey,
-              sessionId: heldTargetSessionId,
-            }, connectionKey, "team-axis");
+            const heldTargetAllowsEmptySession = heldTarget.state === 'provisioning' && heldTarget.sessionId.trim() === '';
+            if (!heldTargetAllowsEmptySession) {
+              await requireCurrentMember(stateRoot, heldTeam, {
+                teamId: me.teamId,
+                agentKey: toKey,
+                sessionId: heldTargetSessionId,
+              }, connectionKey, "team-axis");
+            } else {
+              const current = heldTeam.members.find((member) => member.key === toKey);
+              if (current?.state !== 'provisioning' || current.sessionId.trim() !== '') {
+                throw new ToolError({ error: "identity_stale", agentKey: toKey, boundSessionId: "", currentSessionId: current?.sessionId ?? "" });
+              }
+            }
             await appendHeldMessage(stateRoot, me.teamId, toKey, msg);
           });
           await logEngineEvent(stateRoot, {
@@ -1163,8 +1172,9 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           const commitResult = async (
             requestId: string,
             frame: Record<string, unknown>,
-            messageId: string,
+            messageId: string | undefined,
             removeOnDefiniteMiss: boolean,
+            compensated = false,
           ) => {
             const status = frame["status"];
             if (status !== "ok" && status !== "error" && status !== "refused") {
@@ -1198,16 +1208,16 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
               if (current === undefined) {
                 throw resultSubmissionError("result_commit_unknown", "result ledger disappeared before commit", requestId);
               }
-              if (removeOnDefiniteMiss) {
+              if (removeOnDefiniteMiss && messageId !== undefined) {
                 // Definite conditional miss: remove only this call's just-appended row.
                 await deleteMailboxMessagesLocked(stateRoot, me.teamId, toKey, [messageId]);
               }
               throw resultSubmissionError("ledger-state-changed", "result ledger state changed before commit", requestId);
             }
-            if (next.state !== nextState || next.resultMessageId !== messageId) {
+            if (next.state !== nextState || (messageId !== undefined && next.resultMessageId !== messageId)) {
               throw resultSubmissionError("result_commit_unknown", "result ledger commit could not be confirmed", requestId);
             }
-            return next;
+            return { next, compensated };
           };
 
           // v0.10.12-03: membership precedes the one authoritative recipient check.
@@ -1243,7 +1253,10 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             // must win before the result-specific claim or ordinary duplicate check.
             const approval = await validateToolResultSubmission(stateRoot, ledger, lockedNow);
             if (!approval.ok) {
-              throw resultSubmissionError(approval.reason.replaceAll(" ", "_"), approval.reason, ledger.requestId);
+              const errorClass = approval.reason.startsWith('approval file malformed')
+                ? 'approval_file_malformed'
+                : approval.reason.replaceAll(" ", "_");
+              throw resultSubmissionError(errorClass, approval.reason, ledger.requestId, undefined, { reason: approval.reason });
             }
             const answered = isToolRequestAnswered(ledger);
             if (answered) {
@@ -1262,12 +1275,21 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
               });
               throw resultSubmissionError(frameCheck.error, frameCheck.message, ledger.requestId);
             }
+            // A stopped requester can never read its mailbox. Record the execution,
+            // but do not create a result nobody can consume or claim it was delivered.
+            if (recipient.state === 'removed') {
+              const frame = JSON.parse(content) as Record<string, unknown>;
+              await commitResult(ledger.requestId, frame, undefined, false);
+              return { delivered: "not_delivered" as const, messageId: null, requestId: ledger.requestId };
+            }
             // A prior append may have survived a failed/unknown ledger commit.
             // Reconcile that orphan before ordinary duplicate handling: an
             // identical retry completes the ledger, while a different body is a
             // conflict and can never create a second result for the request.
             const history = await readMailbox(stateRoot, me.teamId, ledger.from);
+            const gateReceiptIds = new Set(Array.isArray(ledger.gateReceiptMessageIds) ? ledger.gateReceiptMessageIds : []);
             const priorResults = history.filter((entry) => {
+              if (gateReceiptIds.has(entry.id)) return false;
               try {
                 const frame = JSON.parse(entry.content) as Record<string, unknown>;
                 return frame["type"] === "tool_result" && frame["requestId"] === ledger.requestId;
@@ -1281,8 +1303,8 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
                 throw resultSubmissionError("request_result_conflict", "this request already has a different stored result", ledger.requestId);
               }
               const frame = JSON.parse(content) as Record<string, unknown>;
-              await commitResult(ledger.requestId, frame, prior.id, false);
-              return { delivered: "duplicate" as const, messageId: prior.id, toSessionId: recipient.sessionId };
+              await commitResult(ledger.requestId, frame, prior.id, false, true);
+              return { delivered: "duplicate" as const, messageId: prior.id, toSessionId: recipient.sessionId, compensated: true as const };
             }
           }
 
@@ -1450,7 +1472,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           });
         }
 
-        let delivered: "wake" | "mailbox" | "duplicate";
+        let delivered: "wake" | "mailbox" | "duplicate" | "not_delivered";
         // v0.9.1（G-12-b）：容量闸 deferral（仅 wake 路径产生；tool_request 禁唤醒路径无）。
         let wakeDeferred: WakeDeferral | undefined;
         let wakeDeferredReason: "recipient-turn-running" | undefined;
@@ -1464,6 +1486,8 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         let steerOutcome: SteerOutcome | undefined;
         if (out.delivered === "duplicate") {
           delivered = "duplicate";
+        } else if (out.delivered === "not_delivered") {
+          delivered = "not_delivered";
         } else if (args.delivery === "mailbox") {
           // v0.10.8（-01）：本次零唤醒尝试；未读派单/回执仍由看门狗按原谓词补醒。
           delivered = "mailbox";
@@ -1511,7 +1535,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         }
         // v0.10.12-03: result claims acknowledge the existing message; they do not
         // create a second message audit row. Ordinary chat duplicate auditing stays unchanged.
-        if (out.delivered !== "duplicate" || toolFrameType !== "tool_result") {
+        if (out.delivered === null || (out.delivered !== "duplicate" || toolFrameType !== "tool_result")) {
           await logEngineEvent(stateRoot, {
             event: "message",
             teamId: me.teamId,
@@ -1551,7 +1575,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             delivered,
           });
         }
-        if (toolFrameType === "tool_result" && delivered !== "duplicate") {
+        if (toolFrameType === "tool_result" && (delivered !== "duplicate" || ("compensated" in out && out.compensated))) {
           const frame: unknown = JSON.parse(content);
           await logEngineEvent(stateRoot, {
             event: "tool-executed",
@@ -1566,6 +1590,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
               : {}),
             messageId: out.messageId,
             delivered,
+            ...("compensated" in out && out.compensated ? { compensated: true } : {}),
           });
         }
         // v0.9.5（A4/V094-06）：人可读行与 payload 都带 note——mailbox 态的行写
@@ -1592,7 +1617,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           : undefined;
         return okResult(
           renderMessage(
-            out.messageId,
+            out.messageId ?? "(not delivered)",
             me.agentKey,
             toKey,
             delivered,
@@ -1600,6 +1625,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             wakeReceipt?.startConfirmed,
             wakeReceipt,
             steerBlock,
+            toolFrameType === "tool_result" ? 'tool_result' : undefined,
           ),
           {
             messageId: out.messageId,

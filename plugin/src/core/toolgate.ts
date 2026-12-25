@@ -28,6 +28,8 @@ import { appendMailboxLocked, createMessage, readMailbox } from './mailbox.js';
 import { logEngineEvent } from './log.js';
 import { leadKeyOf, readTeam } from './teamstate.js';
 import {
+  appendGateReceiptMessageId,
+  createToolRequest,
   readToolRequest,
   transitionToolRequest,
   updateToolRequest,
@@ -36,12 +38,14 @@ import {
 } from './toolledger.js';
 import {
   checkApproval,
+  isToolRequestAnswered,
   readApprovalFile,
 } from './toolapproval.js';
 import {
   buildApprovalRequest,
   buildRefusedToolResult,
   parseToolFrameType,
+  REQUEST_ID_RE,
   type ToolRequestFrame,
 } from './toolrelay.js';
 import { approvalsFile } from './paths.js';
@@ -70,8 +74,7 @@ export async function validateToolResultSubmission(
   now: number,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (now > ledger.expiresAt) return { ok: false, reason: 'request expired' };
-  const answered = ledger.state === 'executed' || ledger.state === 'error'
-    || (ledger.state === 'refused' && ledger.resultMessageId !== undefined);
+  const answered = isToolRequestAnswered(ledger);
   if (ledger.state !== 'approved' && !answered) return { ok: false, reason: 'request not approved' };
   const read = await readApprovalFile(stateRoot, ledger.requestId, ledger.approvalFile);
   const verdict = checkApproval(
@@ -141,15 +144,19 @@ function readRequestShape(content: string): ToolRequestFrame | undefined {
 // ---------------------------------------------------------------------------
 
 /** 回投请求方一帧 tool_result{refused,reason}（§2.6/§2.7；from=执行方）。 */
+function createRefusalReceipt(ctx: ToolGateContext, ledger: ToolRequestLedger, reason: string): TeamMessage {
+  const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, reason, ctx.now);
+  return createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: ctx.now });
+}
+
 async function replyRefusal(
   ctx: ToolGateContext,
   ledger: ToolRequestLedger,
   reason: string,
+  receipt: TeamMessage = createRefusalReceipt(ctx, ledger, reason),
 ): Promise<string> {
-  const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, reason, ctx.now);
-  const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: ctx.now });
-  await appendMailboxLocked(ctx.stateRoot, ctx.teamId, ledger.from, msg);
-  return msg.id;
+  await appendMailboxLocked(ctx.stateRoot, ctx.teamId, ledger.from, receipt);
+  return receipt.id;
 }
 
 /** 无审批时向 lead 发待批通知（§3.1；只通知不带授权语义；一次性，approvalNotifiedAt 记档）。 */
@@ -238,6 +245,17 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     }
     const receiptFrame = buildRefusedToolResult(frame.requestId, frame.tool, message.to, reason, ctx.now);
     const receipt = createMessage(message.to, message.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: ctx.now });
+    // 缺失台账不伪造可复活授权：只落已关闭的 tombstone，把引擎回执号留在台账真源。
+    const created = REQUEST_ID_RE.test(frame.requestId) ? await createToolRequest(ctx.stateRoot, {
+      requestId: frame.requestId, from: frame.from, to: message.to, tool: frame.tool,
+      reason, ttlMs: 0, maxResultChars: 0, state: 'expired', createdAt: ctx.now,
+      expiresAt: ctx.now, decidedAt: ctx.now, decidedBy: 'engine', decisionReason: reason,
+      gateReceiptMessageIds: [receipt.id],
+    }).then(() => true).catch(() => false) : false;
+    if (!created && REQUEST_ID_RE.test(frame.requestId)) {
+      // 并发补写了真台账时只尽力记录回执号，不覆盖其授权状态。
+      await updateToolRequest(ctx.stateRoot, frame.requestId, (current) => ({ ...current, gateReceiptMessageIds: appendGateReceiptMessageId(current, receipt.id) })).catch(() => undefined);
+    }
     await appendMailboxLocked(ctx.stateRoot, ctx.teamId, message.from, receipt);
     await logEngineEvent(ctx.stateRoot, {
       event: 'tool-decision',
@@ -302,16 +320,18 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     const reason = 'request expired';
     let transitioned = false;
     if (ledger.state === 'pending' || ledger.state === 'approved') {
+      const receipt = createRefusalReceipt(ctx, ledger, reason);
       const next = await transitionToolRequest(ctx.stateRoot, ledger.requestId, ['pending', 'approved'], (l) => ({
         ...l,
         state: 'expired',
         decidedAt: ctx.now,
         decidedBy: 'engine',
         decisionReason: reason,
+        gateReceiptMessageIds: appendGateReceiptMessageId(l, receipt.id),
       }));
       transitioned = next !== undefined;
       if (transitioned) {
-        const receiptId = await replyRefusal(ctx, next!, reason);
+        const receiptId = await replyRefusal(ctx, next!, reason, receipt);
         await logEngineEvent(ctx.stateRoot, {
           event: 'tool-decision',
           teamId: ctx.teamId,
@@ -340,10 +360,9 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     };
   }
 
-  // ④b 执行方辞谢终态（B-04）：`refused` + 已有 tool_result 落箱（resultMessageId）=
-  //     「请求已被回答」，与门自动拒的 refused 同形不同义——**不**被审批文件复活
+  // ④b 执行方带结果的辞谢终态：与门自动拒的 refused 同形不同义——**不**被审批文件复活
   //     （一请求一结果：否则辞谢后重读即可复活、再回投一次 ok = 双结果）。
-  if (ledger.state === 'refused' && ledger.resultMessageId !== undefined) {
+  if (isToolRequestAnswered(ledger) && ledger.state === 'refused') {
     const reason = ledger.decisionReason ?? 'approval refused';
     await logEngineEvent(ctx.stateRoot, {
       event: 'tool-decision',
@@ -416,15 +435,17 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
   const reason = verdict.reason;
   if (ledger.state === 'pending') {
     const notifyLead = reason === 'approval missing' && ledger.approvalNotifiedAt === undefined;
+    const receipt = createRefusalReceipt(ctx, ledger, reason);
     const next = await transitionToolRequest(ctx.stateRoot, ledger.requestId, ['pending'], (l) => ({
       ...l,
       state: 'refused',
       decidedAt: ctx.now,
       decidedBy: 'gate',
       decisionReason: reason,
+      gateReceiptMessageIds: appendGateReceiptMessageId(l, receipt.id),
     }));
     if (next !== undefined) {
-      const receiptId = await replyRefusal(ctx, next, reason);
+      const receiptId = await replyRefusal(ctx, next, reason, receipt);
       let notified: string | undefined;
       if (notifyLead) {
         notified = await notifyLeadApprovalRequest(ctx, next);
