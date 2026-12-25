@@ -69,12 +69,12 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.13：01 派单声明写入资源使 xc_report 相关行号变为 142/1832，02 交接工作树事实使 xc_team 描述 duty 行号变为 3701；03 交叠修订使 xc_overview 两处描述行号变为 1593/1597；内容断言不变。
  *  v0.10.13 第二代：参数描述补全与 policyRaw 清洗未改变六处锚点行号（142/1951/3714/1007/1603/1607）；内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 142, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1952, what: "xc_report 工具描述" },
-  { file: "plugin/src/mcp/tools-team.ts", line: 3714, what: "xc_team 描述 duty" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 143, what: "xc_report urgent 参数 describe" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1996, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-team.ts", line: 3765, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 1007, what: "xc_identify duty 参数 describe" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1605, what: "xc_overview 描述 duty/headlessTurn（两处）" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1609, what: "xc_overview status 视图描述" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1612, what: "xc_overview 描述 duty/headlessTurn（两处）" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1616, what: "xc_overview status 视图描述" },
 ];
 
 function readRepo(rel: string): string {
@@ -177,12 +177,12 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
   it("这 6 处合共 7 个版本标签（1527 行有两处：duty 与 headlessTurn）", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
-      ["plugin/src/mcp/tools-tasks.ts", 142, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1952, 1],
-      ["plugin/src/mcp/tools-team.ts", 3714, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 143, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1996, 1],
+      ["plugin/src/mcp/tools-team.ts", 3765, 1],
       ["plugin/src/mcp/tools-identify.ts", 1007, 1],
-      ["plugin/src/mcp/tools-overview.ts", 1605, 2],
-      ["plugin/src/mcp/tools-overview.ts", 1609, 1],
+      ["plugin/src/mcp/tools-overview.ts", 1612, 2],
+      ["plugin/src/mcp/tools-overview.ts", 1616, 1],
     ];
     for (const [file, line, count] of expected) {
       const text = readRepo(file).split("\n")[line - 1]!;
