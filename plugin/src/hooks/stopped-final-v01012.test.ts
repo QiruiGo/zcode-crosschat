@@ -30,7 +30,7 @@ beforeEach(async () => {
   await writeSession(stateRoot, { sessionId: SID, cwd: root, startedAt: now, lastSeen: now, boundName: 'm' });
   await bindName(stateRoot, 'm', { sessionId: SID, role: 'worker', registeredAt: now });
   const ordinary = createMessage('lead', 'm', 'ordinary unread must stay hidden');
-  const final = createMessage('lead', 'm', 'authorized final shutdown');
+  const final = createMessage('lead', 'm', JSON.stringify({ type: 'shutdown-request', message: 'authorized final shutdown' }));
   await appendMailbox(stateRoot, 'default', 'm', ordinary);
   await appendMailbox(stateRoot, 'default', 'm', final);
   const fact: StopNoticeRecord = { stopId: 'stop-1', targetKey: 'm', targetSessionId: SID,
@@ -73,16 +73,19 @@ function context(text: string): string {
 }
 
 describe('v0.10.12 stopped final production consumers', () => {
-  it('prompt-submit renders authorized final mail but not ordinary unread mail', async () => {
+  it('prompt-submit never replays authorized final mail from a stopped member', async () => {
     const text = context(await submit());
-    expect(text).toContain('authorized final shutdown');
+    expect(text).not.toContain('authorized final shutdown');
     expect(text).not.toContain('ordinary unread must stay hidden');
   });
-  it('stop renders authorized final mail but not ordinary unread mail', async () => {
+  it('stop renders authorized final mail once without a read action', async () => {
     const handle = await hooks();
-    const text = context(await capture(handle.stop));
-    expect(text).toContain('authorized final shutdown');
-    expect(text).not.toContain('ordinary unread must stay hidden');
+    const first = context(await capture(handle.stop));
+    expect(first).toContain('authorized final shutdown');
+    expect(first).toContain('本会话的成员身份已停用，队内工具不可用，不要重试');
+    expect(first).not.toContain('xc_read');
+    expect(first).not.toContain('ordinary unread must stay hidden');
+    expect(context(await capture(handle.stop))).toBe('');
   });
   it('missing stopNotices fail closed in both hooks', async () => {
     const team = (await readTeam(stateRoot, 'default'))!;

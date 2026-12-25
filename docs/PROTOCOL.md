@@ -1955,7 +1955,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 - 接管第四道闸：旧持有者会话记录未自述 `dead` 且其中的进程号仍活时，`takeover_live_holder` 带 `source:"session-record"` 与 `boundPid`；peer 轴活记录路径带 `source:"peer-record"`。首个不可逆操作前在 registry→team 组合锁内复验旧绑定、在途票据与第四道闸，变化时返回 `takeover_precondition_changed` 且零副作用；稳定不满足（成员会话号为空、名字表绑第三会话而成员行仍旧）与判活后变化在 message 中区分，并带 `nameSessionId`/`memberSessionId`。peer 轴慢扫描留在锁外，组合锁内不复核 peer 轴第二、三道闸。注册后声明职能按注册后的身份落盘。
 - 唤醒票据授权（v0.10.12）：欢迎票必须命中当前 `provisioning` 成员行、相同非空供给代次与相同非空会话号；普通票不得占用 `provisioning` 行，且必须命中当前非 `removed`/`failed` 成员行的非空会话号。缺成员行（首次建队也不例外）、空供给代次、空会话号或索引/团队读取失败一律拒绝，票据不消费。SessionStart 在 registry→team 组合锁内严格复验名字表、成员行与票据后才写绑定；采纳锚移到绑定成功之后，失败回滚只恢复仍是本票的 used 状态，不复活已撤销票。
 - 注册占用与条件回滚（v0.10.12）：无票注册不得因 `names.json` 缺项而覆盖既有成员行；成员行非空会话号冲突或 `provisioning` 占用均拒，空会话号的合法首次绑定与同会话号幂等重绑保留。peer 轴注册失败回滚前比较成员行当前会话号，已易主则拒绝覆盖并披露 `register-rollback-refused`。改名板面干净判据纳入转办台账：任一方向仍有 pending/approved 在途转办时两轴都拒、台账与消息零改；花名易主后旧请求失效，不自动接续。
-- 钩子消费归属（v0.10.12）：成员行是唯一持有者依据，缺行、空会话号、`removed`、`failed` 或读取失败默认拒绝；输出前按当前归属过滤失配邮箱集合，消费章在 registry→team 组合锁内核会话号、成员状态、名字索引与消息收件人。停员收尾例外只允许原停员会话读取明确列出的消息 id；未列出的消息不因该例外开放。
+- 钩子消费归属（v0.10.12）：成员行是唯一持有者依据，缺行、空会话号、`removed`、`failed` 或读取失败默认拒绝；输出前按当前归属过滤失配邮箱集合，消费章在 registry→team 组合锁内核会话号、成员状态、名字索引与消息收件人。停员收尾例外只允许原停员会话读取明确列出的消息 id；未列出的消息不因该例外开放。Stop 另可在阻断 reason 的固定说明行或非阻断 `additionalContext` 中向原停员会话展示这些消息，每次只给实际展示的消息写 `guardAt` 展示回执，未展示的留到下一次 Stop，不写 `readAt`/`consumedAt`。
 - 改名占用竞态：改名占用与板面干净守卫移入组合锁、任何写入之前复验，不干净报 `team_rename_blocked`，两轴都拒、零写入。同会话双连接的旧缓存：由成员行会话号守卫覆盖，旧连接不能认领或消费新持有者邮箱。重供给后旧连接仍被注入：重供给在组合锁内、计算新任积压之前作废旧任未读 `shutdown-request`（保留磁盘行并盖 `discardedAt`），审计 `member-provision-shutdown-invalidated{teamId,name,previousSessionId,sessionId,messageIds,reason}`；作废失败记 `member-provision-shutdown-invalidate-failed{teamId,name,previousSessionId,sessionId,error}` 后继续 ready。
 - 钩子不在工具守卫入口矩阵内：名字表路径与会话记录回退路径共用同一个归属判定，成员行是唯一持有者依据。名字表绑旧会话而成员行已是新会话时按未归属处理；没有归属的名字在回合开始与回合结束不收进队内邮箱处理：不注入未读摘要、不动队列、不拦截，也不注入失配会话的检查点提醒、上下文体积提醒与后台回合提示，不落对应的 `hook-prompt-submit-unread`/`hook-prompt-submit-interrupt` 审计；回合开始的事故摘要块（`hook-prompt-submit-incidents`）不看归属，失配会话仍会看到。旧会话自己的 peer 信照常。解除路径锁外重读成员行发现换人时 `wakeSkipped:"rebound"`，不调 `attemptWake`。
 
@@ -2040,7 +2040,7 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 ### 23.3 票据、注册、改名与停员
 
 - 欢迎票必须命中当前 provisioning、相同非空供给代次与非空 SID；普通票不得占 provisioning 行。缺成员行（含首次建队）、空 SID、旧代次或读取失败均拒绝且不消费。SessionStart 在 registry→team 组合锁内严格复验后才写名字索引、成员行、会话绑定标记与 peer 基记录；采纳锚移到绑定获准后，失败只条件回滚本票，不复活已撤销票。
-- 输出前按成员归属过滤失配邮箱；消费章在组合锁内核 SID、成员状态、名字索引与消息收件人，removed/failed 不盖章。停员收尾例外只允许原停员会话读取明确指定的消息 id，缺成员、空 SID 或读失败默认拒绝。
+- 输出前按成员归属过滤失配邮箱；消费章在组合锁内核 SID、成员状态、名字索引与消息收件人，removed/failed 不盖章。停员收尾例外只允许原停员会话读取明确指定的消息 id，缺成员、空 SID 或读失败默认拒绝。已停员会话的收尾消息只由 Stop 分批展示、每条仅一次；阻断 reason 的固定说明行与非阻断展示的行动提示均说明成员身份已停用、队内工具不可用且不要重试，不把停员收尾消息指向 `xc_read`；展示回执只写 `guardAt`，不写 `readAt`/`consumedAt`，后续 Stop 与 PromptSubmit 不再重复注入已展示消息。
 - 无票注册不得借 names 缺项覆盖既有成员；空 SID 合法首次绑定与同 SID 幂等保留。peer 注册失败回滚前比较当前持有者，已易主则拒绝覆盖并披露 `register-rollback-refused`。
 - 任一方向存在 pending/approved 在途转办时，双方均不得直接改名，台账与消息零改；已终态记录不挡改名。花名易主后旧请求失效，不自动接续，不新增跨会话授权。
 

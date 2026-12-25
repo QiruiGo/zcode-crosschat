@@ -19,6 +19,7 @@ const sharedMocks = vi.hoisted(() => ({
   boundNamesForSession: vi.fn<(root: string, sid: string) => Promise<string[]>>(async () => []),
   boundOrStoppedNamesForSession: vi.fn<(root: string, sid: string) => Promise<string[]>>(async () => []),
   readBoundStoppedMemberFinalMessages: vi.fn(async (_root: string, _sid: string, _names: readonly string[]) => ({ names: [] as string[], messages: [] as Array<Record<string, unknown>> })),
+  markStoppedMemberFinalMessagesShown: vi.fn(async () => {}),
   boundNameStillOwned: vi.fn(async () => true),
   collectBoundUnread: vi.fn(async (_root: string, _sid: string) => ({
     names: [] as string[], messages: [] as Array<Record<string, unknown>>, history: [] as Array<Record<string, unknown>>,
@@ -288,7 +289,7 @@ describe('v0.10.4 Stop delivery guard', () => {
     await runStopHook();
     expect(sharedMocks.summarizeBoundUnread).toHaveBeenCalledWith(
       expect.objectContaining({ messages: [urgent, ordinary] }),
-      { twoStepAction: true },
+      { twoStepAction: true, stoppedNames: [] },
     );
   });
 
