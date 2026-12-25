@@ -92,7 +92,7 @@ import {
   writeNames,
   writeSession,
 } from '../core/registry.js';
-import { authorizeWakeTicket } from './wake-ticket-authorization.js';
+import { authorizeWakeTicket } from '../core/wake-ticket-authorization.js';
 import { readTeam, writeTeam } from '../core/teamstate.js';
 import { LockBusyError, withRegistryLock, withRegistryThenTeamLocks } from '../core/lock.js';
 import { DEFAULT_TEAM_ID } from '../core/types.js';
@@ -313,7 +313,8 @@ export interface WakeTicketBindingOutcome {
   /** 票据签发的花名（无票时缺省）。 */
   name?: string;
   /** 结局细目（审计事件 reason 同值）。 */
-  detail: 'bound' | 'no-ticket' | 'name-bound-elsewhere' | 'bound-name-conflict' | 'lock-busy' | 'ticket-revoked';
+  detail: 'bound' | 'no-ticket' | 'name-bound-elsewhere' | 'bound-name-conflict' | 'lock-busy' | 'ticket-revoked'
+    | 'member-missing' | 'empty-session-id' | 'session-mismatch' | 'provisioning' | 'attempt-mismatch' | 'removed' | 'failed';
 }
 
 /**
@@ -351,15 +352,15 @@ async function bindWakeTicketIdentity(input: {
   if (consumed === undefined) return { bound: false, detail: 'no-ticket' };
   const name = consumed.nonce.name ?? consumed.nonce.agentKey;
 
-  const restoreOnlyCurrentTicket = async (): Promise<void> => {
+  const restoreOnlyCurrentTicket = async (): Promise<boolean> =>
     await withRegistryLock(input.stateRoot, async () => {
       const current = await readWakeNonce(input.stateRoot, consumed.token);
-      if (current === undefined || current.used !== true) return;
+      if (current === undefined || current.used !== true) return false;
       if (current.sid !== consumed.nonce.sid || current.agentKey !== consumed.nonce.agentKey
-        || current.provisionAttemptId !== consumed.nonce.provisionAttemptId) return;
+        || current.provisionAttemptId !== consumed.nonce.provisionAttemptId) return false;
       await restoreWakeNonce(input.stateRoot, consumed);
+      return true;
     }, { waitMs: 2_000 });
-  };
 
   /**
    * v0.9.5（A6/V094-03）：绑定失败的善后——**回滚票据**（恢复未用）+ 审计留痕。
@@ -375,7 +376,7 @@ async function bindWakeTicketIdentity(input: {
   ): Promise<void> => {
     let rolledBack = true;
     try {
-      await restoreOnlyCurrentTicket();
+      rolledBack = await restoreOnlyCurrentTicket();
     } catch (error) {
       rolledBack = false;
       await logEngineEvent(input.stateRoot, {
@@ -456,8 +457,7 @@ async function bindWakeTicketIdentity(input: {
     // 审计留痕——本会话首回合可经 wakeToken xc_identify 自证（兜底不再必撞 used）。
     let rolledBack = false;
     try {
-      await restoreOnlyCurrentTicket();
-      rolledBack = true;
+      rolledBack = await restoreOnlyCurrentTicket();
     } catch (rollbackError) {
       await logEngineEvent(input.stateRoot, {
         event: 'wake-ticket-rollback-failed',
@@ -490,9 +490,7 @@ async function bindWakeTicketIdentity(input: {
       ...('boundName' in locked ? { boundName: locked.boundName } : {}),
       note: `唤醒票据未通过锁内授权（${locked.reason}）——未写任何身份绑定`,
     });
-    return { bound: false, name, detail: locked.reason === 'name-bound-elsewhere' ? 'name-bound-elsewhere'
-      : locked.reason === 'bound-name-conflict' ? 'bound-name-conflict'
-        : locked.reason === 'ticket-revoked' ? 'ticket-revoked' : 'lock-busy' };
+    return { bound: false, name, detail: locked.reason as WakeTicketBindingOutcome['detail'] };
   }
 
   // Adoption anchors are written only after the combined-lock binding succeeds.
@@ -717,8 +715,8 @@ export async function runSessionStartHook(): Promise<void> {
     await auditHookFailure(ctx.stateRoot, 'session-start-stopped-members', error);
   }
 
-  const registered = stoppedNames.length > 0
-    ? `本会话原属花名已停用：${stoppedNames.join('、')}。收尾只读取明确指定的收尾消息；不要调用 xc_identify 重注册，等待队长重供给或使用新花名。`
+  const registered = stoppedNames.length > 0 && names.length === 0
+    ? `本会话原属花名已停用：${stoppedNames.join('、')}。收尾只读取明确指定的收尾消息；不要调用 xc_identify 重注册，等待队长重供给或使用新会话。`
     : names.length > 0
       ? `已注册花名：${names.join('、')}。`
       : '尚未注册跨会话花名：用 /xc-work <名字> 注册（或调用 xc_identify，name=花名，sessionId=上方值）。';

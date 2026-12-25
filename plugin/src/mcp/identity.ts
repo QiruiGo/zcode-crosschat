@@ -62,7 +62,7 @@ import { DEFAULT_TEAM_ID, memberState } from "../core/types.js";
 import type { MemberRole, SessionRecord, TeamMember, TeamState } from "../core/types.js";
 import { describeSessionIdConflict, findLiveSessionIdHolder, scanPeers } from "../core/peerregistry.js";
 import type { PeerRecord } from "../core/peerregistry.js";
-import { authorizeWakeTicket } from "../hooks/wake-ticket-authorization.js";
+import { authorizeWakeTicket, type WakeTicketAuthorization } from "../core/wake-ticket-authorization.js";
 
 export { DEFAULT_TEAM_ID };
 
@@ -82,6 +82,26 @@ const PROTOCOL_CANON = [
   "evidence>=1+file-path-on-completion",
 ].join(";");
 export const PROTOCOL_DIGEST = createHash("sha256").update(PROTOCOL_CANON).digest("hex").slice(0, 12);
+
+export function wakeTicketAuthorizationMessage(
+  agentKey: string,
+  reason: Exclude<WakeTicketAuthorization, { ok: true }>['reason'],
+  member: TeamMember | undefined,
+  ticketSessionId: string,
+): string {
+  const messages: Record<typeof reason, string> = {
+    'member-missing': `member "${agentKey}" has no roster row; a wake ticket cannot create or bootstrap it`,
+    'empty-session-id': ticketSessionId.trim() === ''
+      ? `wake ticket for "${agentKey}" has no target session id`
+      : `member "${agentKey}" has no session id yet; its current row cannot authorize this wake ticket`,
+    'session-mismatch': `wake ticket session does not match the current member row (holder: ${member?.sessionId})`,
+    'provisioning': `member "${agentKey}" is provisioning; only its current welcome ticket may bind it`,
+    'attempt-mismatch': `member "${agentKey}" welcome ticket does not match the current provisioning attempt`,
+    'removed': `member "${agentKey}" is removed; re-enable it via member-add first`,
+    'failed': `member "${agentKey}" provisioning failed; re-enable it via member-add first`,
+  };
+  return messages[reason];
+}
 
 /** 已绑定到某条连接的身份（§2.3-2）。 */
 export interface BoundIdentity {
@@ -582,7 +602,7 @@ export async function xcRegisterLocked(
             message: `wake ticket for "${agentKey}" targets ${stored.sid}, but the member now belongs to ${member?.sessionId}; the ticket was not consumed`,
           });
         }
-        if (stored.provisionAttemptId !== undefined) {
+        if (authorization.reason === "attempt-mismatch") {
           await logEngineEvent(stateRoot, {
             event: "member-add-superseded",
             teamId,
@@ -608,7 +628,7 @@ export async function xcRegisterLocked(
           sessionId,
           reason: authorization.reason,
           holderSessionId: member?.sessionId,
-          message: `wake ticket for "${agentKey}" is not authorized for the current member row (${authorization.reason}); the ticket was not consumed`,
+          message: `${wakeTicketAuthorizationMessage(agentKey, authorization.reason, member, stored.sid)}; the ticket was not consumed`,
         });
       }
       // ---- v0.9.1 打回第 1 轮（V091-01/V091-02）：活会话跨 sid 冒名闸 ----

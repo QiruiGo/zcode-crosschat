@@ -57,7 +57,7 @@ import { getPeerSessionContext } from "./peer-drain.js";
 import { pushLeadHistory } from "./tools-team.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
-import { isTerminalToolState, listToolRequests } from "../core/toolledger.js";
+import { isTerminalToolState, listToolRequests } from "../core/toolledger.js"; import { isToolRequestAnswered } from "../core/toolapproval.js";
 const TEAM_ID = DEFAULT_TEAM_ID;
 // ---------------------------------------------------------------------------
 // zod 入参 schema（§1.2 T1；regToken 不设替代物——硬闸随 §2.2-P1 砍除）
@@ -73,7 +73,7 @@ export const IdentifyShape = {
   takeover: z.boolean().optional().describe(
     "显式接管：name 在册但绑定旧 sid 已死（进程被杀/崩溃）时立即换绑并回池其未完任务。缺省 false=同名校验与现行一致（name_taken）。旧持有者仍活着时拒（takeover_live_holder，source 为 peer-record 或 session-record；会话记录带存活进程号也拒）——真实活信号，与 wake_enabled 无关。误判可恢复",
   ),
-  wakeToken: z.string().optional().describe("无头唤醒回合的引擎令牌；缺省走钩子锚定路径。必须匹配当前成员行的非空 sessionId；欢迎票还要求当前 provisioning 与相同供给代次，普通票不得占用 provisioning；拒绝时不消费"),
+  wakeToken: z.string().optional().describe("无头唤醒回合的引擎令牌；缺省走钩子锚定路径。普通票必须匹配当前成员行的非空 sessionId；当前供给中的欢迎票允许成员行会话号为空以完成首绑，但非空时必须与票一致。欢迎票还要求相同供给代次，普通票不得占用 provisioning；拒绝时不消费"),
   displayName: z.string().optional().describe("展示名（可含中文，不参与寻址）"),
   kind: z.enum(["interactive", "bg"]).optional().describe("会话类别；缺省 interactive"),
   modeClass: z.enum(["bypass", "prompting"]).optional().describe("权限档类兜底；仅钩子基记录无档类时生效"),
@@ -181,7 +181,7 @@ async function teamMemberCleanForRename(
   // 「陈旧件也算未读」——观测四面 0 而守卫 2 的矛盾（成员被幽灵未读挡住改名）。
   const unread = currentUnreadMessages(team, await readMailbox(stateRoot, teamId, agentKey));
   const inflightTransfers = (await listToolRequests(stateRoot))
-    .filter((ledger) => !isTerminalToolState(ledger.state))
+    .filter((ledger) => !(isTerminalToolState(ledger.state) && (ledger.state !== 'refused' || isToolRequestAnswered(ledger))))
     .filter((ledger) => ledger.from === agentKey || ledger.to === agentKey);
   if (openTaskIds.length > 0 || createdOpenIds.length > 0 || designatedPendingIds.length > 0 || inflightTransfers.length > 0) {
     const parts: string[] = [];
@@ -1002,7 +1002,7 @@ export function registerIdentifyTools(
     "Register/rebind/rename/take over this session's identity on BOTH axes in one call (team axis and peer axis unified). " +
     "The name is the address on each axis; sessionId comes from the SessionStart hook (interactive) or the wake prompt (headless) - never invent it: a sessionId already held by another live session is refused (session_id_in_use, team axis included; the payload's sameSessionId flag tells a duplicate process claiming the SAME id apart from someone else's id). " +
     "Names must already be in canonical key form (letters/digits/single dashes, ≤48 chars); silently-normalizing spellings (fullwidth, homoglyphs, path/control characters, spaces, underscores) are refused - same strict grammar as the peer axis. " +
-    "Both-axis atomicity: if the peer axis fails (register or rename), the team axis is rolled back only while this call still owns the member row; otherwise rollback is refused and disclosed, so a failed call leaves no half-applied identity, so you can retry directly; a rename blocked by the team-axis board guard (open task references / a non-empty mailbox / an in-flight tool transfer from either side) is refused on BOTH axes (team_rename_blocked) instead of renaming only the peer axis. " +
+    "Two-axis atomicity: if the peer axis fails (register or rename), the team axis is rolled back only while this call still owns the member row; otherwise rollback is refused and disclosed as teamAxis.rolledBack:false with the team-side identity still present, so inspect the error before retrying; a rename blocked by the team-axis board guard (open task references / a non-empty mailbox / an unanswered tool transfer from either side, including a reopenable gate refusal) is refused on BOTH axes (team_rename_blocked) instead of renaming only the peer axis. " +
     "takeover:true (explicit) rebinds a dead holder's name and requeues its open tasks with receipts; it refuses while an in-flight wake round exists or the old holder is still live (takeover_live_holder). " +
     "duty (optional, v0.10.0): a one-line statement of what this session is responsible for (<=120 chars, control characters cleaned) - persisted on the team.json member row, kept across rename/takeover/re-supply, and shown on xc_overview member rows and the xc_read handoff roster. " +
     "Soft validation only: name_taken on live conflicts, session_id_in_use on live sid clashes, idempotent exact-pair rebind. No regToken (removed in v0.6).";

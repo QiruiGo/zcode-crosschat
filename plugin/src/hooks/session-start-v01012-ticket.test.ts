@@ -5,15 +5,39 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createWakeNonce, readNames, readSession, readWakeNonce, writeNames } from '../core/registry.js';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { callToolWithWire, connectToolClient, toolPayload, type ToolClientConnection } from '../test-setup/mcp-client.js';
+import type { ToolDeps } from '../mcp/core.js';
+import { createMemberToolCore } from '../mcp/tools-team.js';
+import { identityStore } from '../mcp/identity.js';
+import { resetPeerServicesForTests } from '../mcp/peer-services.js';
+import { createWakeNonce, readNames, readSession, readWakeNonce, writeNames, writeSession } from '../core/registry.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
-import { readPeerBaseRecord } from '../core/peerdir.js';
+import { readPeerBaseRecord, writePeerBaseRecord } from '../core/peerdir.js';
 import { withTeamLock } from '../core/lock.js';
 
 let root: string;
 let bundle: string;
 let bundleRoot: string;
+const provisioned = vi.hoisted(() => ({ tokens: [] as string[] }));
+
+// Keep the real member-add roster path and real welcome-ticket issuance; only
+// the external host process is held pending so the test controls the round.
+vi.mock('../engine/provision.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../engine/provision.js')>();
+  const { createWakeNonce } = await import('../core/registry.js');
+  return {
+    ...actual,
+    provisionMember: async (deps: ToolDeps, spec: { key: string; attemptId?: string }) => {
+      const created = await createWakeNonce(deps.stateRoot, {
+        teamId: 'default', agentKey: spec.key, sid: 'sid-current', issuedToSid: 'sid-current', name: spec.key,
+        ...(spec.attemptId !== undefined ? { provisionAttemptId: spec.attemptId } : {}),
+      });
+      provisioned.tokens.push(created.token);
+      return await new Promise(() => {});
+    },
+  };
+});
 
 beforeAll(async () => {
   bundleRoot = await mkdtemp(join(tmpdir(), 'xc-v01012-hook-bundle-'));
@@ -41,7 +65,7 @@ beforeAll(async () => {
     alias: { 'node:child_process': stub } });
 });
 afterAll(async () => { await rm(bundleRoot, { recursive: true, force: true }); });
-beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'xc-v01012-hook-')); });
+beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'xc-v01012-hook-')); provisioned.tokens.length = 0; resetPeerServicesForTests(); });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 
 async function seed(member: { sessionId: string; state?: string; provisionAttemptId?: string }): Promise<string> {
@@ -54,6 +78,21 @@ async function seed(member: { sessionId: string; state?: string; provisionAttemp
   await writeTeam(stateRoot, team);
   await writeNames(stateRoot, {});
   return stateRoot;
+}
+
+async function memberAddWelcome(): Promise<string> {
+  const deps: ToolDeps = { stateRoot: stateRootForHook(), workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers'), XC_MEMBER_ADD_SOFT_BUDGET_MS: '1000' } };
+  identityStore.bind('member-add-lead', { sessionKey: 'xc:default:m', teamId: 'default', name: 'm', agentKey: 'm', sessionId: 'lead-sid', role: 'worker', boundAt: Date.now() });
+  const result = await createMemberToolCore(deps).xc_member_add({ name: 'worker' }, 'member-add-lead');
+  expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
+  for (let i = 0; i < 200 && provisioned.tokens.length === 0; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  expect(provisioned.tokens).toHaveLength(1);
+  expect((await readTeam(deps.stateRoot, 'default'))!.members.find((row) => row.key === 'worker')).toMatchObject({
+    sessionId: '', state: 'provisioning', provisionAttemptId: expect.any(String),
+  });
+  return provisioned.tokens[0]!;
 }
 
 function runHook(): { status: number | null; stdout: string; stderr: string } {
@@ -101,6 +140,21 @@ async function interleaveAfterConsumption(mutate: () => Promise<void>): Promise<
   }, { waitMs: 10_000 });
 }
 
+async function interleaveBeforeBinding(mutate: () => Promise<void>): Promise<Awaited<ReturnType<typeof runHookAsync>>> {
+  let pending!: ReturnType<typeof runHookAsync>;
+  await withTeamLock(stateRootForHook(), 'default', async () => {
+    let notify!: () => void;
+    const consumed = new Promise<void>((resolve) => { notify = resolve; });
+    pending = runHookAsync(notify);
+    await Promise.race([
+      consumed,
+      pending.then(() => { throw new Error('hook finished before the controlled consumption boundary'); }),
+    ]);
+    await mutate();
+  }, { waitMs: 10_000 });
+  return await pending;
+}
+
 function stateRootForHook(): string { return join(root, '.crosschat'); }
 
 async function bindingSnapshot(): Promise<{
@@ -122,6 +176,119 @@ function expectBindingSnapshotUnchanged(before: Awaited<ReturnType<typeof bindin
 }
 
 describe('v0.10.12-06 SessionStart ticket authorization', () => {
+  it('real member-add writes an empty provisioning row and the hook binds its welcome ticket', async () => {
+    await seed({ sessionId: 'lead-sid' });
+    await memberAddWelcome();
+    const child = runHook();
+    expect(child.status, child.stderr).toBe(0);
+    expect((await readWakeNonce(stateRootForHook(), provisioned.tokens[0]!))?.used).toBe(true);
+    expect((await readNames(stateRootForHook())).worker?.sessionId).toBe('sid-current');
+    expect((await readTeam(stateRootForHook(), 'default'))!.members.find((row) => row.key === 'worker')?.sessionId).toBe('sid-current');
+  });
+
+  it('real member-add welcome ticket also succeeds through explicit xc_identify', async () => {
+    await seed({ sessionId: 'lead-sid' });
+    const token = await memberAddWelcome();
+    await writePeerBaseRecord(join(root, 'peers'), { sessionId: 'sid-current', cwd: root, source: null, startedAt: 1, lastSeen: Date.now() });
+    const client = await connectToolClient({ stateRoot: stateRootForHook(), workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers') } }, { transportSessionId: 'welcome-target' });
+    try {
+      const identified = await callToolWithWire(client, 'xc_identify', { name: 'worker', sessionId: 'sid-current', wakeToken: token });
+      expect(identified.result.isError, JSON.stringify(toolPayload(identified.result))).toBeFalsy();
+      expect(toolPayload(identified.result)).toMatchObject({ via: 'wake' });
+      expect((await readNames(stateRootForHook())).worker?.sessionId).toBe('sid-current');
+      expect((await readWakeNonce(stateRootForHook(), token))?.used).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('binds the current welcome ticket to an empty provisioning member SID', async () => {
+    const stateRoot = await seed({ sessionId: '', state: 'provisioning', provisionAttemptId: 'attempt-1' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    const child = runHook();
+    expect(child.status, child.stderr).toBe(0);
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBe(true);
+    expect((await readNames(stateRoot)).m?.sessionId).toBe('sid-current');
+    expect((await readTeam(stateRoot, 'default'))!.members[0]).toMatchObject({ sessionId: 'sid-current', state: 'provisioning', provisionAttemptId: 'attempt-1' });
+    expect((await readSession(stateRoot, 'sid-current'))?.wakeTicketBound).toMatchObject({ name: 'm' });
+    expect(child.stdout).toContain('已注册花名：m');
+  });
+
+  it('reports failed provisioning accurately and does not consume its welcome ticket', async () => {
+    const stateRoot = await seed({ sessionId: '', state: 'failed', provisionAttemptId: 'attempt-1' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    const before = await bindingSnapshot();
+    const child = runHook();
+    expect(child.status, child.stderr).toBe(0);
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+    await expectBindingSnapshotUnchanged(before);
+    const events = (await readFile(join(stateRoot, 'logs/engine.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    expect(events.find((event) => event.event === 'wake-ticket-binding-skipped')).toMatchObject({
+      reason: 'failed', ticketRolledBack: true, note: expect.stringContaining('failed'),
+    });
+  });
+
+  it('reports a mismatched member SID accurately and does not consume its welcome ticket', async () => {
+    const stateRoot = await seed({ sessionId: 'sid-holder', state: 'provisioning', provisionAttemptId: 'attempt-1' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    const before = await bindingSnapshot();
+    const child = runHook();
+    expect(child.status, child.stderr).toBe(0);
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+    await expectBindingSnapshotUnchanged(before);
+    const events = (await readFile(join(stateRoot, 'logs/engine.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    expect(events.find((event) => event.event === 'wake-ticket-binding-skipped')).toMatchObject({
+      reason: 'session-mismatch', ticketRolledBack: true, note: expect.stringContaining('session-mismatch'),
+    });
+  });
+
+  it('restores only the consumed ticket after lock-internal authorization fails', async () => {
+    const stateRoot = await seed({ sessionId: '', state: 'provisioning', provisionAttemptId: 'attempt-1' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    const unrelated = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'other', sid: 'sid-other' });
+    let afterMutation!: Awaited<ReturnType<typeof bindingSnapshot>>;
+    const child = await interleaveBeforeBinding(async () => {
+      const team = (await readTeam(stateRoot, 'default'))!;
+      team.members[0]!.state = 'failed';
+      await writeTeam(stateRoot, team);
+      afterMutation = await bindingSnapshot();
+    });
+    expect(child.status, child.stderr).toBe(0);
+    expect(child.stdout).toContain(`XC_TEST_CONSUMED:${ticket.token}`);
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+    expect((await readWakeNonce(stateRoot, unrelated.token))?.used).toBeUndefined();
+    await expectBindingSnapshotUnchanged(afterMutation);
+    expect((await readTeam(stateRoot, 'default'))!.members[0]).toMatchObject({ sessionId: '', state: 'failed' });
+    const events = (await readFile(join(stateRoot, 'logs/engine.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    expect(events.find((event) => event.event === 'wake-ticket-binding-skipped')).toMatchObject({
+      reason: 'failed', ticketRolledBack: true, note: expect.stringContaining('票据已回滚未用'),
+    });
+  });
+
+  it('does not claim rollback when the consumed ticket was replaced during lock-internal authorization', async () => {
+    const stateRoot = await seed({ sessionId: '', state: 'provisioning', provisionAttemptId: 'attempt-1' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
+    let afterMutation!: Awaited<ReturnType<typeof bindingSnapshot>>;
+    const child = await interleaveBeforeBinding(async () => {
+      const team = (await readTeam(stateRoot, 'default'))!;
+      team.members[0]!.state = 'failed';
+      await writeTeam(stateRoot, team);
+      const replacement = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'other', sid: 'sid-other' });
+      await writeFile(join(stateRoot, 'registry/wake', `${ticket.token}.json`), await readFile(join(stateRoot, 'registry/wake', `${replacement.token}.json`), 'utf8'));
+      afterMutation = await bindingSnapshot();
+    });
+    expect(child.status, child.stderr).toBe(0);
+    expect(child.stdout).toContain(`XC_TEST_CONSUMED:${ticket.token}`);
+    expect(await readWakeNonce(stateRoot, ticket.token)).toMatchObject({ agentKey: 'other', sid: 'sid-other' });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+    await expectBindingSnapshotUnchanged(afterMutation);
+    expect((await readTeam(stateRoot, 'default'))!.members[0]).toMatchObject({ sessionId: '', state: 'failed' });
+    const events = (await readFile(join(stateRoot, 'logs/engine.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    expect(events.find((event) => event.event === 'wake-ticket-binding-skipped')).toMatchObject({
+      reason: 'ticket-revoked', ticketRolledBack: false, note: expect.not.stringContaining('兜底路径可用'),
+    });
+  });
+
   it('rejects a stale welcome ticket after the member is ready and preserves all binding surfaces', async () => {
     const stateRoot = await seed({ sessionId: 'sid-current', state: 'ready', provisionAttemptId: 'attempt-2' });
     await writeNames(stateRoot, {});
@@ -162,12 +329,17 @@ describe('v0.10.12-06 SessionStart ticket authorization', () => {
     const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current', provisionAttemptId: 'attempt-1' });
     let afterMutation!: Awaited<ReturnType<typeof bindingSnapshot>>;
     const child = await interleaveAfterConsumption(async () => {
-      await rm(join(stateRoot, 'registry/wake', `${ticket.token}.json`));
+      const replacement = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'other', sid: 'sid-other' });
+      await writeFile(join(stateRoot, 'registry/wake', `${ticket.token}.json`), await readFile(join(stateRoot, 'registry/wake', `${replacement.token}.json`), 'utf8'));
       afterMutation = await bindingSnapshot();
     });
     expect(child.status, child.stderr).toBe(0);
-    expect(await readWakeNonce(stateRoot, ticket.token)).toBeUndefined();
+    expect(await readWakeNonce(stateRoot, ticket.token)).toMatchObject({ agentKey: 'other', sid: 'sid-other' });
     await expectBindingSnapshotUnchanged(afterMutation);
+    const events = (await readFile(join(stateRoot, 'logs/engine.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    expect(events.find((event) => event.event === 'wake-ticket-binding-skipped')).toMatchObject({
+      ticketRolledBack: false, note: expect.not.stringContaining('兜底路径可用'),
+    });
   });
 
   it('rejects a name that changes owner after ticket consumption', async () => {
@@ -208,6 +380,19 @@ describe('v0.10.12-06 SessionStart ticket authorization', () => {
     expect(child.stdout).toContain('收尾只读取明确指定的收尾消息');
     expect(child.stdout).toContain('不要调用 xc_identify 重注册');
     expect(child.stdout).not.toContain('已注册花名：m');
+  });
+
+  it('shows the registered name when a stopped member has been rebound to a new name', async () => {
+    const stateRoot = await seed({ sessionId: 'sid-current', state: 'removed' });
+    await writeNames(stateRoot, { replacement: { sessionId: 'sid-current', role: 'worker', registeredAt: 1 } });
+    const team = (await readTeam(stateRoot, 'default'))!;
+    team.members.push({ key: 'replacement', sessionId: 'sid-current', role: 'worker', joinedAt: 1, lastSeen: 1, state: 'ready' });
+    await writeTeam(stateRoot, team);
+    const child = runHook();
+    expect(child.status, child.stderr).toBe(0);
+    expect(child.stdout).toContain('已注册花名：replacement');
+    expect(child.stdout).not.toContain('本会话原属花名已停用：m');
+    expect(child.stdout).not.toContain('不要调用 xc_identify 重注册');
   });
 
   it('fails closed on a corrupt names index instead of rebuilding it', async () => {
