@@ -502,7 +502,45 @@ payload 标注 `wake:"suppressed (approval-gate bypass guard)"`）。理由：wa
 核对 `resultMessageId`。已读或时间戳变化的相同结果返回原消息号且不重复审计；同终态的
 不同结果明确冲突。确定未提交只删除本调用刚追加的行；更新抛错按提交未知保留该行，
 不盲删。过期迁移、拒绝态审批收尾与产物清理同在团队锁内，通知在锁外追加。追加到删除
-之间可能被无锁读者短暂观察，删除不保证正文「从未可见」。门首拒、门过期与清扫过期在写回执前把回执号追加到台账 `gateReceiptMessageIds`（按值去重，只保留最新 16 个）；台账缺失时只落已关闭的 expired tombstone，不生成可复活授权。孤儿扫描按该集合排除引擎回执，不依赖审计日志是否在场，也不把门回执记作 `resultMessageId`。同文补偿成功补写 `tool-executed`（原消息号、`compensated:true`），仍不写 `message` 审计。请求方已停员时不写其邮箱，回投记 `delivered:"not_delivered"`、`messageId:null`，台账照常记 executed/error/refused。畸形审批文件的公开 `errorClass` 固定为 `approval_file_malformed`，具体原因见 `reason`。
+之间可能被无锁读者短暂观察，删除不保证正文「从未可见」。门首拒、门过期与清扫过期在写回执前把回执号追加到台账 `gateReceiptMessageIds`（按值去重，只保留最新 16 个）；台账缺失时只落已关闭的 expired tombstone，不生成可复活授权。孤儿扫描按该集合排除引擎回执，不依赖审计日志是否在场，也不把门回执记作 `resultMessageId`。同文补偿成功补写 `tool-executed`（原消息号、`compensated:true`），仍不写 `message` 审计。结果投递按台账 `from` 成员键解析当前邮箱，不绑定请求时的会话号或花名显示名，花名易主不失效。请求方已停员时不写其邮箱，回投记 `delivered:"not_delivered"`、`messageId:null`，台账照常记 executed/error/refused。畸形审批文件的公开 `errorClass` 固定为 `approval_file_malformed`，具体原因见 `reason`。
+
+**回投错误码与提交三态**：成功回执表示已提交，不另带 `submission`；锁内提交路径的拒绝回执带 `submission`（锁内收件人检查除外）：`submission:"not_committed"` 表示本次未提交，`submission:"unknown"` 表示原子写或台账提交结果无法确认；锁外预检拒绝不带此字段。未知时不删除刚追加的邮箱行，也不重试覆盖；调用方应按未知处理并对账，而不是当作未提交直接重发。
+
+**带 `submission:"not_committed"` 的拒绝**
+
+| 错误码 / `errorClass` | 含义 |
+|---|---|
+| `approval_missing`、`approval_denied`、`approval_expired`、`approval_tool_mismatch`、`self-approval_refused`、`approval_window_exceeds_request_ttl`、`approval_file_outside_state_root` | 审批校验失败；由审批原因空格转下划线得到 |
+| `approval_file_malformed` | 审批文件不可解析、形状非法或 requestId 不符；细节在 `reason` |
+| `request_expired` | 已放行（或已回答）但请求窗已关；`expired` 台账在锁外按 `request_not_approved` 拒 |
+| `request_result_conflict` | 同一请求已有不同结果，或存在多个孤儿结果 |
+| `ledger-state-changed` | 条件迁移未命中，本次确定未提交 |
+| `result_append_failed` | 结果追加失败 |
+
+**不带 `submission` 的拒绝**
+
+| 错误码 / `errorClass` | 含义 |
+|---|---|
+| `request_not_found` | 锁外未知 requestId，台账不存在 |
+| `tool_result_from_mismatch` | 锁外帧校验发现连接或帧的执行方与台账 `to` 不符 |
+| `invalid_frame` | 锁外帧形状、状态或载荷不符 |
+| `requestId_mismatch`、`tool_mismatch` | 锁外请求号或工具绑定不符 |
+| `request_not_approved` | 锁外未放行、已拒绝或 `expired` 台账；锁内收件人检查的 refused 分支也带此错误但不带 `submission` |
+| `result_too_large` | 锁外结果有效载荷超过请求上限 |
+| `recipient_mismatch` | 锁内收件人检查发现目标不是台账请求方；仅带 requestId/expectedFrom |
+
+**同一错误码在锁外预检与锁内提交路径都出现**
+
+| 错误码 / `errorClass` | 锁内提交路径 |
+|---|---|
+| `request_not_found` | 锁内重读台账时已消失，带 `submission:"not_committed"` |
+| `tool_result_from_mismatch` | 锁内执行方身份复验失败，带 `submission:"not_committed"` |
+| `invalid_frame` | 锁内提交状态或帧复验失败，带 `submission:"not_committed"` |
+| `requestId_mismatch`、`tool_mismatch` | 锁内帧复验失败，带 `submission:"not_committed"` |
+| `request_not_approved` | 锁内审批/状态复验失败，带 `submission:"not_committed"`；锁内收件人检查分支除外 |
+| `result_too_large` | 锁内帧复验发现结果超限，带 `submission:"not_committed"` |
+
+`result_commit_unknown` 只走锁内提交路径，带 `submission:"unknown"`；台账原子写、台账消失或提交后核对失败均属此列。
 
 ### 11.3 审批门（读取面单点生效；inbox + mail 双路）
 
@@ -523,7 +561,7 @@ v0.7 修掉该原文旁路：
   无文件或文件非法则沿用历史理由继续遮蔽（fail-closed 不变）。自批守卫按成员键归一化
   （`approvedBy:"REQB"` 与 `reqb` 同等拒绝，`core/sanitize.ts` 同一条清洗链）。
 - 门只对 `type:"tool_request"` 生效；其他帧/chat 早返回原路径（零影响）。
-- 审批前的请求观察面统一遮蔽：线程组标题、Stop/提交摘要、停员留档预览与两处回复摘录都在截断前识别请求帧并返回固定占位 `[tool_request 审批门控帧]（审批前正文不可见）`；`xc_read` 对持久 `replyToExcerpt` 一律使用该历史回退占位，不把旧摘录当作已安全证据。获批全文仍只由门后正文读取，不生成动态标题；既有留档不重写。
+- 审批前的请求观察面统一遮蔽：线程组标题、Stop/提交摘要、停员留档预览与两处回复摘录都在截断前识别请求帧并返回固定占位 `[tool_request 审批门控帧]（审批前正文不可见）`；`xc_read` 对所有持久 `replyToExcerpt` 一律替换为中性占位 `[回复摘录已省略]`，不把旧摘录当作已安全证据。获批全文仍只由门后正文读取，不生成动态标题；既有留档不重写。
 
 ### 11.4 预算、审计与清理
 
@@ -1949,12 +1987,13 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 ### 21.4 旧连接、身份守卫与接管（04）
 
 - 会话号不符的旧连接每次调用都得到 `identity_stale`，载荷带 `boundSessionId`、`currentSessionId`、`tool`，不清连接缓存；恢复路径是显式 `xc_identify`。审计 `identity-stale-refused{teamId,agentKey,boundSessionId,currentSessionId,tool}` 按状态根、连接、花名与新旧会话号去重，同一连接的同一次失配最多一条。
+- 团队板主文件损坏且 `team.json.bak` 可用时，`readTeam` 静默恢复备份、保留残损文件并记录 `team-state-recovered`；锁内身份授权可能依据该陈旧名册放行，随后写板会把备份内容写回真源。`readNames` 损坏则直接失败，不走备份恢复。看门狗在发现该回退时仍按花名册不可信处理并放弃本轮清扫。
 - 入口矩阵：dispatch/claim/report、队内 relay 发送/撤回、inbox、mail 的 tool_request 帧、team 的 transfer/member-add/member-stop/idle/cancel/unblock、review 的队内暂存 list/接受/丢弃与 approve/deny 全量判不在册、已停员、会话号失配（list 在锁内读取前后各复验一次）；team init（团队已存在时）、`xc_identify` 改名、release、checkpoint/compact，以及 mail 其他帧/statusOnly、task/handoff 只判失配。team init 额外拒绝在册且 `state=removed` 的原停员连接（含 takeover），返回 `member_removed` 且零 lead/历史/邮箱写入；不在册新会话的显式接管路径不变，已停会话重新入队成为 ready 成员后按新对象判定。peer 轴的 relay 发送与 peer 轴的审阅接受/丢弃，以及 peer/peer-msg/journal，不要求队内身份；免注册的全景与体检保持豁免。已停员成员读 inbox 从成功变为 `member_removed`，停机帧仍未读。纯读取失配时 `xc_overview` 不附个人字段，其余适用入口报 `identity_stale`。
 - 策略短路、审批决定与历史分页审批门都在团队锁内重读团队并守卫，锁忙返回 `busy` 且零写入；缺失台账首拒回执至多一份。member-add 只在入口校验主控，供给收尾不再校验，主控在供给窗口内改名不影响已授权供给成功；对 ready 的同名成员仍拒绝重供给。
 - 普通唤醒票据注册时按上述票据授权谓词复验成员行：目标已换人得 `wake_target_rebound{name,ticketSessionId,holderSessionId}`，票据不消费，审计 `wake-target-rebound{teamId,name,ticketSessionId,holderSessionId}`；欢迎票据仍按供给代次规则并额外要求当前行处于 provisioning。`attemptWake` 入口记录目标比对结果，分层唤醒闸的既有 `wake-skipped` 语义优先；放行后在签票前于注册表锁内重读成员行，换人则放弃唤醒、不签票/不盖租约/不 spawn，返回 `delivered:"mailbox"`，审计 `wake-abandoned-rebound{teamId,to}`。两个放弃分支都挂如实 steer 降级回执；`steer-degraded{result,reason,scene,teamId,to,by,viaUser?}` 与 `message.steerResult` 同步披露。
 - 接管第四道闸：旧持有者会话记录未自述 `dead` 且其中的进程号仍活时，`takeover_live_holder` 带 `source:"session-record"` 与 `boundPid`；peer 轴活记录路径带 `source:"peer-record"`。首个不可逆操作前在 registry→team 组合锁内复验旧绑定、在途票据与第四道闸，变化时返回 `takeover_precondition_changed` 且零副作用；稳定不满足（成员会话号为空、名字表绑第三会话而成员行仍旧）与判活后变化在 message 中区分，并带 `nameSessionId`/`memberSessionId`。peer 轴慢扫描留在锁外，组合锁内不复核 peer 轴第二、三道闸。注册后声明职能按注册后的身份落盘。
-- 唤醒票据授权（v0.10.12）：欢迎票必须命中相同非空供给代次；当前 `provisioning` 成员行的会话号为空时允许首绑，非空时必须与票一致，`removed`/`failed` 行分别按实际原因拒绝。普通票不得占用 `provisioning` 行，且必须命中当前非 `removed`/`failed` 成员行的非空会话号。缺成员行（首次建队也不例外）、欢迎票空供给代次、普通票空会话号或索引/团队读取失败一律拒绝，票据不消费；授权结果为 `attempt-mismatch`（含票据或成员行代次为空、状态不符或代次不同）时报 `member_provision_superseded` 并落 `member-add-superseded`，其余授权原因报 `wake_ticket_not_authorized` 与对应 reason；显式 `xc_identify` 的 removed 成员在票据授权前先由成员门返回 `member_removed`。SessionStart 在 registry→team 组合锁内严格复验名字表、成员行与票据后才写绑定；采纳锚移到绑定成功之后，失败回滚只恢复仍是本票的 used 状态，未恢复时 `ticketRolledBack:false` 且不承诺 wakeToken 兜底可用，不复活已撤销票。
-- 注册占用与条件回滚（v0.10.12）：无票注册不得因 `names.json` 缺项而覆盖既有成员行；成员行非空会话号冲突或 `provisioning` 占用均拒，空会话号的合法首次绑定与同会话号幂等重绑保留。peer 轴注册失败回滚前比较成员行当前会话号，已易主则拒绝覆盖并披露 `register-rollback-refused`。改名板面干净判据纳入转办台账：任一方向尚未回答即在途，pending/approved 与可重开的门拒 `refused` 均使两轴都拒、台账与消息零改；executed/error 或带结果的成员辞谢不挡改名。花名易主后旧请求失效，不自动接续。
+- 唤醒票据授权（v0.10.12）：欢迎票必须命中相同非空供给代次；当前 `provisioning` 成员行的会话号为空时允许首绑，非空时必须与票一致，`removed`/`failed` 行分别按实际原因拒绝。普通票不得占用 `provisioning` 行，且必须命中当前非 `removed`/`failed` 成员行的非空会话号。缺成员行（首次建队也不例外）、欢迎票空供给代次、普通票空会话号或索引/团队读取失败一律拒绝，票据不消费；授权结果为 `attempt-mismatch`（含票据或成员行代次任一为空、状态不符或代次不同）时，显式 `xc_identify` 路径报 `member_provision_superseded` 并落 `member-add-superseded`，SessionStart 钩子路径只写 `wake-ticket-binding-skipped` 并带授权原因；普通票会话号不符走 `wake_target_rebound`，其余授权原因报 `wake_ticket_not_authorized` 与对应 reason；显式 `xc_identify` 的 removed 成员在票据授权前先由成员门返回 `member_removed`。SessionStart 在 registry→team 组合锁内严格复验名字表、成员行与票据后才写绑定；采纳锚移到绑定成功之后，失败回滚只恢复仍是本票的 used 状态，未恢复时 `ticketRolledBack:false` 且不承诺 wakeToken 兜底可用，不复活已撤销票。
+- 注册占用与条件回滚（v0.10.12）：无票注册不得因 `names.json` 缺项而覆盖既有成员行；成员行非空会话号冲突或 `provisioning` 占用均拒，空会话号的合法首次绑定与同会话号幂等重绑保留。peer 轴注册失败回滚前比较成员行当前会话号，已易主则拒绝覆盖并披露 `register-rollback-refused`。改名板面干净判据纳入转办台账：未终态或未回答辞谢的转办（pending/approved 与未回答的 refused）在途，任一方向在途时双方不得直接改名；executed/error/denied/expired，或已按共享谓词判定为已回答的辞谢不挡改名。改名或接管后，插件不对旧的在途转办请求做任何自动处理（不迁移台账、不改投、不代为执行、不另发通知）：台账与邮箱消息都按成员键保留，同名接管后的持有者仍按成员键读取或回投旧请求（已批准且未读的旧请求帧照常留在该成员邮箱里），既有审批按请求号继续生效；已执行结果的回投仍按台账里的成员键投递，同名换会话不失效。
 - 钩子消费归属（v0.10.12）：成员行是唯一持有者依据，缺行、空会话号、`removed`、`failed` 或读取失败默认拒绝；输出前按当前归属过滤失配邮箱集合，消费章在 registry→team 组合锁内核会话号、成员状态、名字索引与消息收件人。停员收尾例外只允许原停员会话读取明确列出的消息 id；未列出的消息不因该例外开放。Stop 另可在阻断 reason 的固定说明行或非阻断 `additionalContext` 中向原停员会话展示这些消息，每次只给实际展示的消息写 `guardAt` 展示回执，未展示的留到下一次 Stop，不写 `readAt`/`consumedAt`。
 - 改名占用竞态：改名占用与板面干净守卫移入组合锁、任何写入之前复验，不干净报 `team_rename_blocked`，两轴都拒、零写入。同会话双连接的旧缓存：由成员行会话号守卫覆盖，旧连接不能认领或消费新持有者邮箱。重供给后旧连接仍被注入：重供给在组合锁内、计算新任积压之前作废旧任未读 `shutdown-request`（保留磁盘行并盖 `discardedAt`），审计 `member-provision-shutdown-invalidated{teamId,name,previousSessionId,sessionId,messageIds,reason}`；作废失败记 `member-provision-shutdown-invalidate-failed{teamId,name,previousSessionId,sessionId,error}` 后继续 ready。
 - 钩子不在工具守卫入口矩阵内：名字表路径与会话记录回退路径共用同一个归属判定，成员行是唯一持有者依据。名字表绑旧会话而成员行已是新会话时按未归属处理；没有归属的名字在回合开始与回合结束不收进队内邮箱处理：不注入未读摘要、不动队列、不拦截，也不注入失配会话的检查点提醒、上下文体积提醒与后台回合提示，不落对应的 `hook-prompt-submit-unread`/`hook-prompt-submit-interrupt` 审计；回合开始的事故摘要块（`hook-prompt-submit-incidents`）不看归属，失配会话仍会看到。旧会话自己的 peer 信照常。解除路径锁外重读成员行发现换人时 `wakeSkipped:"rebound"`，不调 `attemptWake`。
@@ -1973,16 +2012,23 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 
 ### 21.6 新旧版本并存与回退
 
-| 条 | 旧进程写、新进程读 | 新进程写、旧进程读 | 两版并发写 | 升级前残留 | 回退后残留 |
+| 主题 | 旧进程写、新进程读 | 新进程写、旧进程读 | 两版并发写 | 升级前残留 | 回退后残留 |
 |---|---|---|---|---|---|
-| 01 | 旧发方仍把来信绑到数组第一张，新收方对绑到暂停任务的照常送达 | 无绑定的来信在旧收方仍现行；绑到暂停任务的仍被丢弃 | 不涉及 | 已落 `discardedAt` 的来信不复活 | 无 |
-| 02 | 旧进程的解除恢复原状态，不带顺序信息 | 排队成的已认领任务在旧进程下按普通已认领处理，没有顺序提示 | 两种解除结果都合法 | 存量的两张执行单不自动拆 | 排队任务失去顺序提示 |
-| 03 | 旧进程仍无锁追加，可被新进程的改写吞掉 | 同左 | 同左 | 无 | 无 |
-| 04 | 旧进程不校验绑定，旧连接照常操作 | 旧票据在旧进程仍可覆盖绑定 | 同左 | 无 | 新版拒绝过的旧连接恢复可用 |
-| 05 | 旧进程的失败派单可能留下孤儿信封而序号没有落盘；新版随后的派单会拿到同一个号，旧票正文与新票一起送达成员，需要按任务板现状甄别 | 新版跳过的序号对旧进程无害 | 旧进程失败派单留下的孤儿信封，同样会被新版的下一次派单撞号 | 旧版本升级前留下的孤儿信封不会被清理，对应任务号一经派单就一起送达 | 新版预留后中断的号不会被任何版本复用（预留已落盘、序号已加一）；已写出的孤儿信封因任务不存在，读箱时按陈旧丢弃 |
-| 06 | 旧进程先发通知再写停员板面，中断后可能没有恢复证据 | 旧进程会抹去未知的 `stopNotices`，随后新版只能返回 unknown | 旧写者抹键后丧失自动补发依据 | 升级前已停但无证据的成员不自动修复 | 回退后新版停员证据被旧写者丢弃，不承诺跨版本恰一次 |
+| 暂停任务绑定 | 旧发方仍把来信绑到数组第一张，新收方对绑到暂停任务的照常送达 | 无绑定的来信在旧收方仍现行；绑到暂停任务的仍被丢弃 | 不涉及 | 已落 `discardedAt` 的来信不复活 | 无 |
+| 解除顺序 | 旧进程的解除恢复原状态，不带顺序信息 | 排队成的已认领任务在旧进程下按普通已认领处理，没有顺序提示 | 两种解除结果都合法 | 存量的两张执行单不自动拆 | 排队任务失去顺序提示 |
+| 邮箱锁 | 旧进程仍无锁追加，可被新进程的改写吞掉 | 同左 | 同左 | 无 | 无 |
+| 旧连接与票据 | 旧进程不校验绑定，旧连接照常操作 | 旧票据在旧进程仍可覆盖绑定 | 同左 | 无 | 新版拒绝过的旧连接恢复可用 |
+| 派单半提交 | 旧进程的失败派单可能留下孤儿信封而序号没有落盘；新版随后的派单会拿到同一个号，旧票正文与新票一起送达成员，需要按任务板现状甄别 | 新版跳过的序号对旧进程无害 | 旧进程失败派单留下的孤儿信封，同样会被新版的下一次派单撞号 | 旧版本升级前留下的孤儿信封不会被清理，对应任务号一经派单就一起送达 | 新版预留后中断的号不会被任何版本复用（预留已落盘、序号已加一）；已写出的孤儿信封因任务不存在，读箱时按陈旧丢弃 |
+| 审阅、审批与回投 | 旧进程仍可能越轴、误投、落箱已否决结果、重开终态或夺队长；新版识别既有结果与冲突，不盲认领 | 新错误只在工具结果中；旧进程不受新授权规则约束 | 不承诺跨版本恰一次 | 不自动修复，不宣称安全 | 新版拒绝过的旧路径恢复旧行为 |
+| 请求观察面 | 旧进程的摘录与预览会落盘；新版读取面对所有持久回复摘录一律替换，审批前请求观察面固定遮蔽 | 旧版仍可生成原摘录 | 不保证两版展示一致 | 不批量改写既有摘录 | 旧版可再次显示原摘录 |
+| peer 信封 | 旧渲染文本由新版接收方重建；只升级发送方不能保证收端外层安全 | 新文本对旧版只是正文 | 两版各按自己的解析与重建规则处理 | 不迁移队列 | 旧版不执行新版的重建与降级清理 |
+| 票据、身份与改名 | 旧注册/钩子仍可能越权；新钩子拒绝后旧票仍可能被旧服务消费 | 新判据不能约束旧进程 | 被覆盖身份不自动还原 | 旧请求不自动接续 | 旧进程恢复旧授权口径 |
+| 停员补件 | 旧进程先发通知再写停员板面，中断后可能没有恢复证据 | 旧进程会抹去未知的 `stopNotices`，随后新版只能返回 unknown | 旧写者抹键后丧失自动补发依据 | 升级前已停但无证据的成员不自动修复 | 回退后新版停员证据被旧写者丢弃，不承诺跨版本恰一次 |
+| 提交顺序 | 旧接管/清扫仍可先通知 | 新次序不被旧进程执行 | 不补历史回执 | 半提交不自动迁移 | 旧次序重新生效 |
+| 零写入采样 | 缓存可由其他进程刷新 | 旧 doctor/checkpoint 仍写 | 零写入只归因当前调用 | 不清理既有缓存 | 旧进程继续写缓存 |
+| 版本文档 | 文档与版本号不改变旧进程行为 | 同左 | 不改变并发结果 | 历史公开文字按范围处理 | 同左 |
 
-每个会话一个长驻的服务进程；所有参与同一状态根的旧进程退出以后，才能依赖本版的新约束。
+钩子与 MCP server 随新会话、新无头回合启动；已经运行的旧进程可能继续持旧规则。所有参与同一状态根的旧进程退出以后，才能依赖本版的新约束。格式兼容、旧数据可读、全部进程执行新授权规则是三个不同结论；旧钩子是否继续生效取决于其启动时加载的插件目录，不能统称「旧版钩子」。peer 外层重建发生在接收方，发送方升级本身不会改写已经发出的正文。
 
 ## 22. v0.10.11 增量：恢复目标、注入记账、收件找回与发布安全
 
@@ -2024,25 +2070,25 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 ### 23.1 审阅、审批与请求观察面
 
 - `xc_review` 的 `ids` 省略与显式空数组不再同义：省略时处理所选轴全部，显式 `ids:[]` 零操作、零审计。两执行门同时要求所选轴与「ids 省略或该轴路由非空」；单轴调用不修改另一轴文件或审计。省略 `axis` 的既有兼容口径不变，显式非法轴仍拒绝。
-- 队内 held list 在读取前后复验当前成员与 SID；同名新供给取代旧持有者后，旧连接不返回新持有者 held 正文。已捕获的队内身份错误先于 peer 列表、显式 ID 路由与任何 peer 修改返回；peer 轴不加队内闸，仍独立审阅。
+- 队内 held list 在读取前后复验当前成员与 SID；同名新供给取代旧持有者后，旧连接不返回新持有者 held 正文。已捕获的队内身份错误先于 peer 列表、显式 ID 路由与任何 peer 修改返回；peer 轴不加队内闸，仍独立审阅。队内 list 的团队锁等待上限为 15 秒，超时只把 team 轴标记为不可用，不遮蔽已捕获的队内身份错误。
 - 队内 held 的 list/accept/discard 响应只作观测：兼容 `team.messages` 与顶层 `messages` 中的所有持久 `replyToExcerpt` 一律替换为共享固定占位，旧 held `tool_request` 正文（含 args）替换为审批门控固定占位；普通 held 正文保持可审阅。accept/discard 移动的是原消息，不写回遮蔽值，获批后的门后正文读取行为不变。
 - 新请求只接受 `approvals/<requestId>.json`，写入点独立复验规范目标与 requestId。旧自定义审批路径保留只读兼容，工具轨拒绝写入，不自动迁移、不静默改投；待批清单始终保留这类旧数据行，并以 `approvalPathCanonical:false`、`approvalPathStatus`（missing/malformed/ok）与 `approvalDecision`（仅 ok 时）如实披露路径状态。
 - 「已回答」谓词为 executed/error，或 refused 且 `decidedBy` 不是门（`gate`）且已有 `resultMessageId`；无来源 refused 按已回答保守处理。门的拒绝（审批缺失、被拒、过期）不算回答，批准后可以复活。台账不把门写的回执记成 `resultMessageId`。approve/deny 写前拒绝已回答请求，并复验 from/to 双方仍在册且未停员；缺席或停员返回 `request_party_not_member`，零审批文件、台账与回执写入。pending 与无结果门拒 refused 可重新审批或 deny；无有效批准时任何现任成员可 deny，已有有效批准仅现任 lead 可撤销。文件轨由用户直接改文件，不受工具轨角色门限制。
-- 请求帧先于截断与一般秘密遮蔽识别：审批前线程组标题、停员留档预览与两处回复父件摘录统一使用固定占位。读取面对持久 `replyToExcerpt` 使用保守占位，不宣称历史数据已修复；获批全文仍只从门后正文读取。
+- 请求帧先于截断与一般秘密遮蔽识别：审批前线程组标题、停员留档预览与两处回复父件摘录统一使用固定占位。读取面对所有持久 `replyToExcerpt` 一律替换为中性占位 `[回复摘录已省略]`，不宣称历史数据已修复；获批全文仍只从门后正文读取。
 
 ### 23.2 回投、唤醒与 peer 信封
 
-- `tool_result` 在团队锁内先核对在册与唯一请求人，非请求人返回 `tool_result_rejected/recipient_mismatch`，仅带 requestId/expectedFrom，零落箱、改账与唤醒。随后重读台账、纯校验审批文件/窗口、结果专用认领、普通 duplicate、追加与条件迁移；相同终态不同消息号不算成功。
+- `tool_result` 在团队锁内先核对在册与唯一请求人，非请求人返回 `tool_result_rejected/recipient_mismatch`；已拒绝（refused）台账的非请求人得 `request_not_approved`，仅带 requestId/expectedFrom，零落箱、改账与唤醒。随后重读台账、纯校验审批文件/窗口、结果专用认领、普通 duplicate、追加与条件迁移；相同终态不同消息号不算成功。
 - 确定未提交才删除本调用刚追加行，更新抛错不删，提交未知不盲删。追加到删除之间可能被无锁读者短暂观察，不承诺「从未可见」；过期/拒绝态审批收尾与产物清理在团队锁内，通知留锁外。
 - urgent 唤醒横幅为中性优先级提示；urgent 行动行明确「只提高优先级、不扩大权限」。队内唤醒只要有来源就写发送者与「不是本会话授权」，命中用户章时注明「发送会话用户原话，不是本会话授权」；非 urgent 保留归因但无横幅。无来源保持中性，steer 自身归因不变。重试只重放仍属目标、可投递、未撤、未作废、未读、租约已释放、仍现行且正文未变的消息，不二次消费章。
 - peer 完整转发包装仅对逐字节规范的完整包装整段剥离并按当前元数据重建，旧 origin、页脚与回信指引不继承，块外说明保留；CRLF 等近似规范或裸标记降级时不猜补，但仍清除旧归因页脚与回信指引。文件降级 hold 晋升保留 urgent/refs，wire 白名单与磁盘队列结构不变。
 
 ### 23.3 票据、注册、改名与停员
 
-- 欢迎票必须命中当前 provisioning、相同非空供给代次与非空目标 SID；当前成员行 SID 为空时允许首绑，非空时必须与票一致。普通票不得占 provisioning 行，且要求当前成员行非空 SID 与票一致。缺成员行（含首次建队）、欢迎票空代次、普通票空 SID、removed/failed 或读取失败均拒绝且不消费；授权结果为 `attempt-mismatch`（包括票据与成员行代次均为空、状态不符或代次不同）时报 `member_provision_superseded` 并记 `member-add-superseded`，其余授权原因按 `wake_ticket_not_authorized` 的实际 reason 分流；显式 `xc_identify` 对 removed 成员在票据授权前返回 `member_removed`。SessionStart 在 registry→team 组合锁内严格复验后才写名字索引、成员行、会话绑定标记与 peer 基记录；采纳锚移到绑定获准后，失败只条件回滚本票，未恢复时如实标 `ticketRolledBack:false` 且不承诺兜底可用，不复活已撤销票。
-- 输出前按成员归属过滤失配邮箱；消费章在组合锁内核 SID、成员状态、名字索引与消息收件人，removed/failed 不盖章。停员收尾例外只允许原停员会话读取明确指定的消息 id，缺成员、空 SID 或读失败默认拒绝。已停员会话的收尾消息只由 Stop 分批展示、每条仅一次；阻断 reason 的固定说明行与非阻断展示的行动提示均说明成员身份已停用、队内工具不可用且不要重试，不把停员收尾消息指向 `xc_read`；展示回执只写 `guardAt`，不写 `readAt`/`consumedAt`，后续 Stop 与 PromptSubmit 不再重复注入已展示消息。
+- 欢迎票必须命中当前 provisioning、相同非空供给代次与非空目标 SID；当前成员行 SID 为空时允许首绑，非空时必须与票一致。普通票不得占 provisioning 行，且要求当前成员行非空 SID 与票一致。缺成员行（含首次建队）、欢迎票空代次、普通票空 SID、removed/failed 或读取失败均拒绝且不消费；授权结果为 `attempt-mismatch`（包括票据与成员行代次任一为空、状态不符或代次不同）时，显式 `xc_identify` 路径报 `member_provision_superseded` 并记 `member-add-superseded`，SessionStart 钩子路径只写 `wake-ticket-binding-skipped` 并带授权原因；普通票会话号不符走 `wake_target_rebound`，其余授权原因按 `wake_ticket_not_authorized` 的实际 reason 分流；显式 `xc_identify` 对 removed 成员在票据授权前返回 `member_removed`。SessionStart 在 registry→team 组合锁内严格复验后才写名字索引、成员行、会话绑定标记与 peer 基记录；采纳锚移到绑定获准后，失败只条件回滚本票，未恢复时如实标 `ticketRolledBack:false` 且不承诺兜底可用，不复活已撤销票。
+- 输出前按成员归属过滤失配邮箱；消费章在组合锁内核 SID、成员状态、名字索引与消息收件人，removed/failed 不盖章。停员收尾例外只允许原停员会话读取明确指定的消息 id，缺成员、空 SID 或读失败默认拒绝。已停员会话的收尾消息只由 Stop 分批展示、每条仅一次；阻断 reason 的固定说明行独立成行，非阻断展示的行动提示也独立成行；两处都说明成员身份已停用、队内工具不可用且不要重试，不把停员收尾消息指向 `xc_read`；展示回执只写 `guardAt`，不写 `readAt`/`consumedAt`，后续 Stop 与 PromptSubmit 不再重复注入已展示消息。
 - 无票注册不得借 names 缺项覆盖既有成员；空 SID 合法首次绑定与同 SID 幂等保留。peer 注册失败回滚前比较当前持有者，已易主则拒绝覆盖并披露 `register-rollback-refused`。
-- 任一方向存在尚未回答的转办时，双方均不得直接改名：pending/approved 与可重开的门拒 refused 都在途，executed/error 或带结果的成员辞谢不挡改名；拦阻时台账与消息零改。花名易主后旧请求失效，不自动接续，不新增跨会话授权。SessionStart 只有在本会话没有其他已绑花名时才提示原属花名已停用；已绑新名时输出已注册花名，同会话仍保持一个绑定。
+- 未终态或未回答辞谢的转办（pending/approved 与未回答的 refused）在途，任一方向在途时双方不得直接改名；executed/error/denied/expired，或已按共享谓词判定为已回答的辞谢不挡改名；拦阻时台账与消息零改。改名或接管后，插件不对旧的在途转办请求做任何自动处理（不迁移台账、不改投、不代为执行、不另发通知）：台账与邮箱消息都按成员键保留，同名接管后的持有者仍按成员键读取或回投旧请求（已批准且未读的旧请求帧照常留在该成员邮箱里），既有审批按请求号继续生效；已执行结果的回投仍按台账里的成员键投递，同名换会话不失效。SessionStart 只有在本会话没有其他已绑花名时才提示原属花名已停用；已绑新名时输出已注册花名，同会话仍保持一个绑定。
 
 ### 23.4 steer/compact、停员提交与只读采样
 

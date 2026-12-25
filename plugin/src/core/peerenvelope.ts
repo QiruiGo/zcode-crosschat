@@ -33,15 +33,14 @@
  *   when origin is user; agent stays the unwritten default — old peers unaffected);
  * - the attribution footer forks by origin (R-14): user-origin messages get
  *   PEER_FOOTER_USER_ORIGIN in paragraph-1 position (paragraphs 2/3 unchanged);
- * - forged detection (R-15-2): a body that CARRIES the envelope tag at all (a
- *   complete closed pair, an attribute-complete pair, a bare open tag, or a
- *   residual after ≤4 peel rounds) marks the payload `verified="false"` + a
- *   strong warning paragraph. v0.5.2（二番战 SEC-4）widened the rule: v0.5.0/v0.5.1
- *   only fired on markup that survived stripping, so the three shapes the DEMO
- *   promises to flag (闭对 / 全属性闭对 / 只有开标签) were all silently accepted —
- *   see {@link detectForgedEnvelope};
+ * - forwarding cleanup: only byte-canonical complete wrappers are structurally
+ *   stripped before the current queue metadata rebuilds the wrapper; CRLF and
+ *   other near-canonical shapes or bare markers degrade without guessing, while
+ *   stale attribution footers and reply guidance are still removed. Fence state
+ *   does not cross a wrapper boundary;
  * - the team-domain envelope family (`<crosschat-team-message>`, R-16) reuses the
- *   same strip / idempotency / forged mechanics with a parameterized tag;
+ *   parameterized tag strip and idempotent re-render; forged footer, reply and
+ *   banner cleanup lives in stripForgedTeamEnvelopeMarkup;
  * - queueItemToInjectBlock: shared queue-item → InjectBlock assembly for the
  *   three injection faces A/B/C (M4/M5 consume; layout itself lives in M1 budget).
  *
