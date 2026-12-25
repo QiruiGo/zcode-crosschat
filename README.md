@@ -20,7 +20,7 @@
 
 ### 第 1 步：下载并解包
 
-1. 打开 <https://github.com/QiruiGo/zcode-crosschat/releases>，下载资产 **`zcode-crosschat-<版本号>-prebuilt-slim.tar.gz`**（Release 页面默认列出最新版本；下文所有 `<版本号>` 都换成页面上显示的那串；v0.9.4 起生产包已裁掉 node_modules 与测试文件）。**保留原文件名**——随包发布的 `.sha256` 校验和按原名录，改名后校验会失败。
+1. 打开 <https://github.com/QiruiGo/zcode-crosschat/releases>，下载资产 **`zcode-crosschat-<版本号>-prebuilt-slim.tar.gz`**（Release 页面默认列出最新版本；下文所有 `<版本号>` 都换成页面上显示的那串）。预构建包按发布脚本裁包：包含运行所需的 `plugin/dist` 与插件资源，不含 `plugin/node_modules`、`src/**/*.test.ts` 或 `plugin/vitest.config.ts`；具体内容以对应 Release 资产为准。**保留原文件名**——随包发布的 `.sha256` 校验和按原名录，改名后校验会失败。
 2. （可选）校验完整性：在文件所在目录执行 `sha256sum -c zcode-crosschat-<版本号>-prebuilt-slim.tar.gz.sha256`（PowerShell 可用 `Get-FileHash` 对照 `.sha256` 文件里的值），期望输出 `OK`。
 3. 解包（Windows 10+ 自带 tar，PowerShell / Git Bash 均可）：
 
@@ -171,7 +171,7 @@ ZC plugins list
 | 工具 | 作用 |
 |---|---|
 | `xc_identify(name, sessionId, …)` | 注册/重绑/改名/接管（队内 + 跨会话两轴合一；`sessionId` 取钩子注入值；`takeover:true` 显式接管崩溃成员；peer 轴附 `kind`/`modeClass`/`contextChars`；可选 `duty` = 一句话职能声明，≤120 字符，落 `team.json` 成员行、改名/接管不丢，`xc_overview` 与 handoff 花名册可见；wakeToken 须匹配当前成员行与供给代次；名字索引缺项不释放已占用成员；任一方向有在途转办时禁止直接改名） |
-| `xc_dispatch(to, title, prompt, {acceptance, dependsOn, priority, delivery, writeKeys})` | 派发可检验任务；可选 `writeKeys` 声明写入资源键，回执与团队视图以真实任务对为准（组带 `pairs`、`taskIds` 上限 8、`pairs` 上限 64 与省略数），提示不拦、不锁、不授权；`priority`（high/normal/low）只影响取单顺序；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒；先建任务后落信封，信封失败回执 `committed:true`、同票重派补落；回执是投递时刻的状态；之后某条有没有被取走，拿 payload 的 `messageId` 调 `xc_read({scope:"mail", id, statusOnly:true})` 查一次；dispatch 不接收 urgent/steer/interrupt，这些未知参数会被 schema 剥离，不触发互斥拒绝（互斥拒绝适用于 xc_relay）；同一张票重复派发幂等（见下） |
+| `xc_dispatch(to, title, prompt, {acceptance, dependsOn, priority, delivery, writeKeys})` | 派发可检验任务；可选 `writeKeys` 声明写入资源键，回执与团队视图以真实任务对为准（组带 `pairs`、`taskIds` 上限 8、`pairs` 上限 64 与省略数），提示不拦、不锁、不授权；`priority`（high/normal/low）只影响取单顺序；`delivery:"mailbox"` 本次只落邮箱、不尝试唤醒；先建任务后落信封，信封失败回执 `committed:true`、同票重派补落；多张同票待落候选返回 `dispatch_recovery_ambiguous` 且零写入，需先人工对账；回执是投递时刻的状态；之后某条有没有被取走，拿 payload 的 `messageId` 调 `xc_read({scope:"mail", id, statusOnly:true})` 查一次；dispatch 不接收 urgent/steer/interrupt，这些未知参数会被 schema 剥离，不触发互斥拒绝（互斥拒绝适用于 xc_relay）；同一张票重复派发幂等（见下） |
 | `xc_claim(taskId)` | 原子认领 pending 任务，返回一次性 attemptId 凭证；blocked 不占可执行槽，但已有 claimed/in_progress 在途仍不能双线；解除时成员已有执行单则恢复为 claimed 并排队，认领闸不变；history 有续接说明时提示先读 journal，payload 条件性带 `continuationCount` |
 | `xc_report(taskId, attemptId, status, {result, error, evidence, note, urgent})` | 回报 in_progress / completed（证据=工作区内普通文件 + 现算 sha256 + 可选摘要）/ failed / blocked（原因必填）/ continuation（stale 撤销 attempt 的原认领者补交一次非空续接说明，只写任务日志、零回执零唤醒）；`note` 随本条回执投递、不另发消息，不与 continuation 同用；实际追加的回执条件性带 `messageId`；`urgent:true` = 插队回单（重要发现半截就报：回执 urgent 置顶 + 对创建者一次 urgent 唤醒尝试，收方回合进行中则只落邮箱、不打断、本次未唤醒；同一成员 10 分钟内最多 5 次，`XC_URGENT_REPORT_MAX` 可调）；blocked 恒 urgent 回执且不占该额度 |
 | `xc_read(scope, {id, field, offset, limit, thread, statusOnly})` | 统一分页读：inbox / mail / task / peer / peer-msg / journal / **handoff**（另只读展示工作树事实：当前目录的未提交统计，分支、提交与 stash 为整仓口径，检查点不列路径）；inbox 可选 `thread`（taskId 或消息 id）只消费该线索未读，窗口外保持未读；`statusOnly` 按消息 id 返回一条的投递状态，不读正文；回执 evidence 在 inbox 默认精简为条数/路径/sha256 摘要，任务当前（最近一次回报）的全文用 `xc_read({scope:"task", field:"evidence"})` 取，更早回执用 `scope=mail` 加消息 id 读 |
@@ -179,7 +179,7 @@ ZC plugins list
 | `xc_overview({view, history, offset, limit})` | 全景观测：任务板（team）/ peer 清单（peers）/ 面板（panel：成员+任务+容量+停滞+入站策略；team 视图另只读提示 `writeConflicts`）/ 时间线（timeline：engine.jsonl 尾部事件，`limit` 缺省 20、上限 100；`summary:"wake"` 附唤醒失败归并，按目标与原因分组、同票据去重，只读）/ 紧凑状态（status：任务七态计数+stalled+容量色+离线成员+checkpoint 年龄+未读+发出未读——v0.10.6：我发出且对方未知情的 queued/delivered 消息按收件人最老升序列 8 个，只读零写入，一眼瞭望）；capacity 块附唤醒闸状态（阻塞条件/下次重判/本窗 wake-deferred 计数） |
 | `xc_team(action, …)` | 指挥族：init / transfer / release / member-add / member-stop / idle / cancel / unblock / **checkpoint**（服务端落盘一份交接检查点；git 工作区追加第八章只读工作树事实（当前目录的未提交统计，分支、提交与 stash 为整仓口径，检查点不列路径）；`note`=写进检查点第 7 章的一句话；容量采样不写缓存）/ **compact**（v0.10.1，仅 lead：压缩一个空闲引擎成员的上下文，返回前后 token 数；无新检查点时默认先唤醒它去落检查点、不压，`force:true` 才强压）；预检后同名换会话返回 `compact_target_changed`，完成前换人时保留新标、不向新持有者通知/补醒，并披露原对象结果与 `objectChanged`）。已停员连接调用 init（含 takeover）得 `member_removed`；同名重供给为新持有者后按新对象判定。member-add 默认约 20 秒返回（名义软预算 20000ms；宿主侧实测另加 9–26ms 传输开销）；供给未完成时返回 `state:"provisioning"`（后台同进程续跑），终态在 `xc_overview({view:"team"})` 同名成员行与创建者邮箱可见；member-stop 先提交 removed/回池/停员证据，再按消息号补发创建者回执与停机帧，`noticeDelivery` 区分 complete/repaired/unknown |
 | `xc_review({action, axis, ids})` | 入站审阅（队内/跨会话两轴隔离区；省略 `ids` 只处理所选轴全部，显式 `ids:[]` 零操作零审计；`axis:"approval"` 用于转办审批，approve 仅现任 lead；pending/无结果辞谢可 deny，撤销有效批准仅现任 lead；已回答请求不重开；工具轨只写本请求专属审批路径，旧自定义路径只读） |
-| `xc_doctor` | 只读体检：插件版本、运行时、zcode 路径探测线索、容量采样（水位/标红规则；完整采样但不写缓存；免注册）、`hooks` 一节（版本分布与近 60 分钟活动计数） |
+| `xc_doctor` | 只读体检：插件版本、运行时、zcode 路径探测线索、容量采样（水位/标红规则；完整采样但不写缓存；免注册）、`hooks` 一节（版本分布与近 60 分钟活动计数）；`action:"secret-scan"` 按需只读扫描已存在的绝对状态根与 peer 根，跳过 `node_modules`、`.git`、`dist`，最多 5000 个文件、64 MiB（单文件 2 MiB），命中与跳过项均带 `root`（state/peer），返回该根下的相对路径、行列、规则号与首命中打码预览；预览只保留命中前上下文，不保留命中后内容；缺失、相对、不可读、超限与排除项均披露，状态根异常或扫描不完整时 `ok:false`，不写盘、不审计、不发消息、不唤醒 |
 
 所有工具做硬校验而非仅靠提示词纪律：未注册连接拒绝、目标必须在册、任务状态机非法转移拒绝、过期凭证硬拒、completed 缺证据拒收、证据必须是工作区内真实存在的**普通文件**且 sha256 与工具现算值一致、保留名注册拒绝、花名严格文法（全角/同形/路径符等会被静默归一到碰撞键的写法一律拒绝）、派单指定了受领人时仅限该受领人认领（not_assignee）；回池任务的受领指定一并清除，进入共享待领池；重复派发幂等去重。协议纪律（派发必须写验收标准、等待让位不轮询、认领失败不重试）由 `crosschat` 技能承载，随安装自动进入会话。
 
@@ -200,7 +200,7 @@ ZC plugins list
 | `max_members` | `8` | 活成员上限（lead、failed、removed 不计）。触顶时报错 `team_at_member_cap`，payload 分报 `activeMembers`（当前活成员数）与 `activeAfterAdd`（本次写入后的数目） |
 | `member_model` / `member_provider` / `member_reasoning` | 空 / 空 / 留空 | 新建成员会话的模型与推理档位（`member_reasoning` 进程级 env 不生效——由插件设置经 manifest 注入，见「lead-成员团队自动开工」节生效口径） |
 | `member_bootstrap_timeout_ms` | `300000` | 建员等待欢迎回合上限（毫秒）。超时判据随 provisioning 记录落盘（deadline=本值+60s 宽限）：lead 的 MCP server 中途死亡也不会让成员永久卡 provisioning——后续 `xc_team member-add` 调用或任一存活会话的回合钩子把过期记录清扫为 failed（审计 `member-provision-timeout`、名额释放、同名重试干净接管）。高级 env `XC_MEMBER_ADD_SOFT_BUDGET_MS` 缺省 20000，仅控制工具返回；默认约 20 秒返回，宿主侧实测另加 9–26ms 传输开销。设得接近或超过宿主工具时限会使超时问题重现 |
-| `inbound_mode` | `accept` | 队内自由消息入站裁决：accept / hold / refuse（协议帧不受影响）。仅未配置时默认 accept；非法值或策略文件损坏一律隔离并审计 |
+| `inbound_mode` | `accept` | 队内自由消息入站裁决：accept / hold / refuse（协议帧不受影响）。仅缺省、空/空白、`unset` 或插件清单声明的完整占位符按未设置默认 accept；合法 `policy.json` 优先：没有合法策略文件时，非法环境值一律隔离；有合法策略文件时以文件为准，被覆盖的非法环境值只记审计。损坏或不可读策略文件一律隔离并审计，异常诊断只展示短安全值或码点数 |
 | `stale_task_minutes` | `30` | 在途任务超时无更新且无在途唤醒 → 清扫回 pending 并给创建者 pending 回执（原因 `stale-swept`；blocked 不在清扫域）。**`0`/负数/非数字 = 回落缺省 30min**（不是立即清扫、也不是关闭清扫；想调小窗口就设正值，如 `1`） |
 | `cross_session_inbound` | 空 | 跨会话入站用户层：accept / hold / refuse；与项目层/会话层取最严 |
 | `peer_receive` | `on` | 跨会话接收总开关：`off` 一律拒收 |
@@ -210,7 +210,7 @@ ZC plugins list
 
 ## 已知限制与威胁模型
 
-45 条已知限制（平台缺口、威胁模型边界与「不修行为」的如实声明；第 33–40 条覆盖 mailbox、blocked/续接、回执合并、工具边界提醒、只读审计/登记清理与状态根锚，以及 evidence 分页切分与唤醒降级审计判定两条已知边界；第 41–45 条覆盖写入资源声明、工作树事实、钩子版本观测、派单补偿与唤醒摘要）与 v0.6 口径威胁模型见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)（v0.9.4 B3 自 README 搬家：README 正文 ≤220 行预算，内容零丢失、逐条可比对）。
+48 条已知限制（平台缺口、威胁模型边界与「不修行为」的如实声明；第 33–40 条覆盖 mailbox、blocked/续接、回执合并、工具边界提醒、只读审计/登记清理与状态根锚，以及 evidence 分页切分与唤醒降级审计判定两条已知边界；第 41–48 条覆盖写入资源声明、工作树与检查点事实、钩子版本观测、派单补偿、唤醒摘要、只读密钥扫描与无会话号钩子边界）与 v0.6 口径威胁模型见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)（v0.9.4 B3 自 README 搬家：README 正文 ≤220 行预算，内容零丢失、逐条可比对）。
 
 ## 版本记录
 
