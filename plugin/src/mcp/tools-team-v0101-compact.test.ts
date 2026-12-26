@@ -650,23 +650,41 @@ describe("v0.10.13：compact 对检查点归属的独立核验", () => {
     expect(await compactCalls()).toHaveLength(0);
   });
 
-  it("force:true 可跳过归属闸，但返回与通知不引用归属不符的检查点路径", async () => {
+  it.each([
+    {
+      ownership: "mismatch",
+      oldSessionId: "sess_m1",
+      notice: "最新检查点：磁盘上有检查点，但不属于当前会话，本次 force 未依据它。",
+      receipt: "; checkpoint on disk not used (force: ownership mismatch)",
+    },
+    {
+      ownership: "unknown",
+      oldSessionId: null,
+      notice: "最新检查点：磁盘上有检查点，但归属无法确认，本次 force 未依据它。",
+      receipt: "; checkpoint on disk not used (force: ownership unknown)",
+    },
+  ])("force:true 跳过归属闸时如实说明 $ownership 检查点且不引用其路径", async ({ ownership, oldSessionId, notice, receipt }) => {
     const started = NOW() - 2 * MIN;
     await switchMemberToNewSession("m1", "sess_new_holder", started);
-    const oldPath = await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: "sess_m1" });
+    const oldPath = await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: oldSessionId });
     vi.mocked(compactMemberSession).mockImplementation(async () => ({ preCompactTokenCount: 9, postCompactTokenCount: 4, durationMs: 1 }));
     const { result, payload } = await compact("m1", { force: true });
     expect(result.isError).toBeFalsy();
-    expect(payload).toMatchObject({ checkpointOwnership: "mismatch", force: true });
+    expect(payload).toMatchObject({ checkpointOwnership: ownership, force: true });
     expect(payload["checkpointPath"]).toBeUndefined();
-    expect(String(result.content[0]?.text)).not.toContain(oldPath);
+    const resultText = String(result.content[0]?.text);
+    expect(resultText).toContain(receipt);
+    expect(resultText).not.toContain(oldPath);
+    expect(resultText).not.toContain("no checkpoint on disk (force)");
     const mail = await mailboxOf("m1");
     expect(mail).toHaveLength(1);
+    expect(mail[0]!.content).toContain(notice);
+    expect(mail[0]!.content).toContain("下一回合先查收邮箱未读并按任务板续作");
     expect(mail[0]!.content).not.toContain(oldPath);
-    expect(mail[0]!.content).toContain("未依据检查点");
+    expect(mail[0]!.content).not.toContain("先读该检查点");
     const compacted = auditOf(await auditEvents(), "member-compacted");
     expect(compacted).toHaveLength(1);
-    expect(compacted[0]).toMatchObject({ checkpointOwnership: "mismatch" });
+    expect(compacted[0]).toMatchObject({ checkpointOwnership: ownership, force: true });
     expect(compacted[0]["checkpointPath"]).toBeUndefined();
   });
 });
@@ -800,10 +818,12 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     vi.mocked(compactMemberSession).mockImplementation(async () => ({ preCompactTokenCount: 10, postCompactTokenCount: 2, durationMs: 1 }));
     const { result, payload } = await compact("m1", { force: true });
     expect(result.isError).toBeFalsy();
+    expect(payload).toMatchObject({ checkpointOwnership: "none", force: true });
     expect(payload["checkpointPath"]).toBeUndefined();
+    expect(String(result.content[0]?.text)).toContain("; no checkpoint on disk (force)");
     const mail = await mailboxOf("m1");
     expect(mail).toHaveLength(1);
-    expect(mail[0]!.content).toContain("无（本次 force 未依据检查点）");
+    expect(mail[0]!.content).toContain("最新检查点：无（本次 force 未依据检查点）。");
     expect(mail[0]!.content).not.toContain("先读该检查点");
     expect(mail[0]!.content).toContain("任务板");
     expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();

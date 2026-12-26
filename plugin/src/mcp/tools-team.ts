@@ -3639,11 +3639,14 @@ export async function handleTeamCompact(
       `你的上下文已被主控 ${me.agentKey} 于 ${new Date(now).toISOString()} 压缩（xc_team compact，`
       + `${args.force === true ? "force" : "有新检查点"}）。`
       + `token ${tokensSummary}。`
-      // 评审 F15：force 且磁盘无检查点时前后半句自相矛盾（「无，本次 force 未依据检查点」
-      // 接「先读该检查点」）——按有无检查点分叉措辞。
+      // force 跳过闸时，通知按检查点归属如实说明；归属不符或无法确认时不引用路径。
       + (checkpointPath !== undefined
         ? `最新检查点：${checkpointPath}。下一回合先读该检查点再继续（xc_read({scope:"handoff"}) 亦可）。`
-        : `最新检查点：无（本次 force 未依据检查点）。下一回合先查收邮箱未读并按任务板续作（接手包 xc_read({scope:"handoff"}) 亦可）。`)
+        : checkpointOwnership === "mismatch"
+          ? `最新检查点：磁盘上有检查点，但不属于当前会话，本次 force 未依据它。下一回合先查收邮箱未读并按任务板续作（接手包 xc_read({scope:"handoff"}) 亦可）。`
+          : checkpointOwnership === "unknown"
+            ? `最新检查点：磁盘上有检查点，但归属无法确认，本次 force 未依据它。下一回合先查收邮箱未读并按任务板续作（接手包 xc_read({scope:"handoff"}) 亦可）。`
+            : `最新检查点：无（本次 force 未依据检查点）。下一回合先查收邮箱未读并按任务板续作（接手包 xc_read({scope:"handoff"}) 亦可）。`)
       + "邮箱里的未读照常处理。";
     const notice = createMessage(me.agentKey, key, noticeText, { deliveryClaimedAt: now });
     const warnings: string[] = [];
@@ -3753,7 +3756,13 @@ export async function handleTeamCompact(
     return okResult(
       `Member "${key}" context compacted by lead: tokens ${tokensSummary}`
         + `${outcome.truePostCompactTokenCount !== undefined ? ` (host truePost ${outcome.truePostCompactTokenCount})` : ""}`
-        + `${checkpointPath !== undefined ? `; checkpoint ${checkpointPath}` : "; no checkpoint on disk (force)"}`
+        + (checkpointPath !== undefined
+          ? `; checkpoint ${checkpointPath}`
+          : checkpointOwnership === "mismatch"
+            ? "; checkpoint on disk not used (force: ownership mismatch)"
+            : checkpointOwnership === "unknown"
+              ? "; checkpoint on disk not used (force: ownership unknown)"
+              : "; no checkpoint on disk (force)")
         + `${noticeSummary}; audit member-compacted.`
         + clearFailureSummary
         + catchUpSummary,
