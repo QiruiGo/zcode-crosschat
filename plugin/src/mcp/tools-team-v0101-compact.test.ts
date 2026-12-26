@@ -829,7 +829,10 @@ describe("v0.10.1 G-26：并发与互斥（评审 F6/F12/F24/F14/F5/F1）", () =
       expect(result.isError).toBeFalsy();
       expect(payload).toMatchObject({ name: "m1", preCompactTokenCount: 7, postCompactTokenCount: 3 });
       expect(payload["error"]).toBeUndefined();
-      expect(payload["warnings"]).toEqual([expect.stringContaining("完成通知没能写进成员邮箱：团队锁被占用")]);
+      expect(payload["warnings"]).toEqual([
+        "完成通知没能写进成员邮箱：团队锁被占用；锁释放后不会自动补写，成员不会自动得知，主控需自行告知或等下次唤醒。",
+        "清标记失败，且无法核对对象：未补唤醒；未写完成通知；请主控核对成员行后再处理。",
+      ]);
       expect(payload["noticeMessageId"]).toBeUndefined();
       // 失败事实留痕
       const cleared = auditOf(await auditEvents(), "member-compact-flag-clear-failed");
