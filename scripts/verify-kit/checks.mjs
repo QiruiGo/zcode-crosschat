@@ -60,6 +60,11 @@ export function flattenSchemas(schemas, prefix = '', required = [], out = new Ma
   }
   return out;
 }
+/** 字符串或排序后的字符串数组；任一侧无 type 时不比较。 */
+const normalizedType = (field) => {
+  const value = field?.type;
+  return typeof value === 'string' || Array.isArray(value) && value.every((item) => typeof item === 'string') ? JSON.stringify(Array.isArray(value) ? [...value].sort() : value) : null;
+};
 /** 纯 schema 对拍，便于不构建直接验证兼容方向。 */
 export function compareSchemas(currentTools, baseTools) {
   const current = new Map(currentTools.map((t) => [t.name, t.inputSchema]));
@@ -73,6 +78,8 @@ export function compareSchemas(currentTools, baseTools) {
       const newField = newFields.get(path);
       if (!newField) { failures.push(`${tool}.${path}: 参数被删除`); continue; }
       if (newField.required !== oldField.required) failures.push(`${tool}.${path}: 由${oldField.required ? '必填' : '可选'}改为${newField.required ? '必填' : '可选'}`);
+      const oldType = normalizedType(oldField), newType = normalizedType(newField);
+      if (oldType !== null && newType !== null && oldType !== newType) failures.push(`${tool}.${path}: 类型由 ${oldField.type} 改为 ${newField.type}`);
       if (Array.isArray(oldField.enum)) {
         const values = new Set(Array.isArray(newField.enum) ? newField.enum : []);
         for (const value of oldField.enum) if (!values.has(value)) failures.push(`${tool}.${path}: 枚举值被收窄或删除 ${JSON.stringify(value)}`);
@@ -96,7 +103,7 @@ export function checkA19(root, base, strictLegacy = false) {
   const rules = [
     ['Windows 盘符路径', /\b[A-Za-z]:[\\/][A-Za-z_\-.]/],
     ['类 Unix 用户目录', /\/(?:Users|home)\/[A-Za-z]/],
-    ['凭据形状 sk-', /sk-[A-Za-z0-9]{16,}/],
+    ['凭据形状 sk-', /\bsk-[A-Za-z0-9_-]{16,}/],
     ['凭据形状 ghp_', /ghp_[A-Za-z0-9]{20,}/],
     ['凭据形状 github_pat_', /github_pat_[A-Za-z0-9_]{20,}/],
     ['凭据形状 AKIA', /AKIA[0-9A-Z]{16}/],
@@ -160,12 +167,25 @@ export function checkA20(root, base) {
   const envOf = (dir) => [...new Set(sourceFiles(dir).flatMap((rel) => [...text(dir, rel).matchAll(/\bXC_[A-Z0-9_]+\b/g)].map((m) => m[0])))].sort();
   const currentEnv = envOf(root);
   const detail = { dependencies: actual, expectedDependencies: expected, requiredFiles: required, env: currentEnv };
+  const configKeys = (dir) => {
+    const keys = [];
+    for (const rel of ['plugin/.zcode-plugin/plugin.json', 'marketplace.json']) {
+      if (!existsSync(join(dir, rel))) continue;
+      const config = readJson(join(dir, rel));
+      for (const key of Object.keys(config.userConfig ?? {}).sort()) keys.push(`${rel}:${key}`);
+    }
+    return keys.sort();
+  };
   if (base) {
+    const currentConfig = configKeys(root), baseConfig = configKeys(base);
+    const addedConfigKeys = currentConfig.filter((key) => !baseConfig.includes(key));
+    const deletedConfigKeys = baseConfig.filter((key) => !currentConfig.includes(key));
     const baseEnv = envOf(base);
     const addedEnv = currentEnv.filter((name) => !baseEnv.includes(name));
     const undocumented = addedEnv.filter((name) => !text(root, 'docs/PROTOCOL.md').includes(name));
-    Object.assign(detail, { baseEnv, addedEnv, undocumentedEnv: undocumented });
+    Object.assign(detail, { baseEnv, addedEnv, undocumentedEnv: undocumented, baseConfigKeys: baseConfig, addedConfigKeys, deletedConfigKeys });
     if (undocumented.length) failures.push({ reason: '新增环境变量缺少协议文档', names: undocumented });
   }
-  return result('A20', failures.length ? 'fail' : 'pass', failures.length ? JSON.stringify(failures) : `运行时依赖、必填配置与环境变量增量检查通过`, { ...detail, failures });
+  const configSummary = base ? `；新增配置键 ${detail.addedConfigKeys.length} 个` : '';
+  return result('A20', failures.length ? 'fail' : 'pass', failures.length ? JSON.stringify(failures) : `运行时依赖、必填配置与环境变量增量检查通过${configSummary}`, { ...detail, failures });
 }

@@ -33,7 +33,7 @@ const outDir = join(repoRoot, ".scratch-release");
 
 function run(cmd, cmdArgs, opts = {}) {
   // shell:true 用于解析 Windows 的 npm.cmd；本仓路径不含空格（<仓库路径>）。
-  const r = spawnSync(cmd, cmdArgs, { stdio: "inherit", shell: process.platform === "win32", ...opts });
+  const r = spawnSync(cmd, cmdArgs, { stdio: "inherit", shell: process.platform === "win32", ...opts, windowsHide: true });
   if (r.status !== 0) {
     console.error(`pack-release: 命令失败（exit=${r.status}）: ${cmd} ${cmdArgs.join(" ")}`);
     process.exit(r.status ?? 1);
@@ -75,6 +75,7 @@ async function stdioToolsList(serverPath, workspace, timeoutMs = 30_000) {
   //  场景根路径若含 .crosschat 段，建场景时直接失败并清理。
     cwd: workspace.cwd,
     env: workspace.env,
+    windowsHide: true,
   });
   let stderrText = "";
   child.stderr.on("data", (d) => { stderrText += String(d); });
@@ -124,7 +125,7 @@ async function stdioToolsList(serverPath, workspace, timeoutMs = 30_000) {
 // 0. 参数与 tag 校验
 check(tag && /^v\d+\.\d+\.\d+$/.test(tag), "用法: node scripts/pack-release.mjs v<x.y.z> [--keep-stage]");
 const ver = tag.slice(1);
-const gitRev = spawnSync("git", ["rev-parse", `${tag}^{commit}`], { encoding: "utf8", cwd: repoRoot });
+const gitRev = spawnSync("git", ["rev-parse", `${tag}^{commit}`], { encoding: "utf8", cwd: repoRoot, windowsHide: true });
 check(gitRev.status === 0, `tag ${tag} 不存在（先完成版本冻结与 git tag，见 docs/RELEASING.md）`);
 const releaseSha = gitRev.stdout.trim();
 console.log(`pack-release: tag=${tag} commit=${releaseSha}`);
@@ -213,7 +214,7 @@ try {
   await runIsolatedSmoke(smoke, async () => {
     const probe = spawnSync(process.execPath, ["--input-type=module", "-e",
       `await import(${JSON.stringify(pathToFileURL(join(stage, "plugin/dist/mcp/server.mjs")).href)}); console.log("IMPORT_OK");`,
-    ], { encoding: "utf8", timeout: 30000, cwd: smoke.cwd, env: smoke.env });
+    ], { encoding: "utf8", timeout: 30000, cwd: smoke.cwd, env: smoke.env, windowsHide: true });
     if (probe.status !== 0 || !(probe.stdout ?? "").includes("IMPORT_OK")) {
       throw new Error(`dist import 冒测失败: ${probe.stderr}`);
     }
@@ -246,12 +247,14 @@ const packed = spawnSync(tarCommand, ["-czf", assetName, ...archiveArgs(assetNam
   cwd: outDir,
   encoding: "utf8",
   env: tarEnv,
+  windowsHide: true,
 });
 check(packed.status === 0, `tar 打包失败（exit=${packed.status}）: ${packed.stderr}`);
 const tarListing = spawnSync(tarCommand, ["-tvzf", assetName], {
   cwd: outDir,
   encoding: "utf8",
   env: tarEnv,
+  windowsHide: true,
 });
 check(tarListing.status === 0, `tar 清单读取失败（exit=${tarListing.status}）: ${tarListing.stderr}`);
 check(tarOwnersAreZero(tarListing.stdout ?? ""), "tar 清单无法确认属主为 0/0");

@@ -66,11 +66,13 @@ try { lib.cleanupMutationCopy(tempDir, join(tempDir, 'plugin/node_modules')); } 
 const durationMs = Date.now() - started;
 const counts = { pass: 0, fail: 0, unverified: 0 };
 for (const item of results) counts[item.status]++;
-const report = { generatedAt: new Date().toISOString(), durationMs, root: options.root, base: options.base || null, extraConfig: options.extraConfig || null, strictLegacy: options.strictLegacy, counts, results };
+const notes = options.extraConfig ? [] : ['未提供 --extra-config：项目专有检查未运行'];
+const report = { generatedAt: new Date().toISOString(), durationMs, root: options.root, base: options.base || null, extraConfig: options.extraConfig || null, strictLegacy: options.strictLegacy, notes, counts, results };
 if (options.json) { mkdirSync(dirname(options.json), { recursive: true }); writeFileSync(options.json, `${JSON.stringify(report, null, 2)}\n`, 'utf8'); }
 const width = Math.max(4, ...results.map((item) => item.id.length));
 console.log('编号      状态       一句话');
 for (const item of results) console.log(`${item.id.padEnd(width)}  ${item.status.padEnd(10)}  ${item.summary.replace(/\s+/g, ' ')}`);
 console.log(`合计：pass ${counts.pass}，fail ${counts.fail}，unverified ${counts.unverified}；耗时 ${(durationMs / 1000).toFixed(1)} 秒`);
 if (options.json) console.log(`JSON：${options.json}`);
+for (const note of notes) console.log(note);
 process.exit(counts.fail > 0 ? 1 : counts.unverified > 0 && options.strict ? 2 : 0);
