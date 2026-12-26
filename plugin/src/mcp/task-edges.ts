@@ -1067,7 +1067,7 @@ export async function sweepStaleTasksOnce(deps: ToolDeps, now: number = Date.now
  * v0.7 C6/C7（DESIGN-V0.7 §2.5/§2.6/§3.3，M3）：转办台账节拍——过期标记 + 回投 +
  * 终态清理。与 {@link sweepStaleTasksOnce} 同一个 setInterval 节拍（无新定时器），
  * 锁内过期、锁外回投：台账过期迁移在团队锁内；回投与主控收尾在锁外自动取团队锁，
- * 带等待预算并逐条隔离失败（不影响任务清扫，下轮重算）：
+ * 带等待预算并逐条隔离失败（不影响任务清扫；通知段失败的条目只审计、不重试）：
  *
  * 1. **过期**（§2.6 R5）：pending/approved 且 now ≥ expiresAt 的台账标 expired，
  *    回投请求方 `tool_result{status:"refused", reason:"request expired"}`（A 不在线
@@ -1110,40 +1110,79 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
       const cleaned = await cleanupToolArtifacts(stateRoot, now);
       return { expiredList, closed, cleaned };
     });
+    // 通知段逐条容错：单条失败只审计、不重试，其余条目照常处理。
     for (const ledger of outcome.expiredList) {
-      const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
-      const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
-      // 先记回执号再落箱：审计日志缺失或随后写入失败都不能把引擎回执变成执行方结果。
-      const recorded = await updateToolRequest(stateRoot, ledger.requestId, (current) => ({ ...current, gateReceiptMessageIds: appendGateReceiptMessageId(current, msg.id) }));
-      if (recorded === undefined) continue;
       try {
-        await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
+        const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
+        const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
+        // 先记回执号再落箱：审计日志缺失或随后写入失败都不能把引擎回执变成执行方结果。
+        let recorded: ToolRequestLedger | undefined;
+        let receiptFailure: string | undefined;
+        try {
+          recorded = await updateToolRequest(stateRoot, ledger.requestId, (current) => ({ ...current, gateReceiptMessageIds: appendGateReceiptMessageId(current, msg.id) }));
+          if (recorded === undefined) receiptFailure = `台账读不回: requestId=${ledger.requestId}`;
+        } catch (error) {
+          receiptFailure = `台账回执号写失败: requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`;
+        }
+        if (receiptFailure !== undefined) {
+          await logEngineEvent(stateRoot, {
+            event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+            to: ledger.from, kind: 'tool-expired', error: receiptFailure,
+          });
+          // 请求方回执失败不依赖 lead 收尾；已通知过的 lead 仍补终态。
+          if (ledger.approvalNotifiedAt !== undefined) {
+            try {
+              await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+            } catch (error) {
+              await logEngineEvent(stateRoot, {
+                event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+                to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+              });
+            }
+          }
+          continue;
+        }
+        try {
+          await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
+        } catch (error) {
+          // 任何追加失败都落审计并降级（错误原文进 error 字段）。
+          await logEngineEvent(stateRoot, {
+            event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+            to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+          });
+          continue;
+        }
+        await logEngineEvent(stateRoot, {
+          event: "tool-expired",
+          teamId: DEFAULT_TEAM_ID,
+          requestId: ledger.requestId,
+          from: ledger.from,
+          to: ledger.to,
+          tool: ledger.tool,
+          expiresAt: ledger.expiresAt,
+          receiptMessageId: msg.id,
+        });
+        // §3.3：lead 收过待批通知 → approval_result{expired} 收尾。
+        if (ledger.approvalNotifiedAt !== undefined) {
+          await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+        }
       } catch (error) {
-        // 任何追加失败都落审计并降级（错误原文进 error 字段）。
         await logEngineEvent(stateRoot, {
           event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
-          to: ledger.from, kind: 'tool-expired', error: String(error instanceof Error ? error.message : error),
+          to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
         });
-        continue;
-      }
-      await logEngineEvent(stateRoot, {
-        event: "tool-expired",
-        teamId: DEFAULT_TEAM_ID,
-        requestId: ledger.requestId,
-        from: ledger.from,
-        to: ledger.to,
-        tool: ledger.tool,
-        expiresAt: ledger.expiresAt,
-        receiptMessageId: msg.id,
-      });
-      // §3.3：lead 收过待批通知 → approval_result{expired} 收尾。
-      if (ledger.approvalNotifiedAt !== undefined) {
-        await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
       }
     }
     // §11.4（C7-B5）：通知过但停在拒绝态、窗口已关闭 → 收尾（不迁移台账）。
     for (const ledger of outcome.closed) {
-      await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+      try {
+        await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+      } catch (error) {
+        await logEngineEvent(stateRoot, {
+          event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+          to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+        });
+      }
     }
     const cleaned = outcome.cleaned;
     if (cleaned.ledgers.length > 0 || cleaned.approvals.length > 0) {
@@ -1158,7 +1197,7 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
     return { expired: outcome.expiredList.length, cleanedLedgers: cleaned.ledgers.length, cleanedApprovals: cleaned.approvals.length };
   } catch (error) {
     if (error instanceof LockBusyError) return empty;
-    // 永不抛出（清扫面纪律）：下轮节拍重算。
+    // 永不抛出（清扫面纪律）：锁内失败返回零计数；通知段失败已逐条审计、不重试。
     return empty;
   }
 }
