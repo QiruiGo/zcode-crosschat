@@ -101,7 +101,7 @@ import {
   type ToolRequestCheck,
 } from "../core/toolrelay.js";
 import { validateToolResultSubmission } from "../core/toolgate.js";
-import { createToolRequest, readToolRequest, transitionToolRequest } from "../core/toolledger.js";
+import { createToolRequest, readToolRequest, transitionToolRequest, type ToolRequestLedger } from "../core/toolledger.js";
 import { isCanonicalApprovalPath, isToolRequestAnswered } from "../core/toolapproval.js";
 import { sha256File, sanitizeEvidenceNote } from "./tools-tasks.js";
 import type { MessageRef } from "../core/types.js";
@@ -120,6 +120,13 @@ import type { ToolDeps } from "./core.js";
 
 /** v1 单队固定 default（与 tools.ts 同规）。 */
 const TEAM_ID = DEFAULT_TEAM_ID;
+
+/** Only these terminal receipts were recorded without a deliverable result message. */
+function isUndeliveredToolResult(ledger: ToolRequestLedger): ledger is ToolRequestLedger & { state: 'executed' | 'error' | 'refused' } {
+  return ledger.resultMessageId === undefined
+    && (ledger.state === 'executed' || ledger.state === 'error'
+      || (ledger.state === 'refused' && ledger.decidedBy === ledger.to));
+}
 
 /** v0.10.12-03: compare result meaning, not the retry's transport timestamp. */
 function sameToolResult(content: string, stored: TeamMessage): boolean {
@@ -960,10 +967,12 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             });
           }
           // Keep the existing frame-error priority outside the lock. Answered
-          // requests bypass this gate only to reach the result-specific claim.
+          // requests bypass this gate only to reach the result-specific claim;
+          // undelivered terminal retries are checked as approved submissions.
           const answered = isToolRequestAnswered(ledger);
-          if (!answered) {
-            const check = checkToolResultFrame(content, me.agentKey, ledger);
+          const undelivered = isUndeliveredToolResult(ledger);
+          if (!answered || undelivered) {
+            const check = checkToolResultFrame(content, me.agentKey, undelivered ? { ...ledger, state: 'approved' } : ledger);
             if (!check.ok) {
               await logEngineEvent(stateRoot, {
                 event: "tool-result-rejected", teamId: me.teamId, from: me.agentKey,
@@ -1207,9 +1216,14 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
               throw resultSubmissionError("invalid_frame", "tool_result.status must be ok, error, or refused", requestId);
             }
             const nextState = status === "ok" ? "executed" : status === "error" ? "error" : "refused";
+            const current = await readToolRequest(stateRoot, requestId);
+            const fromStates: Array<"approved" | "executed" | "error" | "refused"> = ["approved"];
+            if (current !== undefined && isUndeliveredToolResult(current)) {
+              fromStates.push(current.state);
+            }
             let next;
             try {
-              next = await transitionToolRequest(stateRoot, requestId, ["approved"], (ledger) => ({
+              next = await transitionToolRequest(stateRoot, requestId, fromStates, (ledger) => ({
                 ...ledger,
                 state: nextState,
                 decidedAt: lockedNow,
@@ -1277,23 +1291,38 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             }
             // Authorization is revalidated even for an identical retry: revocation
             // must win before the result-specific claim or ordinary duplicate check.
-            const approval = await validateToolResultSubmission(stateRoot, ledger, lockedNow);
+            const answered = isToolRequestAnswered(ledger);
+            // Executor refusals without a result are not "answered" by the shared
+            // predicate, but they use the same undelivered terminal receipt path.
+            const undelivered = isUndeliveredToolResult(ledger);
+            const approval = await validateToolResultSubmission(stateRoot,
+              undelivered ? { ...ledger, state: 'approved' } : ledger, lockedNow);
             if (!approval.ok) {
               const errorClass = approval.reason.startsWith('approval file malformed')
                 ? 'approval_file_malformed'
                 : approval.reason.replaceAll(" ", "_");
               throw resultSubmissionError(errorClass, approval.reason, ledger.requestId, undefined, { reason: approval.reason });
             }
-            const answered = isToolRequestAnswered(ledger);
-            if (answered) {
-              const history = await readMailbox(stateRoot, me.teamId, ledger.from);
-              const stored = history.find((entry) => entry.id === ledger.resultMessageId);
-              if (stored !== undefined && sameToolResult(content, stored)) {
-                return { delivered: "duplicate" as const, messageId: stored.id, toSessionId: recipient.sessionId };
+            if (answered || undelivered) {
+              // Only the undelivered predicate may bypass stored-result conflicts.
+              // All other ledgers keep the baseline conflict decision.
+              if (undelivered) {
+                if (recipient.state === 'removed') {
+                  return {
+                    delivered: "not_delivered" as const, messageId: null, requestId: ledger.requestId,
+                    idempotent: true as const,
+                  };
+                }
+              } else {
+                const history = await readMailbox(stateRoot, me.teamId, ledger.from);
+                const stored = history.find((entry) => entry.id === ledger.resultMessageId);
+                if (stored !== undefined && sameToolResult(content, stored)) {
+                  return { delivered: "duplicate" as const, messageId: stored.id, toSessionId: recipient.sessionId };
+                }
+                throw resultSubmissionError("request_result_conflict", "this request already has a different stored result", ledger.requestId);
               }
-              throw resultSubmissionError("request_result_conflict", "this request already has a different stored result", ledger.requestId);
             }
-            const frameCheck = checkToolResultFrame(content, me.agentKey, ledger);
+            const frameCheck = checkToolResultFrame(content, me.agentKey, undelivered ? { ...ledger, state: 'approved' } : ledger);
             if (!frameCheck.ok) {
               await logEngineEvent(stateRoot, {
                 event: "tool-result-rejected", teamId: me.teamId, from: me.agentKey,
@@ -1489,6 +1518,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           return { delivered: null, messageId: msg.id, toSessionId: recipient.sessionId, content };
         });
 
+        const idempotentRetry = "idempotent" in out && out.idempotent;
         if (stamp.hit) {
           await logEngineEvent(stateRoot, {
             event: "uservoice-hit",
@@ -1561,7 +1591,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         }
         // v0.10.12-03: result claims acknowledge the existing message; they do not
         // create a second message audit row. Ordinary chat duplicate auditing stays unchanged.
-        if (out.delivered === null || (out.delivered !== "duplicate" || toolFrameType !== "tool_result")) {
+        if (!idempotentRetry && (out.delivered === null || (out.delivered !== "duplicate" || toolFrameType !== "tool_result"))) {
           await logEngineEvent(stateRoot, {
             event: "message",
             teamId: me.teamId,
@@ -1601,7 +1631,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             delivered,
           });
         }
-        if (toolFrameType === "tool_result" && (delivered !== "duplicate" || ("compensated" in out && out.compensated))) {
+        if (!idempotentRetry && toolFrameType === "tool_result" && (delivered !== "duplicate" || ("compensated" in out && out.compensated))) {
           const frame: unknown = JSON.parse(content);
           await logEngineEvent(stateRoot, {
             event: "tool-executed",
