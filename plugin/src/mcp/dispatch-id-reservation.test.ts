@@ -212,12 +212,12 @@ function runChild(sender: "a" | "c"): Promise<Record<string, unknown>> {
 }
 
 describe("v0.10.13 派单写序与补偿", () => {
-  it("R1 任务板提交失败：板面与邮箱字节不变、无唤醒、回执报错", async () => {
+  it("任务板提交失败：板面与邮箱字节不变、无唤醒、回执报错", async () => {
     const expectedId = await failedDispatch();
     expect(expectedId).toContain("-t1");
   });
 
-  it("R2 任务板提交失败后同票重派：安全复用原号且无旧信封", async () => {
+  it("任务板提交失败后同票重派：安全复用原号且无旧信封", async () => {
     const expectedId = await failedDispatch();
     const next = await dispatch("RESERVED-TICKET", OLD_PROMPT);
     expect(next.isError).toBeFalsy();
@@ -227,7 +227,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(box[0]!.content).toContain(OLD_PROMPT);
   });
 
-  it("R3 正常路径：回执字段、落箱内容与唤醒次数保持不变", async () => {
+  it("正常路径：回执字段、落箱内容与唤醒次数保持不变", async () => {
     const res = await dispatch("normal-ticket", NEW_PROMPT);
     expect(res.isError).toBeFalsy();
     expect(payloadOf(res)).toMatchObject({ status: "pending", delivered: "mailbox", messageId: expect.any(String) });
@@ -242,7 +242,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(box[0]!.content).toBe(JSON.stringify({ type: "task-assignment", teamId: "default", title: "normal-ticket", prompt: NEW_PROMPT, acceptance: "" }));
   });
 
-  it("R4 任务板提交失败后读侧无孤儿，认领仍得 unknown task", async () => {
+  it("任务板提交失败后读侧无孤儿，认领仍得 unknown task", async () => {
     const taskId = await failedDispatch();
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(0);
     const claim = await core.xc_claim({ taskId }, "conn-a");
@@ -250,7 +250,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(JSON.stringify(payloadOf(claim))).toContain("unknown task");
   });
 
-  it("R5 并发同票：一个 created、一个 duplicate，恰一单一封", async () => {
+  it("并发同票：一个 created、一个 duplicate，恰一单一封", async () => {
     const results = await Promise.all([dispatch("same-ticket", OLD_PROMPT), dispatch("same-ticket", OLD_PROMPT, secondCore)]);
     expect(results.filter((r) => !r.isError && payloadOf(r)["delivered"] !== "duplicate")).toHaveLength(1);
     expect(results.filter((r) => !r.isError && payloadOf(r)["delivered"] === "duplicate")).toHaveLength(1);
@@ -258,7 +258,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
   });
 
-  it("R6 并发不同票：任务号不同，板上两张、信封两条", async () => {
+  it("并发不同票：任务号不同，板上两张、信封两条", async () => {
     const results = await Promise.all([dispatch("ticket-one", OLD_PROMPT), dispatch("ticket-two", NEW_PROMPT, secondCore)]);
     expect(results.every((r) => !r.isError)).toBe(true);
     expect(payloadOf(results[0]!)["taskId"]).not.toBe(payloadOf(results[1]!)["taskId"]);
@@ -269,7 +269,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(box.every((m) => isCurrentMail(team, m))).toBe(true);
   });
 
-  it("R7 任务板提交失败：序号与任务不变，下一单仍拿原号", async () => {
+  it("任务板提交失败：序号与任务不变，下一单仍拿原号", async () => {
     const before = (await readTeam(stateRoot, "default"))!;
     const expectedId = await failedDispatch();
     const after = (await readTeam(stateRoot, "default"))!;
@@ -279,7 +279,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(payloadOf(next)["taskId"]).toBe(expectedId);
   });
 
-  it("R8 信封落盘失败：已提交 pending、回执 committed:true、审计一条；同票重派补落", async () => {
+  it("信封落盘失败：已提交 pending、回执 committed:true、审计一条；同票重派补落", async () => {
     inject.failEnvelope = true;
     const failed = await dispatch("envelope-failure", OLD_PROMPT);
     inject.failEnvelope = false;
@@ -307,7 +307,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(inject.wakeHits).toBe(1);
   });
 
-  it("R9 任务板提交失败后重读：序号与磁盘一致且无任务", async () => {
+  it("任务板提交失败后重读：序号与磁盘一致且无任务", async () => {
     const before = (await readTeam(stateRoot, "default"))!;
     await failedDispatch();
     const reread = (await readTeam(stateRoot, "default"))!;
@@ -317,7 +317,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(reread.seq).toBe(disk.seq);
   });
 
-  it("R10 投递状态补写失败：回执披露 pending；同票重派复用原信封补写", async () => {
+  it("投递状态补写失败：回执披露 pending；同票重派复用原信封补写", async () => {
     inject.failBoard = "second";
     const first = await dispatch("state-write-failure", OLD_PROMPT);
     inject.failBoard = null;
@@ -342,7 +342,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(inject.wakeHits).toBe(1); // 首次补写失败不唤醒，仅本次补写成功后唤醒
   });
 
-  it("R16 来源尝试已换：不复用失效信封，新信封送达且旧信封留箱待丢弃", async () => {
+  it("来源尝试已换：不复用失效信封，新信封送达且旧信封留箱待丢弃", async () => {
     const team = (await readTeam(stateRoot, "default"))!;
     const source = makeTask(team, { title: "source", prompt: "source-attempt", createdBy: "a" }, Date.now());
     source.status = "in_progress";
@@ -393,7 +393,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect((await readMailbox(stateRoot, "default", "b"))[0]!.discardedAt).toEqual(expect.any(Number));
   });
 
-  it("R12 已认领任务同票重派：返回 duplicate、状态如实、零写入零唤醒", async () => {
+  it("已认领任务同票重派：返回 duplicate、状态如实、零写入零唤醒", async () => {
     const first = await dispatch("claimed-ticket", OLD_PROMPT);
     const taskId = payloadOf(first)["taskId"] as string;
     const team = (await readTeam(stateRoot, "default"))!;
@@ -416,7 +416,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(inject.wakeHits).toBe(0);
   });
 
-  it("R13 信封待落任务不可认领：dispatch_delivery_pending 零写入，补落后认领恢复", async () => {
+  it("信封待落任务不可认领：dispatch_delivery_pending 零写入，补落后认领恢复", async () => {
     inject.failEnvelope = true;
     const failed = await dispatch("claim-gate", OLD_PROMPT);
     inject.failEnvelope = false;
@@ -443,7 +443,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(payloadOf(claimed)["taskId"]).toBe(taskId);
   });
 
-  it("R14 补落声明不一致：披露 declarationMismatch，保留原 writeKeys 并审计 force", async () => {
+  it("补落声明不一致：披露 declarationMismatch，保留原 writeKeys 并审计 force", async () => {
     inject.failEnvelope = true;
     const failed = await core.xc_dispatch({ to: "b", title: "declaration-recovery", prompt: OLD_PROMPT, writeKeys: ["a"] }, "conn-a");
     inject.failEnvelope = false;
@@ -458,7 +458,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(events.filter((event) => event["event"] === "dispatch-recovered")).toHaveLength(1);
   });
 
-  it("R15 已读信封只补状态： recovered/envelopeReused 明示且不重复唤醒", async () => {
+  it("已读信封只补状态： recovered/envelopeReused 明示且不重复唤醒", async () => {
     inject.failBoard = "second";
     const first = await dispatch("read-envelope-recovery", OLD_PROMPT);
     inject.failBoard = null;
@@ -476,7 +476,7 @@ describe("v0.10.13 派单写序与补偿", () => {
     expect(await readMailbox(stateRoot, "default", "b")).toHaveLength(1);
   });
 
-  it("R11 两个进程同时派同票同收方：恰建一单、恰落一封", async () => {
+  it("两个进程同时派同票同收方：恰建一单、恰落一封", async () => {
     const results = await Promise.all([runChild("a"), runChild("c")]);
     expect(results.filter((r) => r["delivered"] !== "duplicate" && r["error"] === undefined)).toHaveLength(1);
     expect(results.filter((r) => r["delivered"] === "duplicate")).toHaveLength(1);

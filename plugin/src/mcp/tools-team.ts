@@ -3511,7 +3511,7 @@ export async function handleTeamCompact(
           const marked = await readTeam(stateRoot, me.teamId);
           if (marked === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
           const row = await requireCompactObjectLocked(stateRoot, marked, me, connectionKey, target);
-          // 评审 F1 锁内清扫：只清陈旧标记；新供给/另一操作的标记绝不代清。
+          // 锁内清扫：只清陈旧标记；新供给/另一操作的标记绝不代清。
           for (const m of marked.members) {
             const at = m.compactInProgressAt;
             if (at !== undefined && (now - at > COMPACT_IN_PROGRESS_STALE_MS || now - at <= -60_000)) {
@@ -3541,7 +3541,7 @@ export async function handleTeamCompact(
           // 评审 F5：清标记须**自兜错**——这把团队锁一旦抛（15s 等待耗尽/磁盘错误），
           // 不得顶替 compactMemberSession 的真实结果被外层报成 compact_failed；
           // 标记若因此残留，由新鲜窗 fail-open（wake.ts）+ 置位时锁内清扫 + member-add
-          // 重供给复位三层兜底（评审 F1）。清标失败另记，随后只读复核对象身份，
+          // 重供给复位三层兜底。清标失败另记，随后只读复核对象身份，
           // 不把残留标记本身误报成对象已变。落审计 best-effort（磁盘连审计也写不进时
           // 不再放大故障）。
           try {

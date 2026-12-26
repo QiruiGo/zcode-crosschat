@@ -52,7 +52,7 @@ describe("multiline failure evidence", () => {
 
   it("masks and truncates compact multiline failure evidence", () => {
     const credential = "sk-" + "abcdefghijklmnop";
-    const text = `{\n  "error": "Session not found: sid-b ${"x".repeat(300)} ${credential}"\n}\n`;
+    const text = `{\n  "error": "Session not found: sid-b ${credential} ${"x".repeat(300)}"\n}\n`;
     const evidence = findWakeFailureEvidence(text)!;
     expect(evidence).toHaveLength(200);
     expect(evidence).toContain("Session not found: sid-b");

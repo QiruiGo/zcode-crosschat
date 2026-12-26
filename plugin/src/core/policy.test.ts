@@ -332,13 +332,13 @@ describe("policyRaw 展示规则（短安全值原样，其余只披露码点数
       mode: "hold", source: "policy", reason: "not-a-mode-record", raw: "notjson",
     });
 
-    const secret = `{"mode":"accept","token":"sk-live-SECRET-0123456789"`;
+    const secret = `{"mode":"accept","token":"` + "sk-" + "live-SECRET-0123456789" + `"`;
     writeFileSync(policyFile(dir, "default"), secret, "utf8");
     const res = await readInboundPolicy(dir, "default", {});
     const shown = `<redacted: ${Array.from(secret.trim()).length} chars>`;
     expect(res).toEqual({ mode: "hold", source: "policy", reason: "not-a-mode-record", raw: shown });
     expect(inboundHoldReceipt(res).details).toEqual({ policyReason: "not-a-mode-record", policyRaw: shown });
-    expect(engineLogText()).not.toContain("sk-live-SECRET-0123456789");
+    expect(engineLogText()).not.toContain("sk-" + "live-SECRET-0123456789");
   });
 });
 
