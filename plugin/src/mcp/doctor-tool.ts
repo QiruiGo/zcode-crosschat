@@ -496,9 +496,17 @@ export type DoctorActionShape = z.ZodRawShape;
 // 按需只读密钥形状扫描：只遍历状态根与 peer 根，不跟随链接，不写盘、不审计。
 // ---------------------------------------------------------------------------
 
-const SECRET_SCAN_MAX_BYTES = 2 * 1024 * 1024;
-const SECRET_SCAN_MAX_FILES = 5000;
-const SECRET_SCAN_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+export interface SecretScanLimits {
+  maxFileBytes: number;
+  maxFiles: number;
+  maxTotalBytes: number;
+}
+
+const SECRET_SCAN_DEFAULT_LIMITS: SecretScanLimits = {
+  maxFileBytes: 2 * 1024 * 1024,
+  maxFiles: 5000,
+  maxTotalBytes: 64 * 1024 * 1024,
+};
 const SECRET_PREVIEW_CONTEXT = 24;
 const SECRET_SCAN_EXCLUDED_DIRS = new Set(["node_modules", ".git", "dist"]);
 
@@ -586,6 +594,7 @@ function configuredPeerRoot(env: NodeJS.ProcessEnv): string {
 export async function runSecretScan(
   stateRoot: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  limits: SecretScanLimits = SECRET_SCAN_DEFAULT_LIMITS,
 ): Promise<DoctorSecretScan> {
   const report: DoctorSecretScan = {
     ok: true,
@@ -671,19 +680,19 @@ export async function runSecretScan(
       return;
     }
     seenFiles += 1;
-    if (seenFiles >= SECRET_SCAN_MAX_FILES) {
+    if (seenFiles >= limits.maxFiles) {
       // The current file is still scanned; the next one is beyond the budget.
-      if (seenFiles > SECRET_SCAN_MAX_FILES) {
+      if (seenFiles > limits.maxFiles) {
         seenFiles -= 1;
         stop(root, file, "files");
         return;
       }
     }
-    if (stat.size > SECRET_SCAN_MAX_BYTES) {
+    if (stat.size > limits.maxFileBytes) {
       skip(root, file, "too-large");
       return;
     }
-    if (readBytes + stat.size > SECRET_SCAN_MAX_TOTAL_BYTES) {
+    if (readBytes + stat.size > limits.maxTotalBytes) {
       stop(root, file, "bytes");
       return;
     }
@@ -695,11 +704,11 @@ export async function runSecretScan(
       return;
     }
     readBytes += bytes.length;
-    if (readBytes > SECRET_SCAN_MAX_TOTAL_BYTES) {
+    if (readBytes > limits.maxTotalBytes) {
       stop(root, file, "bytes");
       return;
     }
-    if (bytes.length > SECRET_SCAN_MAX_BYTES) {
+    if (bytes.length > limits.maxFileBytes) {
       skip(root, file, "too-large");
       return;
     }
@@ -722,7 +731,6 @@ export async function runSecretScan(
       }
       lineIndex += 1;
     }
-    if (seenFiles >= SECRET_SCAN_MAX_FILES) stop(root, file, "files");
   };
   const visited = new Set<string>();
   const roots: Array<[SecretScanRoot, string | undefined]> = [
@@ -786,6 +794,8 @@ export function registerDoctorTool(server: McpServer, input: {
   capacitySampler?: CapacitySamplerFn;
   /** v0.8.1（M01 修复）：action 入参形状（server.ts 构建）；缺省 = 空 shape（无 action 面）。 */
   actionShape?: DoctorActionShape;
+  /** Internal scan budgets for tests; never exposed through the tool schema. */
+  secretScanLimits?: SecretScanLimits;
 }): void {
   const shape = input.actionShape ?? {};
   server.tool(
@@ -794,7 +804,7 @@ export function registerDoctorTool(server: McpServer, input: {
     shape,
     async (args: { action?: "repair-team" | "prune-preview" | "secret-scan" }) => {
       if (args.action === "secret-scan") {
-        return secretScanToolResult(await runSecretScan(input.stateRoot, input.env));
+        return secretScanToolResult(await runSecretScan(input.stateRoot, input.env, input.secretScanLimits));
       }
       if (args.action === "repair-team") {
         if (input.stateRoot === undefined) {

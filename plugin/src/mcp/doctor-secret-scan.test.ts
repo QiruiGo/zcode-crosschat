@@ -415,36 +415,39 @@ describe("xc_doctor secret-scan", () => {
     const peerRoot = tempDir("xc-secret-output-paths-peer-");
     writeFileSync(join(stateRoot, "bad\u0085\u009b.txt"), Buffer.from([0, 1]));
     writeFileSync(join(stateRoot, "u2028\u2028u2029\u2029.dat"), Buffer.from([0, 1]));
-    for (let index = 0; index < 4997; index += 1) {
-      writeFileSync(join(stateRoot, `a${String(index).padStart(4, "0")}.txt`), "x");
-    }
+    writeFileSync(join(stateRoot, "a0000.txt"), "x");
     writeFileSync(join(stateRoot, "z\u0085\u2028.txt"), "x");
+    writeFileSync(join(stateRoot, "zz\u0085\u2028.txt"), "x");
 
-    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
-    expect(report.stoppedAt?.file).toBe("z\u0085\u2028.txt");
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot }, {
+      maxFiles: 4, maxFileBytes: 2 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024,
+    });
+    expect(report.stoppedAt?.file).toBe("zz\u0085\u2028.txt");
     const result = secretScanToolResult(report);
     const structured = JSON.parse(result.content[1]!.text);
     expect(structured.skipped).toEqual([
       { root: "state", file: "bad  .txt", reason: "binary" },
       { root: "state", file: "u2028 u2029 .dat", reason: "binary" },
     ]);
-    expect(structured.stoppedAt.file).toBe("z  .txt");
+    expect(structured.stoppedAt.file).toBe("zz  .txt");
     for (const block of result.content) {
       expect(block.text).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/u);
       expect(block.text).toContain("bad  .txt");
       expect(block.text).toContain("u2028 u2029 .dat");
-      expect(block.text).toContain("z  .txt");
+      expect(block.text).toContain("zz  .txt");
     }
   });
 
-  it("scan stops at the 5000-file limit and discloses the stopping point", async () => {
+  it("scan stops at the injected file limit and discloses the stopping point", async () => {
     const stateRoot = tempDir("xc-secret-budget-");
     const peerRoot = tempDir("xc-secret-budget-peer-");
-    for (let index = 0; index < 5001; index += 1) writeFileSync(join(stateRoot, `f${index}.txt`), "x");
-    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
-    expect(report.scannedFiles).toBe(5000);
+    for (let index = 0; index < 6; index += 1) writeFileSync(join(stateRoot, `f${String(index).padStart(4, "0")}.txt`), "x");
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot }, {
+      maxFiles: 5, maxFileBytes: 2 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024,
+    });
+    expect(report.scannedFiles).toBe(5);
     expect(report.ok).toBe(false);
-    expect(report.stoppedAt).toEqual({ root: "state", file: expect.any(String), limit: "files" });
+    expect(report.stoppedAt).toEqual({ root: "state", file: "f0005.txt", limit: "files" });
   });
 
   it("a child directory readdir EACCES is counted and disclosed", async () => {
