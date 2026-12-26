@@ -14,7 +14,7 @@
 2. `xc_read(scope:"handoff")` 与 `xc_team(action:"checkpoint")` 增加只读工作树事实：未提交统计限定当前目录，分支、提交与 stash 标明整仓口径，总数按状态条目算且三类计数可重叠；检查点第八章不列路径。非 git、无 git、超时、失败都安静降级。
 3. `xc_doctor` 默认输出增加 `hooks` 一节（服务版本、登记版本分布、旧版与未知登记数、近 60 分钟钩子活动），版本严格校验，只出计数；SessionStart 登记开始写入插件版本；发版校验指向共享版本源。
 4. 公开文本守卫只扫受控清单；技能文档补派代码类任务的中性提示。
-5. `xc_overview({view:"timeline", summary:"wake"})` 新增只读唤醒失败摘要：按目标与原因归并，分 auth/quota/rate-limit/transport/capacity/busy/disabled 七类，未收录原因归 unknown，同票据去重。
+5. `xc_overview({view:"timeline", summary:"wake"})` 新增只读唤醒失败摘要：按目标与原因归并，分 auth/quota/rate-limit/transport/capacity/busy/disabled 七类，未收录原因归 unknown，同票据去重。限流致死恰发一条 urgent，由先判定的一面发出，按票据去重。
 6. 派单改为先提交带 `dispatchDelivery:"pending"` 的任务板，再落信封，最后补写 `sent`：写板失败邮箱零写入；信封失败回 `receipt_delivery_failed{committed:true}` 并审计，同票重派补落；状态补写失败进 warnings；`xc_claim` 拦截投递待落任务，不自动补落。
 7. 队内入站策略 fail-closed：仅缺省、空/空白、`unset` 或插件清单声明的完整占位符按未设置默认 `accept`；其它模板、空字段与畸形写法均属非法。合法 `policy.json` 优先于环境值：没有合法策略文件时，非法环境值一律隔离；有合法策略文件时以文件为准，被覆盖的非法环境值只记审计并带 `shadowedBy:"policy"`。损坏或不可读策略文件一律隔离并审计 `policy-invalid`。异常隔离回执带 `policyReason` 与修复指引，有安全诊断值时才带 `policyRaw`（短安全值原样，其余只披露码点数）；正常配置的 hold 不带异常字段，快照与运行时同源。**升级提示**：若升级后发现队内自由消息被隔离，把环境值改成 accept/hold/refuse 之一，或修复/删除损坏策略文件；已隔离消息可在 `xc_review` 查看并处置。
 8. 新增开发用检验脚本包 `scripts/verify-kit`（通用契约检查 A00/A15/A16/A19/A20，项目专有检查经 `--extra-config` 外挂接入；不进发布包）。

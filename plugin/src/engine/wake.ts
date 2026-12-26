@@ -257,24 +257,61 @@ function runFailureSettledProbe(probe: (() => void) | undefined): void {
   }
 }
 
+const JSON_FAILURE_FLAG_RES = [
+  /(?:^|[\[{,\s])"is_error"\s*:\s*true\b/,
+  /(?:^|[\[{,\s])"isError"\s*:\s*true\b/,
+  /(?:^|[\[{,\s])"success"\s*:\s*false\b/,
+] as const;
+const JSON_ERROR_KEY_RE = /(?:^|[\[{,\s])"error"\s*:/;
+const JSON_EMPTY_ERROR_RE = /(?:^|[\[{,\s])"error"\s*:\s*(?:null|false|0|""|''|"\s*"|'\s*'|\{\s*\}|\[\s*\])(?=\s*(?:[,}\]]|$))/;
+const JSON_RESPONSE_VALUE_RE = /(?:^|[\[{,\s])"response"\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,}\s]+)/;
+const JSON_USAGE_VALUE_RE = /(?:^|[\[{,\s])"usage"\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,}\s]+)/;
+
+function isEmptyErrorValue(value: unknown): boolean {
+  if (value === null || value === false || value === 0) return true;
+  if (typeof value === "string") return value.trim() === "";
+  if (Array.isArray(value)) return value.length === 0;
+  return typeof value === "object" && Object.keys(value).length === 0;
+}
+
+function isSuccessResponseObject(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (record["isError"] === true || record["is_error"] === true || record["success"] === false) return false;
+  const error = record["error"];
+  if (error !== undefined && !isEmptyErrorValue(error)) return false;
+  return (record["response"] !== undefined && record["response"] !== null)
+    || (record["usage"] !== undefined && record["usage"] !== null);
+}
+
+function isFailureResponseObject(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (record["isError"] === true || record["is_error"] === true || record["success"] === false) return true;
+  const error = record["error"];
+  return error !== undefined && !isEmptyErrorValue(error);
+}
+
+function hasNonNullJsonKey(line: string, pattern: RegExp): boolean {
+  const value = pattern.exec(line)?.[1];
+  return value !== undefined && value !== "null";
+}
+
 function successResponseLine(line: string): boolean {
   const start = line.indexOf("{");
   const candidate = start >= 0 ? line.slice(start) : line;
   try {
-    const parsed: unknown = JSON.parse(candidate);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const record = parsed as Record<string, unknown>;
-      return record["error"] === undefined && (record["response"] !== undefined || record["usage"] !== undefined);
-    }
+    return isSuccessResponseObject(JSON.parse(candidate));
   } catch {
     /* 非完整 JSON 的响应字段行按键形状排除。 */
   }
-  return !/["']?error["']\s*:/i.test(candidate)
-    && /["']?(?:response|usage)["']\s*:/i.test(candidate);
+  if (JSON_FAILURE_FLAG_RES.some((pattern) => pattern.test(candidate))) return false;
+  if (JSON_ERROR_KEY_RE.test(candidate) && !JSON_EMPTY_ERROR_RE.test(candidate)) return false;
+  return hasNonNullJsonKey(candidate, JSON_RESPONSE_VALUE_RE) || hasNonNullJsonKey(candidate, JSON_USAGE_VALUE_RE);
 }
 
-function failureLine(line: string): boolean {
-  if (successResponseLine(line)) return false;
+function failureLine(line: string, isSuccess = successResponseLine(line)): boolean {
+  if (isSuccess) return false;
   const stripped = line.replace(/^(?:\[?\d{4}-\d{2}-\d{2}[T ][0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?\]?\s+)/i, "");
   if (/^(?:INFO|DEBUG|TRACE|WARN|WARNING)\b/i.test(stripped)) return false;
   if (/^Error\b/i.test(stripped)) return true;
@@ -284,7 +321,7 @@ function failureLine(line: string): boolean {
       const parsed: unknown = JSON.parse(line.slice(start));
       if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         const record = parsed as Record<string, unknown>;
-        if (record["isError"] === true || record["success"] === false) return true;
+        if (record["isError"] === true || record["is_error"] === true || record["success"] === false) return true;
         if (typeof record["error"] === "string" && record["error"].trim() !== "") return true;
       }
     } catch {
@@ -460,7 +497,7 @@ export function findProviderRateLimitEvidence(logText: string): string | undefin
 export type ProviderTransportReason = "provider-http-502" | "provider-timeout" | "provider-connect";
 export type ProviderFailureReason = ProviderTransportReason | "provider-auth" | "provider-quota" | "provider-rate-limit";
 
-/** 失败块：先判失败行，再判普通日志/时间戳边界；成功响应不参与。 */
+/** 失败块：先排除成功响应，再跳过完整成功 JSON 块，最后判失败行与普通日志边界。 */
 function providerFailureBlocks(logText: string): Array<{ first: string; lines: string[] }> {
   const blocks: Array<{ first: string; lines: string[] }> = [];
   let current: string[] = [];
@@ -468,10 +505,62 @@ function providerFailureBlocks(logText: string): Array<{ first: string; lines: s
     if (current.length > 0) blocks.push({ first: current[0]!, lines: current });
     current = [];
   };
-  for (const rawLine of logText.split(/\r?\n/)) {
-    const line = rawLine.trim();
+  const lines = logText.split(/\r?\n/);
+  const jsonEnds = jsonObjectEndByLine(lines);
+  const lineCharPrefix = [0];
+  for (const line of lines) lineCharPrefix.push(lineCharPrefix[lineCharPrefix.length - 1]! + line.length + 1);
+  // 64 行内的候选成本有界，且候选总数随日志行数线性；更大候选共享 2 倍日志长度预算。
+  // 100 层畸形前缀加 200 行成功块实测大候选约需 21288 字符，故取 24 KiB 下限并留余量。
+  // 预算耗尽后大候选整块不提取续行证据；单行成功、行首失败与块内小候选仍照常处理。
+  let jsonParseBudget = Math.max(24 * 1024, logText.length * 2);
+  let nextJsonCandidate = 0;
+  let opaqueUntil = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
     if (line === "") continue;
-    if (failureLine(line)) {
+    const isSuccess = successResponseLine(line);
+    if (isSuccess) {
+      flush();
+      continue;
+    }
+    if (index >= nextJsonCandidate && line.startsWith("{")) {
+      const end = jsonEnds.get(index);
+      if (end !== undefined && end > index) {
+        const blockChars = lineCharPrefix[end + 1]! - lineCharPrefix[index]!;
+        const smallCandidate = end - index + 1 <= 64;
+        if (smallCandidate || blockChars <= jsonParseBudget) {
+          if (!smallCandidate) jsonParseBudget -= blockChars;
+          const blockLines = lines.slice(index, end + 1);
+          let parsed: unknown;
+          let parsedOk = false;
+          try {
+            parsed = JSON.parse(blockLines.join("\n").replace(/^[\s\uFEFF]+/, ""));
+            parsedOk = true;
+          } catch {
+            /* 不完整/非法 JSON 按普通日志行处理，块内候选继续生效。 */
+          }
+          if (parsedOk) {
+            if (isSuccessResponseObject(parsed)) {
+              nextJsonCandidate = end + 1;
+              flush();
+              index = end;
+              continue;
+            }
+            if (isFailureResponseObject(parsed)) {
+              nextJsonCandidate = end + 1;
+              flush();
+              current = blockLines.map((entry) => entry.trim());
+              index = end;
+              continue;
+            }
+            // 既非成功也非失败的对象仍按普通行扫描，保留状态码与详情续行证据。
+          }
+        } else {
+          opaqueUntil = Math.max(opaqueUntil, end + 1);
+        }
+      }
+    }
+    if (failureLine(line, isSuccess)) {
       flush();
       current = [line];
       continue;
@@ -481,7 +570,7 @@ function providerFailureBlocks(logText: string): Array<{ first: string; lines: s
       || (line.startsWith("{") && /"ts"\s*:/.test(line));
     if (boundary) {
       flush();
-    } else if (current.length > 0) {
+    } else if (current.length > 0 && index >= opaqueUntil) {
       current.push(line);
     }
   }
@@ -489,16 +578,43 @@ function providerFailureBlocks(logText: string): Array<{ first: string; lines: s
   return blocks;
 }
 
-const PROVIDER_HTTP_STATUS_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?(401|403)\b|\bstatus(?:Code)?\s*[:=]?\s*(401|403)\b|\b(401|403)\s+(?:Unauthorized|Forbidden)\b/i;
-const PROVIDER_HTTP_402_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?402\b|\bstatus(?:Code)?\s*[:=]?\s*402\b|\b402\s+(?:Payment Required|Quota)\b/i;
+/** 一次线性扫描记录多行对象的结束行；JSON 字符串不跨行，行末重置词法状态。 */
+function jsonObjectEndByLine(lines: string[]): Map<number, number> {
+  const ends = new Map<number, number>();
+  const starts: number[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (!line.includes("{") && !line.includes("}") && !line.includes('"')) continue;
+    let inString = false;
+    let escaped = false;
+    for (const char of line) {
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === '"') inString = false;
+      } else if (char === '"') {
+        inString = true;
+      } else if (char === "{") {
+        starts.push(index);
+      } else if (char === "}") {
+        const start = starts.pop();
+        if (start !== undefined && index > start) ends.set(start, index);
+      }
+    }
+  }
+  return ends;
+}
+
+const PROVIDER_HTTP_STATUS_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?(401|403)\b|\b"?status(?:Code)?"?\s*[:=]?\s*"?(401|403)"?\b|\b(401|403)\s+(?:Unauthorized|Forbidden)\b/i;
+const PROVIDER_HTTP_402_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?402\b|\b"?status(?:Code)?"?\s*[:=]?\s*"?402"?\b|\b402\s+(?:Payment Required|Quota)\b/i;
 const PROVIDER_TRANSPORT_RES = [
   /\b502\b|bad gateway/i,
   /\bETIMEDOUT\b|\btimed out\b|\b\w*Timeout ?Error\b|\bUND_ERR_\w*TIMEOUT\b/i,
   /\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND)\b|\bfailed to connect\b|\bconnection (?:refused|reset|failed|error)\b|APICallError.*\bconnect/i,
 ] as const;
 
-const PROVIDER_HTTP_429_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?429\b|\bstatus(?:Code)?\s*[:=]?\s*429\b|\b429\s+Too Many Requests\b/i;
-const PROVIDER_HTTP_5XX_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?5\d\d\b|\bstatus(?:Code)?\s*[:=]?\s*5\d\d\b/i;
+const PROVIDER_HTTP_429_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?429\b|\b"?status(?:Code)?"?\s*[:=]?\s*"?429"?\b|\b429\s+Too Many Requests\b/i;
+const PROVIDER_HTTP_5XX_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?5\d\d\b|\b"?status(?:Code)?"?\s*[:=]?\s*"?5\d\d"?\b/i;
 const PROVIDER_ERRNO_RE = /\b(?:ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH)\b/;
 const PROVIDER_PASCAL_ERROR_RE = /\b[A-Za-z0-9_]*(?:Timeout|Connect|Connection|Network)[A-Za-z0-9_]*Error\b/;
 const FILE_UNAUTHORIZED_RE = /unauthorized\s+access\s+to\s+["']?(?:[A-Za-z]:[\\/]|\\\\|\/|\.\.?[\\/])/i;
@@ -3584,7 +3700,6 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               scene: cfg.scene,
               evidence: safeErrorText(provider.evidence, 200),
               where: "wake-child-exit",
-              notify: false,
               ...(cfg.spawn !== undefined ? { spawn: cfg.spawn } : {}),
             });
           } else if (provider !== undefined) {

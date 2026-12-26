@@ -1,5 +1,6 @@
 /** v0.10.8-05: APICallError transport failures are audit-only wake-degraded reasons. */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -18,6 +19,47 @@ const SUCCESS_WITH_TRAP_WORDS = `${JSON.stringify({
   response: 'tool arguments {"timeout":60000}; status 502; connect completed; wrapped Timeout Error and Headers Timeout Error; undici UND_ERR_CONNECT_TIMEOUT',
   usage: { total_tokens: 42 },
 })}\n`;
+const DETAIL_FIRST_SUCCESS = '{\n  "detail": "APICallError HTTP 401 Unauthorized",\n  "response": "ok",\n  "usage": {"total_tokens": 1}\n}\n';
+
+function nestedMalformed(depth: number): string {
+  return '{\n'.repeat(depth) + '}\n'.repeat(depth);
+}
+
+function paddingLines(count: number): string[] {
+  return Array.from({ length: count }, (_, index) => `  "pad${index}": ${index},`);
+}
+
+function largeSuccessBlock(totalLines: number): string {
+  const body = [
+    '{',
+    '  "detail": "APICallError HTTP 401 Unauthorized",',
+    '  "response": "ok",',
+    '  "usage": {"total_tokens": 1},',
+    ...paddingLines(Math.max(0, totalLines - 5)),
+  ];
+  body[body.length - 1] = body[body.length - 1]!.replace(/,$/, '');
+  body.push('}');
+  return body.join('\n') + '\n';
+}
+
+function largeNeutralBlock(totalLines: number): string {
+  const body = [
+    '{',
+    '  "status": 401,',
+    '  "message": "Unauthorized",',
+    ...paddingLines(Math.max(0, totalLines - 5)),
+  ];
+  body[body.length - 1] = body[body.length - 1]!.replace(/,$/, '');
+  body.push('}');
+  return body.join('\n') + '\n';
+}
+
+function largeWrapperBlock(inner: string): string {
+  return '{\n  "detail": "APICallError HTTP 401 Unauthorized",\n  "inner":\n'
+    + inner
+    + paddingLines(70).join('\n') + '\n'
+    + '}\n';
+}
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'xc-degraded-transport-'));
@@ -190,6 +232,185 @@ describe('v0.10.13 provider reason classification', () => {
     expect(findProviderFailureEvidence(text)?.reason).toBe(reason);
   });
 
+  it.each([
+    ['Error: Session not found: sess-bob\n' + SUCCESS_WITH_TRAP_WORDS],
+    ['Error: Session not found: sess-x\n{"response":"the API said HTTP 429 Too Many Requests earlier","usage":{"total_tokens":1}}\n'],
+    ['Error: transient\n{"response":"AuthenticationError happened in my code","usage":{"total_tokens":1}}\n'],
+    ['Error: transient\n"response": "the API said HTTP 429 Too Many Requests earlier"\n'],
+    ['Error: transient\n{\n  "response": "APICallError HTTP 401 Unauthorized",\n  "usage": {"total_tokens": 1}\n}\n'],
+    ['Error: transient\n{\n  "response": "text with } and \\"quotes\\" plus HTTP 502",\n  "usage": {"total_tokens": 1}\n}\n'],
+    ['Error: transient\n{\n  "detail": "APICallError HTTP 401 Unauthorized",\n  "response": "ok",\n  "usage": {"total_tokens": 1}\n}\n'],
+    ['Error: transient\n{\n  "detail": "APICallError HTTP 401 Unauthorized",\n  "response": "ok",\n  "usage": {"total_tokens": 1},\n  "items": [{"value": 1}, {"value": 2}]\n}\n'],
+    ['Error: transient\n' + DETAIL_FIRST_SUCCESS.replace(/\n/g, '\r\n')],
+    ['Error: transient\n' + DETAIL_FIRST_SUCCESS + DETAIL_FIRST_SUCCESS],
+    ['Error: transient\n{"response":"ok","usage":{"total_tokens":1}} {"response":"ok","usage":{"total_tokens":2}}'],
+  ])('successful response after failure is a block boundary: %s', (text) => {
+    expect(findProviderFailureEvidence(text)).toBeUndefined();
+  });
+
+  it.each([
+    ['stray quote', `Error: transient\nstray " quote\n${DETAIL_FIRST_SUCCESS}`],
+    ['unmatched outer brace', `Error: transient\n{\n  "bad": 1\n${DETAIL_FIRST_SUCCESS}`],
+    ['invalid payload prefix', `Error: invalid JSON payload: {\n${DETAIL_FIRST_SUCCESS}`],
+    ['unterminated string', `Error: transient\n{"a": "unterminated\n${DETAIL_FIRST_SUCCESS}`],
+    ['BOM before multiline success', `Error: transient\n\uFEFF${DETAIL_FIRST_SUCCESS}`],
+    ['single-line success after invalid prefix', 'Error: invalid JSON payload: {\n{ "detail": "APICallError HTTP 401 Unauthorized", "response": "ok", "usage": {"total_tokens": 1} }'],
+  ])('malformed prefix does not disable a later success block: %s', (_name, text) => {
+    expect(findProviderFailureEvidence(text)).toBeUndefined();
+  });
+
+  it.each([
+    ['status auth', '{\n  "status": 401,\n  "message": "Unauthorized"\n}', 'provider-auth'],
+    ['status rate limit', '{\n  "statusCode": 429,\n  "message": "Too Many Requests"\n}', 'provider-rate-limit'],
+    ['detail transport', '{\n  "detail": "HTTP 502 Bad Gateway"\n}', 'provider-http-502'],
+    ['null error detail auth', '{\n  "error": null,\n  "detail": "APICallError HTTP 401 Unauthorized"\n}', 'provider-auth'],
+  ])('does not swallow neutral multiline JSON evidence: %s', (_name, block, reason) => {
+    expect(findProviderFailureEvidence(`Error: transient\n${block}`)?.reason).toBe(reason);
+  });
+
+  it.each([
+    [250, 65], [250, 70], [2000, 65], [2000, 70],
+  ])('keeps large success blocks opaque after budget exhaustion: %s/%s', (depth, totalLines) => {
+    const prefix = nestedMalformed(depth);
+    expect(findProviderFailureEvidence(`Error: transient\n${prefix}${largeSuccessBlock(totalLines)}`)).toBeUndefined();
+  });
+
+  it.each([250, 2000])('does not extract neutral large-block evidence after budget exhaustion: %s', (depth) => {
+    expect(findProviderFailureEvidence(`Error: transient\n${nestedMalformed(depth)}${largeNeutralBlock(70)}`))
+      .toBeUndefined();
+  });
+
+  it.each([
+    [100, 'provider-auth'],
+    [250, undefined],
+  ])('budget floor governs neutral large-block evidence: %s', (depth, reason) => {
+    expect(findProviderFailureEvidence(`Error: transient\n${nestedMalformed(depth)}${largeNeutralBlock(200)}`)?.reason)
+      .toBe(reason);
+  });
+
+  it('suppresses continuations after a failure line inside an opaque candidate', () => {
+    const inner = 'Error: request failed\nHTTP 502 Bad Gateway\n';
+    const text = `Error: transient\n${nestedMalformed(250)}${largeWrapperBlock(inner)}`;
+    expect(findProviderFailureEvidence(text)).toBeUndefined();
+  });
+
+  it('attributes the first line after an opaque candidate to the current failure block', () => {
+    const text = `Error: transient\n${nestedMalformed(250)}${largeNeutralBlock(70)}HTTP 502 Bad Gateway\n`;
+    expect(findProviderFailureEvidence(text)?.reason).toBe('provider-http-502');
+  });
+
+  it('recognizes a small success candidate inside an opaque large candidate', () => {
+    const text = `Error: transient\n${nestedMalformed(250)}${largeWrapperBlock(DETAIL_FIRST_SUCCESS)}`;
+    expect(findProviderFailureEvidence(text)).toBeUndefined();
+  });
+
+  it('recognizes a small failure candidate inside an opaque large candidate', () => {
+    const inner = '{\n  "error": "boom",\n  "detail": "APICallError HTTP 401 Unauthorized"\n}\n';
+    const text = `Error: transient\n${nestedMalformed(250)}${largeWrapperBlock(inner)}`;
+    expect(findProviderFailureEvidence(text)?.reason).toBe('provider-auth');
+  });
+
+  it('recognizes a single-line success inside an opaque large candidate', () => {
+    const inner = '{"response":"ok","usage":{"total_tokens":1}}\n';
+    const text = `Error: transient\n${nestedMalformed(250)}${largeWrapperBlock(inner)}`;
+    expect(findProviderFailureEvidence(text)).toBeUndefined();
+  });
+
+  it('opens a failure block for a line-start error inside an opaque large candidate', () => {
+    const inner = 'Error: APICallError: 429 Too Many Requests\n';
+    const text = `Error: transient\n${nestedMalformed(250)}${largeWrapperBlock(inner)}`;
+    expect(findProviderFailureEvidence(text)?.reason).toBe('provider-rate-limit');
+  });
+
+  it.each([
+    ['prose response transport', 'Error: transient\nhint: response: HTTP 502 Bad Gateway', 'provider-http-502'],
+    ['prose response after APICallError', 'Error: transient\nAPICallError: HTTP 502 Bad Gateway, response: upstream', 'provider-http-502'],
+    ['prose usage rate limit', 'Error: transient\nhint: usage: 429 Too Many Requests', 'provider-rate-limit'],
+    ['JSON string value response', 'Error: transient\n{"message":"the response: 429 Too Many Requests"}', 'provider-rate-limit'],
+    ['partial JSON string value response', 'Error: transient\n"detail": "the response: 401 Unauthorized"', 'provider-auth'],
+  ])('does not treat prose as a success key: %s', (_name, text, reason) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe(reason);
+  });
+
+  it.each([
+    ['message error', '"message": "error: something", "response": "APICallError HTTP 401 Unauthorized"'],
+    ['detail error', '"detail": "the error: field", "response": "APICallError HTTP 401 Unauthorized"'],
+    ['detail is_error', '"detail": "is_error: true", "response": "APICallError HTTP 401 Unauthorized"'],
+    ['detail success', '"detail": "success: false", "response": "APICallError HTTP 401 Unauthorized"'],
+    ['message error field', '"message": "the error: field", "response": "APICallError HTTP 401 Unauthorized"'],
+  ])('does not scan string values as JSON keys: %s', (_name, line) => {
+    expect(findProviderFailureEvidence(`Error: transient\n${line}`)).toBeUndefined();
+  });
+
+  it('does not let balanced malformed outer hide a nested success block', () => {
+    expect(findProviderFailureEvidence(`Error: transient\n{\n  "bad": 1\n${DETAIL_FIRST_SUCCESS}\n}`)).toBeUndefined();
+  });
+
+  it('keeps a valid failure object whole despite a nested success-shaped block', () => {
+    const text = `Error: transient\n{\n  "error": "boom",\n  "inner":\n${DETAIL_FIRST_SUCCESS}\n}`;
+    expect(findProviderFailureEvidence(text)?.reason).toBe('provider-auth');
+  });
+
+  it('keeps fallback keys case sensitive', () => {
+    expect(findProviderFailureEvidence('Error: transient\n"Error": "bad", "response": "APICallError HTTP 401 Unauthorized"'))
+      .toBeUndefined();
+  });
+
+  it('accepts a response key immediately after an array bracket', () => {
+    expect(findProviderFailureEvidence('Error: transient\n["response": "HTTP 429 Too Many Requests"]'))
+      .toBeUndefined();
+  });
+
+  it.each([
+    ['Error: transient\n{"usage":null,"detail":"HTTP 429 Too Many Requests"}', 'provider-rate-limit'],
+    ['Error: transient\n{"response":null,"detail":"HTTP 429 Too Many Requests"}', 'provider-rate-limit'],
+    ['Error: transient\n{"isError":true,"usage":{"total_tokens":1},"detail":"HTTP 429 Too Many Requests"}', 'provider-rate-limit'],
+    ['{"is_error":true,"response":"APICallError HTTP 401 Unauthorized","usage":{"total_tokens":1}}', 'provider-auth'],
+    ['Error: transient\n"usage": null\n"detail": "HTTP 429 Too Many Requests"', 'provider-rate-limit'],
+  ])('does not treat failed or null response shapes as success: %s', (text, reason) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe(reason);
+  });
+
+  it('does not confuse is_error false with an error key', () => {
+    expect(findProviderFailureEvidence('Error: transient\n"is_error": false, "response": "APICallError HTTP 401 Unauthorized"'))
+      .toBeUndefined();
+  });
+
+  it.each(['null', '""', "''", 'false', '0', '{}', '[]'])('treats error=%s on a successful object as no error', (error) => {
+    const text = `Error: transient\n{"response":"APICallError HTTP 401 Unauthorized","usage":{"total_tokens":1},"error":${error}}`;
+    expect(findProviderFailureEvidence(text)).toBeUndefined();
+  });
+
+  it.each(['"bad"', 'true', '1', '{"message":"bad"}', '["bad"]'])('treats non-empty error=%s as failure evidence', (error) => {
+    const text = `Error: transient\n{"response":"APICallError HTTP 401 Unauthorized","usage":{"total_tokens":1},"error":${error}}`;
+    expect(findProviderFailureEvidence(text)?.reason).toBe('provider-auth');
+  });
+
+  it('keeps pathological unmatched JSON scanning linear', () => {
+    const durations: number[] = [];
+    for (const count of [1000, 2000, 4000, 8000]) {
+      const started = performance.now();
+      expect(findProviderFailureEvidence('{"a": 1\n'.repeat(count))).toBeUndefined();
+      durations.push(performance.now() - started);
+    }
+    // 8000 行实测约数十毫秒；阈值留约 5 倍以上余量，旧平方级实现会超时。
+    expect(durations[3]).toBeLessThan(500);
+    const nestedStarted = performance.now();
+    expect(findProviderFailureEvidence('{\n'.repeat(2000) + '}\n'.repeat(2000))).toBeUndefined();
+    expect(performance.now() - nestedStarted).toBeLessThan(500);
+  });
+
+  it.each([
+    ['{"ts":1,"error":"upstream error","statusCode":429}', 'provider-rate-limit'],
+    ['{"ts":1,"error":"upstream error","status":401}', 'provider-auth'],
+    ['Error: request failed\n{"statusCode":502}', 'provider-http-502'],
+    ['{"ts":1,"error":"upstream error","statusCode":"429"}', 'provider-rate-limit'],
+    ['Error: request failed\n"status":"401"', 'provider-auth'],
+    ['Error: request failed\n"statusCode":"502"', 'provider-http-502'],
+  ])('classifies quoted JSON status fields: %s', (text, reason) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe(reason);
+  });
+
   it('prioritizes auth over quota and rate limit', () => {
     expect(findProviderFailureEvidence('Error: APICallError: 401 unauthorized, 402 insufficient_quota, 429\n')?.reason)
       .toBe('provider-auth');
@@ -256,7 +477,9 @@ describe('v0.10.13 provider reason classification', () => {
     expect(events('wake-slow')).toHaveLength(0);
     expect(events('delivery-unconfirmed')).toHaveLength(0);
     expect(events('message-limbo')).toHaveLength(0);
-    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+    const expectedMail = reason === 'provider-rate-limit' ? 1 : 0;
+    expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === expectedMail)).toBe(true);
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(expectedMail);
   });
 
   it.each([
@@ -380,7 +603,9 @@ describe('v0.10.13 provider reason classification', () => {
     expect(events('wake-slow')).toHaveLength(0);
     expect(events('delivery-unconfirmed')).toHaveLength(0);
     expect(events('message-limbo')).toHaveLength(0);
-    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+    const expectedMail = text.includes('429') ? 1 : 0;
+    expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === expectedMail)).toBe(true);
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(expectedMail);
   });
 
   it.each([
@@ -582,6 +807,77 @@ describe('v0.10.8-05 provider transport degradation', () => {
     await attemptWake(wakeRequest(SUCCESS_WITH_TRAP_WORDS, () => { ticks += 1; }));
     expect(await waitUntil(() => ticks >= 2)).toBe(true);
     expect(events('wake-degraded')).toHaveLength(0);
+  });
+
+  it('retry success after a missing session emits no degraded audit or provider urgent', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'retry success', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    let spawns = 0;
+    let retryTicks = 0;
+    const request = wakeRequest('', () => { if (spawns === 2) retryTicks += 1; });
+    request.reason = 'dispatch';
+    request.watchWindowMs = 5_000;
+    request.pidAliveProbe = () => false;
+    request.spawn = (opts) => {
+      if (opts.sessionId !== 'sess-bob') return { pid: process.pid, logFile: opts.logFile };
+      spawns += 1;
+      mkdirSync(dirname(opts.logFile), { recursive: true });
+      appendFileSync(opts.logFile, spawns === 1
+        ? 'Error: Session not found: sess-bob\n'
+        : 'Error: Session not found: sess-x\n' + SUCCESS_WITH_TRAP_WORDS);
+      opts.onHelperSpawned?.(process.pid);
+      return { pid: process.pid, logFile: opts.logFile };
+    };
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-retry').length === 1 && lifecycleExited())).toBe(true);
+    expect(await waitUntil(() => retryTicks >= 1 && events('wake-completed-with-retries').length === 1)).toBe(true);
+    // 供应商审计与完成事件都是异步落盘，等完成事件后再留一个短等待窗口。
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(spawns).toBe(2);
+    expect(events('wake-degraded')).toHaveLength(0);
+    const leadMail = await readMailbox(root, 'default', 'lead');
+    // 首轮会话不存在仍按既有行为通知 lead；成功响应不得再追加供应商归因告警。
+    expect(leadMail).toHaveLength(1);
+    expect(leadMail[0]!.urgent).toBe(true);
+    expect(leadMail[0]!.content).toContain('wake-failed');
+    expect(leadMail[0]!.content).not.toContain('wake-degraded');
+  });
+
+  it('lifecycle rate limit after the failure watcher window emits one urgent', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'late rate limit', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    let logFile = '';
+    let wroteLog = false;
+    const request = wakeRequest('', () => {});
+    request.pidAliveProbe = () => {
+      if (wroteLog) return false;
+      wroteLog = true;
+      writeFileSync(logFile, 'Error: APICallError: 429 Too Many Requests\n');
+      return false;
+    };
+    request.watchWindowMs = 1;
+    request.watchPollMs = 1;
+    request.lifecyclePollMs = 50;
+    request.lifecycleWindowMs = 2_000;
+    request.spawn = (opts) => {
+      if (opts.sessionId !== 'sess-bob') return { pid: process.pid, logFile: opts.logFile };
+      logFile = opts.logFile;
+      mkdirSync(dirname(opts.logFile), { recursive: true });
+      opts.onHelperSpawned?.(process.pid);
+      return { pid: process.pid, logFile: opts.logFile };
+    };
+    await attemptWake(request);
+    expect(await waitUntil(() => lifecycleExited(), 3_000)).toBe(true);
+    expect(events('wake-degraded')).toHaveLength(1);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-rate-limit', where: 'wake-child-exit' });
+    expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === 1)).toBe(true);
+    const leadMail = await readMailbox(root, 'default', 'lead');
+    expect(leadMail).toHaveLength(1);
+    expect(leadMail[0]!.urgent).toBe(true);
   });
 
   it('failure monitor emits one transport audit for a real failed wake and deduplicates later ticks', async () => {
