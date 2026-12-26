@@ -314,16 +314,13 @@ function failureLine(line: string, isSuccess = successResponseLine(line)): boole
   if (isSuccess) return false;
   const stripped = line.replace(/^(?:\[?\d{4}-\d{2}-\d{2}[T ][0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?\]?\s+)/i, "");
   if (/^(?:INFO|DEBUG|TRACE|WARN|WARNING)\b/i.test(stripped)) return false;
-  if (/^Error\b/i.test(stripped)) return true;
+  if (/^Error\b/i.test(stripped) || /^[A-Z][A-Za-z0-9_$]*Error\b/.test(stripped)) return true;
   const start = line.indexOf("{");
   if (start >= 0) {
     try {
       const parsed: unknown = JSON.parse(line.slice(start));
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        const record = parsed as Record<string, unknown>;
-        if (record["isError"] === true || record["is_error"] === true || record["success"] === false) return true;
-        if (typeof record["error"] === "string" && record["error"].trim() !== "") return true;
-      }
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        && isFailureResponseObject(parsed)) return true;
     } catch {
       /* 非 JSON 行继续按显式 provider 失败标记判定。 */
     }
@@ -335,6 +332,22 @@ function failureEvidenceLine(line: string): string | undefined {
   return failureLine(line) ? safeErrorText(line, 200) : undefined;
 }
 
+interface WakeFailureBlock {
+  first: string;
+  lines: string[];
+  endLine: number;
+  compactFailure?: string;
+}
+
+function wakeFailureBlockEvidence(block: WakeFailureBlock): string | undefined {
+  if (block.compactFailure !== undefined) return safeErrorText(block.compactFailure, 200);
+  for (const line of block.lines) {
+    const evidence = failureEvidenceLine(line);
+    if (evidence !== undefined) return evidence;
+  }
+  return undefined;
+}
+
 /**
  * v0.5.1（FI-7/故障注-7）：唤醒子进程的**失败证据**判定（纯函数，单测直测）。
  *
@@ -344,17 +357,18 @@ function failureEvidenceLine(line: string): string | undefined {
  * `Error: Session not found: sess-…`（adjudication.md #15）。
  *
  * 只认**正向失败证据**，绝不虚报：
- * - 行首 `Error…`（CLI 崩溃输出的标准前缀；成功 JSON 是单行对象、以 `{` 开头，
- *   其内部文本即便含 "Error:" 也不会顶行）；
- * - 单行 JSON 对象携带错误形状：`isError:true` / `success:false` / 顶层非空 `error` 字符串。
+ * - 行首 `Error…` 或以大写字母开头、以 `Error` 结尾的异常类名（CLI 崩溃输出；
+ *   成功 JSON 是对象、以 `{` 开头，其内部文本即便含 "Error:" 也不会顶行）；
+ * - 单行 JSON 对象携带错误形状：`isError:true` / `success:false` / 顶层非空 `error` 字符串；
+ *   完整多行失败对象与单行等价，证据取紧凑单行形式。
  * 其余情况（窗口内无输出、普通告警）一律不表态——成功回合可能远超侦听窗口，
  * pull 邮箱与 wake 日志始终是真源。
  *
  * @returns 首个命中证据（截到 200 字符），无证据返回 undefined。
  */
 export function findWakeFailureEvidence(logText: string): string | undefined {
-  for (const rawLine of logText.split(/\r?\n/)) {
-    const evidence = failureEvidenceLine(rawLine.trim());
+  for (const block of providerFailureBlocks(logText, true)) {
+    const evidence = wakeFailureBlockEvidence(block);
     if (evidence !== undefined) return evidence;
   }
   return undefined;
@@ -373,40 +387,42 @@ export function findWakeTurnCompletion(logText: string): number | undefined {
 
 /** N3：只接受最后一条失败证据之后的完成行，避免先完成后又失败被误报成功。 */
 export function findWakeCompletionAfterFailure(logText: string): number | undefined {
-  const lines = logText.split(/\r?\n/);
   let lastFailure = -1;
-  for (let index = 0; index < lines.length; index += 1) {
-    if (failureEvidenceLine(lines[index]!.trim()) !== undefined) lastFailure = index;
+  for (const block of providerFailureBlocks(logText)) {
+    if (wakeFailureBlockEvidence(block) !== undefined) lastFailure = block.endLine;
   }
   if (lastFailure < 0) return undefined;
   return findWakeTurnCompletionFrom(logText, lastFailure + 1);
+}
+
+function isWakeTurnCompletionLine(line: string): boolean {
+  if (!line.startsWith("{")) return false;
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+    const record = parsed as Record<string, unknown>;
+    const hasProjection = Object.prototype.hasOwnProperty.call(record, "projection");
+    const projection = record["projection"];
+    return hasProjection
+      ? typeof projection === "object" && projection !== null && !Array.isArray(projection)
+        && (projection as Record<string, unknown>)["status"] === "idle"
+      : Object.prototype.hasOwnProperty.call(record, "response")
+        && Object.prototype.hasOwnProperty.call(record, "usage");
+  } catch {
+    return false;
+  }
 }
 
 function findWakeTurnCompletionFrom(logText: string, start: number): number | undefined {
   const lines = logText.split(/\r?\n/);
   for (let index = lines.length - 1; index >= start; index -= 1) {
     const line = lines[index]!.trim();
-    if (line === "" || !line.startsWith("{")) continue;
-    try {
-      const parsed: unknown = JSON.parse(line);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
-      const record = parsed as Record<string, unknown>;
-      const hasProjection = Object.prototype.hasOwnProperty.call(record, "projection");
-      const projection = record["projection"];
-      const completed = hasProjection
-        ? typeof projection === "object" && projection !== null && !Array.isArray(projection)
-          && (projection as Record<string, unknown>)["status"] === "idle"
-        : Object.prototype.hasOwnProperty.call(record, "response")
-          && Object.prototype.hasOwnProperty.call(record, "usage");
-      if (!completed) continue;
-      let evidenceLines = 0;
-      for (let cursor = 0; cursor <= index; cursor += 1) {
-        if (lines[cursor]!.trim() !== "") evidenceLines += 1;
-      }
-      return evidenceLines;
-    } catch {
-      /* 半行/非 JSON：继续向前找上一条完整对象 */
+    if (line === "" || !isWakeTurnCompletionLine(line)) continue;
+    let evidenceLines = 0;
+    for (let cursor = 0; cursor <= index; cursor += 1) {
+      if (lines[cursor]!.trim() !== "") evidenceLines += 1;
     }
+    return evidenceLines;
   }
   return undefined;
 }
@@ -420,9 +436,9 @@ function readWakeFailureEvidenceOrUndefined(logFile: string): string | undefined
     const text = readFileSync(logFile, "utf8");
     // v0.10.7（N3）：失败证据之后若已有完整回合收尾，回执不再把它记成失败第三态。
     if (findWakeCompletionAfterFailure(text) !== undefined) return undefined;
-    const lines = text.split(/\r?\n/);
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const evidence = failureEvidenceLine(lines[index]!.trim());
+    const blocks = providerFailureBlocks(text);
+    for (let index = blocks.length - 1; index >= 0; index -= 1) {
+      const evidence = wakeFailureBlockEvidence(blocks[index]!);
       if (evidence !== undefined) return evidence;
     }
     return undefined;
@@ -498,17 +514,24 @@ export type ProviderTransportReason = "provider-http-502" | "provider-timeout" |
 export type ProviderFailureReason = ProviderTransportReason | "provider-auth" | "provider-quota" | "provider-rate-limit";
 
 /** 失败块：先排除成功响应，再跳过完整成功 JSON 块，最后判失败行与普通日志边界。 */
-function providerFailureBlocks(logText: string): Array<{ first: string; lines: string[] }> {
-  const blocks: Array<{ first: string; lines: string[] }> = [];
+function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): WakeFailureBlock[] {
+  const blocks: WakeFailureBlock[] = [];
   let current: string[] = [];
+  let currentEnd = 0;
+  let compactFailure: string | undefined;
   const flush = (): void => {
-    if (current.length > 0) blocks.push({ first: current[0]!, lines: current });
+    if (current.length > 0) {
+      blocks.push({
+        first: current[0]!, lines: current, endLine: currentEnd,
+        ...(compactFailure !== undefined ? { compactFailure } : {}),
+      });
+    }
     current = [];
+    compactFailure = undefined;
   };
   const lines = logText.split(/\r?\n/);
-  const jsonEnds = jsonObjectEndByLine(lines);
-  const lineCharPrefix = [0];
-  for (const line of lines) lineCharPrefix.push(lineCharPrefix[lineCharPrefix.length - 1]! + line.length + 1);
+  let jsonEnds: Map<number, number> | undefined;
+  let lineCharPrefix: number[] | undefined;
   // 64 行内的候选成本有界，且候选总数随日志行数线性；更大候选共享 2 倍日志长度预算。
   // 100 层畸形前缀加 200 行成功块实测大候选约需 21288 字符，故取 24 KiB 下限并留余量。
   // 预算耗尽后大候选整块不提取续行证据；单行成功、行首失败与块内小候选仍照常处理。
@@ -524,45 +547,70 @@ function providerFailureBlocks(logText: string): Array<{ first: string; lines: s
       continue;
     }
     if (index >= nextJsonCandidate && line.startsWith("{")) {
-      const end = jsonEnds.get(index);
-      if (end !== undefined && end > index) {
-        const blockChars = lineCharPrefix[end + 1]! - lineCharPrefix[index]!;
-        const smallCandidate = end - index + 1 <= 64;
-        if (smallCandidate || blockChars <= jsonParseBudget) {
-          if (!smallCandidate) jsonParseBudget -= blockChars;
-          const blockLines = lines.slice(index, end + 1);
-          let parsed: unknown;
-          let parsedOk = false;
-          try {
-            parsed = JSON.parse(blockLines.join("\n").replace(/^[\s\uFEFF]+/, ""));
-            parsedOk = true;
-          } catch {
-            /* 不完整/非法 JSON 按普通日志行处理，块内候选继续生效。 */
+      let completeSingleLineObject = false;
+      try {
+        const parsed: unknown = JSON.parse(line);
+        completeSingleLineObject = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+      } catch {
+        /* 未闭合行才需要多行对象结束表。 */
+      }
+      if (!completeSingleLineObject) {
+        jsonEnds ??= jsonObjectEndByLine(lines);
+        const end = jsonEnds.get(index);
+        if (end !== undefined && end > index) {
+          lineCharPrefix ??= [0];
+          if (lineCharPrefix.length === 1) {
+            for (const entry of lines) lineCharPrefix.push(lineCharPrefix[lineCharPrefix.length - 1]! + entry.length + 1);
           }
-          if (parsedOk) {
-            if (isSuccessResponseObject(parsed)) {
-              nextJsonCandidate = end + 1;
-              flush();
-              index = end;
-              continue;
+          const blockChars = lineCharPrefix[end + 1]! - lineCharPrefix[index]!;
+          const smallCandidate = end - index + 1 <= 64;
+          if (smallCandidate || blockChars <= jsonParseBudget) {
+            if (!smallCandidate) jsonParseBudget -= blockChars;
+            const blockLines = lines.slice(index, end + 1);
+            let parsed: unknown;
+            let parsedOk = false;
+            try {
+              parsed = JSON.parse(blockLines.join("\n").replace(/^[\s\uFEFF]+/, ""));
+              parsedOk = true;
+            } catch {
+              /* 不完整/非法 JSON 按普通日志行处理，块内候选继续生效。 */
             }
-            if (isFailureResponseObject(parsed)) {
-              nextJsonCandidate = end + 1;
-              flush();
-              current = blockLines.map((entry) => entry.trim());
-              index = end;
-              continue;
+            if (parsedOk) {
+              if (isSuccessResponseObject(parsed)) {
+                nextJsonCandidate = end + 1;
+                flush();
+                index = end;
+                continue;
+              }
+              if (isFailureResponseObject(parsed)) {
+                nextJsonCandidate = end + 1;
+                flush();
+                current = blockLines.map((entry) => entry.trim());
+                currentEnd = end;
+                compactFailure = JSON.stringify(parsed);
+                index = end;
+                if (stopAtFailureEvidence) {
+                  flush();
+                  return blocks;
+                }
+                continue;
+              }
+              // 既非成功也非失败的对象仍按普通行扫描，保留状态码与详情续行证据。
             }
-            // 既非成功也非失败的对象仍按普通行扫描，保留状态码与详情续行证据。
+          } else {
+            opaqueUntil = Math.max(opaqueUntil, end + 1);
           }
-        } else {
-          opaqueUntil = Math.max(opaqueUntil, end + 1);
         }
       }
     }
     if (failureLine(line, isSuccess)) {
       flush();
       current = [line];
+      currentEnd = index;
+      if (stopAtFailureEvidence) {
+        flush();
+        return blocks;
+      }
       continue;
     }
     const boundary = /^(?:INFO|DEBUG|TRACE|WARN|WARNING)\b/i.test(line)
@@ -571,7 +619,12 @@ function providerFailureBlocks(logText: string): Array<{ first: string; lines: s
     if (boundary) {
       flush();
     } else if (current.length > 0 && index >= opaqueUntil) {
-      current.push(line);
+      if (isWakeTurnCompletionLine(line)) {
+        flush();
+      } else {
+        current.push(line);
+        currentEnd = index;
+      }
     }
   }
   flush();
@@ -605,54 +658,76 @@ function jsonObjectEndByLine(lines: string[]): Map<number, number> {
   return ends;
 }
 
-const PROVIDER_HTTP_STATUS_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?(401|403)\b|\b"?status(?:Code)?"?\s*[:=]?\s*"?(401|403)"?\b|\b(401|403)\s+(?:Unauthorized|Forbidden)\b/i;
-const PROVIDER_HTTP_402_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?402\b|\b"?status(?:Code)?"?\s*[:=]?\s*"?402"?\b|\b402\s+(?:Payment Required|Quota)\b/i;
+const PROVIDER_HTTP_STATUS_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?(401|403)\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?(401|403)"?\b|\b(401|403)\s+(?:Unauthorized|Forbidden)\b/i;
+const PROVIDER_HTTP_402_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?402\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?402"?\b|\b402\s+(?:Payment Required|Quota)\b/i;
 const PROVIDER_TRANSPORT_RES = [
   /\b502\b|bad gateway/i,
   /\bETIMEDOUT\b|\btimed out\b|\b\w*Timeout ?Error\b|\bUND_ERR_\w*TIMEOUT\b/i,
   /\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND)\b|\bfailed to connect\b|\bconnection (?:refused|reset|failed|error)\b|APICallError.*\bconnect/i,
 ] as const;
 
-const PROVIDER_HTTP_429_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?429\b|\b"?status(?:Code)?"?\s*[:=]?\s*"?429"?\b|\b429\s+Too Many Requests\b/i;
-const PROVIDER_HTTP_5XX_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?5\d\d\b|\b"?status(?:Code)?"?\s*[:=]?\s*"?5\d\d"?\b/i;
+const PROVIDER_HTTP_429_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?429\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?429"?\b|\b429\s+Too Many Requests\b/i;
+const PROVIDER_HTTP_5XX_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?5\d\d\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?5\d\d"?\b/i;
 const PROVIDER_ERRNO_RE = /\b(?:ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH)\b/;
 const PROVIDER_PASCAL_ERROR_RE = /\b[A-Za-z0-9_]*(?:Timeout|Connect|Connection|Network)[A-Za-z0-9_]*Error\b/;
 const FILE_UNAUTHORIZED_RE = /unauthorized\s+access\s+to\s+["']?(?:[A-Za-z]:[\\/]|\\\\|\/|\.\.?[\\/])/i;
 
+/** JSON 转义会遮住路径引号；分类前同时检查解码后的字符串值。 */
+function isFileUnauthorizedText(text: string): boolean {
+  if (FILE_UNAUTHORIZED_RE.test(text) || FILE_UNAUTHORIZED_RE.test(text.replace(/\\"/g, '"'))) return true;
+  const start = text.indexOf("{");
+  if (start < 0) return false;
+  try {
+    const pending: unknown[] = [JSON.parse(text.slice(start))];
+    while (pending.length > 0) {
+      const value = pending.pop();
+      if (typeof value === "string" && FILE_UNAUTHORIZED_RE.test(value)) return true;
+      if (typeof value === "object" && value !== null) pending.push(...Object.values(value));
+    }
+  } catch {
+    /* 非完整 JSON 继续使用原始文本判据。 */
+  }
+  return false;
+}
+
 /** 只在失败块中分类；失败行用完整词表，续行只用 HTTP 状态或结构化供应商标记。 */
 export function findProviderFailureEvidence(logText: string): { reason: ProviderFailureReason; evidence: string } | undefined {
   const blocks = providerFailureBlocks(logText);
-  const result = (block: { first: string; lines: string[] }, reason: ProviderFailureReason) =>
+  const firstText = (block: WakeFailureBlock): string => block.compactFailure ?? block.first;
+  const result = (block: WakeFailureBlock, reason: ProviderFailureReason) =>
     ({ reason, evidence: safeErrorText(block.lines.join("\n"), 200) });
   const transportReasons: ProviderTransportReason[] = ["provider-http-502", "provider-timeout", "provider-connect"];
   for (let index = 0; index < PROVIDER_TRANSPORT_RES.length; index += 1) {
     const block = blocks.find((candidate) => candidate.lines.some((line, lineIndex) =>
       lineIndex === 0
-        ? /APICallError/i.test(line) && PROVIDER_TRANSPORT_RES[index]!.test(line)
+        ? /APICallError/i.test(firstText(candidate)) && PROVIDER_TRANSPORT_RES[index]!.test(firstText(candidate))
         : (index === 0 && PROVIDER_HTTP_5XX_RE.test(line))
           || (index === 1 && (/\bETIMEDOUT\b/.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Timeout/.test(line))))
           || (index === 2 && (PROVIDER_ERRNO_RE.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Connect|Connection|Network/.test(line))))));
     if (block !== undefined) return result(block, transportReasons[index]!);
   }
   const auth = blocks.find((block) => {
-    if (PROVIDER_HTTP_STATUS_RE.test(block.first) || /AuthenticationError|invalid api key/i.test(block.first)
-      || (/unauthorized/i.test(block.first) && !FILE_UNAUTHORIZED_RE.test(block.first))) return true;
+    const first = firstText(block);
+    if (PROVIDER_HTTP_STATUS_RE.test(first) || /AuthenticationError|invalid api key/i.test(first)
+      || (/unauthorized/i.test(first) && !isFileUnauthorizedText(first))) return true;
     return block.lines.slice(1).some((line) => PROVIDER_HTTP_STATUS_RE.test(line)
       || /AuthenticationError|invalid api key/i.test(line)
-      || (/APICallError/i.test(line) && /unauthorized/i.test(line) && !FILE_UNAUTHORIZED_RE.test(line)));
+      || (/APICallError/i.test(line) && /unauthorized/i.test(line) && !isFileUnauthorizedText(line)));
   });
   if (auth !== undefined) return result(auth, "provider-auth");
   const quota = blocks.find((block) => {
-    if (PROVIDER_HTTP_402_RE.test(block.first) || /insufficient_quota|\bquota\b|余额|额度不足/i.test(block.first)
-      || (/billing/i.test(block.first) && (/APICallError|provider/i.test(block.first)
-        || /\bbilling\s+(?:error|failed|failure|exhausted|balance|quota|payment|limit)\b/i.test(block.first)))) return true;
+    const first = firstText(block);
+    if (PROVIDER_HTTP_402_RE.test(first) || /insufficient_quota|\bquota\b|余额|额度不足/i.test(first)
+      || (/billing/i.test(first) && (/APICallError|provider/i.test(first)
+        || /\bbilling\s+(?:error|failed|failure|exhausted|balance|quota|payment|limit)\b/i.test(first)))) return true;
     return block.lines.slice(1).some((line) => PROVIDER_HTTP_402_RE.test(line)
       || /insufficient_quota/i.test(line)
       || (/APICallError/i.test(line) && /\bquota\b|billing|余额|额度不足/i.test(line)));
   });
   if (quota !== undefined) return result(quota, "provider-quota");
   const rateLimited = blocks.find((block) => {
-    if (/rate\s*limit|ratelimit|too many requests/i.test(block.first) || PROVIDER_HTTP_429_RE.test(block.first)) return true;
+    const first = firstText(block);
+    if (/rate\s*limit|ratelimit|too many requests/i.test(first) || PROVIDER_HTTP_429_RE.test(first)) return true;
     return block.lines.slice(1).some((line) => PROVIDER_HTTP_429_RE.test(line)
       || /RateLimitError/i.test(line)
       || (/APICallError/i.test(line) && /rate\s*limit|too many requests/i.test(line)));
