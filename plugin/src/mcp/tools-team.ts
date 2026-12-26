@@ -3592,11 +3592,11 @@ export async function handleTeamCompact(
       // 评审 F7 失败路径补偿：压缩窗口内到达的消息（其唤醒被标记闸跳过）也要补醒，
       // 之后才如实报失败。
       const operation = operationSnapshot;
-      const objectCheck = operation === undefined
-        ? clearFailed
-          ? await compactObjectStatus(stateRoot, me.teamId, target, operationId, markedAt, false)
-          : "changed"
-        : await compactObjectStatus(stateRoot, me.teamId, target, operation.operationId, operation.markedAt, true);
+      const objectCheck = clearFailed
+        ? await compactObjectStatus(stateRoot, me.teamId, target, operationId, markedAt, false)
+        : operation === undefined
+          ? "changed"
+          : await compactObjectStatus(stateRoot, me.teamId, target, operation.operationId, operation.markedAt, true);
       objectChanged = objectCheck === "changed";
       if (objectCheck === "current") {
         await catchUpWakeAfterCompact(
