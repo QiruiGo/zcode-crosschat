@@ -1,4 +1,4 @@
-/** v0.10.12-08/10/11: real MCP wire regressions for stop repair, init and zero-write sampling. */
+/** real MCP wire regressions for stop repair, init and zero-write sampling. */
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { setImmediate as nextTurn } from 'node:timers/promises';
@@ -179,7 +179,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-describe('v0.10.12-08 stop facts commit before notices', () => {
+describe('stop facts commit before notices', () => {
   it('append failure leaves committed stop facts; retry repairs exactly once without archiving', async () => {
     const team = (await readTeam(stateRoot, 'default'))!;
     team.tasks = [task('open', 'in_progress', 'b'), task('reserved', 'pending', null, 'b')];
@@ -349,7 +349,7 @@ describe('v0.10.12-08 stop facts commit before notices', () => {
   });
 });
 
-describe('v0.10.12-10 stopped connection cannot init or take over', () => {
+describe('stopped connection cannot init or take over', () => {
   it('removed caller is rejected for both init forms with no lead/history/mail change', async () => {
     expect((await stop('lead')).result.isError).toBeFalsy();
     const beforeTeam = await readTeam(stateRoot, 'default');
@@ -419,7 +419,7 @@ describe('v0.10.12-10 stopped connection cannot init or take over', () => {
   });
 });
 
-describe('v0.10.12-11 doctor and checkpoint sample without cache writes', () => {
+describe('doctor and checkpoint sample without cache writes', () => {
   it('cold doctor and checkpoint retain full samples and create no capacity directory', async () => {
     const doctor = await callToolWithWire(lead, 'xc_doctor', {});
     expect(doctor.result.isError).toBeFalsy();

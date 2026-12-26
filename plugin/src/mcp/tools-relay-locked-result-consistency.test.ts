@@ -39,7 +39,7 @@ let c: ToolClientConnection;
 let deps: { stateRoot: string; workspace: string; env: Record<string, string> };
 
 beforeEach(async () => {
-  root = createTemporaryFixtureRoot('xc-v01012-03-');
+  root = createTemporaryFixtureRoot('xc-relay-result-');
   stateRoot = join(root, 'state');
   deps = { stateRoot, workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers'), XC_WAKE_ENABLED: 'false', XC_MEM_WAKE_GATE: 'off' } };
   const now = Date.now();
@@ -123,7 +123,7 @@ async function messageEvents(): Promise<Array<Record<string, unknown>>> {
   return events.filter((event) => event['event'] === 'message');
 }
 
-describe('v0.10.12-03 locked result recipient and consistency', () => {
+describe('locked result recipient and consistency', () => {
   it('registered non-requester is rejected with recipient_mismatch and zero writes', async () => {
     await seed('approved', 'approved');
     const response = await relay(b, 'c', result());

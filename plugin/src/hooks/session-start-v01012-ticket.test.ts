@@ -1,4 +1,4 @@
-/** v0.10.12-06: real SessionStart child process against explicit temporary state. */
+/** real SessionStart child process against explicit temporary state. */
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -175,7 +175,7 @@ function expectBindingSnapshotUnchanged(before: Awaited<ReturnType<typeof bindin
   return expect(bindingSnapshot()).resolves.toEqual(before);
 }
 
-describe('v0.10.12-06 SessionStart ticket authorization', () => {
+describe('SessionStart ticket authorization', () => {
   it('real member-add writes an empty provisioning row and the hook binds its welcome ticket', async () => {
     await seed({ sessionId: 'lead-sid' });
     await memberAddWelcome();

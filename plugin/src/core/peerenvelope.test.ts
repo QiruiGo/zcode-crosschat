@@ -151,7 +151,7 @@ describe('renderPeerEnvelope', () => {
   });
 });
 
-describe('v0.10.12-05 forwarded envelope reconstruction', () => {
+describe('forwarded envelope reconstruction', () => {
   it('rebuilds a complete forwarded envelope from current metadata without retaining old authority', () => {
     const old = renderPeerEnvelope(item({ text: 'payload', origin: 'user', originSessionId: 'sess_old' }));
     const rebuilt = renderPeerEnvelope(item({ from: 'carol', text: old }));

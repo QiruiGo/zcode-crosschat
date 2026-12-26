@@ -21,7 +21,7 @@ const team = {
   tasks: [{ id: 't1', title: '这是一个超过三十个字符的任务标题用于验证截断行为', prompt: '', status: 'in_progress', createdBy: 'lead', assignee: 'alice', attemptId: 'a', result: null, error: null, evidence: [], history: [], createdAt: 1, updatedAt: 1 }],
 } as unknown as TeamState;
 
-describe('v0.10.12-02 request observation masking', () => {
+describe('request observation masking', () => {
   const secret = 'REQUEST-ARG-MUST-NOT-LEAK';
   const request = (): TeamMessage => msg({
     id: 'request', from: 'alice', to: 'bob',

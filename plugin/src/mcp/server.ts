@@ -299,9 +299,10 @@ export async function main(options: MainOptions = {}): Promise<void> {
   registerReviewTools(server, deps, core, registry);     // xc_review
   registerDoctorTool(server, {                           // xc_doctor（免注册体检；action=repair-team 为唯一写面）
     version: SERVER_VERSION, env: process.env, cwd: process.cwd(),
-    // v0.7.2（C9-B6 修复）：PROTOCOL §5 的「xc_overview/xc_doctor 调用时惰性采样」——
-    // doctor 这一半此前不成立；传入 stateRoot 即与 overview 同一 capacity 挂载口径
-    // （同一 sample.json 缓存 / 同一 XC_MEM_SAMPLE_MIN_MS 窗口 / 同一 judgeCapacity）。
+    // doctor 与 checkpoint 使用只读采样，全程不写磁盘缓存；同进程窗口内复用上一次
+    // 内存样本、只刷新设备水位，跨进程或出窗后先读磁盘缓存，缓存缺失或过期时才完整
+    // 采样。overview 的 team/panel 视图读写磁盘缓存，status 视图只读、不进进程内窗口；
+    // 三者共用 capacityCacheFile(stateRoot)、XC_MEM_SAMPLE_MIN_MS 窗口与 judgeCapacity。
     stateRoot: deps.stateRoot,
     actionShape: DOCTOR_ACTION_SHAPE,
   });
