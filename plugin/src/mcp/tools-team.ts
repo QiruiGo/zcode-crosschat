@@ -1312,26 +1312,70 @@ function stopFactFor(team: TeamState, key: string, sessionId: string, leadKey: s
   ));
 }
 
-/** v0.10.12-08: read each recipient once and fail closed on malformed lines. */
-async function deliverStopNoticesLocked(stateRoot: string, teamId: string, fact: StopNoticeRecord, append: (notice: TeamMessage) => Promise<void>): Promise<string[]> {
+/** Missing evidence is a confirmed committed stop, not a retryable member_removed error. */
+function unavailableStopResult(team: TeamState, key: string, sessionId: string, leadKey: string): ToolResult {
+  const formerLeadFact = team.stopNotices?.some((fact) => (
+    fact.targetKey === key && fact.targetSessionId === sessionId && fact.leadKey !== leadKey
+  )) === true;
+  const message = formerLeadFact
+    ? `Member "${key}" was already removed; its stop notices belong to the former lead, so the current lead will not resend them（停员通知属于前任 lead，当前 lead 不补发）。`
+    : `Member "${key}" was already removed; stop-notice evidence is unavailable（证据不可用，可能被旧版本写者抹掉）; the committed stop cannot be confirmed or repaired.`;
+  return okResult(
+    message,
+    { name: key, state: "removed", revokedTasks: [], repooledUnclaimed: [], noticeDelivery: "unknown", shutdownWake: "skipped" },
+  );
+}
+
+/** First delivery has fresh ids and skips reads; repair keeps strict id-based deduplication. */
+async function deliverStopNoticesLocked(stateRoot: string, teamId: string, fact: StopNoticeRecord, append: (notice: TeamMessage) => Promise<void>, firstDelivery: boolean): Promise<string[]> {
   const recipients = [...new Set(fact.notices.map((notice) => notice.to))];
-  const existing = new Map<string, Set<string>>();
-  for (const recipient of recipients) {
-    const ids = new Set<string>();
-    for (const message of await readMailboxStrict(stateRoot, teamId, recipient)) {
-      if (ids.has(message.id)) throw new Error(`duplicate message id in mailbox "${recipient}": ${message.id}`);
-      ids.add(message.id);
+  const delivered = new Map(recipients.map((recipient) => [recipient, new Set<string>()]));
+  const factIdentity = {
+    error: "notice_delivery_failed", committed: true, action: "member-stop",
+    stopId: fact.stopId, targetKey: fact.targetKey, targetSessionId: fact.targetSessionId, leadKey: fact.leadKey,
+  };
+  if (!firstDelivery) {
+    try {
+      for (const recipient of recipients) {
+        for (const message of await readMailboxStrict(stateRoot, teamId, recipient)) {
+          if (delivered.get(recipient)?.has(message.id) === true) throw new Error(`duplicate message id in mailbox "${recipient}": ${message.id}`);
+          delivered.get(recipient)?.add(message.id);
+        }
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new ToolError({
+        ...factIdentity,
+        deliveryUnknown: true,
+        message: `成员 "${fact.targetKey}" 已停员，但收件箱读不出来，无法确认通知是否已在；修好邮箱后再执行 member-stop 补发。${detail}`,
+      });
     }
-    existing.set(recipient, ids);
   }
-  const appendedIds: string[] = [];
-  for (const notice of fact.notices) {
-    if (existing.get(notice.to)?.has(notice.id) === true) continue;
-    await append(notice);
-    existing.get(notice.to)?.add(notice.id);
-    appendedIds.push(notice.id);
+  try {
+    const appendedIds: string[] = [];
+    for (const notice of fact.notices) {
+      if (delivered.get(notice.to)?.has(notice.id) === true) continue;
+      await append(notice);
+      delivered.get(notice.to)?.add(notice.id);
+      appendedIds.push(notice.id);
+    }
+    return appendedIds;
+  } catch (err) {
+    const deliveredByRecipient = Object.fromEntries(recipients.map((recipient) => [
+      recipient,
+      fact.notices.filter((notice) => notice.to === recipient && delivered.get(recipient)?.has(notice.id) === true).map((notice) => notice.id),
+    ]));
+    const missingByRecipient = Object.fromEntries(recipients.map((recipient) => [
+      recipient,
+      fact.notices.filter((notice) => notice.to === recipient && delivered.get(recipient)?.has(notice.id) !== true).map((notice) => notice.id),
+    ]));
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ToolError({
+      ...factIdentity,
+      delivered: deliveredByRecipient, missing: missingByRecipient,
+      message: `成员 "${fact.targetKey}" 已停员，通知未全部送达；再次执行 member-stop 可按预分配消息号补发。${detail}`,
+    });
   }
-  return appendedIds;
 }
 
 async function memberStop(deps: ToolDeps, args: { name: string; reason?: string; archive?: boolean }, me: BoundIdentity, connectionKey: string): Promise<ToolResult> {
@@ -1352,10 +1396,7 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
     ? stopFactFor(preflightTeam, key, preflightMember.sessionId, me.agentKey)
     : undefined;
   if (memberState(preflightMember) === "removed" && preflightFact === undefined) {
-    return okResult(
-      `Member "${key}" was already removed, but its stop-notice evidence is unavailable; the committed stop cannot be confirmed or repaired.`,
-      { name: key, state: "removed", revokedTasks: [], repooledUnclaimed: [], noticeDelivery: "unknown", shutdownWake: "skipped" },
-    );
+    return unavailableStopResult(preflightTeam, key, preflightMember.sessionId, me.agentKey);
   }
 
   let archiveOutcome: MemberStopOutcome["archive"];
@@ -1377,7 +1418,8 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
     }
   }
 
-  const out = await withTeamLock(stateRoot, me.teamId, async (): Promise<MemberStopOutcome> => {
+  let unavailable: ToolResult | undefined;
+  const out = await withTeamLock(stateRoot, me.teamId, async (): Promise<MemberStopOutcome | undefined> => {
     const team = await readTeam(stateRoot, me.teamId);
     if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
     await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
@@ -1393,9 +1435,10 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
       : undefined;
     if (memberState(member) === "removed") {
       if (priorFact === undefined) {
-        throw new ToolError({ error: "member_removed", name: key, message: `stop evidence for member "${key}" is unavailable` });
+        unavailable = unavailableStopResult(team, key, member.sessionId, me.agentKey);
+        return undefined;
       }
-      const appendedIds = await deliverStopNoticesLocked(stateRoot, me.teamId, priorFact, async (notice) => { await appendMailboxLocked(stateRoot, me.teamId, notice.to, notice); });
+      const appendedIds = await deliverStopNoticesLocked(stateRoot, me.teamId, priorFact, async (notice) => { await appendMailboxLocked(stateRoot, me.teamId, notice.to, notice); }, false);
       return {
         key, stopReason: priorFact.reason, revoked: [], repooledUnclaimed: [], fact: priorFact,
         fresh: false, repaired: appendedIds.length > 0,
@@ -1470,7 +1513,7 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
         event: "member-stop-repool-failed", teamId: me.teamId, name: key, by: me.agentKey, error: repoolError,
       });
     }
-    await deliverStopNoticesLocked(stateRoot, me.teamId, fact, async (notice) => { await appendMailboxLocked(stateRoot, me.teamId, notice.to, notice); });
+    await deliverStopNoticesLocked(stateRoot, me.teamId, fact, async (notice) => { await appendMailboxLocked(stateRoot, me.teamId, notice.to, notice); }, true);
     return {
       key, stopReason: args.reason, revoked, repooledUnclaimed, fact,
       fresh: true, repaired: false, shutdownAppended: true, toSessionId: member.sessionId,
@@ -1479,6 +1522,7 @@ async function memberStop(deps: ToolDeps, args: { name: string; reason?: string;
       ...(repoolError !== undefined ? { repoolError } : {}),
     };
   });
+  if (out === undefined) return unavailable!;
 
   if (out.fresh || out.repaired) {
     await logEngineEvent(stateRoot, {
