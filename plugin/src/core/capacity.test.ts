@@ -14,8 +14,14 @@
  * - v0.9.2（C2）：degraded 样本的面板文本把「常驻树/并发回合」显示为 n/a（未评），
  *   不显示会被读成断言的 0。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +37,7 @@ import {
   memWarnWatermarkFromEnv,
   memWarnWatermarkInfoFromEnv,
   parseCimRows,
+  sampleCapacityWithoutCache,
   sampleCapacityWithSampler,
   takeFreshSample,
   turnEstimateBytesFromEnv,
@@ -333,6 +340,74 @@ describe('sampleCapacity 缓存窗口（XC_MEM_SAMPLE_MIN_MS）', () => {
       }
     }
   }
+
+  it('禁写缓存时复用进程内窗口，窗口内只刷新设备水位且不创建磁盘缓存', async () => {
+    try {
+      const cacheFile = join(tmp(), 'capacity', 'sample.json');
+      const memoryCache = new Map<string, CapacitySample>();
+      const env = { XC_MEM_SAMPLE_MIN_MS: '1000' };
+      let calls = 0;
+      const sampler = (now: number): CapacitySample => {
+        calls += 1;
+        return sample({ sampledAt: now, steadyTreeBytes: calls * GB });
+      };
+      const osReader = vi.fn()
+        .mockReturnValueOnce({ totalBytes: 32 * GB, freeBytes: 8 * GB });
+
+      const first = await sampleCapacityWithSampler(env, cacheFile, 1000, sampler, osReader, false, memoryCache);
+      expect(calls).toBe(1);
+      expect(first.sampledAt).toBe(1000);
+      expect(existsSync(cacheFile)).toBe(false);
+
+      const second = await sampleCapacityWithSampler(env, cacheFile, 1500, sampler, osReader, false, memoryCache);
+      expect(calls).toBe(1);
+      expect(second.sampledAt).toBe(1000);
+      expect(second).toMatchObject({
+        totalBytes: 32 * GB, freeBytes: 8 * GB, watermark: 0.25,
+        steadyTreeBytes: GB, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null,
+      });
+      expect(existsSync(cacheFile)).toBe(false);
+
+      const third = await sampleCapacityWithSampler(env, cacheFile, 2000, sampler, osReader, false, memoryCache);
+      expect(calls).toBe(2);
+      expect(third.sampledAt).toBe(2000);
+      expect(third.steadyTreeBytes).toBe(2 * GB);
+      expect(existsSync(cacheFile)).toBe(false);
+
+      // 显式 writeCache=false 无法观测生产入口误传 true；补一次真实入口的磁盘副作用断言。
+      await sampleCapacityWithoutCache(env, cacheFile, 3000);
+      expect(existsSync(cacheFile)).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('只读采样入口连续调用复用进程内窗口且全程不写磁盘缓存', async () => {
+    const spawnMock = vi.mocked(spawn);
+    spawnMock.mockClear();
+    try {
+      const cacheFile = join(tmp(), 'capacity', 'sample.json');
+      const env = { XC_MEM_SAMPLE_MIN_MS: '1000' };
+      const first = await sampleCapacityWithoutCache(env, cacheFile, 1000);
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(first.sampledAt).toBe(1000);
+      expect(existsSync(cacheFile)).toBe(false);
+
+      const second = await sampleCapacityWithoutCache(env, cacheFile, 1500);
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(second.sampledAt).toBe(1000);
+      expect(second.totalBytes).toBeGreaterThan(0);
+      expect(second.freeBytes).toBeGreaterThan(0);
+      expect(existsSync(cacheFile)).toBe(false);
+
+      const third = await sampleCapacityWithoutCache(env, cacheFile, 2000);
+      expect(spawnMock).toHaveBeenCalledTimes(2);
+      expect(third.sampledAt).toBe(2000);
+      expect(existsSync(cacheFile)).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
 
   it('窗口内回缓存（sampler 不再触发，sampledAt 保留首次真采样时刻）', async () => {
     try {

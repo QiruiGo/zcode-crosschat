@@ -917,7 +917,7 @@ export async function sampleCapacity(env: NodeJS.ProcessEnv, cacheFile: string, 
   return sampleCapacityWithSampler(env, cacheFile, now, () => takeFreshSample(now, stateRootFromCacheFile(cacheFile)));
 }
 
-/** v0.10.12-11: full sampling for read-only callers; a cold/expired cache is never written. */
+/** 只读采样：全程不写磁盘缓存；同进程窗口内复用内存样本，只刷新设备水位。 */
 export async function sampleCapacityWithoutCache(env: NodeJS.ProcessEnv, cacheFile: string, now: number): Promise<CapacitySample> {
   return sampleCapacityWithSampler(
     env, cacheFile, now,
@@ -978,6 +978,7 @@ export async function sampleCapacityWithSampler(
   if (minMs > 0) {
     const memoryCached = memoryCache?.get(cacheFile);
     if (memoryCached !== undefined && memoryCached.sampledAt <= now && now - memoryCached.sampledAt < minMs) {
+      // 性能防护：窗口内复用意味着同进程的重复调用不做完整采样，只实时刷新设备水位。
       const live = osReader();
       const totalBytes = Number.isFinite(live.totalBytes) && live.totalBytes > 0 ? live.totalBytes : memoryCached.totalBytes;
       const freeBytes = Number.isFinite(live.freeBytes) && live.freeBytes >= 0 ? live.freeBytes : memoryCached.freeBytes;
