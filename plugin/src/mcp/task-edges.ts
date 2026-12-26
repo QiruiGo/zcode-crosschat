@@ -58,7 +58,7 @@ import {
   type SweepOwnerGuard,
 } from "../core/liveness.js";
 import { appendMailbox, appendMailboxLocked, createMessage, readMailbox } from "../core/mailbox.js";
-import { logEngineEvent } from "../core/log.js";
+import { logEngineEvent, type EngineEvent } from "../core/log.js";
 import { LOCK_WAIT_MS, LockBusyError, pidAlive, withTeamLock } from "../core/lock.js";
 import { appendTaskHistory, leadKeyOf, memberOpenTasks, readTeam, writeTeam } from "../core/teamstate.js";
 import {
@@ -96,10 +96,12 @@ import {
 } from "../core/offline.js";
 // v0.7（C6/C7，DESIGN-V0.7.md §2.5/§3.3）：转办台账过期节拍 + 终态清理。
 import {
+  appendGateReceiptMessageId,
   cleanupToolArtifacts,
   expireToolRequests,
   listToolRequests,
   transitionToolRequest,
+  updateToolRequest,
   TOOL_APPROVAL_KEEP_MS,
   type ToolRequestLedger,
 } from "../core/toolledger.js";
@@ -214,6 +216,21 @@ interface WakePlanItem {
   ticket: string;
 }
 
+/** v0.10.12-09：清扫只预分配回执与审计，提交函数先写板再追加。 */
+interface PreparedNotice {
+  to: string;
+  message: TeamMessage;
+}
+
+interface StaleSweepPlan {
+  swept: SweptTaskInfo[];
+  wakePlan: WakePlanItem[];
+  offline: OfflineMember[];
+  exemptOfflineNotified: boolean;
+  notices: PreparedNotice[];
+  audits: EngineEvent[];
+}
+
 // ─────────────────────────── ① 僵尸清扫（§5.4，随 E-b 边沿执行） ───────────────────────────
 
 /**
@@ -246,11 +263,13 @@ async function sweepStaleTasksLocked(
   thresholdMs: number,
   now: number,
   opts: { scan?: PeerScanResult; offlineThresholdMs?: number } = {},
-): Promise<{ swept: SweptTaskInfo[]; wakePlan: WakePlanItem[]; offline: OfflineMember[]; exemptOfflineNotified: boolean }> {
+): Promise<StaleSweepPlan> {
   const teamId = team.teamId;
   const candidates = staleTasks(team.tasks, now, thresholdMs);
   const swept: SweptTaskInfo[] = [];
   const wakePlan: WakePlanItem[] = [];
+  const notices: PreparedNotice[] = [];
+  const audits: EngineEvent[] = [];
   const seenRecipients = new Set<string>();
   // v0.9.5（A3/V094-14）：成员 → 会话记录 pid 证据（deriveSessionPidEvidence 单一派生点
   // + pidAlive 探测，与 liveness 展示面/watchdog 判死面同源）。C8 的 liveness 判据接线：
@@ -372,7 +391,7 @@ async function sweepStaleTasksLocked(
       sourceTaskStatus: "pending",
       deliveryClaimedAt: now,
     });
-    await appendMailboxLocked(stateRoot, teamId, task.createdBy, msg);
+    notices.push({ to: task.createdBy, message: msg });
     if (!seenRecipients.has(task.createdBy)) {
       seenRecipients.add(task.createdBy);
       wakePlan.push({
@@ -383,7 +402,7 @@ async function sweepStaleTasksLocked(
         ticket: receipt,
       });
     }
-    await logEngineEvent(stateRoot, {
+    audits.push({
       event: "task-swept",
       teamId,
       taskId: task.id,
@@ -409,8 +428,22 @@ async function sweepStaleTasksLocked(
       offlineHits.set(assigneeBefore, entry);
     }
   }
-  const offline = await notifyOfflineLeadLocked(stateRoot, team, offlineHits, wakePlan, now);
-  return { swept, wakePlan, offline, exemptOfflineNotified };
+  const offline = await prepareOfflineLeadNoticesLocked(team, offlineHits, wakePlan, notices, audits, now);
+  return { swept, wakePlan, offline, exemptOfflineNotified, notices, audits };
+}
+
+/** v0.10.12-09：stale 清扫的唯一提交顺序——先写板，再追加回执，最后写审计。 */
+async function commitStaleSweepLocked(
+  stateRoot: string,
+  team: TeamState,
+  sweep: StaleSweepPlan,
+): Promise<void> {
+  if (sweep.swept.length === 0 && !sweep.exemptOfflineNotified) return;
+  await writeTeam(stateRoot, team);
+  for (const notice of sweep.notices) {
+    await appendMailboxLocked(stateRoot, team.teamId, notice.to, notice.message);
+  }
+  for (const audit of sweep.audits) await logEngineEvent(stateRoot, audit);
 }
 
 /**
@@ -585,14 +618,15 @@ async function auditSweepDeferred(
  * 通知按**成员**聚合：一名成员名下多任务只发一条（任务 id 全列在帧里），
  * 唤醒计划同一形态（reason "task-offline"，非守则场景）。
  */
-async function notifyOfflineLeadLocked(
-  stateRoot: string,
+async function prepareOfflineLeadNoticesLocked(
   team: TeamState,
   offlineHits: Map<
     string,
     { member: TeamState["members"][number]; liveness: MemberLiveness; evidence: OfflineEvidence; tasks: OfflineTaskInfo[] }
   >,
   wakePlan: WakePlanItem[],
+  notices: PreparedNotice[],
+  audits: EngineEvent[],
   now: number,
 ): Promise<OfflineMember[]> {
   const out: OfflineMember[] = [];
@@ -651,7 +685,7 @@ async function notifyOfflineLeadLocked(
     });
     for (const recipient of recipients) {
       const msg = createMessage("engine", recipient.key, notice, { deliveryClaimedAt: now });
-      await appendMailboxLocked(stateRoot, teamId, recipient.key, msg);
+      notices.push({ to: recipient.key, message: msg });
       wakePlan.push({
         to: recipient.key,
         sessionId: recipient.sessionId,
@@ -660,7 +694,7 @@ async function notifyOfflineLeadLocked(
         ticket: notice,
       });
     }
-    await logEngineEvent(stateRoot, {
+    audits.push({
       event: "task-offline",
       teamId,
       member: key,
@@ -1013,10 +1047,10 @@ export async function sweepStaleTasksOnce(deps: ToolDeps, now: number = Date.now
     const outcome = await withTeamLock(stateRoot, teamId, async () => {
       const team = await readTeam(stateRoot, teamId);
       if (team === undefined) {
-        return { swept: [] as SweptTaskInfo[], wakePlan: [] as WakePlanItem[], offline: [] as OfflineMember[], exemptOfflineNotified: false };
+        return { swept: [] as SweptTaskInfo[], wakePlan: [] as WakePlanItem[], offline: [] as OfflineMember[], exemptOfflineNotified: false, notices: [] as PreparedNotice[], audits: [] as EngineEvent[] };
       }
       const sweep = await sweepStaleTasksLocked(stateRoot, team, thresholdMs, now, { scan, offlineThresholdMs });
-      if (sweep.swept.length > 0 || sweep.exemptOfflineNotified) await writeTeam(stateRoot, team);
+      await commitStaleSweepLocked(stateRoot, team, sweep);
       return sweep;
     });
     await runWakePlan(deps, outcome.wakePlan);
@@ -1033,7 +1067,7 @@ export async function sweepStaleTasksOnce(deps: ToolDeps, now: number = Date.now
  * v0.7 C6/C7（DESIGN-V0.7 §2.5/§2.6/§3.3，M3）：转办台账节拍——过期标记 + 回投 +
  * 终态清理。与 {@link sweepStaleTasksOnce} 同一个 setInterval 节拍（无新定时器），
  * 锁内过期、锁外回投：台账过期迁移在团队锁内；回投与主控收尾在锁外自动取团队锁，
- * 带等待预算并逐条隔离失败（不影响任务清扫，下轮重算）：
+ * 带等待预算并逐条隔离失败（不影响任务清扫；通知段失败的条目只审计、不重试）：
  *
  * 1. **过期**（§2.6 R5）：pending/approved 且 now ≥ expiresAt 的台账标 expired，
  *    回投请求方 `tool_result{status:"refused", reason:"request expired"}`（A 不在线
@@ -1058,48 +1092,99 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
   const { stateRoot } = deps;
   const empty = { expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 };
   try {
-    // 锁内过期：跨进程只有一个赢家能迁移并拿到回投清单（B-02）。
-    const expiredList = await withTeamLock(stateRoot, DEFAULT_TEAM_ID, () => expireToolRequests(stateRoot, now));
-    for (const ledger of expiredList) {
-      const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
-      const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
+    const outcome = await withTeamLock(stateRoot, DEFAULT_TEAM_ID, async () => {
+      // v0.10.12-03: state transitions, refused-result closure and artifact cleanup
+      // share the team lock. Notification appends stay outside this critical section.
+      const expiredList = await expireToolRequests(stateRoot, now);
+      const closed: ToolRequestLedger[] = [];
+      for (const ledger of await listToolRequests(stateRoot)) {
+        if (ledger.approvalNotifiedAt === undefined || ledger.approvalClosedAt !== undefined) continue;
+        if (ledger.state !== "refused" && ledger.state !== "denied") continue;
+        if (now < ledger.expiresAt) continue;
+        const next = await transitionToolRequest(stateRoot, ledger.requestId, ["refused", "denied"], (l) => ({
+          ...l,
+          approvalClosedAt: now,
+        }));
+        if (next !== undefined) closed.push(next);
+      }
+      const cleaned = await cleanupToolArtifacts(stateRoot, now);
+      return { expiredList, closed, cleaned };
+    });
+    // 通知段逐条容错：单条失败只审计、不重试，其余条目照常处理。
+    for (const ledger of outcome.expiredList) {
       try {
-        await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
+        const frame = buildRefusedToolResult(ledger.requestId, ledger.tool, ledger.to, "request expired", now);
+        const msg = createMessage(ledger.to, ledger.from, JSON.stringify(frame), { deliveryClaimedAt: now });
+        // 先记回执号再落箱：审计日志缺失或随后写入失败都不能把引擎回执变成执行方结果。
+        let recorded: ToolRequestLedger | undefined;
+        let receiptFailure: string | undefined;
+        try {
+          recorded = await updateToolRequest(stateRoot, ledger.requestId, (current) => ({ ...current, gateReceiptMessageIds: appendGateReceiptMessageId(current, msg.id) }));
+          if (recorded === undefined) receiptFailure = `台账读不回: requestId=${ledger.requestId}`;
+        } catch (error) {
+          receiptFailure = `台账回执号写失败: requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`;
+        }
+        if (receiptFailure !== undefined) {
+          await logEngineEvent(stateRoot, {
+            event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+            to: ledger.from, kind: 'tool-expired', error: receiptFailure,
+          });
+          // 请求方回执失败不依赖 lead 收尾；已通知过的 lead 仍补终态。
+          if (ledger.approvalNotifiedAt !== undefined) {
+            try {
+              await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+            } catch (error) {
+              await logEngineEvent(stateRoot, {
+                event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+                to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+              });
+            }
+          }
+          continue;
+        }
+        try {
+          await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
+        } catch (error) {
+          // 任何追加失败都落审计并降级（错误原文进 error 字段）。
+          await logEngineEvent(stateRoot, {
+            event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+            to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+          });
+          continue;
+        }
+        await logEngineEvent(stateRoot, {
+          event: "tool-expired",
+          teamId: DEFAULT_TEAM_ID,
+          requestId: ledger.requestId,
+          from: ledger.from,
+          to: ledger.to,
+          tool: ledger.tool,
+          expiresAt: ledger.expiresAt,
+          receiptMessageId: msg.id,
+        });
+        // §3.3：lead 收过待批通知 → approval_result{expired} 收尾。
+        if (ledger.approvalNotifiedAt !== undefined) {
+          await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+        }
       } catch (error) {
-        // 任何追加失败都落审计并降级（错误原文进 error 字段）。
         await logEngineEvent(stateRoot, {
           event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
-          to: ledger.from, kind: 'tool-expired', error: String(error instanceof Error ? error.message : error),
+          to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
         });
-        continue;
-      }
-      await logEngineEvent(stateRoot, {
-        event: "tool-expired",
-        teamId: DEFAULT_TEAM_ID,
-        requestId: ledger.requestId,
-        from: ledger.from,
-        to: ledger.to,
-        tool: ledger.tool,
-        expiresAt: ledger.expiresAt,
-        receiptMessageId: msg.id,
-      });
-      // §3.3：lead 收过待批通知 → approval_result{expired} 收尾。
-      if (ledger.approvalNotifiedAt !== undefined) {
-        await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
       }
     }
     // §11.4（C7-B5）：通知过但停在拒绝态、窗口已关闭 → 收尾（不迁移台账）。
-    for (const ledger of await listToolRequests(stateRoot)) {
-      if (ledger.approvalNotifiedAt === undefined || ledger.approvalClosedAt !== undefined) continue;
-      if (ledger.state !== "refused" && ledger.state !== "denied") continue;
-      if (now < ledger.expiresAt) continue;
-      const closed = await transitionToolRequest(stateRoot, ledger.requestId, ["refused", "denied"], (l) => ({
-        ...l,
-        approvalClosedAt: now,
-      }));
-      if (closed !== undefined) await closeLeadApprovalRequest(stateRoot, closed, now, "expired");
+    for (const ledger of outcome.closed) {
+      try {
+        await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+      } catch (error) {
+        await logEngineEvent(stateRoot, {
+          event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
+          to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+        });
+      }
     }
-    const cleaned = await cleanupToolArtifacts(stateRoot, now);
+    const cleaned = outcome.cleaned;
     if (cleaned.ledgers.length > 0 || cleaned.approvals.length > 0) {
       await logEngineEvent(stateRoot, {
         event: "tool-artifacts-cleaned",
@@ -1109,10 +1194,10 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
         keepMs: TOOL_APPROVAL_KEEP_MS,
       });
     }
-    return { expired: expiredList.length, cleanedLedgers: cleaned.ledgers.length, cleanedApprovals: cleaned.approvals.length };
+    return { expired: outcome.expiredList.length, cleanedLedgers: cleaned.ledgers.length, cleanedApprovals: cleaned.approvals.length };
   } catch (error) {
     if (error instanceof LockBusyError) return empty;
-    // 永不抛出（清扫面纪律）：下轮节拍重算。
+    // 永不抛出（清扫面纪律）：锁内失败返回零计数；通知段失败已逐条审计、不重试。
     return empty;
   }
 }
@@ -1224,8 +1309,8 @@ export function withTaskEdges(core: ToolCore, deps: ToolDeps): ToolCore {
             );
             outcome.swept = sweep.swept;
             outcome.offline = sweep.offline;
-            // v0.9.1 r2（V090-05）：豁免任务的 C8 转交通知落盘（offlineNoticeAt）也触发写盘。
-            if (sweep.swept.length > 0 || sweep.exemptOfflineNotified) await writeTeam(stateRoot, team);
+            // v0.10.12-09：与定时入口共用同一提交顺序，避免漏改任一边沿。
+            await commitStaleSweepLocked(stateRoot, team, sweep);
             if (status === "completed") {
               const unblock = await unblockDependentsLocked(stateRoot, team, taskId, now);
               outcome.unblocked = unblock.unblocked;

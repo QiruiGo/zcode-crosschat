@@ -4,6 +4,9 @@
  * v0.10.10-05（改板后通知收口）：xc_cancel 的取消回执补发新增一处锁内追加，登记数 1→2、总数 35→36。
  * v0.10.10-05（复审后修订）：上游补发顺带补级联回执，xc_cancel 锁内追加 2→3、总数 36→37。
  * v0.10.10-04：审批决定、策略拒收与审批门改为锁内形态；接管锁内助手提取后改名，总数仍 37。
+ * 全量门禁返修时，steer 拒绝回执、compact 两处通知改为锁内形态；
+ * stale 清扫与接管回执移至锁内提交函数/组合入口；离线通知并入同一 notices 提交循环，
+ * 语法调用点登记函数名同步，调用点总数 37→36。
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
@@ -20,26 +23,24 @@ interface CallerRule { file: string; form: Form; fn: string; count: number }
 const CALLERS: CallerRule[] = [
   { file: 'mcp/tools-tasks.ts', form: 'locked', fn: 'xc_dispatch', count: 1 },
   { file: 'mcp/tools-tasks.ts', form: 'locked', fn: 'xc_report', count: 3 },
-  { file: 'mcp/tools-relay.ts', form: 'locked', fn: 'xc_message', count: 2 },
-  { file: 'mcp/tools-relay.ts', form: 'auto', fn: 'xc_message', count: 1 },
+  { file: 'mcp/tools-relay.ts', form: 'locked', fn: 'xc_message', count: 3 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'memberStop', count: 2 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'xc_idle', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'xc_cancel', count: 3 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'xc_lead_transfer', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'handleTeamUnblock', count: 1 },
+  { file: 'mcp/tools-team.ts', form: 'locked', fn: 'handleTeamCompact', count: 2 },
   { file: 'mcp/tools-team.ts', form: 'auto', fn: 'provisionReceipt', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'auto', fn: 'xc_team_init', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'auto', fn: 'xc_lead_transfer', count: 1 },
-  { file: 'mcp/tools-team.ts', form: 'auto', fn: 'handleTeamCompact', count: 2 },
-  { file: 'mcp/task-edges.ts', form: 'locked', fn: 'sweepStaleTasksLocked', count: 1 },
-  { file: 'mcp/task-edges.ts', form: 'locked', fn: 'notifyOfflineLeadLocked', count: 1 },
+  { file: 'mcp/task-edges.ts', form: 'locked', fn: 'commitStaleSweepLocked', count: 1 },
   { file: 'mcp/task-edges.ts', form: 'locked', fn: 'unblockDependentsLocked', count: 1 },
   { file: 'mcp/task-edges.ts', form: 'locked', fn: 'cascadeDependencyDeadlockLocked', count: 1 },
   { file: 'mcp/task-edges.ts', form: 'auto', fn: 'sweepToolRequestsOnce', count: 1 },
   { file: 'mcp/task-edges.ts', form: 'auto', fn: 'closeLeadApprovalRequest', count: 1 },
   { file: 'core/teamstate.ts', form: 'locked', fn: 'repoolUnclaimedTasksLocked', count: 1 },
   { file: 'core/policy.ts', form: 'locked', fn: 'acceptHeldMessages', count: 1 },
-  { file: 'mcp/tools-identify.ts', form: 'locked', fn: 'takeoverRevokeTasksLocked', count: 1 },
+  { file: 'mcp/tools-identify.ts', form: 'locked', fn: 'handleIdentify', count: 1 },
   { file: 'mcp/tools-review.ts', form: 'locked', fn: 'handleApprovalDecision', count: 2 },
   { file: 'mcp/guards.ts', form: 'locked', fn: 'guardedMessage', count: 1 },
   { file: 'core/toolgate.ts', form: 'locked', fn: 'replyRefusal', count: 1 },
@@ -86,7 +87,7 @@ function callName(node: ts.CallExpression): string | undefined {
 }
 
 describe('v0.10.10-03：邮箱写入调用点登记', () => {
-  it('37 个业务调用点的形态、函数与次数逐点匹配；未登记调用必须红', () => {
+  it('36 个业务调用点的形态、函数与次数逐点匹配；未登记调用必须红', () => {
     const actual: CallerRule[] = [];
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');
@@ -119,7 +120,7 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
     });
     const sort = (rows: CallerRule[]) => rows.sort((a, b) => `${a.file}|${a.form}|${a.fn}`.localeCompare(`${b.file}|${b.form}|${b.fn}`));
     expect(sort(observed)).toEqual(sort(CALLERS.map((row) => ({ ...row }))));
-    expect(observed.reduce((sum, row) => sum + row.count, 0)).toBe(37);
+    expect(observed.reduce((sum, row) => sum + row.count, 0)).toBe(36);
     const malformedReferences: string[] = [];
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');

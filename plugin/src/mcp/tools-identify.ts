@@ -28,7 +28,6 @@
  * 控制符/空白/连字符变形），与 peer 轴严格文法同一口径；保留名（lead/default +
  * peer 保留集）两轴一致（安全对-5）。
  */
-
 import { z } from "zod";
 import { okResult, ToolError, type ToolResult } from "./protocol.js";
 import { renderRegister } from "./render.js";
@@ -41,7 +40,7 @@ import { logEngineEvent } from "../core/log.js";
 import { readNames, readSession, unbindName, bindName, findInflightWakeNonce, WAKE_INFLIGHT_MS } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
 import { DEFAULT_TEAM_ID, TERMINAL_TASK_STATUSES, sanitizeDuty } from "../core/types.js";
-import type { MemberRole } from "../core/types.js";
+import type { MemberRole, TeamState } from "../core/types.js";
 import { memberOpenTasks, readTeam, setMemberDuty, writeTeam } from "../core/teamstate.js";
 import { revokeAttempt } from "../core/graph.js";
 import { peerRootFromEnv } from "../core/peerdir.js";
@@ -58,13 +57,11 @@ import { getPeerSessionContext } from "./peer-drain.js";
 import { pushLeadHistory } from "./tools-team.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
-
+import { isTerminalToolState, listToolRequests } from "../core/toolledger.js"; import { isToolRequestAnswered } from "../core/toolapproval.js";
 const TEAM_ID = DEFAULT_TEAM_ID;
-
 // ---------------------------------------------------------------------------
 // zod 入参 schema（§1.2 T1；regToken 不设替代物——硬闸随 §2.2-P1 砍除）
 // ---------------------------------------------------------------------------
-
 export const IdentifyShape = {
   name: z.string().min(1).describe(
     "要注册的名字（须已是规范键形：字母/数字/单个连字符，≤48 字符；全角/同形字/路径符/控制符/空格/下划线等会被静默归一的写法一律拒绝；保留名 lead/default/main/team-lead/user/system 拒绝）",
@@ -76,7 +73,7 @@ export const IdentifyShape = {
   takeover: z.boolean().optional().describe(
     "显式接管：name 在册但绑定旧 sid 已死（进程被杀/崩溃）时立即换绑并回池其未完任务。缺省 false=同名校验与现行一致（name_taken）。旧持有者仍活着时拒（takeover_live_holder，source 为 peer-record 或 session-record；会话记录带存活进程号也拒）——真实活信号，与 wake_enabled 无关。误判可恢复",
   ),
-  wakeToken: z.string().optional().describe("无头唤醒回合的引擎令牌；缺省走钩子锚定路径"),
+  wakeToken: z.string().optional().describe("无头唤醒回合的引擎令牌；缺省走钩子锚定路径。普通票必须匹配当前成员行的非空 sessionId；当前供给中的欢迎票允许成员行会话号为空以完成首绑，但非空时必须与票一致。欢迎票还要求相同供给代次，普通票不得占用 provisioning；拒绝时不消费"),
   displayName: z.string().optional().describe("展示名（可含中文，不参与寻址）"),
   kind: z.enum(["interactive", "bg"]).optional().describe("会话类别；缺省 interactive"),
   modeClass: z.enum(["bypass", "prompting"]).optional().describe("权限档类兜底；仅钩子基记录无档类时生效"),
@@ -87,7 +84,6 @@ export const IdentifyShape = {
     "会话职能声明（一句话说明这个会话负责什么；最长 120 字符，控制字符清掉；缺省=不声明。写入 team.json 成员行，改名/takeover/重新供给不丢；xc_overview 与 handoff 花名册可见）",
   ),
 } as const;
-
 export type IdentifyArgs = {
   name: string;
   sessionId: string;
@@ -100,12 +96,10 @@ export type IdentifyArgs = {
   contextChars?: number;
   duty?: string;
 };
-
 export interface IdentifyCore {
   /** 队内轴注册（原注册核心 1:1 平移；regToken 已砍）。 */
   xc_register(args: { name: string; sessionId: string; role?: "peer" | "worker"; wakeToken?: string }, connectionKey: string): Promise<ToolResult>;
 }
-
 export function createIdentifyCore(deps: ToolDeps): IdentifyCore {
   const { stateRoot } = deps;
   return {
@@ -131,11 +125,9 @@ export function createIdentifyCore(deps: ToolDeps): IdentifyCore {
     },
   };
 }
-
 // ---------------------------------------------------------------------------
 // xc_identify 工具层（两轴合一 + 改名 + 接管）
 // ---------------------------------------------------------------------------
-
 /**
  * 队内花名换绑的「板面干净」判定。
  *
@@ -188,11 +180,15 @@ async function teamMemberCleanForRename(
   // readMailbox 全史判定，「收到过任何消息」与「有未读」混同；v0.9.8 D7：再修掉
   // 「陈旧件也算未读」——观测四面 0 而守卫 2 的矛盾（成员被幽灵未读挡住改名）。
   const unread = currentUnreadMessages(team, await readMailbox(stateRoot, teamId, agentKey));
-  if (openTaskIds.length > 0 || createdOpenIds.length > 0 || designatedPendingIds.length > 0) {
+  const inflightTransfers = (await listToolRequests(stateRoot))
+    .filter((ledger) => !(isTerminalToolState(ledger.state) && (ledger.state !== 'refused' || isToolRequestAnswered(ledger))))
+    .filter((ledger) => ledger.from === agentKey || ledger.to === agentKey);
+  if (openTaskIds.length > 0 || createdOpenIds.length > 0 || designatedPendingIds.length > 0 || inflightTransfers.length > 0) {
     const parts: string[] = [];
     if (openTaskIds.length > 0) parts.push(`open task(s) assigned to you: ${openTaskIds.join(", ")}`);
     if (createdOpenIds.length > 0) parts.push(`open task(s) you created: ${createdOpenIds.join(", ")}`);
     if (designatedPendingIds.length > 0) parts.push(`pending task(s) dispatched to you: ${designatedPendingIds.join(", ")}`);
+    if (inflightTransfers.length > 0) parts.push(`in-flight tool transfer request(s): ${inflightTransfers.map((ledger) => ledger.requestId).join(", ")}`);
     return {
       clean: false,
       reason: parts.join("; "),
@@ -214,7 +210,6 @@ async function teamMemberCleanForRename(
   }
   return { clean: true, openTaskIds, designatedPendingIds, mailboxCount: unread.length, terminalRefCount };
 }
-
 /**
  * v0.7.1（红队四番战 边界-6 修复）：把「已落地的队内改名」逆回原名。
  *
@@ -237,13 +232,20 @@ async function undoTeamRename(
 ): Promise<{ ok: boolean; error?: string }> {
   try {
     await withRegistryThenTeamLocks(deps.stateRoot, from.teamId, async () => {
+      const team = await readTeam(deps.stateRoot, from.teamId);
+      const renamed = team?.members.find((member) => member.key === to.agentKey);
+      const names = await readNames(deps.stateRoot);
+      const former = names[from.agentKey];
+      if (renamed === undefined || renamed.sessionId !== from.sessionId
+        || (former !== undefined && former.sessionId !== from.sessionId)) {
+        throw new Error(`rename rollback refused: "${to.agentKey}" or "${from.agentKey}" is no longer held by this session`);
+      }
       await unbindName(deps.stateRoot, to.agentKey, from.sessionId);
       await bindName(deps.stateRoot, from.agentKey, {
         sessionId: from.sessionId,
         role: from.role,
         registeredAt: Date.now(),
       });
-      const team = await readTeam(deps.stateRoot, from.teamId);
       if (team === undefined) return;
       const idx = team.members.findIndex((m) => m.key === to.agentKey);
       if (idx >= 0) {
@@ -284,7 +286,6 @@ async function undoTeamRename(
     return { ok: false, error: message };
   }
 }
-
 /**
  * takeover 的活信号闸（T1 #5；v0.6.1 红队四番战 安全对-4 修复后为三道）。
  *
@@ -362,23 +363,27 @@ async function takeoverGates(
     }
   }
 }
-
-/** 接管执行（调用方已持组合锁）：名下 OPEN 任务回池 + 创建者回执。 */
+/** 接管执行（调用方已持组合锁）：内存撤销；与成员换绑共用同一次团队写板，回执只准备。 */
 async function takeoverRevokeTasksLocked(
-  stateRoot: string,
+  team: TeamState | undefined,
   agentKey: string,
   by: string,
   now: number,
-): Promise<Array<{ taskId: string; title: string; previousStatus: string }>> {
+): Promise<{
+  revoked: Array<{ taskId: string; title: string; previousStatus: string }>;
+  receipts: Array<{ to: string; message: ReturnType<typeof createMessage> }>;
+  team: TeamState | undefined;
+}> {
   const revoked: Array<{ taskId: string; title: string; previousStatus: string }> = [];
-  const team = await readTeam(stateRoot, TEAM_ID);
-  if (team === undefined) return [];
+  const receipts: Array<{ to: string; message: ReturnType<typeof createMessage> }> = [];
+  if (team === undefined) return { revoked, receipts, team };
   for (const task of memberOpenTasks(team.tasks, agentKey)) {
     const previousStatus = task.status;
     revokeAttempt(task, { event: "revoked-rebind-takeover", by, now });
     revoked.push({ taskId: task.id, title: task.title, previousStatus });
     // 创建者回执（复用僵尸清扫/成员停止的回执形态；不带 sourceAttemptId——
     // 收回后任务无当前 attempt，携带旧 token 会被 isCurrentMail 判陈旧）。
+    // v0.10.12-09：先预分配消息，写板成功且注册换绑完成后才追加。
     const receipt = createMessage(
       agentKey,
       task.createdBy,
@@ -392,7 +397,7 @@ async function takeoverRevokeTasksLocked(
       }),
       { taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: task.status, deliveryClaimedAt: now },
     );
-    await appendMailboxLocked(stateRoot, TEAM_ID, task.createdBy, receipt);
+    receipts.push({ to: task.createdBy, message: receipt });
   }
   // 被接管名 == leadKey：追加 leadHistory（reason=member-rebind-takeover，L-n2）。
   if (team.leadKey === agentKey) {
@@ -404,9 +409,7 @@ async function takeoverRevokeTasksLocked(
       reason: "member-rebind-takeover",
     });
   }
-  await writeTeam(stateRoot, team);
-
-  return revoked;
+  return { revoked, receipts, team };
 }
 
 /**
@@ -833,11 +836,35 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
           });
         }
         await takeoverGates(deps, newKey, rawArgs.sessionId, rosterMember.sessionId, now, false);
-        revoked = await takeoverRevokeTasksLocked(deps.stateRoot, newKey, `takeover-by:${rawArgs.sessionId}`, now);
+        const previousBinding = lockedNames[newKey]!;
+        const takeover = await takeoverRevokeTasksLocked(lockedTeam, newKey, `takeover-by:${rawArgs.sessionId}`, now);
+        revoked = takeover.revoked;
         await unbindName(deps.stateRoot, newKey, rosterMember.sessionId);
-        return xcRegisterLocked(deps.stateRoot, {
-          name: rawArgs.name, sessionId: rawArgs.sessionId, role: rawArgs.role,
-        }, connectionKey, { peerRoot: peerRootFromEnv(deps.env) }, true);
+        let outcome: Awaited<ReturnType<typeof xcRegisterLocked>>;
+        try {
+          outcome = await xcRegisterLocked(deps.stateRoot, {
+            name: rawArgs.name, sessionId: rawArgs.sessionId, role: rawArgs.role,
+          }, connectionKey, {
+            peerRoot: peerRootFromEnv(deps.env), allowMemberRebind: true, preparedTeam: takeover.team,
+          }, true);
+        } catch (error) {
+          // The single team write did not commit: restore the pre-takeover name
+          // binding as well, so a failed member rebind leaves the old holder usable.
+          try {
+            await bindName(deps.stateRoot, newKey, previousBinding);
+          } catch (rollbackError) {
+            await logEngineEvent(deps.stateRoot, {
+              event: "takeover-name-rollback-failed", teamId: TEAM_ID, agentKey: newKey,
+              sessionId: rawArgs.sessionId, error: String(rollbackError),
+            });
+          }
+          throw error;
+        }
+        // 任务回池与成员换绑已在同一次写板中提交；成功后才允许追加回执。
+        for (const receipt of takeover.receipts) {
+          await appendMailboxLocked(deps.stateRoot, TEAM_ID, receipt.to, receipt.message);
+        }
+        return outcome;
       });
       // v0.10.0（组 D / G-25）：接管可同时（重）声明职能；未声明则既有 duty 随
       // 成员行原样保留（joinTeam 的 upsert spread）——「换代不丢知识」。
@@ -975,7 +1002,7 @@ export function registerIdentifyTools(
     "Register/rebind/rename/take over this session's identity on BOTH axes in one call (team axis and peer axis unified). " +
     "The name is the address on each axis; sessionId comes from the SessionStart hook (interactive) or the wake prompt (headless) - never invent it: a sessionId already held by another live session is refused (session_id_in_use, team axis included; the payload's sameSessionId flag tells a duplicate process claiming the SAME id apart from someone else's id). " +
     "Names must already be in canonical key form (letters/digits/single dashes, ≤48 chars); silently-normalizing spellings (fullwidth, homoglyphs, path/control characters, spaces, underscores) are refused - same strict grammar as the peer axis. " +
-    "Both-axis atomicity: if the peer axis fails (register or rename), the team axis is rolled back and the error receipt reports teamAxis.rolledBack - a failed call leaves no half-applied identity, so you can retry directly; a rename blocked by the team-axis board guard (open task references / a non-empty mailbox) is refused on BOTH axes (team_rename_blocked) instead of renaming only the peer axis. " +
+    "Two-axis atomicity: if the peer axis fails (register or rename), the team axis is rolled back only while this call still owns the member row; otherwise rollback is refused and disclosed as teamAxis.rolledBack:false with the team-side identity still present, so inspect the error before retrying; a rename blocked by the team-axis board guard (open task references / a non-empty mailbox / an unanswered tool transfer from either side, including a reopenable gate refusal) is refused on BOTH axes (team_rename_blocked) instead of renaming only the peer axis. " +
     "takeover:true (explicit) rebinds a dead holder's name and requeues its open tasks with receipts; it refuses while an in-flight wake round exists or the old holder is still live (takeover_live_holder). " +
     "duty (optional, v0.10.0): a one-line statement of what this session is responsible for (<=120 chars, control characters cleaned) - persisted on the team.json member row, kept across rename/takeover/re-supply, and shown on xc_overview member rows and the xc_read handoff roster. " +
     "Soft validation only: name_taken on live conflicts, session_id_in_use on live sid clashes, idempotent exact-pair rebind. No regToken (removed in v0.6).";

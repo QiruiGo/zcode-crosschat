@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { foldHomoglyphs, sanitizeKey } from './sanitize.js';
+import { foldHomoglyphs, maskTextSecrets, sanitizeKey } from './sanitize.js';
+
+describe('maskTextSecrets', () => {
+  it('masks credential shapes while preserving diagnostic text', () => {
+    const credential = ['sk', 'PROBESECRET123456'].join('-');
+    const masked = maskTextSecrets(`Bad Gateway ${credential} token=secretvalue123`);
+    expect(masked).toContain('Bad Gateway');
+    expect(masked).not.toContain(credential);
+    expect(masked).not.toContain('secretvalue123');
+    expect(masked).toContain('[redacted]');
+  });
+
+  it('leaves ordinary text unchanged', () => {
+    expect(maskTextSecrets('HTTP 502 Bad Gateway')).toBe('HTTP 502 Bad Gateway');
+  });
+});
 
 describe('sanitizeKey (port of dsh state.js:88-99)', () => {
   it('keeps plain ascii names', () => {

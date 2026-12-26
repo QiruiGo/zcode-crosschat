@@ -10,6 +10,7 @@
  * - 4000 超预算 → truncated 披露 + 文本末行标注（无静默丢）；
  * - ≤3 步彩排：handoff 的 suggestions 指向的 claim 真实可达（identify→handoff→claim）。
  */
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -179,7 +180,35 @@ describe("xc_read scope=handoff：路由与前置闸", () => {
 
 // ---------------------------------------------------------------------------
 describe("xc_read scope=handoff：self 视角七要素", () => {
-  it("payload 九键（七要素 + filter + roster）；文本七章；identity/isLead 如实", async () => {
+  it("git workspace injects branch/commit/counts/paths into text and JSON", async () => {
+    const runGit = (args: string[]) => execFileSync("git", ["-C", workDir, ...args], { windowsHide: true, stdio: "ignore" });
+    runGit(["init", "-b", "feat-x"]);
+    await writeFile(join(workDir, ".gitignore"), ".crosschat/\npeer-root/\n");
+    await writeFile(join(workDir, "tracked.txt"), "base\n");
+    runGit(["add", "."]);
+    runGit(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base"]);
+    await seedTeam();
+    await writeFile(join(workDir, "tracked.txt"), "changed\n");
+    await writeFile(join(workDir, "new file.txt"), "new\n");
+    bind("alice", "conn-alice");
+    const res = await handoff({}, "conn-alice");
+    const payload = payloadOf(res) as { worktree: Record<string, unknown> };
+    expect(payload.worktree).toMatchObject({ kind: "git", branch: "feat-x", staged: 0, unstaged: 1, untracked: 1, paths: ["tracked.txt", "new file.txt"] });
+    expect(String(payload.worktree["head"])).toMatch(/^[0-9a-f]{8}$/);
+    expect(textOf(res)).toContain("工作树：feat-x @");
+  });
+
+  it("unrelated workspace skips sampling and discloses a path-free reason", async () => {
+    await seedTeam();
+    bind("alice", "conn-alice");
+    deps.workspace = `${workDir}-unrelated`;
+    const res = await handoff({}, "conn-alice");
+    expect(payloadOf(res)).toMatchObject({ worktree: { kind: "workspace-unrelated" } });
+    expect(textOf(res)).toContain("工作树：工作区与状态根无目录关系，未采样");
+    expect(textOf(res)).not.toContain("主要：");
+  });
+
+  it("payload 十键（七要素 + filter + roster + worktree）；文本七章；identity/isLead 如实", async () => {
     await seedTeam([
       task({ id: "t-a1", status: "in_progress", assignee: "alice", attempt: 2 }),
       task({ id: "t-b2", status: "blocked", assignee: "alice", blockedReason: "等审批文件", lastProgressTs: T0 - 200 * MIN }),
@@ -195,12 +224,11 @@ describe("xc_read scope=handoff：self 视角七要素", () => {
     const res = await handoff({}, "conn-alice");
     expect(res.isError).toBeUndefined();
     const payload = payloadOf(res) as Record<string, unknown>;
-    // 七要素 + filter + roster（v0.9.8 组 O R2 起多一个 roster 键：可寻址队友名单；
-    // 无 truncated/warnings/unreadWithheld——未超限、无异常。roster 在「self 剔除后为空」
-    // 或 peer 扫描失败时缺席，故本键是条件键——见下方单成员队用例）
+    // 七要素 + filter + roster + worktree（临时目录非 git，工作树安静降级）。
     expect(Object.keys(payload).sort()).toEqual(
-      ["capacity", "checkpoint", "filter", "identity", "pool", "roster", "suggestions", "tasks", "unread"].sort(),
+      ["capacity", "checkpoint", "filter", "identity", "pool", "roster", "suggestions", "tasks", "unread", "worktree"].sort(),
     );
+    expect(payload["worktree"]).toEqual({ kind: "not-git" });
     // R2：名单 = 花名册除自己（alice）外的成员；peerName absent = 仅队内可达（本用例无活跃 peer 记录）
     expect(payload["roster"]).toEqual([
       { key: "lead", isLead: true },
@@ -232,6 +260,7 @@ describe("xc_read scope=handoff：self 视角七要素", () => {
     expect((payload["suggestions"] as string[]).join("\n")).toContain("处理阻塞原因（xc_team unblock）或 cancel");
     // 文本面：七章 + 视角行 + 章节内容抽样
     const text = textOf(res);
+    expect(text).toContain("工作树：非 git 工作区");
     expect(text.startsWith("视角：self")).toBe(true);
     expect(text).toContain("## 2. 我的任务");
     expect(text).toContain("阻塞原因：等审批文件");

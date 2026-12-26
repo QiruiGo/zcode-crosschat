@@ -52,13 +52,16 @@ vi.mock("./shared.js", async (importOriginal) => {
   };
 });
 
-// 模块加载自启中和窗（session-start-v0100c-state-root.test.ts 同款注释）。
+// 模块加载自启中和窗：无 sid 静默返回，且 import 前显式钉住临时工作区。
 delete process.env["ZCODE_PROJECT_DIR"];
 delete process.env["CLAUDE_PROJECT_DIR"];
 delete process.env["CLAUDE_SESSION_ID"];
-const hookModule = await import("./session-start.js");
-
 const dirs: string[] = [];
+const importWorkspace = mkdtempSync(join(tmpdir(), "xc-a8-import-"));
+dirs.push(importWorkspace);
+process.env["ZCODE_PROJECT_DIR"] = importWorkspace;
+const hookModule = await import("./session-start.js");
+delete process.env["ZCODE_PROJECT_DIR"];
 
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));

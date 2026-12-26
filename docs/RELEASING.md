@@ -18,7 +18,7 @@
 2. `marketplace.json` plugins[0].version → `<VERNUM>`
 3. `plugin/package.json` version → `<VERNUM>`
 4. `plugin/package-lock.json` 根 `version` 与 `packages[""].version` → `<VERNUM>`
-5. `plugin/src/mcp/server.ts` SERVER_VERSION → `"<VERNUM>"`
+5. `plugin/src/core/version.ts` 的共享常量 `PLUGIN_VERSION` → `"<VERNUM>"`（MCP 握手与 SessionStart 登记共用此来源，勿在 `server.ts` 写版本字面量）
 6. 检查 `git diff --name-only` 与 `git ls-files --others --exclude-standard`，确认只有本版文件；
    按明确路径暂存并提交（示例路径须替换为实际清单，禁止 `git add -A` / `git add .`）：
    `git add <path>... && git commit`
@@ -27,12 +27,11 @@
 
 ## 3. 打包
     node scripts/pack-release.mjs <VER> [--keep-stage]
-（脚本自断言六处版本一致；v0.9.4 瘦身后依次执行：
+（脚本自断言六处版本一致：三份元数据（`plugin/.zcode-plugin/plugin.json`、`marketplace.json`、`plugin/package.json`）、锁文件两处（`plugin/package-lock.json` 根 `version` 与 `packages[""].version`），以及 `plugin/src/core/version.ts` 的 `PLUGIN_VERSION`；另断言 `server.ts` 的 `SERVER_VERSION` 引用该共享常量。v0.9.4 瘦身后依次执行：
 ① worktree 导出 tag 树（git 调用带 `-c core.autocrlf=false`——不变式「包内无 CRLF」，
    Git for Windows 安装级 autocrlf=true 会把 LF blob 检出成 CRLF）；
 ② `npm ci --no-audit --no-fund → npm run build → npm prune --omit=dev`（build 依赖 devDependencies 的 esbuild）；
-③ 裁包（B1/B2）：移走 `plugin/node_modules`、`src/**/*.test.ts` 与 `plugin/vitest.config.ts`
-   （dist 自包含 + 测试运行时零加载；`plugin/scripts/build.mjs`、`tsconfig.json`、src 生产文件保留）；
+③ 裁包：移走 `plugin/node_modules`、`src/**/*.test.ts`、`plugin/vitest.config.ts`，以及只被测试引用的 `scripts/verify-kit/`、`scripts/verify-kit.test.mjs`、`plugin/src/test-setup/`、`plugin/src/mcp/peer-envelope-v01012-child.ts`、`plugin/src/mcp/write-overlap-golden.json`（dist 自包含 + 测试运行时零加载；清单路径缺项即失败；`plugin/scripts/build.mjs`、`tsconfig.json`、src 生产文件保留）；
 ④ 自包含冒测：在**无 node_modules** 的树上跑 dist import（IMPORT_OK）+ MCP stdio 握手
    `tools/list` 恰 10——零件箱缺失即打包失败；
 ⑤ CRLF 全树兜底扫描；⑥ `tar czf` + SHA256（`<hex>  <文件名>`，sha256sum -c 兼容）。
@@ -44,6 +43,7 @@
   → 顶层 `zcode-crosschat-<VERNUM>/`，含 `marketplace.json` 与 `plugin/dist/mcp/server.mjs`
 - 瘦身后形态（v0.9.4 B1/B2，逐条实测记入验收证据）：
   - `tar -tzf … | grep -c node_modules` → **0**；`tar -tzf … | grep -c "\.test\.ts"` → **0**
+  - `tar -tzf … | grep -c -E 'verify-kit|test-setup|peer-envelope-v01012-child|write-overlap-golden.json'` → **0**
   - 文件数 ≤300：`tar -tzf … | wc -l`（v0.9.3 树实测 148）
   - 体积 ≤8 MB：`ls -l` 看字节数（v0.9.3 树实测 1.69 MB；解包后 5.9 MB）
   - README ≤220 行：解包后 `wc -l README.md`（v0.9.3 树为搬迁前旧文；v0.9.4 起 ≤220）

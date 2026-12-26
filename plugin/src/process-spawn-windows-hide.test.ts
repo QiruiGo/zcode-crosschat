@@ -1,5 +1,5 @@
 /**
- * Windows 黑框防回归：用 TypeScript 语法树扫描 plugin/src 下全部 TypeScript。
+ * Windows 黑框防回归：用 TypeScript 语法树扫描 plugin/src 下全部 TypeScript与 scripts 下的 mjs。
  * 只把 -e/--eval/-p/--print 的脚本值或含 child_process 的文本/拼接结果当内联脚本；
  * 普通断言消息、日志模板与注释不因调用名样貌而被误报。
  * 已知限制：不做类型检查或作用域分析；同名 options 声明判定不一致时保守判失败。
@@ -13,7 +13,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-const SRC_DIR = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
+const SRC_DIR = PLUGIN_DIR;
+const SCRIPTS_DIR = join(SRC_DIR, "..", "..", "scripts");
 const MAX_EMBEDDED_DEPTH = 8;
 const PROCESS_NAMES = new Set(["spawn", "execFile", "fork", "exec", "execSync", "spawnSync", "execFileSync"]);
 const EVAL_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
@@ -447,7 +449,7 @@ function collectTsFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) return collectTsFiles(path);
-    return entry.isFile() && entry.name.endsWith(".ts") ? [path] : [];
+    return entry.isFile() && (entry.name.endsWith(".ts") || entry.name.endsWith(".mjs")) ? [path] : [];
   });
 }
 const CALL = Object.fromEntries([...PROCESS_NAMES].map((name) => [name, `${name}${"("}`])) as Record<string, string>;
@@ -561,17 +563,28 @@ describe("Windows 测试子进程窗口隐藏", () => {
     expect(resumeTargets).toHaveLength(1);
     expect(resumeTargets[0]?.reason).toBeUndefined();
   });
+  it("scripts 下的 pack-release.mjs 进程调用均隐藏窗口", () => {
+    const files = collectTsFiles(SCRIPTS_DIR);
+    expect(files.some((file) => file.endsWith("pack-release.mjs"))).toBe(true);
+    const file = join(SCRIPTS_DIR, "pack-release.mjs");
+    const calls = analyzeProcessSpawns(readFileSync(file, "utf8"), "scripts/pack-release.mjs")
+      .filter((call) => call.name === "spawn" || call.name === "spawnSync");
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.filter((call) => call.reason !== undefined).map((call) => call.anchor)).toEqual([]);
+  });
   it("所有进程创建调用（含测试与内嵌脚本）都带 windowsHide:true", { timeout: 30_000 }, () => {
     const violations: string[] = [];
     const matchedExemptions = new Set<string>();
     let checkedCalls = 0;
-    for (const file of collectTsFiles(SRC_DIR).sort()) {
-      const source = readFileSync(file, "utf8");
-      const rel = relative(SRC_DIR, file).replaceAll("\\", "/");
-      const result = auditSource(source, rel, EXEMPTIONS);
-      checkedCalls += result.checkedCalls;
-      violations.push(...result.violations);
-      for (const key of result.matchedExemptions) matchedExemptions.add(key);
+    for (const [baseDir, files] of [[SRC_DIR, collectTsFiles(SRC_DIR)], [SCRIPTS_DIR, collectTsFiles(SCRIPTS_DIR)]] as const) {
+      for (const file of files.sort()) {
+        const source = readFileSync(file, "utf8");
+        const rel = relative(PLUGIN_DIR, file).replaceAll("\\", "/");
+        const result = auditSource(source, rel, EXEMPTIONS);
+        checkedCalls += result.checkedCalls;
+        violations.push(...result.violations);
+        for (const key of result.matchedExemptions) matchedExemptions.add(key);
+      }
     }
     const staleExemptions = EXEMPTIONS.filter((entry) => !matchedExemptions.has(`${entry.file}:${entry.depth ?? 0}:${entry.anchor}`));
     expect(checkedCalls).toBeGreaterThan(0);

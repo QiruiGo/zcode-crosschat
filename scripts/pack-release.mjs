@@ -20,10 +20,10 @@
  */
 import { spawnSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { archiveArgs, createSmokeWorkspace, resolveTarCommand, runIsolatedSmoke, tarOwnersAreZero, tarProcessEnv } from "./pack-release-lib.mjs";
+import { archiveArgs, createSmokeWorkspace, resolveTarCommand, runIsolatedSmoke, stripReleaseStage, tarOwnersAreZero, tarProcessEnv } from "./pack-release-lib.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -33,7 +33,7 @@ const outDir = join(repoRoot, ".scratch-release");
 
 function run(cmd, cmdArgs, opts = {}) {
   // shell:true 用于解析 Windows 的 npm.cmd；本仓路径不含空格（<仓库路径>）。
-  const r = spawnSync(cmd, cmdArgs, { stdio: "inherit", shell: process.platform === "win32", ...opts });
+  const r = spawnSync(cmd, cmdArgs, { stdio: "inherit", shell: process.platform === "win32", ...opts, windowsHide: true });
   if (r.status !== 0) {
     console.error(`pack-release: 命令失败（exit=${r.status}）: ${cmd} ${cmdArgs.join(" ")}`);
     process.exit(r.status ?? 1);
@@ -75,6 +75,7 @@ async function stdioToolsList(serverPath, workspace, timeoutMs = 30_000) {
   //  场景根路径若含 .crosschat 段，建场景时直接失败并清理。
     cwd: workspace.cwd,
     env: workspace.env,
+    windowsHide: true,
   });
   let stderrText = "";
   child.stderr.on("data", (d) => { stderrText += String(d); });
@@ -124,7 +125,7 @@ async function stdioToolsList(serverPath, workspace, timeoutMs = 30_000) {
 // 0. 参数与 tag 校验
 check(tag && /^v\d+\.\d+\.\d+$/.test(tag), "用法: node scripts/pack-release.mjs v<x.y.z> [--keep-stage]");
 const ver = tag.slice(1);
-const gitRev = spawnSync("git", ["rev-parse", `${tag}^{commit}`], { encoding: "utf8", cwd: repoRoot });
+const gitRev = spawnSync("git", ["rev-parse", `${tag}^{commit}`], { encoding: "utf8", cwd: repoRoot, windowsHide: true });
 check(gitRev.status === 0, `tag ${tag} 不存在（先完成版本冻结与 git tag，见 docs/RELEASING.md）`);
 const releaseSha = gitRev.stdout.trim();
 console.log(`pack-release: tag=${tag} commit=${releaseSha}`);
@@ -143,7 +144,7 @@ const GIT_LF = ["-c", "core.autocrlf=false", "-c", "core.eol=lf"];
 run("git", [...GIT_LF, "worktree", "prune"], { cwd: repoRoot });
 run("git", [...GIT_LF, "worktree", "add", "--detach", stage, tag], { cwd: repoRoot });
 // worktree 根必有一个 .git 指针文件（内容 gitdir:<打包机绝对路径>）。设计称「worktree 导出天然无 .git」
-// 与实测不符（v0.3.0 实跑取证：tgz 内 .git 含 gitdir: D:/tools/... 路径泄漏）——打包前显式删除。
+// 与实测不符（v0.3.0 实跑取证：tgz 内 .git 含 gitdir: <本机工作区>/... 路径泄漏）——打包前显式删除。
 rmSync(join(stage, ".git"), { force: true });
 
 // 2. 版本一致性断言（§3.2 冻结清单的机器护栏；读 stage，不打工作区）
@@ -159,8 +160,12 @@ for (const [where, got] of [
   ["plugin/package-lock.json(packages\"\")", lock.packages?.[""]?.version],
 ]) check(got === ver, `版本冻结不一致: ${where}=${got} ≠ ${ver}`);
 check(
-  readFileSync(join(stage, "plugin/src/mcp/server.ts"), "utf8").includes(`const SERVER_VERSION = "${ver}";`),
-  "server.ts SERVER_VERSION 与版本不符",
+  readFileSync(join(stage, "plugin/src/core/version.ts"), "utf8").includes(`export const PLUGIN_VERSION = "${ver}";`),
+  "core/version.ts PLUGIN_VERSION 与版本不符",
+);
+check(
+  readFileSync(join(stage, "plugin/src/mcp/server.ts"), "utf8").includes("const SERVER_VERSION = PLUGIN_VERSION;"),
+  "server.ts SERVER_VERSION 未引用共享版本常量",
 );
 
 // 3. 构建（实测序列，见文件头）
@@ -172,26 +177,13 @@ run("npm", ["prune", "--omit=dev"], { cwd: join(stage, "plugin") });
 //    B1：plugin/node_modules 整个移走——dist 是 esbuild bundle 自包含（步骤 5 的冒测就在
 //        **无 node_modules** 的树上跑：import + tools/list 恰 10，零件缺失即打包失败）。
 //        prune --omit=dev 仍按 recon/02 §2.3 实测序列保留（校验 prod 依赖可解析）。
-//    B2：src/**/*.test.ts 与 vitest.config.ts 移走——运行时只加载 dist/skills/commands/hooks，
-//        测试文件进包从不被加载（v0.9.4 方案 §一实测：131 个 / 45k 行）；src 生产文件、
-//        scripts/build.mjs、tsconfig.json 保留（源码安装路径 npm install && npm run build 需要）。
+//    B2：src/**/*.test.ts、vitest.config.ts 与只被测试引用的脚本/源码夹具移走——运行时只加载
+//        dist/skills/commands/hooks，测试文件进包从不被加载；src 生产文件、scripts/build.mjs、
+//        tsconfig.json 保留（源码安装路径 npm install && npm run build 需要）。清单缺项即失败，
+//        避免路径改名后静默漏裁（守卫测试另扫描生产源码，保证移出测试支撑文件不影响运行时）。
 //    裁法用「stage 内删除」而非 tar --exclude：不依赖 tar 实现的 glob 语义，
 //    删除后 tar 无从收录，确定性等价且更强。
-check(existsSync(join(stage, "plugin", "node_modules")), "裁包前未见到 plugin/node_modules（npm ci/prune 未生效？）");
-rmSync(join(stage, "plugin", "node_modules"), { recursive: true, force: true });
-let testFileCount = 0;
-for (const f of listFiles(join(stage, "plugin", "src"))) {
-  if (f.endsWith(".test.ts")) {
-    rmSync(f, { force: true });
-    testFileCount += 1;
-  }
-}
-rmSync(join(stage, "plugin", "vitest.config.ts"), { force: true });
-check(testFileCount > 0, "裁包未命中任何 src/**/*.test.ts——排除规则失效？");
-check(!existsSync(join(stage, "plugin", "node_modules")), "node_modules 未裁掉");
-check(!existsSync(join(stage, "plugin", "vitest.config.ts")), "vitest.config.ts 未裁掉");
-const remainingTests = listFiles(join(stage, "plugin", "src")).filter((f) => f.endsWith(".test.ts"));
-check(remainingTests.length === 0, `仍有 ${remainingTests.length} 个测试文件残留在 stage`);
+const stripped = stripReleaseStage(stage);
 
 // v0.9.5 方案 §一 组 B B3：包内 test 脚本诚实化。测试文件与 vitest 都已不在这个包里
 // （vitest 是 devDependency，node_modules 整个已移走），stage 的 package.json 仍写着
@@ -214,7 +206,7 @@ const repkg = JSON.parse(readFileSync(join(stage, "plugin", "package.json"), "ut
 check(repkg.version === ver, "scripts.test 改写意外动了 version 字段");
 check(!repkg.scripts.test.includes("vitest run"), "包内 scripts.test 仍指向 vitest run（改写未生效）");
 
-console.log(`pack-release: 裁包完成 —— node_modules 已移走，${testFileCount} 个测试文件 + vitest.config.ts 已移走，包内 scripts.test 已改写为如实提示语`);
+console.log(`pack-release: 裁包完成 —— node_modules 已移走，${stripped.testFileCount} 个 src/**/*.test.ts + vitest.config.ts 已移走，测试支撑文件已移走：${stripped.testOnlyPaths.join("、")}；包内 scripts.test 已改写为如实提示语`);
 
 // 5. 自包含冒测（recon/02 §2.3 口径：依赖图完整即 IMPORT_OK；v0.9.4 B1 追加 tools/list 恰 10）
 const smoke = createSmokeWorkspace();
@@ -222,7 +214,7 @@ try {
   await runIsolatedSmoke(smoke, async () => {
     const probe = spawnSync(process.execPath, ["--input-type=module", "-e",
       `await import(${JSON.stringify(pathToFileURL(join(stage, "plugin/dist/mcp/server.mjs")).href)}); console.log("IMPORT_OK");`,
-    ], { encoding: "utf8", timeout: 30000, cwd: smoke.cwd, env: smoke.env });
+    ], { encoding: "utf8", timeout: 30000, cwd: smoke.cwd, env: smoke.env, windowsHide: true });
     if (probe.status !== 0 || !(probe.stdout ?? "").includes("IMPORT_OK")) {
       throw new Error(`dist import 冒测失败: ${probe.stderr}`);
     }
@@ -255,12 +247,14 @@ const packed = spawnSync(tarCommand, ["-czf", assetName, ...archiveArgs(assetNam
   cwd: outDir,
   encoding: "utf8",
   env: tarEnv,
+  windowsHide: true,
 });
 check(packed.status === 0, `tar 打包失败（exit=${packed.status}）: ${packed.stderr}`);
 const tarListing = spawnSync(tarCommand, ["-tvzf", assetName], {
   cwd: outDir,
   encoding: "utf8",
   env: tarEnv,
+  windowsHide: true,
 });
 check(tarListing.status === 0, `tar 清单读取失败（exit=${tarListing.status}）: ${tarListing.stderr}`);
 check(tarOwnersAreZero(tarListing.stdout ?? ""), "tar 清单无法确认属主为 0/0");

@@ -38,7 +38,11 @@ describe('Stop/wake handoff', () => {
     await appendMailbox(root, 'default', 'lead', message);
 
     const actualCollect = shared.collectBoundUnread;
-    vi.spyOn(shared, 'readStdinPayload').mockReturnValue(undefined);
+    let inputSessionId: string | undefined;
+    vi.spyOn(shared, 'readStdinPayload').mockImplementation(() => inputSessionId === undefined ? undefined : ({
+      raw: { session_id: inputSessionId },
+      str: () => inputSessionId,
+    }));
     vi.spyOn(shared, 'resolveHookContext').mockReturnValue({ workspace: root, stateRoot: root, sessionId: undefined, event: 'Stop' });
     vi.spyOn(shared, 'collectBoundUnread').mockImplementation(async (...args) => {
       const collection = await actualCollect(...args);
@@ -58,6 +62,7 @@ describe('Stop/wake handoff', () => {
     const { runStopHook } = await import('./stop.js');
     const { attemptWake } = await import('../engine/wake.js');
     vi.mocked(shared.resolveHookContext).mockReturnValue({ workspace: root, stateRoot: root, sessionId: 'sid', event: 'Stop' });
+    inputSessionId = 'sid';
     const stopping = runStopHook();
     await readDone.promise;
     const captured: SpawnResumeOptions[] = [];
@@ -90,7 +95,10 @@ describe('Stop/wake handoff', () => {
     await appendMailbox(root, 'default', 'lead', message);
 
     const actualCollect = shared.collectBoundUnread;
-    vi.spyOn(shared, 'readStdinPayload').mockReturnValue(undefined);
+    vi.spyOn(shared, 'readStdinPayload').mockReturnValue({
+      raw: { session_id: 'sid' },
+      str: () => 'sid',
+    });
     vi.spyOn(shared, 'resolveHookContext').mockReturnValue({ workspace: root, stateRoot: root, sessionId: 'sid', event: 'Stop' });
     vi.spyOn(shared, 'collectBoundUnread').mockImplementation(async (...args) => {
       const collection = await actualCollect(...args);

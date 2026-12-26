@@ -37,7 +37,7 @@
 import {
   auditHookFailure,
   auditStateRootAnchorStale,
-  boundNamesForSession,
+  boundOrStoppedNamesForSession,
   boundNameStillOwned,
   emitAdditionalContext,
   logHookEvent,
@@ -81,6 +81,8 @@ import {
 
 async function main(): Promise<void> {
   const stdin = readStdinPayload();
+  const sessionId = process.env['CLAUDE_SESSION_ID']?.trim() || stdin?.str('session_id', 'sessionId');
+  if (sessionId === undefined) return;
   const ctx = resolveHookContext('UserPromptSubmit', stdin);
 
   // v0.9.2（A3）：**先**取上一回合的开始时刻（registry 的 lastTurnTs）——下面的
@@ -201,33 +203,43 @@ async function main(): Promise<void> {
   // --- v0.10.4: all bound mailboxes, one deduplicated summary renderer ---
   let names: string[] = [];
   try {
-    names = await boundNamesForSession(ctx.stateRoot, ctx.sessionId);
+    names = await boundOrStoppedNamesForSession(ctx.stateRoot, ctx.sessionId!);
   } catch (error) {
     await auditHookFailure(ctx.stateRoot, 'prompt-submit-names', error);
   }
   if (names.length > 0) {
     try {
-      const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId);
-      names = collection.names;
-      const summary = summarizeBoundUnread(collection);
+      const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId!);
+      const ownedNames: string[] = [];
+      for (const name of collection.names) {
+        if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
+      }
+      // Removed members' final mail belongs exclusively to the one-time Stop
+      // display; PromptSubmit must not replay it on every turn.
+      names = ownedNames;
+      const visibleMessages = collection.messages.filter((message) => ownedNames.includes(message.to));
+      const visible: typeof collection = {
+        ...collection,
+        names: ownedNames,
+        messages: visibleMessages,
+        history: collection.history.filter((message) => ownedNames.includes(message.to)),
+      };
+      const summary = summarizeBoundUnread(visible);
       let unrelayed: Array<{ id: string; title: string }> = [];
       if (collection.team !== undefined) unrelayed = unrelayedCompletedTasks(collection.team, summary.groups.flatMap((group) => group.messages));
       if (summary.count > 0 || unrelayed.length > 0) {
-        const ownedNames: string[] = [];
-        for (const name of collection.names) {
-          if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
-        }
-        names = ownedNames;
         const summaryIds = summary.groups.flatMap((group) => group.messages.map((message) => message.id));
-        for (const name of ownedNames) await markInjectedConsumed(ctx.stateRoot, name, summaryIds);
+        for (const name of ownedNames) await markInjectedConsumed(ctx.stateRoot, name, summaryIds, Date.now(), { sessionId: ctx.sessionId });
         const handoff = unrelayed.length > 0
           ? `\n另有 ${unrelayed.length} 个已完成任务尚未被你接力：${unrelayed.map((task) => `${task.id}「${task.title}」`).join('、')}。`
           : '';
-        if (names.length > 0) blocks.unshift(summary.text + handoff);
-        if (names.length > 0 && summary.text.startsWith('⛔')) {
-          const [banner, ...rest] = summary.text.split('\n');
-          interruptBanner = banner;
-          blocks[0] = rest.join('\n') + handoff;
+        if (ownedNames.length > 0) {
+          blocks.unshift(summary.text + handoff);
+          if (summary.text.startsWith('⛔')) {
+            const [banner, ...rest] = summary.text.split('\n');
+            interruptBanner = banner;
+            blocks[0] = rest.join('\n') + handoff;
+          }
         }
         await logHookEvent(ctx.stateRoot, {
           event: 'hook-prompt-submit-unread',

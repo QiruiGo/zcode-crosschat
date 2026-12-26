@@ -86,17 +86,20 @@ import {
   probeHostResumeSidSync,
   readNames,
   readSession,
+  readWakeNonce,
   restoreWakeNonce,
   writeAdoptAnchor,
   writeNames,
   writeSession,
 } from '../core/registry.js';
+import { authorizeWakeTicket } from '../core/wake-ticket-authorization.js';
 import { readTeam, writeTeam } from '../core/teamstate.js';
 import { LockBusyError, withRegistryLock, withRegistryThenTeamLocks } from '../core/lock.js';
-import { DEFAULT_TEAM_ID, memberState, type NameBindings } from '../core/types.js';
+import { DEFAULT_TEAM_ID } from '../core/types.js';
 import { readPeerStateRootAnchorSync, upsertPeerBaseRecord } from '../core/peerdir.js';
 import { logEngineEvent } from '../core/log.js';
 import { isUsableStateRootAnchor } from '../core/paths.js';
+import { PLUGIN_VERSION } from '../core/version.js';
 
 /**
  * v0.9.4（A1）：本会话的**宿主进程 pid**（写进会话记录/基记录的 pid 证据）。
@@ -311,7 +314,8 @@ export interface WakeTicketBindingOutcome {
   /** 票据签发的花名（无票时缺省）。 */
   name?: string;
   /** 结局细目（审计事件 reason 同值）。 */
-  detail: 'bound' | 'no-ticket' | 'name-bound-elsewhere' | 'bound-name-conflict' | 'lock-busy';
+  detail: 'bound' | 'no-ticket' | 'name-bound-elsewhere' | 'bound-name-conflict' | 'lock-busy' | 'ticket-revoked'
+    | 'member-missing' | 'empty-session-id' | 'session-mismatch' | 'provisioning' | 'attempt-mismatch' | 'removed' | 'failed';
 }
 
 /**
@@ -347,17 +351,17 @@ async function bindWakeTicketIdentity(input: {
 }): Promise<WakeTicketBindingOutcome> {
   const consumed = await consumeWakeTicketForSession(input.stateRoot, { sid: input.sessionId, now: input.now });
   if (consumed === undefined) return { bound: false, detail: 'no-ticket' };
-  // v0.9.6 r2（V096-12）：会话↔server 进程绑定锚（采纳护栏 6 的数据源）——票据
-  // 消费成功即写（先于绑定尝试；绑定失败/回滚时锚仍在，模型回合可显式 identify，
-  // 采纳面则因 boundName 缺失照旧拒绝）。恰一个本插件 server 子进程才写，零/多个
-  // 不写并审计；锚缺失时采纳面护栏 6 一律拒绝（fail-closed，回退票据兜底）。
-  await writeAdoptAnchorsForHostServers({
-    stateRoot: input.stateRoot,
-    sessionId: input.sessionId,
-    hostPid: input.pid,
-    now: input.now,
-  });
   const name = consumed.nonce.name ?? consumed.nonce.agentKey;
+
+  const restoreOnlyCurrentTicket = async (): Promise<boolean> =>
+    await withRegistryLock(input.stateRoot, async () => {
+      const current = await readWakeNonce(input.stateRoot, consumed.token);
+      if (current === undefined || current.used !== true) return false;
+      if (current.sid !== consumed.nonce.sid || current.agentKey !== consumed.nonce.agentKey
+        || current.provisionAttemptId !== consumed.nonce.provisionAttemptId) return false;
+      await restoreWakeNonce(input.stateRoot, consumed);
+      return true;
+    }, { waitMs: 2_000 });
 
   /**
    * v0.9.5（A6/V094-03）：绑定失败的善后——**回滚票据**（恢复未用）+ 审计留痕。
@@ -373,7 +377,7 @@ async function bindWakeTicketIdentity(input: {
   ): Promise<void> => {
     let rolledBack = true;
     try {
-      await restoreWakeNonce(input.stateRoot, consumed);
+      rolledBack = await restoreOnlyCurrentTicket();
     } catch (error) {
       rolledBack = false;
       await logEngineEvent(input.stateRoot, {
@@ -396,69 +400,47 @@ async function bindWakeTicketIdentity(input: {
     }).catch(() => undefined);
   };
 
-  // 2. 冲突预检（只读两步，随后锁内复判——预检只为提前给出审计原因）。
-  const namesBefore = await readNames(input.stateRoot).catch((): NameBindings => ({}));
-  const holder = namesBefore[name];
-  if (holder !== undefined && holder.sessionId !== input.sessionId) {
-    await rollbackTicket({
-      reason: 'name-bound-elsewhere',
-      boundSessionId: holder.sessionId,
-      note: '唤醒票据的花名已被别的 sid 持有——不抢绑，交由模型回合的 xc_identify 显式处理',
-    });
-    return { bound: false, name, detail: 'name-bound-elsewhere' };
-  }
-  const recordBefore = await readSession(input.stateRoot, input.sessionId).catch(() => undefined);
-  if (recordBefore?.boundName !== undefined && recordBefore.boundName !== name) {
-    await rollbackTicket({
-      reason: 'bound-name-conflict',
-      boundName: recordBefore.boundName,
-      note: '本会话记录已绑定别的花名——不覆盖既有身份，交由模型回合显式处理',
-    });
-    return { bound: false, name, detail: 'bound-name-conflict' };
-  }
-
-  // 3. 落盘（registry → team 固定锁序；钩子 2s 锁预算，锁忙即放弃——票据已消费，
-  //    v0.9.5（A6）起锁忙时**回滚票据**（restoreWakeNonce），保 wakeToken 兜底可用；
-  //    锁忙只丢「免 identify」的优化，不丢消息——消息本就在邮箱，pull 不依赖身份绑定。
+  // The combined lock below is the sole authority for ticket authorization and
+  // every binding write. A failed read or ownership change cannot degrade to an
+  // empty index and overwrite a live holder.
   const locked = await withRegistryThenTeamLocks(
     input.stateRoot,
     DEFAULT_TEAM_ID,
     async () => {
-      const names = await readNames(input.stateRoot).catch((): NameBindings => ({}));
-      const current = names[name];
-      if (current === undefined || current.sessionId === input.sessionId) {
-        names[name] = {
-          sessionId: input.sessionId,
-          role: current?.role ?? 'worker',
-          registeredAt: input.now,
-        };
-        await writeNames(input.stateRoot, names);
-      }
+      const names = await readNames(input.stateRoot);
       const team = await readTeam(input.stateRoot, DEFAULT_TEAM_ID);
-      if (team !== undefined) {
-        const row = team.members.find((m) => m.key === name);
-        // 仅刷新在册 ready 行的 sid（wake 路径同语义：无头回合身份以票据为准）；
-        // 不新建行（钩子不虚构成员）、不动 provisioning/failed/removed 行。
-        if (row !== undefined && row.sessionId !== input.sessionId
-          && memberState(row) !== 'removed' && memberState(row) !== 'provisioning' && memberState(row) !== 'failed') {
-          row.sessionId = input.sessionId;
-          row.lastSeen = input.now;
-          await writeTeam(input.stateRoot, team);
-        }
+      const record = await readSession(input.stateRoot, input.sessionId);
+      const currentTicket = await readWakeNonce(input.stateRoot, consumed.token);
+      if (currentTicket === undefined || currentTicket.used !== true
+        || currentTicket.sid !== consumed.nonce.sid || currentTicket.agentKey !== consumed.nonce.agentKey
+        || currentTicket.provisionAttemptId !== consumed.nonce.provisionAttemptId) {
+        return { ok: false as const, reason: 'ticket-revoked' };
       }
-      const record = await readSession(input.stateRoot, input.sessionId).catch(() => undefined);
+      const row = team?.members.find((m) => m.key === name);
+      const authorization = authorizeWakeTicket(consumed.nonce, row);
+      const current = names[name];
+      const conflict = authorization.ok
+        ? (current !== undefined && current.sessionId !== input.sessionId
+          ? { reason: 'name-bound-elsewhere', boundSessionId: current.sessionId }
+          : record?.boundName !== undefined && record.boundName !== name
+            ? { reason: 'bound-name-conflict', boundName: record.boundName }
+            : undefined)
+        : authorization;
+      if (conflict !== undefined) return { ok: false as const, ...conflict };
+      if (!authorization.ok) return { ok: false as const, reason: authorization.reason };
+
+      names[name] = {
+        sessionId: input.sessionId,
+        role: current?.role ?? row?.role ?? 'worker',
+        registeredAt: input.now,
+      };
+      await writeNames(input.stateRoot, names);
+      if (team !== undefined && row !== undefined) {
+        row.sessionId = input.sessionId;
+        row.lastSeen = input.now;
+        await writeTeam(input.stateRoot, team);
+      }
       if (record !== undefined) {
-        // v0.9.9（V098-01）：票据路径**不再写会话记录 boundName**。该字段自 v0.9.1 r4
-        // （V090-04）起是「引擎供给的无头持有者」判据（core/config.ts
-        // engineHolderIsHeadless / engine/wake.ts classifySteerTarget），其不变式是
-        // 「唯一写入路径 = member-add 供给代写」；而票据路径门控 XC_ADOPT_BY_PPID=1，
-        // 交互会话 takeover 引擎花名后收到引擎签发给**行当前 sid** 的票据，钩子一消费
-        // 即把 boundName 自签进交互会话自己的记录——steer 随即把交互宿主当无头会话
-        // 强杀并谎称 preempted（adv-1 G1，P2；v0.9.8 只堵了 identify 自签路径）。
-        // 改写真专用记账标记 wakeTicketBound（哪张票、哪个花名、何时消费）：它**不
-        // 构成**持有者证据（票据可被同一路径自签到达，provenance 弱于供给代写），
-        // 任何判活/判无头面都不得把它当充分条件。pid 投影照写（A1 成员 pid 证据，
-        // 与持有者判据无关）。
         const next = {
           ...record,
           ...(input.pid !== undefined ? { pid: input.pid } : {}),
@@ -468,7 +450,7 @@ async function bindWakeTicketIdentity(input: {
           await writeSession(input.stateRoot, next);
         }
       }
-      return true;
+      return { ok: true as const };
     },
     { waitMs: 2_000 },
   ).catch(async (error: unknown) => {
@@ -476,8 +458,7 @@ async function bindWakeTicketIdentity(input: {
     // 审计留痕——本会话首回合可经 wakeToken xc_identify 自证（兜底不再必撞 used）。
     let rolledBack = false;
     try {
-      await restoreWakeNonce(input.stateRoot, consumed);
-      rolledBack = true;
+      rolledBack = await restoreOnlyCurrentTicket();
     } catch (rollbackError) {
       await logEngineEvent(input.stateRoot, {
         event: 'wake-ticket-rollback-failed',
@@ -498,11 +479,28 @@ async function bindWakeTicketIdentity(input: {
         ? '绑定落盘遇锁忙/IO——票据已回滚未用，wakeToken 兜底路径可用（首回合 xc_identify 即自证）'
         : '绑定落盘遇锁忙/IO 且票据回滚失败——首回合可走 hook 路径显式 xc_identify（兜底将撞 already used）',
     }).catch(() => undefined);
-    return false;
+    return { ok: false as const, reason: 'lock-busy' };
   });
-  if (!locked) {
+  if (locked.ok === false && locked.reason === 'lock-busy') {
     return { bound: false, name, detail: 'lock-busy' };
   }
+  if (locked.ok === false) {
+    await rollbackTicket({
+      reason: locked.reason,
+      ...('boundSessionId' in locked ? { boundSessionId: locked.boundSessionId } : {}),
+      ...('boundName' in locked ? { boundName: locked.boundName } : {}),
+      note: `唤醒票据未通过锁内授权（${locked.reason}）——未写任何身份绑定`,
+    });
+    return { bound: false, name, detail: locked.reason as WakeTicketBindingOutcome['detail'] };
+  }
+
+  // Adoption anchors are written only after the combined-lock binding succeeds.
+  await writeAdoptAnchorsForHostServers({
+    stateRoot: input.stateRoot,
+    sessionId: input.sessionId,
+    hostPid: input.pid,
+    now: input.now,
+  });
 
   // 4. peer 轴基记录盖章（队内绑定标记 + A1 的 pid 投影；与 xc_identify 的盖章同面）。
   // v0.9.8（D6）：盖章面也改走 upsertPeerBaseRecord 的「读旧→合并→写」——与主路径
@@ -623,6 +621,8 @@ export async function writeSessionPeerBaseRecord(input: {
  */
 export async function runSessionStartHook(): Promise<void> {
   const stdin = readStdinPayload();
+  const sessionId = process.env['CLAUDE_SESSION_ID']?.trim() || stdin?.str('session_id', 'sessionId');
+  if (sessionId === undefined) return;
   const ctx = resolveHookContext('SessionStart', stdin);
 
   if (ctx.sessionId === undefined) return;
@@ -645,6 +645,7 @@ export async function runSessionStartHook(): Promise<void> {
   try {
     const upserted = await refreshSessionRegistration(ctx.stateRoot, ctx.sessionId, ctx.workspace, {
       ensureRegToken: true,
+      pluginVersion: PLUGIN_VERSION,
       ...(pid !== undefined ? { pid } : {}),
     });
     regToken = upserted?.regToken;
@@ -709,9 +710,20 @@ export async function runSessionStartHook(): Promise<void> {
     await auditHookFailure(ctx.stateRoot, 'session-start-names', error);
   }
 
-  const registered = names.length > 0
-    ? `已注册花名：${names.join('、')}。`
-    : '尚未注册跨会话花名：用 /xc-work <名字> 注册（或调用 xc_identify，name=花名，sessionId=上方值）。';
+  let stoppedNames: string[] = [];
+  try {
+    const team = await readTeam(ctx.stateRoot, DEFAULT_TEAM_ID);
+    stoppedNames = team?.members.filter((row) => row.state === 'removed' && row.sessionId === ctx.sessionId)
+      .map((row) => row.key) ?? [];
+  } catch (error) {
+    await auditHookFailure(ctx.stateRoot, 'session-start-stopped-members', error);
+  }
+
+  const registered = stoppedNames.length > 0 && names.length === 0
+    ? `本会话原属花名已停用：${stoppedNames.join('、')}。收尾只读取明确指定的收尾消息；不要调用 xc_identify 重注册，等待队长重供给或使用新会话。`
+    : names.length > 0
+      ? `已注册花名：${names.join('、')}。`
+      : '尚未注册跨会话花名：用 /xc-work <名字> 注册（或调用 xc_identify，name=花名，sessionId=上方值）。';
   const lines = [
     `[zcode-crosschat] 本会话 sessionId：${ctx.sessionId}（已登记进协作注册表）。`,
     registered,

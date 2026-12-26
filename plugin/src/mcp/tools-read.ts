@@ -27,7 +27,7 @@ import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { getTask, leadKeyOf, memberOpenTasks, orderedExecutingTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
-import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority } from "../core/mail-summary.js";
+import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority, HISTORICAL_REPLY_EXCERPT_PLACEHOLDER } from "../core/mail-summary.js";
 // v0.9.6（A8/V095-21）：死亡成员名下任务的「待回池 + 回池时刻」面——判死判据与
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
 import { memberLivenessView } from "../core/liveness.js";
@@ -102,6 +102,7 @@ import { assertToolIdWithinLimit, truncateIdEcho } from "./tools-tasks.js";
 import { checkLinkContainment } from "../core/paths.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
+import { readWorktreeFacts, worktreeWorkspace } from "../core/worktree.js";
 
 // ---------------------------------------------------------------------------
 // zod 入参 schema（§1.2 T5）
@@ -109,7 +110,7 @@ import { runCore } from "./core.js";
 
 export const ReadShape = {
   scope: z.enum(["inbox", "mail", "task", "peer", "peer-msg", "journal", "handoff"])
-    .describe("inbox=读并消费本队邮箱；mail=邮箱历史单件分页；task=任务字段分页；peer=拉取跨会话消息（消费）；peer-msg=跨会话单件分页；journal=任务/留档日志；handoff=30 秒接手包（七要素，id 可收窄为任务 id 或花名）"),
+    .describe("inbox=读并消费本队邮箱；mail=邮箱历史单件分页；task=任务字段分页；peer=拉取跨会话消息（消费）；peer-msg=跨会话单件分页；journal=任务/留档日志；handoff=30 秒接手包（七要素，id 可收窄为任务 id 或花名）；handoff 另只读展示工作树分支、提交与未提交计数/路径，不构成干净或安全保证，路径名来自版本控制状态、不含文件内容"),
   id: z.string().optional().describe("mail/peer-msg=消息 id；task=任务 id；journal=任务 id 或 \"archive:<成员名>\"；handoff=任务 id 或花名（缺省=我自己的接手包）"),
   field: z.enum(["result", "error", "prompt", "acceptance", "evidence"]).optional().describe("仅 scope=task：要分页读的字段"),
   offset: z.number().int().min(0).optional().describe("起始偏移/条"),
@@ -169,6 +170,9 @@ function inboxEntry(
   const renderCut = renderSource === source ? cut : truncateField(renderSource, budgetItem, sha256Of);
   const entry: Record<string, unknown> = {
     ...m,
+    // Persisted excerpts predate request masking and cannot prove their parent was
+    // safe. Keep a fixed historical fallback rather than replaying stored text.
+    ...(m.replyToExcerpt !== undefined ? { replyToExcerpt: HISTORICAL_REPLY_EXCERPT_PLACEHOLDER } : {}),
     content: cut.text,
     ...(cut.truncated
       ? {
@@ -1189,10 +1193,11 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     ...(t.blockedReason !== undefined ? { blockedReason: t.blockedReason } : {}),
     unmetDependsOn: unsatisfiedDependencies(team.tasks, t.dependsOn),
     ...(t.to !== undefined ? { to: t.to } : {}),
+    dispatchDelivery: t.dispatchDelivery,
   }));
 
-  // 3. 待领池（pending ∧ sortTasksForBoard 前 10；三视角同源——接手决策需要备选池）
-  const pendingAll = team.tasks.filter((t) => t.status === "pending");
+  // 3. 待领池（pending ∧ 非投递待落 ∧ sortTasksForBoard 前 10；三视角同源）
+  const pendingAll = team.tasks.filter((t) => t.status === "pending" && t.dispatchDelivery !== "pending");
   const pool: HandoffPoolItem[] = sortTasksForBoard(pendingAll)
     .slice(0, HANDOFF_POOL_MAX)
     .map((t) => ({
@@ -1202,6 +1207,7 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
       dependsOn: t.dependsOn,
       unmetDependsOn: unsatisfiedDependencies(team.tasks, t.dependsOn),
       ...(t.to !== undefined ? { to: t.to } : {}),
+      dispatchDelivery: t.dispatchDelivery,
     }));
 
   // 4. 未读（分视角；freshness 裁决与 overview 板面同口径：未读 ∧ 未丢弃 ∧ isCurrentMail）
@@ -1312,6 +1318,10 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     }
   }
 
+  const worktreeWorkspacePath = worktreeWorkspace(deps.stateRoot, deps.workspace);
+  const worktree = worktreeWorkspacePath === undefined
+    ? { kind: 'workspace-unrelated' as const }
+    : await readWorktreeFacts(worktreeWorkspacePath);
   const assembled = assembleHandoff({
     now,
     filter,
@@ -1332,6 +1342,7 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     ...(roster !== undefined ? { roster } : {}),
     ...(continuityHint !== undefined ? { continuityHint } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
+    worktree,
   });
   // v0.9.6（A8/V095-21）：待回池面——死亡成员名下的冻结任务在七章之后如实列出
   // 「待回池 + 预计回池时刻」（文本块 + payload.requeuePending），与 xc_overview 板面
@@ -1388,7 +1399,8 @@ export function registerReadTools(
     "scope=task pages one team.json task field (field defaults to result); " +
     "scope=peer drains cross-session messages (count = what this response actually presents; leftover stays queued and remaining tells you to poll again); scope=peer-msg pages one cross-session item; " +
     'scope=journal reads a task journal (.crosschat/tasks/<id>/journal.md) or a member handover archive (id="archive:<name>"); ' +
-    "scope=handoff returns the 30-second handoff packet (identity / my tasks / pending pool / unread digest / capacity / latest checkpoint / next-step suggestions, text + JSON, 4000-char budget with per-section truncation disclosure; id narrows the view to one task id or member key, omitted = your own packet).";
+    "scope=handoff returns the 30-second handoff packet (identity / my tasks / pending pool / unread digest / capacity / latest checkpoint / next-step suggestions, text + JSON, 4000-char budget with per-section truncation disclosure; id narrows the view to one task id or member key, omitted = your own packet). " +
+    "The handoff also shows read-only worktree branch/commit and uncommitted counts/paths; this is display-only, not a clean-or-safe guarantee, and path names come from version-control status without file contents.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>
     handleRead(deps, args as unknown as ReadArgs, connectionKeyOf(extra));
   server.tool("xc_read", description, ReadShape, handler);

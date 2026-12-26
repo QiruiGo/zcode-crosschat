@@ -1,7 +1,61 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, resolve, dirname, delimiter } from 'node:path';
+
+// 只被测试引用，移出发布包的前提是零生产引用（由发布包守卫测试扫描生产源码兜底）。
+export const TEST_ONLY_STAGE_PATHS = Object.freeze([
+  'scripts/verify-kit',
+  'scripts/verify-kit.test.mjs',
+  'plugin/src/test-setup',
+  'plugin/src/mcp/peer-envelope-v01012-child.ts',
+  'plugin/src/mcp/write-overlap-golden.json',
+]);
+
+function listStageFiles(root) {
+  const out = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const file = join(dir, entry.name);
+      if (entry.isDirectory()) stack.push(file);
+      else out.push(file);
+    }
+  }
+  return out;
+}
+
+function stageCheck(cond, msg) {
+  if (!cond) throw new Error(`pack-release: ${msg}`);
+}
+
+/** 在 stage 内删除运行时与测试支撑文件，返回删除统计；清单缺项或残留测试即失败。 */
+export function stripReleaseStage(stage) {
+  for (const rel of TEST_ONLY_STAGE_PATHS) {
+    stageCheck(existsSync(join(stage, rel)), `裁包前未见到 ${rel}（清单路径更名或导出规则变化？）`);
+  }
+  stageCheck(existsSync(join(stage, 'plugin/node_modules')), '裁包前未见到 plugin/node_modules（npm ci/prune 未生效？）');
+  rmSync(join(stage, 'plugin/node_modules'), { recursive: true, force: true });
+  let testFileCount = 0;
+  for (const file of listStageFiles(join(stage, 'plugin/src'))) {
+    if (file.endsWith('.test.ts')) {
+      rmSync(file, { force: true });
+      testFileCount += 1;
+    }
+  }
+  rmSync(join(stage, 'plugin/vitest.config.ts'), { force: true });
+  for (const rel of TEST_ONLY_STAGE_PATHS) rmSync(join(stage, rel), { recursive: true, force: true });
+  stageCheck(testFileCount > 0, '裁包未命中任何 src/**/*.test.ts——排除规则失效？');
+  stageCheck(!existsSync(join(stage, 'plugin/node_modules')), 'node_modules 未裁掉');
+  stageCheck(!existsSync(join(stage, 'plugin/vitest.config.ts')), 'vitest.config.ts 未裁掉');
+  for (const rel of TEST_ONLY_STAGE_PATHS) {
+    stageCheck(!existsSync(join(stage, rel)), `${rel} 未裁掉`);
+  }
+  const remainingTests = listStageFiles(stage).filter((file) => /\.test\.(?:ts|mjs)$/.test(file));
+  stageCheck(remainingTests.length === 0, `仍有 ${remainingTests.length} 个测试文件残留在 stage`);
+  return { nodeModules: 1, testFileCount, vitestConfig: 1, testOnlyPaths: [...TEST_ONLY_STAGE_PATHS] };
+}
 
 /** 创建深于状态根向上发现上限的独立冒测场景；不读取执行者的会话锚。 */
 export function createSmokeWorkspace(parent = tmpdir()) {

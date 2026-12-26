@@ -1,11 +1,11 @@
 /**
  * v0.8.0 A5 回归（命令与文档面；DESIGN-V0.8.md §7 / 方案 §2 A5 / ACCEPT15-1 文档走查项）：
  *
- * 本组（G3）只拥有「命令模板 + 两个 skill + README/PROTOCOL + 五处版本」，不碰
+ * 本组（G3）只拥有「命令模板 + 两个 skill + README/PROTOCOL + 版本字段」，不碰
  * G1 的 core/checkpoint.ts、hooks/prompt-submit.ts、tools-team.ts，也不碰 G2 的
  * core/handoff.ts、core/timeline.ts、tools-read.ts、tools-overview.ts。
  * 因此本文件的断言**只读本组拥有的文件**（plugin/commands 下的命令 markdown、
- * plugin/skills 下的两个 SKILL.md、README.md、docs/PROTOCOL.md 与五处版本号），
+ * plugin/skills 下的两个 SKILL.md、README.md、docs/PROTOCOL.md 与版本字段），
  * 不 import 任何 src 模块——这样三组可并行开发、本组测试的绿/红不被同事的进度左右。
  *
  * 覆盖：
@@ -16,11 +16,13 @@
  * 5. crosschat：工具表补 handoff/checkpoint/timeline/status + 「交接与压缩防护」小节；
  * 6. 平台缺口如实声明（README/PROTOCOL/skill 含「无 PreCompact，故用提醒+一键」；
  *    且 PreCompact / 压缩钩子只以否定句式出现——不宣称自动压缩钩子）；
- * 7. 版本号一致性（AC6 的静态面）：四处版本文件 = 0.10.0；README 安装段自 v0.9.10 起
+ * 7. 版本号一致性（AC6 的静态面）：元数据与共享版本常量一致；README 安装段自 v0.9.10 起
  *    不写死版本号（资产名/目录名/安装回显统一 `<版本号>` 占位），没有「第五处」可钉——见 §8 注。
  */
 import { describe, expect, it } from 'vitest';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -47,6 +49,65 @@ const EXPECTED_TOOLS = [
  *  v0.9.4 B3：README 瘦身——已知限制/威胁模型搬 docs/LIMITATIONS.md、版本记录搬 CHANGELOG.md，
  *  两个搬迁宿主一并纳入扫描范围（负例检查随之覆盖，防搬家变成宣称降级的漏洞）。 */
 const DOC_SOURCES = ['README.md', 'docs/LIMITATIONS.md', 'CHANGELOG.md', 'docs/PROTOCOL.md', 'plugin/skills/longtask/SKILL.md', 'plugin/skills/crosschat/SKILL.md'] as const;
+
+/** 公开文本禁词的受控文件范围：`git ls-files` 列出的全部受控文件，按内容判定是否文本。
+ *  v0.10.13 起由六份公开文档扩到全仓受控文本文件（源码注释、插件清单、技能文档、无扩展名文本一并覆盖）。
+ *  无 `.git` 的导出目录（如 git archive 解包快照）里 git 不可用，回退为文件系统遍历。 */
+const TEXT_SNIFF_BYTES = 8192;
+/** 回退遍历排除的目录名（硬编码，不读 .gitignore）。 */
+const FALLBACK_EXCLUDED_DIRS = new Set(['node_modules', 'dist', '.git', 'coverage', '.crosschat', '.cache', '.vitest']);
+
+/** 文本判定：先读前 8 KiB；识别 UTF-16 BOM 后按对应编码解码，其余含 NUL 即跳过，确定是文本后才读全文。 */
+function readTextIfTextual(abs: string): string | null {
+  const fd = openSync(abs, 'r');
+  try {
+    const head = Buffer.alloc(TEXT_SNIFF_BYTES);
+    const bytes = readSync(fd, head, 0, TEXT_SNIFF_BYTES, 0);
+    const sniff = head.subarray(0, bytes);
+    if (sniff[0] === 0xff && sniff[1] === 0xfe) return readFileSync(abs).toString('utf16le');
+    if (sniff[0] === 0xfe && sniff[1] === 0xff) return Buffer.from(readFileSync(abs)).swap16().toString('utf16le');
+    if (sniff.includes(0)) return null;
+    return readFileSync(abs, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function walkTextFiles(absDir: string, relDir = ''): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+    const rel = relDir === '' ? entry.name : `${relDir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (FALLBACK_EXCLUDED_DIRS.has(entry.name)) continue;
+      out.push(...walkTextFiles(join(absDir, entry.name), rel));
+    } else if (entry.isFile() && readTextIfTextual(join(absDir, entry.name)) !== null) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+/** git 受控文本文件清单；非 git 目录、命令失败或输出为空时返回 null。 */
+function gitTrackedTextFiles(): string[] | null {
+  try {
+    const out = execFileSync('git', ['-C', REPO_ROOT, 'ls-files', '-z'], {
+      encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const tracked = out.split('\0').filter((rel) => rel !== '');
+    if (tracked.length === 0) return null;
+    return tracked.filter((rel) => readTextIfTextual(join(REPO_ROOT, rel)) !== null);
+  } catch {
+    return null;
+  }
+}
+
+function trackedTextFiles(): string[] {
+  return (gitTrackedTextFiles() ?? walkTextFiles(REPO_ROOT)).sort();
+}
+
+/** 禁词守卫的显式豁免清单（文件路径 → 原因）。只登记确需在测试夹具/快照里保留
+ *  被禁词原文的受控文件；豁免必须带原因，规则本身不放宽。当前为空：全仓受控文本文件已清零。 */
+const BANNED_WORD_EXEMPTIONS: Readonly<Record<string, string>> = {};
 
 /** front-matter 解析：命令/技能 markdown 的 `--- ... ---` 头（无则抛）。 */
 function frontMatter(text: string): string {
@@ -252,6 +313,13 @@ describe('A5 crosschat skill：工具表与新小节', () => {
     expect(text).toContain('每 30min 最多一次');
   });
 
+  it('派发纪律要求工作树与分支，但把版本控制限制交给项目任务单', () => {
+    expect(text).toContain('派代码类任务时写明工作树与分支');
+    expect(text).toContain('未经授权不覆盖别人的工作');
+    expect(text).toContain('由使用方项目决定并写进任务单');
+    expect(text).not.toContain('禁止 `stash` / `checkout` / `reset --hard` / `clean`');
+  });
+
   it('回执是投递时刻的状态，statusOnly 是只读查询入口', () => {
     expect(text).toContain('回执是投递时刻的状态');
     expect(text).toContain('statusOnly:true');
@@ -384,7 +452,8 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 //
 // v0.9.10 起新约定：**只有四处版本文件可钉**（marketplace.json /
 // plugin/.zcode-plugin/plugin.json / plugin/package.json /
-// plugin/src/mcp/server.ts 的 SERVER_VERSION；package-lock.json 两处 version 一并主动改钉）。
+// plugin/src/core/version.ts 的共享常量 PLUGIN_VERSION；package-lock.json 两处 version 一并主动改钉）。
+// MCP 握手的 SERVER_VERSION 只引用共享常量，不再保留独立版本字面量。
 // README 安装段自 v0.9.10 起**不再写死版本号**（资产名 / 解包目录名 / 安装回显统一 `<版本号>`
 // 占位，Release 页面显示什么就填什么）——所以没有「第五处」可钉：下方第二个 it 由「README
 // 指向某个写死版本 + CHANGELOG 最新条目」改钉为「README 不含 zcode-crosschat-0.x.y 形式的
@@ -396,15 +465,23 @@ describe('A5 文档：无 PreCompact，故用提醒+一键（ACCEPT15-1 文档�
 // 的存在本身由本 it 守着，文档 lane 落笔前它不许消失）。
 // ---------------------------------------------------------------------------
 
-describe('A5 版本号一致性（四处版本文件 = 0.10.11；README 自 v0.9.10 起不写死版本，没有第五处可钉）', () => {
-  it('package.json / plugin.json / marketplace.json / server.ts 四处 = 0.10.11', () => {
-    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.11');
-    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.11');
-    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.11');
-    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = "0.10.11"');
+describe('A5 版本号一致性（元数据与共享版本常量 = 0.10.13；README 自 v0.9.10 起不写死版本，没有额外资产版本可钉）', () => {
+  it('package.json / plugin.json / marketplace.json / 共享版本常量 = 0.10.13', () => {
+    expect(JSON.parse(readRel('plugin/package.json')).version).toBe('0.10.13');
+    expect(JSON.parse(readRel('plugin/.zcode-plugin/plugin.json')).version).toBe('0.10.13');
+    expect(JSON.parse(readRel('marketplace.json')).plugins[0].version).toBe('0.10.13');
+    expect(readRel('plugin/src/mcp/server.ts')).toContain('const SERVER_VERSION = PLUGIN_VERSION');
+    expect(readRel('plugin/src/core/version.ts')).toContain('export const PLUGIN_VERSION = "0.10.13"');
     const lock = JSON.parse(readRel('plugin/package-lock.json')) as { version?: string; packages?: Record<string, { version?: string }> };
-    expect(lock.version).toBe('0.10.11');
-    expect(lock.packages?.['']?.version).toBe('0.10.11');
+    expect(lock.version).toBe('0.10.13');
+    expect(lock.packages?.['']?.version).toBe('0.10.13');
+  });
+
+  it('pack-release 校验共享版本常量及 server.ts 引用', () => {
+    const pack = readRel('scripts/pack-release.mjs');
+    expect(pack).toContain('readFileSync(join(stage, "plugin/src/core/version.ts"), "utf8").includes(`export const PLUGIN_VERSION = "${ver}";`)');
+    expect(pack).toContain('readFileSync(join(stage, "plugin/src/mcp/server.ts"), "utf8").includes("const SERVER_VERSION = PLUGIN_VERSION;")');
+    expect(pack).not.toContain('const SERVER_VERSION = "${ver}";');
   });
 
   it('v0107-changelog-protocol-releasing-and-public-docs-gates：2026-12-09 条目完整、§19 在场、RELEASING 禁批量暂存、公开文档可读', () => {
@@ -443,7 +520,7 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.11；README 自 v0.9
     expect(readme).toContain('delivery:"mailbox"');
     expect(readme).toContain('status:"continuation"');
     expect(readme).toContain('field:"evidence"');
-    expect(readme).toContain('40 条已知限制');
+    expect(readme).toContain('53 条已知限制');
     for (const text of ['至多每 5 分钟认领一轮', '认领后进程崩溃', '最近一次回报', '伪造的逐条头行', 'dispatch-deferred-busy', 'continuationCount']) {
       expect(protocol).toContain(text);
     }
@@ -510,7 +587,7 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.11；README 自 v0.9
     expect(protocol).toContain('下一次提交重新出示');
 
     const limitations = readRel('docs/LIMITATIONS.md');
-    expect(limitations.match(/^\d+\. \*\*/gm)).toHaveLength(40);
+    expect(limitations.match(/^\d+\. \*\*/gm)).toHaveLength(53);
     expect(limitations).toContain('MCP 服务进程内按每个发送方 30 条/10 秒接入');
     expect(limitations).toContain('每次运行每发送方至多 30 条');
     expect(limitations).toContain('工具回执是投递时刻的状态');
@@ -523,5 +600,88 @@ describe('A5 版本号一致性（四处版本文件 = 0.10.11；README 自 v0.9
     expect(readme).toContain('输出写出成功后才按消息号确认');
     expect(readme).toContain('写失败不确认');
     expect(readme.match(/回执是投递时刻的状态/g)).toHaveLength(2);
+  });
+
+  it('v0.10.12 合并唯一条目、公开变化齐全且无遗留编号', () => {
+    const changelog = readRel('CHANGELOG.md');
+    const headers = changelog.split(/\r?\n/).filter((line) => /^-\s*\*\*v0\.10\.12/.test(line));
+    expect(headers).toHaveLength(1);
+    const entry = headers[0]!;
+    expect(entry).toContain('2026-12-23');
+    for (let n = 1; n <= 13; n++) expect(entry).toContain(`v0.10.12-${String(n).padStart(2, '0')}`);
+    for (const text of ['ids:[]', '单轴', 'recipient_mismatch', '已否决', 'request_not_approved', '专属审批', '撤销已有有效批准仅现任 lead', '固定遮蔽', 'stopNotices', '中性横幅', '用户章', 'peer 转发包装', 'member_removed', 'capacity/sample.json', 'pending/approved', '先写任务板']) {
+      expect(entry).toContain(text);
+    }
+    expect(entry).not.toContain('实施中');
+    expect(entry).not.toMatch(/v0\.10\.11-\d|B\d+|[A-Za-z]:[\\/]/);
+  });
+
+  it('三处 0.10.11 终审遗留清零，包体积不写死且限制为 53 条', () => {
+    expect(readRel('docs/PROTOCOL.md')).not.toContain('同名新进程取代');
+    expect(readRel('docs/PROTOCOL.md')).toContain('同名新供给取代');
+    expect(readRel('docs/PROTOCOL.md')).toContain('## 23. v0.10.12 增量');
+    for (const text of ['compact_target_changed', 'stopNotices', 'capacity/sample.json']) {
+      expect(readRel('docs/PROTOCOL.md')).toContain(text);
+      expect(readRel('plugin/skills/crosschat/SKILL.md')).toContain(text);
+    }
+    expect(readRel('docs/PROTOCOL.md')).toContain('显式 `ids:[]` 零操作、零审计');
+    expect(readRel('plugin/skills/crosschat/SKILL.md')).toContain('显式 `ids:[]` 零操作零审计');
+    const readme = readRel('README.md');
+    expect(readme).not.toContain('约 1.9MB');
+    expect(readme.split(/\r?\n/)[22]).not.toMatch(/\d+(?:\.\d+)?\s*MB/);
+    expect((readme.match(/\n/g) ?? []).length).toBeLessThanOrEqual(220);
+    expect(readRel('docs/LIMITATIONS.md').match(/^\d+\. \*\*/gm)).toHaveLength(53);
+  });
+
+  it('公开清单禁词与工具/命令/钩子数量门保持', () => {
+    // 扫描范围 = 全部受控文本文件（原六份公开文档 + 源码注释/技能/清单等），豁免清单按路径剔除。
+    // 回退遍历只在系统 TEMP 的小型导出夹具上自检，不递归扫描真实仓库。
+    const fixture = mkdtempSync(join(tmpdir(), 'xc-a5-fallback-'));
+    try {
+      mkdirSync(join(fixture, 'nested'));
+      mkdirSync(join(fixture, 'node_modules'));
+      writeFileSync(join(fixture, 'root.txt'), 'root');
+      writeFileSync(join(fixture, 'nested', 'note.txt'), 'note');
+      writeFileSync(join(fixture, 'utf16.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('note', 'utf16le')]));
+      writeFileSync(join(fixture, 'nested', 'binary.bin'), Buffer.from([0, 1, 2]));
+      writeFileSync(join(fixture, 'node_modules', 'ignored.txt'), 'ignored');
+      const linked = join(fixture, 'linked');
+      symlinkSync(join(fixture, 'nested'), linked, process.platform === 'win32' ? 'junction' : 'dir');
+      try {
+        expect([...walkTextFiles(fixture)].sort()).toEqual(['nested/note.txt', 'root.txt', 'utf16.txt']);
+      } finally {
+        if (process.platform === 'win32') execFileSync('cmd', ['/c', 'rmdir', linked], { windowsHide: true, stdio: 'ignore' });
+        else rmSync(linked, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+    const exempt = new Set(Object.keys(BANNED_WORD_EXEMPTIONS));
+    const files = trackedTextFiles().filter((rel) => !exempt.has(rel));
+    // 被禁词不在公开仓落原文：按码点拼出，只用于断言受控文本里不出现（新增词同样按码点拼）。
+    const escapeRe = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const banned = [
+      [0x6c, 0x69, 0x6d, 0x73, 0x32, 0x2e, 0x30],
+      [0x47, 0x41, 0x50, 0x2d, 0x56, 0x30, 0x2e, 0x39],
+      [0x52, 0x45, 0x51, 0x55, 0x49, 0x52, 0x45, 0x4d, 0x45, 0x4e, 0x54, 0x53, 0x2d, 0x48, 0x41, 0x4e, 0x44, 0x4f, 0x56, 0x45, 0x52],
+      [0x5341, 0x4f1a, 0x8bdd],
+      [0x78, 0x69, 0x6e, 0x67, 0x74, 0x61, 0x69],
+    ].map((codes) => String.fromCharCode(...codes));
+    const bannedPattern = new RegExp([...banned.map(escapeRe), `\\b${escapeRe(banned[0].slice(0, 4))}\\b`].join('|'), 'i');
+    // 全仓范围自检：旧六份文档、源码注释与无扩展名受控文本都在扫描清单内（防 ls-files/文本判定失效后静默放空）。
+    expect(files.length).toBeGreaterThan(400);
+    expect(files).toEqual(expect.arrayContaining([...DOC_SOURCES, 'plugin/src/core/types.ts', 'plugin/src/core/registry.ts', 'plugin/.zcode-plugin/plugin.json', '.gitignore', 'plugin/.gitignore', 'LICENSE']));
+    for (const file of files) {
+      const text = readRel(file);
+      expect(text, `${file} 含被禁词`).not.toMatch(bannedPattern);
+    }
+    for (const file of exempt) {
+      expect(BANNED_WORD_EXEMPTIONS[file], `豁免 ${file} 缺原因`).toBeTruthy();
+    }
+    const currentEntry = readRel('CHANGELOG.md').split(/\r?\n/).find((line) => /^-\s*\*\*v0\.10\.12/.test(line))!;
+    expect(currentEntry).not.toMatch(/[A-Za-z]:[\\/]/);
+    expect(readdirSync(join(REPO_ROOT, 'plugin', 'commands')).filter((name) => /^xc-.*\.md$/.test(name))).toHaveLength(8);
+    const hooks = readRel('plugin/hooks/hooks.json');
+    expect((hooks.match(/^\s*"(?:SessionStart|UserPromptSubmit|Stop)"\s*:/gm) ?? []).length).toBe(3);
   });
 });

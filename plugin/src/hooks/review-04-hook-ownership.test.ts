@@ -58,9 +58,14 @@ interface HookHandle { setSession(sid: string | undefined, event: string): void;
 async function loadHooks(): Promise<HookHandle> {
   vi.resetModules();
   const shared = await import('./shared.js');
-  vi.spyOn(shared, 'readStdinPayload').mockReturnValue(undefined);
+  let inputSessionId: string | undefined;
+  vi.spyOn(shared, 'readStdinPayload').mockImplementation(() => inputSessionId === undefined ? undefined : ({
+    raw: { session_id: inputSessionId },
+    str: () => inputSessionId,
+  }));
   const resolveSpy = vi.spyOn(shared, 'resolveHookContext');
   const setSession = (sid: string | undefined, event: string): void => {
+    inputSessionId = sid;
     resolveSpy.mockReturnValue({ workspace: root, stateRoot, sessionId: sid, event } as HookContext);
   };
   setSession(undefined, 'Stop');

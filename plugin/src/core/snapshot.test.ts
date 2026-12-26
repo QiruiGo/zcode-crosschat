@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendMailbox, createMessage } from "./mailbox.js";
 import { newTeamState, makeTask, beginTaskAttempt, writeTeam } from "./teamstate.js";
-import { DEFAULT_MAX_MEMBERS, buildSnapshot, inboundModeFromEnv, maxMembersFromEnv, refreshSnapshot, wakeEnabledFromEnv } from "./snapshot.js";
+import { DEFAULT_MAX_MEMBERS, buildSnapshot, maxMembersFromEnv, refreshSnapshot, wakeEnabledFromEnv } from "./snapshot.js";
+import { writeInboundPolicy } from "./policy.js";
 import type { TeamState } from "./types.js";
 
 const dirs: string[] = [];
@@ -58,6 +59,14 @@ async function seedTeam(options: { withV2Fields?: boolean } = {}): Promise<TeamS
   return team;
 }
 
+function policyAudits(): Array<Record<string, unknown>> {
+  const file = join(root, "logs", "engine.jsonl");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((event) => event["event"] === "policy-invalid");
+}
+
 describe("env 防御解析（V7 / V18 同口径）", () => {
   it("wakeEnabledFromEnv：非 \"true\" 一律按关", () => {
     expect(wakeEnabledFromEnv({ XC_WAKE_ENABLED: "true" })).toBe(true);
@@ -74,29 +83,41 @@ describe("env 防御解析（V7 / V18 同口径）", () => {
     expect(maxMembersFromEnv({})).toBe(8);
     expect(DEFAULT_MAX_MEMBERS).toBe(8);
   });
-
-  it("inboundModeFromEnv：非枚举值取 accept", () => {
-    expect(inboundModeFromEnv({ XC_INBOUND_MODE: "hold" })).toBe("hold");
-    expect(inboundModeFromEnv({ XC_INBOUND_MODE: "refuse" })).toBe("refuse");
-    expect(inboundModeFromEnv({ XC_INBOUND_MODE: "yolo" })).toBe("accept");
-    expect(inboundModeFromEnv({})).toBe("accept");
-  });
 });
 
 describe("buildSnapshot（§7.3.1 v2 形状）", () => {
+  it("非法 XC_INBOUND_MODE 与运行时同源报 hold/env，快照读取不写审计", async () => {
+    const team = await seedTeam();
+    const snap = await buildSnapshot(root, team, { env: { XC_INBOUND_MODE: "yolo" } });
+    expect(snap.engine).toMatchObject({ inboundMode: "hold", inboundSource: "env" });
+    expect(policyAudits()).toEqual([]);
+  });
+
+  it("未设写法与合法 policy.json 同源报告实际来源，快照读取不写审计", async () => {
+    const team = await seedTeam();
+    const unset = await buildSnapshot(root, team, { env: { XC_INBOUND_MODE: "${user_config.inbound_mode}" } });
+    expect(unset.engine).toMatchObject({ inboundMode: "accept", inboundSource: "default" });
+    expect(policyAudits()).toEqual([]);
+
+    await writeInboundPolicy(root, "default", "refuse");
+    const policy = await buildSnapshot(root, team, { env: { XC_INBOUND_MODE: "true" } });
+    expect(policy.engine).toMatchObject({ inboundMode: "refuse", inboundSource: "policy" });
+    expect(policyAudits()).toEqual([]);
+  });
+
   it("v0.9（G-6 钩子侧热生效）：Stop 钩子每次收尾经 buildSnapshot 现读 config.json——改文件即改 wake 显示", async () => {
     const team = await seedTeam();
     // 无 config.json + env 未给 → 默认层关闭（防打扰默认不变）
     const before = await buildSnapshot(root, team, { now: 500, env: {} });
-    expect(before.engine).toEqual({ wakeEnabled: false, wakeSource: "default", maxMembers: 8, inboundMode: "accept" });
+    expect(before.engine).toEqual({ wakeEnabled: false, wakeSource: "default", maxMembers: 8, inboundMode: "accept", inboundSource: "default" });
     // 写入 config.json 一行开启 → 下一次收尾（同进程同调用）即生效，无重启/无缓存
     writeFileSync(join(root, "config.json"), JSON.stringify({ wake_enabled: true }), "utf8");
     const after = await buildSnapshot(root, team, { now: 600, env: {} });
-    expect(after.engine).toEqual({ wakeEnabled: true, wakeSource: "file", maxMembers: 8, inboundMode: "accept" });
+    expect(after.engine).toEqual({ wakeEnabled: true, wakeSource: "file", maxMembers: 8, inboundMode: "accept", inboundSource: "default" });
     // 改回 false 同样即时生效（file 层显式关）
     writeFileSync(join(root, "config.json"), JSON.stringify({ wake_enabled: false }), "utf8");
     const toggled = await buildSnapshot(root, team, { now: 700, env: {} });
-    expect(toggled.engine).toEqual({ wakeEnabled: false, wakeSource: "file", maxMembers: 8, inboundMode: "accept" });
+    expect(toggled.engine).toEqual({ wakeEnabled: false, wakeSource: "file", maxMembers: 8, inboundMode: "accept", inboundSource: "default" });
   });
   it("全字段：leadKey/members(state,identity,openTaskId)/tasks(blockedBy)/dag/unread/engine", async () => {
     const team = await seedTeam({ withV2Fields: true });
@@ -110,7 +131,7 @@ describe("buildSnapshot（§7.3.1 v2 形状）", () => {
     expect(snap.generatedAt).toBe(500);
     expect(snap.leadKey).toBe("a");
     // v0.9（G-6）：wakeEnabled 改分层真值（无 config.json → env 层），wakeSource 标注来源
-    expect(snap.engine).toEqual({ wakeEnabled: true, wakeSource: "env", maxMembers: 5, inboundMode: "hold" });
+    expect(snap.engine).toEqual({ wakeEnabled: true, wakeSource: "env", maxMembers: 5, inboundMode: "hold", inboundSource: "env" });
 
     const m1 = snap.members.find((m) => m.key === "m1")!;
     expect(m1).toMatchObject({ state: "ready", identity: "engine", openTaskId: null, sessionId: "sess_m1" });
@@ -134,6 +155,29 @@ describe("buildSnapshot（§7.3.1 v2 形状）", () => {
     void t2;
     const snap = await buildSnapshot(root, team, { env: {} });
     expect(snap.tasks.find((t) => t.id === t2.id)!.blockedBy).toEqual([t1.id]);
+  });
+
+  it("信封待落标记：pending 保留，sent 或未带不出现（buildSnapshot 与 refreshSnapshot）", async () => {
+    const team = await seedTeam();
+    const pendingTask = makeTask(team, { title: "待落信封", prompt: "P3", createdBy: "a" }, 100);
+    pendingTask.dispatchDelivery = "pending";
+    const sentTask = makeTask(team, { title: "已落信封", prompt: "P4", createdBy: "a" }, 100);
+    sentTask.dispatchDelivery = "sent";
+    const plainTask = makeTask(team, { title: "未带标记", prompt: "P5", createdBy: "a" }, 100);
+    await writeTeam(root, team);
+
+    const snap = await buildSnapshot(root, team, { env: {} });
+    expect(snap.tasks.find((t) => t.id === pendingTask.id)!.dispatchDelivery).toBe("pending");
+    expect("dispatchDelivery" in snap.tasks.find((t) => t.id === sentTask.id)!).toBe(false);
+    expect("dispatchDelivery" in snap.tasks.find((t) => t.id === plainTask.id)!).toBe(false);
+
+    await refreshSnapshot(root, "default");
+    const file = join(root, "teams", "default", "snapshot.json");
+    const disk = JSON.parse(readFileSync(file, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    const byId = new Map(disk.tasks.map((t) => [t["id"], t]));
+    expect(byId.get(pendingTask.id)!["dispatchDelivery"]).toBe("pending");
+    expect("dispatchDelivery" in byId.get(sentTask.id)!).toBe(false);
+    expect("dispatchDelivery" in byId.get(plainTask.id)!).toBe(false);
   });
 
   it("W2 字段缺省（v0.1.0 旧数据）→ state/identity 省略、leadKey 省略（§6.5 兼容）", async () => {

@@ -21,10 +21,11 @@ import { newTeamState, writeTeam } from "../core/teamstate.js";
 import type { TeamMember } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
 
-/** writeCheckpoint 的结果探针（hoisted：vi.mock 工厂可引用）。 */
+/** writeCheckpoint / 锁外维护的结果探针（hoisted：vi.mock 工厂可引用）。 */
 const ckptProbe = vi.hoisted(() => ({
   result: undefined as unknown,
   error: undefined as unknown,
+  maintResult: undefined as unknown,
 }));
 
 vi.mock("../core/checkpoint.js", async (importOriginal) => {
@@ -35,6 +36,7 @@ vi.mock("../core/checkpoint.js", async (importOriginal) => {
       if (ckptProbe.error !== undefined) throw ckptProbe.error;
       return ckptProbe.result;
     },
+    maintainCheckpointDir: async (): Promise<unknown> => ckptProbe.maintResult,
   };
 });
 
@@ -50,6 +52,7 @@ beforeEach(async () => {
   stateRoot = join(workDir, ".crosschat");
   deps = { stateRoot, workspace: workDir, env: {} };
   ckptProbe.error = undefined;
+  ckptProbe.maintResult = { pruned: 0 };
   ckptProbe.result = {
     path: join(stateRoot, "checkpoints", "alice", "2026-11-15T18-00-00-000Z.md"),
     createdAt: T0,
@@ -59,6 +62,7 @@ beforeEach(async () => {
     unread: 0,
     capacity: null,
     pruned: 0,
+    worktree: { kind: "not-git" },
   };
 });
 
@@ -128,9 +132,9 @@ describe("checkpoint 工具层：v0.8.1 披露审计接线", () => {
       stamp: "2026-11-15T18-00-00-000Z",
       bumped: 3,
     });
-    // payload 冻结形状不增不减（§14.1）：撞名披露只走审计，不进 payload
+    // payload 含 worktree；撞名披露仍只走审计，不进额外 payload 键。
     expect(Object.keys(payloadOf(res) as Record<string, unknown>).sort()).toEqual(
-      ["bytes", "capacity", "createdAt", "path", "pruned", "tasks", "unread"],
+      ["bytes", "capacity", "createdAt", "path", "pruned", "tasks", "unread", "worktree"],
     );
   });
 
@@ -145,8 +149,8 @@ describe("checkpoint 工具层：v0.8.1 披露审计接线", () => {
       role: "peer",
       boundAt: T0,
     } satisfies BoundIdentity);
-    ckptProbe.result = {
-      ...(ckptProbe.result as Record<string, unknown>),
+    ckptProbe.maintResult = {
+      pruned: 0,
       tmpRemoved: 2,
       tmpSweepError: "EACCES: permission denied",
     };

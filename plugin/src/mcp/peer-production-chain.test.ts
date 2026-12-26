@@ -1,22 +1,16 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PassThrough, Writable } from 'node:stream';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, expect, it, vi } from 'vitest';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { appendPeerInbox, appendPeerQueue, readPeerQueue } from '../core/peermsg.js';
 import { peerAuditLogFile, peerInboxFile, writePeerBaseRecord } from '../core/peerdir.js';
-import { GuardedStdioTransport } from '../transport/mcpstdio.js';
-import { registerReadTools } from './tools-read.js';
 import { createToolCore } from './core.js';
 import { withPeerDrain } from './peer-drain.js';
 import { getPeerServices, resetPeerServicesForTests } from './peer-services.js';
 import { clearPeerSessionContext, setPeerSessionContext } from './peer-drain.js';
 import { stopPeerEndpoint } from '../transport/pipe.js';
+import { callTool, connectToolClient } from '../test-setup/mcp-client.js';
 
 const ledgerFault = vi.hoisted(() => ({ write: false, read: false }));
 const inboxFault = vi.hoisted(() => ({ remove: false }));
@@ -60,37 +54,6 @@ const item = (msgId: string, text: string) => ({
   msgId, from: 'a', fromSessionId: 'a-session', hopChain: ['a'], text, ts: 1, via: 'pipe' as const,
 });
 
-class InspectableStdout extends Writable {
-  readonly chunks: string[] = [];
-  override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
-    this.chunks.push(String(chunk));
-    callback();
-  }
-}
-
-class GuardedTeeTransport implements Transport {
-  onclose?: () => void;
-  onerror?: (error: Error) => void;
-  onmessage?: (message: JSONRPCMessage) => void;
-  constructor(private readonly inner: Transport, private readonly guarded: GuardedStdioTransport) {}
-  async start(): Promise<void> {
-    this.inner.onmessage = (message) => this.onmessage?.(message);
-    this.inner.onerror = (error) => this.onerror?.(error);
-    this.inner.onclose = () => this.onclose?.();
-    await this.inner.start();
-  }
-  async send(message: JSONRPCMessage): Promise<void> {
-    // The production response path is GuardedStdioTransport with inspectable
-    // fake stdout; the in-memory leg only delivers the same bytes to the SDK client.
-    await this.guarded.send(message);
-    await this.inner.send(message);
-  }
-  async close(): Promise<void> {
-    await this.inner.close();
-    await this.guarded.close();
-  }
-}
-
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'peer-production-'));
   dirs.push(root);
@@ -106,17 +69,15 @@ async function fixture() {
   const deps = { stateRoot, workspace, env: { XC_MESSAGING_DIR: peerRoot } };
   await getPeerServices(deps).register({ name: 'probe-b', sessionId: sid });
   setPeerSessionContext({ sessionId: sid, name: 'probe-b', pid: process.pid, root: peerRoot });
-  const server = new McpServer({ name: 'peer-production-server', version: '1.0.0' });
-  registerReadTools(server, deps, createToolCore(deps), new Map());
-  const wrapped = withPeerDrain(createToolCore(deps), deps);
-  server.tool('xc_probe_face_b', {}, async () => wrapped.xc_status({}, 'unused'));
-  const output = new InspectableStdout();
-  const guarded = new GuardedStdioTransport(new PassThrough(), output);
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(new GuardedTeeTransport(serverTransport, guarded));
-  const client = new Client({ name: 'peer-production-client', version: '1.0.0' });
-  await client.connect(clientTransport);
-  return { deps, peerRoot, sid, client, output, server };
+  const connection = await connectToolClient(deps, {
+    transportSessionId: sid,
+    register(server) {
+      // This probe is peer-test-owned payload; the shared fixture only wires transport.
+      const wrapped = withPeerDrain(createToolCore(deps), deps);
+      server.tool('xc_probe_face_b', {}, async () => wrapped.xc_status({}, 'unused'));
+    },
+  });
+  return { deps, peerRoot, sid, connection, client: connection.client, responses: connection.responses };
 }
 
 function payload(result: Awaited<ReturnType<Client['callTool']>>): Record<string, unknown> {
@@ -140,24 +101,23 @@ function auditEvents(peerRoot: string): Array<Record<string, unknown>> {
 }
 
 it('real McpServer and GuardedStdioTransport consume once and the next read is empty', async () => {
-  const { peerRoot, sid, client, output, server } = await fixture();
+  const { peerRoot, sid, client, responses, connection } = await fixture();
   try {
     await appendPeerQueue(peerRoot, sid, item('m-1', 'PROBE-ONE'));
     const first = payload(await client.callTool({ name: 'xc_read', arguments: { scope: 'peer' } }));
     expect(first.count).toBe(1);
     expect(JSON.stringify(first.envelopes)).toContain('PROBE-ONE');
-    expect(output.chunks.join('')).toContain('PROBE-ONE');
+    expect(responses.map((entry) => entry.bytes).join('')).toContain('PROBE-ONE');
     expect((await readPeerQueue(peerRoot, sid)).map((entry) => entry.msgId)).toEqual([]);
     const second = payload(await client.callTool({ name: 'xc_read', arguments: { scope: 'peer' } }));
     expect(second.count).toBe(0);
   } finally {
-    await client.close();
-    await server.close();
+    await connection.close();
   }
 }, 30000);
 
 it('real MCP read still returns and consumes when the inbox ledger is unwritable', async () => {
-  const { peerRoot, sid, client, server } = await fixture();
+  const { peerRoot, sid, client, connection } = await fixture();
   try {
     await seedRateLimitedInbox(peerRoot, sid);
     await appendPeerQueue(peerRoot, sid, item('ledger-one', 'LEDGER-ONE'));
@@ -172,13 +132,12 @@ it('real MCP read still returns and consumes when the inbox ledger is unwritable
     expect(events.filter((event) => event.event === 'peer-inbox-ledger-error' && event.operation === 'recover')).toHaveLength(1);
     expect(events.filter((event) => event.event === 'peer-inbox-ledger-error' && event.operation === 'record-consumed')).toHaveLength(1);
   } finally {
-    await client.close();
-    await server.close();
+    await connection.close();
   }
 }, 30000);
 
 it('real MCP tool-gap face still appends its envelope when the inbox ledger is unwritable', async () => {
-  const { peerRoot, sid, client, output, server } = await fixture();
+  const { peerRoot, sid, client, responses, connection } = await fixture();
   try {
     await seedRateLimitedInbox(peerRoot, sid);
     await appendPeerQueue(peerRoot, sid, item('ledger-gap', 'LEDGER-GAP'));
@@ -187,7 +146,7 @@ it('real MCP tool-gap face still appends its envelope when the inbox ledger is u
     expect(result.isError).toBeFalsy();
     expect(result.content).toHaveLength(3);
     expect(JSON.stringify(result.content)).toContain('LEDGER-GAP');
-    expect(output.chunks.join('')).toContain('LEDGER-GAP');
+    expect(responses.map((entry) => entry.bytes).join('')).toContain('LEDGER-GAP');
     const remaining = (await readPeerQueue(peerRoot, sid)).map((entry) => entry.msgId);
     expect(remaining).toEqual(Array.from({ length: 26 }, (_, i) => `bulk-${i + 4}`));
     expect(remaining).not.toContain('ledger-gap');
@@ -195,13 +154,12 @@ it('real MCP tool-gap face still appends its envelope when the inbox ledger is u
     expect(events.filter((event) => event.event === 'peer-inbox-ledger-error' && event.operation === 'recover')).toHaveLength(1);
     expect(events.filter((event) => event.event === 'peer-inbox-ledger-error' && event.operation === 'record-consumed')).toHaveLength(1);
   } finally {
-    await client.close();
-    await server.close();
+    await connection.close();
   }
 }, 30000);
 
 it('real MCP recovery continues and audits once when the inbox ledger is unwritable', async () => {
-  const { peerRoot, sid, client, server } = await fixture();
+  const { peerRoot, sid, client, connection } = await fixture();
   try {
     await appendPeerInbox(peerRoot, sid, item('ledger-recover', 'LEDGER-RECOVER'));
     ledgerFault.write = true;
@@ -212,13 +170,12 @@ it('real MCP recovery continues and audits once when the inbox ledger is unwrita
     const events = auditEvents(peerRoot);
     expect(events.filter((event) => event.event === 'peer-inbox-ledger-error' && event.operation === 'recover')).toHaveLength(1);
   } finally {
-    await client.close();
-    await server.close();
+    await connection.close();
   }
 }, 30000);
 
 it('real MCP read still returns and consumes when the inbox file cannot be removed', async () => {
-  const { peerRoot, sid, client, server } = await fixture();
+  const { peerRoot, sid, client, connection } = await fixture();
   try {
     const inbox = peerInboxFile(peerRoot, sid);
     await appendPeerInbox(peerRoot, sid, item('inbox-busy', 'INBOX-BUSY'));
@@ -237,13 +194,12 @@ it('real MCP read still returns and consumes when the inbox file cannot be remov
     expect(existsSync(inbox)).toBe(false);
     expect(existsSync(`${inbox}.processed.jsonl`)).toBe(false);
   } finally {
-    await client.close();
-    await server.close();
+    await connection.close();
   }
 }, 30000);
 
 it('real MCP recovery continues when the inbox ledger cannot be read', async () => {
-  const { peerRoot, sid, client, server } = await fixture();
+  const { peerRoot, sid, client, connection } = await fixture();
   try {
     await appendPeerInbox(peerRoot, sid, item('ledger-read', 'LEDGER-READ'));
     ledgerFault.read = true;
@@ -252,13 +208,12 @@ it('real MCP recovery continues when the inbox ledger cannot be read', async () 
     expect(JSON.stringify(result.envelopes)).toContain('LEDGER-READ');
     expect(await readPeerQueue(peerRoot, sid)).toEqual([]);
   } finally {
-    await client.close();
-    await server.close();
+    await connection.close();
   }
 }, 30000);
 
 it('two real concurrent McpServer reads consume disjoint batches', async () => {
-  const { peerRoot, sid, client, server } = await fixture();
+  const { peerRoot, sid, client, connection } = await fixture();
   try {
     await appendPeerQueue(peerRoot, sid, item('m-1', 'PROBE-ONE'));
     await appendPeerQueue(peerRoot, sid, item('m-2', 'PROBE-TWO'));
@@ -273,7 +228,6 @@ it('two real concurrent McpServer reads consume disjoint batches', async () => {
     expect(JSON.stringify(a.envelopes)).not.toBe(JSON.stringify(b.envelopes));
     expect(await readPeerQueue(peerRoot, sid)).toEqual([]);
   } finally {
-    await client.close();
-    await server.close();
+    await connection.close();
   }
 }, 30000);

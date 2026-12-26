@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  appendGateReceiptMessageId,
   TOOL_APPROVAL_KEEP_MS,
   cleanupToolArtifacts,
   createToolRequest,
@@ -57,6 +58,23 @@ function ledger(overrides: Partial<ToolRequestLedger> = {}): ToolRequestLedger {
     ...overrides,
   };
 }
+
+describe('gate receipt collection', () => {
+  it('appends distinct receipts, deduplicates by value, and keeps only the latest 16', () => {
+    const initial = Array.from({ length: 16 }, (_, index) => `r${index}`);
+    const extended = appendGateReceiptMessageId(ledger({ gateReceiptMessageIds: initial }), 'r16');
+    expect(extended).toHaveLength(16);
+    expect(extended[0]).toBe('r1');
+    expect(extended.at(-1)).toBe('r16');
+    expect(appendGateReceiptMessageId(ledger({ gateReceiptMessageIds: extended }), 'r16')).toEqual(extended);
+  });
+
+  it('treats a missing or malformed legacy collection as empty', () => {
+    expect(appendGateReceiptMessageId(ledger(), 'r1')).toEqual(['r1']);
+    const malformed = { ...ledger(), gateReceiptMessageIds: 'r1' } as unknown as ToolRequestLedger;
+    expect(appendGateReceiptMessageId(malformed, 'r2')).toEqual(['r2']);
+  });
+});
 
 describe('toolledger v0.7: 建账与读取', () => {
   it('createToolRequest 落盘 pending + expiresAt；重复 requestId 占用即拒', async () => {

@@ -239,8 +239,8 @@ describe("v0.10.8-01：xc_relay 投递方式", () => {
 
   it("tools/list 恰 10 个工具，两工具均暴露可选 delivery 枚举", async () => {
     const listed = await client.listTools();
-    // 此辅助注册器只挂 9 个家族工具；第 10 个 xc_commands 由 server.ts 额外注册，全量契约测试覆盖。
-    expect(listed.tools).toHaveLength(9);
+    // 共享真实链路夹具按生产顺序挂 10 个工具，xc_doctor 是第 10 个。
+    expect(listed.tools).toHaveLength(10);
     for (const name of ["xc_dispatch", "xc_relay"]) {
       const schema = listed.tools.find((tool) => tool.name === name)!.inputSchema as {
         properties: Record<string, { enum?: string[] }>; required?: string[];

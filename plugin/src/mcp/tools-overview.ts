@@ -34,7 +34,7 @@
 
 import { stat } from "node:fs/promises";
 import { z } from "zod";
-import { invalidParamsError, okResult, ToolError, type ToolResult } from "./protocol.js";
+import { invalidParamsError, okResult, errorResult, ToolError, type ToolResult } from "./protocol.js";
 import {
   renderBoardTruncationNote,
   renderStatusTable,
@@ -53,6 +53,7 @@ import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
 import { readWatchdogState, residualAuditCounts } from "../engine/watchdog-state.js";
 import { readTeam } from "../core/teamstate.js";
+import { computeWriteOverlaps, hasWriteDeclarations as hasActiveWriteDeclarations, type WriteOverlapGroup } from "../core/write-overlap.js";
 import { headlessTurnMembers, orderedExecutingTasks, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
 import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
 import { logEngineEvent } from "../core/log.js";
@@ -104,6 +105,7 @@ import { wakeGateStatus, type WakeGateStatus } from "../engine/wake.js";
 // v0.8.0（A3/A4）：时间线尾部窗口读 + 事件族归一化；checkpoint 年龄/容量 level 推导助手。
 // v0.8.1（C3-B4）：timelineTextField——文本视图控制字符清洗（JSON payload 不洗）。
 import { readTimeline, timelineTextField } from "../core/timeline.js";
+import { renderWakeSummary, summarizeWakeTail, type WakeSummary } from "../core/wake-summary.js";
 // v0.9.8（组 O）：D7 未读裁决单一真源（panel/板面/checkpoint/守卫共用同一判据）+
 // C1 上下文体积估算取数/判据/文案（core/checkpoint.ts；与 checkpoint 提醒同族——
 // 超阈值只建议「先落盘再压缩/新会话」，不自动压缩）。
@@ -459,6 +461,7 @@ export const OverviewShape = {
     "分页起点：team=任务板自头部偏移；peers=清单自头部偏移；timeline=自最新往回跳过 N 条的位置游标（语义不同，防误用；实时追加下会漂移）",
   ),
   limit: z.number().int().min(1).optional().describe("仅 view=timeline：单页事件条数（缺省 20，上限 100，超限钳制并披露 limitClamped）"),
+  summary: z.enum(["wake"]).optional().describe("仅 view=timeline：附唤醒失败归并只读摘要（按目标与稳定原因代码分组，同目标同 nonce 合并且具体原因优先）"),
 } as const;
 
 export type OverviewArgs = {
@@ -466,11 +469,37 @@ export type OverviewArgs = {
   history?: boolean;
   offset?: number;
   limit?: number;
+  summary?: "wake";
 };
 
 export interface TeamOverviewCore {
   /** 队内全景（原任务板核心 1:1 平移；teamId 死参移除；板面按优先级排序）。 */
   xc_status(args: { history?: boolean; offset?: number }, connectionKey: string): Promise<ToolResult>;
+}
+
+/** 交叠组同时给出文本与 JSON 成本；pairs 是唯一交叠事实，taskIds 仅作检索提示。 */
+function writeOverlapGroupText(group: WriteOverlapGroup): string {
+  const omitted = `${group.taskIdsOmitted > 0 ? `; taskIdsOmitted=${group.taskIdsOmitted}` : ""}${group.pairsOmitted > 0 ? `; pairsOmitted=${group.pairsOmitted}` : ""}`;
+  return `${JSON.stringify(group.key)}=[${group.taskIds.join(", ")}] (${group.relation}; pairs=${JSON.stringify(group.pairs)}${omitted})`;
+}
+
+/** 交叠固定文案与实际展示组共用同一渲染，预算按真实长度记账。 */
+function writeDeclarationsText(groups: readonly WriteOverlapGroup[], undeclaredCount: number, omitted: number): string {
+  return `\nWrite declarations: ${groups.map(writeOverlapGroupText).join(", ") || (omitted > 0 ? "(omitted by budget)" : "(no overlap)")}; undeclared=${undeclaredCount}`
+    + (omitted > 0 ? `; omitted=${omitted}` : "")
+    + ". Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee. Group taskIds are not necessarily pairwise overlapping; pairs is authoritative.";
+}
+
+/** 交叠预算不足时整组省略，不借用分页原语的“首项必展示”。 */
+function strictWriteWindow(costs: readonly number[], budgetTotal: number): number {
+  let sum = 0;
+  let count = 0;
+  for (const cost of costs) {
+    if (sum + cost > budgetTotal) break;
+    sum += cost;
+    count += 1;
+  }
+  return count;
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +518,10 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
         const now = Date.now();
         // v0.5（R-23）：任务 result/error 观测面截断（磁盘真源 team.json 不动，xc_read scope:"task" 拉全文）。
         const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
+        const hasWriteDeclarations = hasActiveWriteDeclarations(team?.tasks ?? []);
+        const writeOverlap = hasWriteDeclarations
+          ? computeWriteOverlaps(team?.tasks ?? [])
+          : { writeConflicts: [], undeclaredCount: 0 };
 
         const snapshot: StatusSnapshot = {
           teamId,
@@ -524,6 +557,7 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
               ...(error !== null && error.truncated ? { errorTruncated: error.truncated } : {}),
               evidenceCount: t.evidence.length,
               updatedAt: t.updatedAt,
+              ...(t.dispatchDelivery === "pending" ? { dispatchDelivery: "pending" as const } : {}),
             };
           }),
           unread: {},
@@ -579,13 +613,39 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
           + STATUS_TASK_TABLE_HEADER.length
           + JSON.stringify({ ...snapshot, tasks: [] }).length
           + BOARD_TRUNCATION_NOTE_MAX_CHARS;
-        const nonTaskBudget = Math.max(0, budget.total - fixedChars);
-        const historyShown = args.history === true
-          ? batchWindowCount(historyCosts, nonTaskBudget)
+        const writeFixedText = hasWriteDeclarations
+          ? writeDeclarationsText([], writeOverlap.undeclaredCount, writeOverlap.writeConflicts.length)
+          : "";
+        const writePayloadFixed = hasWriteDeclarations
+          ? JSON.stringify({
+              writeConflicts: [], undeclaredCount: writeOverlap.undeclaredCount,
+              ...(writeOverlap.writeConflicts.length > 0 ? { writeConflictsOmitted: writeOverlap.writeConflicts.length } : {}),
+            }).length
           : 0;
-        const historySpent = historyCosts.slice(0, historyShown).reduce((sum, cost) => sum + cost, 0);
+        const nonTaskBudget = Math.max(0, budget.total - fixedChars - writeFixedText.length - writePayloadFixed);
         const boardCosts = page.map((t) => statusTaskRowText(t).length + JSON.stringify(t).length);
-        const boardShown = batchWindowCount(boardCosts, Math.max(0, nonTaskBudget - historySpent));
+        let boardShown: number;
+        let historyShown: number;
+        let writeShown = 0;
+        if (hasWriteDeclarations) {
+          // 有声明时任务板优先；交叠只花任务板与历史之后的剩余预算。
+          boardShown = batchWindowCount(boardCosts, nonTaskBudget);
+          const boardSpent = boardCosts.slice(0, boardShown).reduce((sum, cost) => sum + cost, 0);
+          const historyCostsForBoard = historyEntries.map((entry) => JSON.stringify(entry).length + 2);
+          historyShown = args.history === true
+            ? batchWindowCount(historyCostsForBoard, Math.max(0, nonTaskBudget - boardSpent))
+            : 0;
+          const historySpentForBoard = historyCostsForBoard.slice(0, historyShown).reduce((sum, cost) => sum + cost, 0);
+          const writeCosts = writeOverlap.writeConflicts.map((group) => writeOverlapGroupText(group).length + JSON.stringify(group).length + 2);
+          writeShown = strictWriteWindow(writeCosts, Math.max(0, nonTaskBudget - boardSpent - historySpentForBoard));
+        } else {
+          // 无声明路径保持原预算顺序与逐字节输出。
+          historyShown = args.history === true
+            ? batchWindowCount(historyCosts, nonTaskBudget)
+            : 0;
+          const historySpent = historyCosts.slice(0, historyShown).reduce((sum, cost) => sum + cost, 0);
+          boardShown = batchWindowCount(boardCosts, Math.max(0, nonTaskBudget - historySpent));
+        }
         const windowedTasks = page.slice(0, boardShown);
         const historyTruncated = historyShown < historyEntries.length;
         const boardTruncated = boardOffset + boardShown < allTasks.length;
@@ -723,11 +783,19 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
           ...(liveness !== null ? { liveness: { ...liveness.counts } } : {}),
           // v0.10.0（组 D / G-25）挂载点：职能声明清单（无声明 = 不出键）。
           ...(dutyEntries.length > 0 ? { duties: dutyEntries } : {}),
+          ...(hasWriteDeclarations
+            ? {
+                writeConflicts: writeOverlap.writeConflicts.slice(0, writeShown),
+                undeclaredCount: writeOverlap.undeclaredCount,
+                ...(writeShown < writeOverlap.writeConflicts.length
+                  ? { writeConflictsOmitted: writeOverlap.writeConflicts.length - writeShown }
+                  : {}),
+              }
+            : {}),
           // v0.10.0（组 D / R4）挂载点：后台回合进行中清单（含判定依据的两个事件时刻）。
           ...(headless.size > 0 ? { headlessTurns: [...headless.values()] } : {}),
           // C5 挂载点：stalled / 建议行 / 阈值钳制 WARNING / v0.8.1（C4-F2）非法回落披露。
-          ...(stalled.length > 0 || stallClamped || stallFellBack
-            ? {
+          ...((stalled.length > 0 || stallClamped || stallFellBack)            ? {
                 stalled: stalled.map((flag) => ({ ...flag, suggestion: stallSuggestion(flag.kind, flag.status) })),
                 ...(stallClamped ? { stalledThresholdClamped: true } : {}),
                 ...(stallFellBack ? { stalledThresholdFallback: true } : {}),
@@ -736,8 +804,7 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
           // C3 挂载（M6）：capacity 块（采样失败则不挂载，任务板不受影响）。
           ...(capacity !== null ? capacity.payload : {}),
           // v0.7（C8，M4）挂载点：offlineMembers 块（离线成员 + 名下待转交任务 + 证据）。
-          ...(offlineMount !== null && (offlineMount.members.length > 0 || offlineMount.clamped || offlineMount.fellBack)
-            ? {
+          ...(offlineMount !== null && (offlineMount.members.length > 0 || offlineMount.clamped || offlineMount.fellBack)            ? {
                 offlineMembers: offlineMount.members,
                 ...(offlineMount.clamped ? { offlineThresholdClamped: true } : {}),
                 ...(offlineMount.fellBack ? { offlineThresholdFallback: true } : {}),
@@ -790,11 +857,9 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
             ? `\n${renderBoardTruncationNote(boardOffset + boardShown, allTasks.length, budget.total)}`
             : "")
           + (rollbackWarnings.length > 0 ? `\n${rollbackWarnings.join("\n")}` : "")
-          + (stalled.length > 0
-            ? `\nStalled: ${stalled.map((f) => `${f.taskId}(${f.kind}, idle ${f.idleForMin}min → ${stallSuggestion(f.kind, f.status)})`).join(", ")}`
+          + (stalled.length > 0            ? `\nStalled: ${stalled.map((f) => `${f.taskId}(${f.kind}, idle ${f.idleForMin}min → ${stallSuggestion(f.kind, f.status)})`).join(", ")}`
             : "")
-          + (offlineMount !== null && offlineMount.members.length > 0
-            ? `\nOffline: ${offlineMount.lines.join(", ")}`
+          + (offlineMount !== null && offlineMount.members.length > 0            ? `\nOffline: ${offlineMount.lines.join(", ")}`
             : "")
           // v0.9（G-9）：活性计数行（成员细节在 payload members[].liveness）。
           + (liveness !== null ? `\n${livenessTextLine(liveness.counts)}` : "")
@@ -804,16 +869,21 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
                 .join(", ")}`
             : "")
           // v0.10.0（组 D / G-25）：职能声明行（成员细节在 payload members[].duty）。
-          + (dutyEntries.length > 0
-            ? `\nduty: ${dutyEntries.map((e) => `${e.key}=${foldForLine(e.duty)}`).join(", ")}`
+          + (dutyEntries.length > 0            ? `\nduty: ${dutyEntries.map((e) => `${e.key}=${foldForLine(e.duty)}`).join(", ")}`
+            : "")
+          + (hasWriteDeclarations
+            ? writeDeclarationsText(
+                writeOverlap.writeConflicts.slice(0, writeShown),
+                writeOverlap.undeclaredCount,
+                writeOverlap.writeConflicts.length - writeShown,
+              )
             : "")
           // v0.10.0（组 D / R4）：后台回合进行中行（判定依据=引擎事件，见 headlessTurnMembers）。
           + (headless.size > 0 ? `\n${headlessTextLine(headless)}` : "")
           // v0.9.3（A2）：唤醒三级指标计数行（spawn-ok / child-alive / consumed）。
           + (wakeTiers !== null ? `\n${wakeTiers.line}` : "")
           // r4（V090-01 观测）：豁免期数文本行（任务板对人可见「豁免 N×阈值」）。
-          + (exemptPeriods.size > 0
-            ? `\nExempt: ${[...exemptPeriods].map(([id, ex]) => `${id}(${ex.reason}, 豁免 ${ex.periods}×阈值)`).join(", ")}`
+          + (exemptPeriods.size > 0            ? `\nExempt: ${[...exemptPeriods].map(([id, ex]) => `${id}(${ex.reason}, 豁免 ${ex.periods}×阈值)`).join(", ")}`
             : "")
           + (capacity !== null ? `\n${capacity.lines.join("\n")}` : "");
         return okResult(text, payload);
@@ -842,6 +912,9 @@ import type { TeamMessage, TeamState } from "../core/types.js";
 /** xc_overview 主处理器（注册器由 registerOverviewTools 挂进 server + dispatcher）。 */
 export async function handleOverview(deps: ToolDeps, args: OverviewArgs, connectionKey: string): Promise<ToolResult> {
   const view = args.view ?? "team";
+  if (args.summary !== undefined && (view !== "timeline" || args.summary !== "wake")) {
+    return errorResult({ error: "invalid_params", message: 'summary:"wake" is only supported with view:"timeline"' });
+  }
   if (view === "team") {
     return createTeamOverviewCore(deps).xc_status(
       { ...(args.history !== undefined ? { history: args.history } : {}), ...(args.offset !== undefined ? { offset: args.offset } : {}) },
@@ -1021,54 +1094,113 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
       (await callerDeclaredContextChars(deps, connectionKey)) ?? contextCharsFromEnv(deps.env),
       deps.env,
     );
+    let wakeSummary: WakeSummary | undefined;
+    const wakeDisclosure = "[唤醒摘要未展示：预算余量不足]";
+    const bodyBudget = args.summary === "wake"
+      ? Math.max(0, budget.total - wakeDisclosure.length - 1)
+      : budget.total;
     const result = await readTimeline(engineLogFile(deps.stateRoot), {
       ...(args.limit !== undefined ? { limit: args.limit } : {}),
       ...(args.offset !== undefined ? { offset: args.offset } : {}),
-      budgetChars: budget.total,
-    });
-    // v0.8.1（C3-B4）：文本视图控制字符清洗（JSON payload 保持原值）。
-    const lines = result.events.map(
-      (e) =>
-        `${new Date(e.ts).toISOString()} | ${timelineTextField(e.event)} | ${e.family} | ${timelineTextField(e.actor ?? "-")} | ${timelineTextField(e.taskId ?? "-")} | ${timelineTextField(e.summary)}`,
-    );
-    const parts: string[] = [
-      result.total === 0
-        ? "引擎日志暂无事件（engine.jsonl 空或不在尾部窗口内）。"
-        : `引擎事件（窗口内 ${result.total} 条，新→旧；本页 ${result.events.length} 条，offset ${result.offset}）：`,
-    ];
-    if (lines.length > 0) parts.push(lines.join("\n"));
-    if (result.truncated !== undefined) {
-      parts.push(
-        `[时间线已按注入预算（${budget.total} 字符）截断：本页 ${result.truncated.shown}/${result.truncated.total} 条`
-        + `——用 xc_overview({view:"timeline", offset:${result.truncated.shown}}) 续读]`
-        // v0.8.1（C3-B7）：位置游标语义披露——offset 是「自最新往回跳过 N 条」，
-        // 日志实时追加时跳号/重叠都可能发生（静态日志下精确）。
-        + `[续读 offset 为位置游标（自最新往回跳过 N 条）：期间若有新事件追加，可能跳号或重叠]`,
+      budgetChars: bodyBudget,
+    }, args.summary === "wake" ? (tail) => { wakeSummary = summarizeWakeTail(tail); } : undefined);
+    let visibleEventCount = result.events.length;
+    let includeTruncated = result.truncated !== undefined;
+    let includeOlderEventsOmitted = result.olderEventsOmitted === true;
+    let includeSkippedEvents = result.skippedEvents !== undefined && result.skippedEvents > 0;
+    const zeroRetained = wakeSummary !== undefined && budget.total < wakeDisclosure.length + 1;
+    if (zeroRetained) visibleEventCount = 0;
+    const visibleTruncated = (): typeof result.truncated => {
+      const dropped = result.events.length - visibleEventCount;
+      if (zeroRetained) {
+        return result.total > 0
+          ? { shown: result.offset, total: result.total, offset: result.offset, budgetChars: bodyBudget }
+          : undefined;
+      }
+      if (result.truncated !== undefined) {
+        return { ...result.truncated, shown: result.truncated.shown - dropped };
+      }
+      if (dropped > 0 && visibleEventCount < result.total) {
+        return { shown: result.offset + visibleEventCount, total: result.total, offset: result.offset, budgetChars: bodyBudget };
+      }
+      return undefined;
+    };
+    const renderBody = (): string => {
+      // v0.8.1（C3-B4）：文本视图控制字符清洗（JSON payload 保持原值）。
+      const lines = result.events.slice(0, visibleEventCount).map(
+        (e) =>
+          `${new Date(e.ts).toISOString()} | ${timelineTextField(e.event)} | ${e.family} | ${timelineTextField(e.actor ?? "-")} | ${timelineTextField(e.taskId ?? "-")} | ${timelineTextField(e.summary)}`,
       );
+      const parts: string[] = [
+        result.total === 0
+          ? "引擎日志暂无事件（engine.jsonl 空或不在尾部窗口内）。"
+          : `引擎事件（窗口内 ${result.total} 条，新→旧；本页 ${visibleEventCount} 条，offset ${result.offset}）：`,
+      ];
+      if (lines.length > 0) parts.push(lines.join("\n"));
+      const truncated = visibleTruncated();
+      if (includeTruncated && truncated !== undefined) {
+        parts.push(
+          wakeSummary !== undefined && visibleEventCount === 0
+            ? `[时间线已按注入预算（${truncated.budgetChars} 字符）截断：本页 0/${truncated.total} 条——预算放不下任何一条完整事件行，本次没有可续读的位置]`
+            : `[时间线已按注入预算（${truncated.budgetChars} 字符）截断：本页 ${truncated.shown}/${truncated.total} 条`
+              + `——用 xc_overview({view:"timeline", offset:${truncated.shown}}) 续读]`
+              // v0.8.1（C3-B7）：位置游标语义披露——offset 是「自最新往回跳过 N 条」，
+              // 日志实时追加时跳号/重叠都可能发生（静态日志下精确）。
+              + `[续读 offset 为位置游标（自最新往回跳过 N 条）：期间若有新事件追加，可能跳号或重叠]`,
+        );
+      }
+      if (includeOlderEventsOmitted) {
+        parts.push(
+          `[尾部窗口 ${result.tailWindowBytes ?? 0} 字节：更早事件未读入（olderEventsOmitted）`
+          + `——引擎日志无上界，时间线只保最近窗口]`,
+        );
+      }
+      // v0.8.1（C3-B3）：跳过披露——坏行/形状不符行不计入 total，此处显式留数。
+      if (includeSkippedEvents) {
+        parts.push(
+          `[窗口内 ${result.skippedEvents} 行未能归一化（坏行/缺 ts/缺 event）已跳过——total 只计成功事件]`,
+        );
+      }
+      return parts.join("\n");
+    };
+    let text = renderBody();
+    if (wakeSummary !== undefined) {
+      if (budget.total < wakeDisclosure.length + 1) {
+        text = wakeDisclosure.slice(0, budget.total);
+      } else {
+        while (text.length > bodyBudget) {
+          if (visibleEventCount > 0) {
+            visibleEventCount -= 1;
+            if (result.truncated === undefined && visibleEventCount < result.total) includeTruncated = true;
+          }
+          else if (includeSkippedEvents) includeSkippedEvents = false;
+          else if (includeOlderEventsOmitted) includeOlderEventsOmitted = false;
+          else if (includeTruncated) includeTruncated = false;
+          else {
+            text = "";
+            break;
+          }
+          text = renderBody();
+        }
+        const remaining = Math.max(0, budget.total - text.length);
+        const rendered = renderWakeSummary(wakeSummary, Math.min(1000, remaining - 1));
+        if (rendered.length <= remaining - 1) text = text === "" ? rendered : `${text}\n${rendered}`;
+        else text = text === "" ? wakeDisclosure : `${text}\n${wakeDisclosure}`;
+      }
     }
-    if (result.olderEventsOmitted === true) {
-      parts.push(
-        `[尾部窗口 ${result.tailWindowBytes ?? 0} 字节：更早事件未读入（olderEventsOmitted）`
-        + `——引擎日志无上界，时间线只保最近窗口]`,
-      );
-    }
-    // v0.8.1（C3-B3）：跳过披露——坏行/形状不符行不计入 total，此处显式留数。
-    if (result.skippedEvents !== undefined && result.skippedEvents > 0) {
-      parts.push(
-        `[窗口内 ${result.skippedEvents} 行未能归一化（坏行/缺 ts/缺 event）已跳过——total 只计成功事件]`,
-      );
-    }
-    return okResult(parts.join("\n"), {
-      count: result.events.length,
-      events: result.events,
+    const truncated = wakeSummary === undefined ? result.truncated : visibleTruncated();
+    return okResult(wakeSummary === undefined ? text : text.slice(0, budget.total), {
+      count: wakeSummary === undefined ? result.events.length : visibleEventCount,
+      events: wakeSummary === undefined ? result.events : result.events.slice(0, visibleEventCount),
       total: result.total,
       offset: result.offset,
       limit: result.limit,
       ...(result.limitClamped !== undefined ? { limitClamped: result.limitClamped } : {}),
-      ...(result.truncated !== undefined ? { truncated: result.truncated } : {}),
+      ...(truncated !== undefined ? { truncated } : {}),
       ...(result.skippedEvents !== undefined ? { skippedEvents: result.skippedEvents } : {}),
       ...(result.tailWindowBytes !== undefined ? { tailWindowBytes: result.tailWindowBytes } : {}),
       ...(result.olderEventsOmitted !== undefined ? { olderEventsOmitted: result.olderEventsOmitted } : {}),
+      ...(wakeSummary !== undefined ? { wakeSummary } : {}),
     });
   });
 }
@@ -1524,10 +1656,10 @@ export function registerOverviewTools(
   registry: PrimaryRegistry,
 ): void {
   const description =
-    "Observation snapshot (task board / members / peers / capacity / stall in one tool). view=team (default): members with isLead + session liveness (running/idle/dead + livenessSources 四判据来源, PROTOCOL §12.4) + duty (v0.10.0, 职能声明, absent=未声明) + headlessTurn (v0.10.0, 后台回合进行中——引擎事件判据：session-running 晚于 session-idle 且其间有过 wake), priority-ordered task board (budget-windowed with boardTruncated pointer), unread counts, orphan/stale-receipt warnings, stalled flags (C5); " +
+    "Observation snapshot (task board / members / peers / capacity / stall in one tool). view=team (default): members with isLead + session liveness (running/idle/dead + livenessSources 四判据来源, PROTOCOL §12.4) + duty (v0.10.0, 职能声明, absent=未声明) + headlessTurn (v0.10.0, 后台回合进行中——引擎事件判据：session-running 晚于 session-idle 且其间有过 wake), priority-ordered task board (budget-windowed with boardTruncated pointer), writeConflicts (full-board declared-key/directory-prefix overlap groups; task board has budget priority, each group has capped taskIds/pairs plus taskIdsOmitted/pairsOmitted, and taskIds within a group are not necessarily pairwise overlapping—pairs is authoritative; budget-windowed with writeConflictsOmitted) + undeclaredCount when any task declares writeKeys, unread counts, orphan/stale-receipt warnings, stalled flags (C5). Overlap uses path-segment comparison on declared keys, not filesystem truth, and gives no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem); keys are team-visible and must not contain credentials or private content; hints never reject, lock, or authorize work. " +
     "history:true appends leadHistory; view=peers: addressable cross-session peers (self/member/session rows, rowsTruncated pointer); " +
     "view=panel: self + peers + members (+ liveness / duty / headlessTurn per member row, 含 livenessSources) + task counts + inbound policy; " +
-    "view=timeline: engine.jsonl timeline ordered by ts descending (limit defaults 20, max 100 with limitClamped disclosure; offset is a positional cursor skipping back N from the newest event — drifts under live appends; budget window with truncated pointer; skippedEvents counts unnormalizable lines; olderEventsOmitted disclosed on every page when the tail window truncates the file); " +
+    "view=timeline: engine.jsonl timeline ordered by ts descending (limit defaults 20, max 100 with limitClamped disclosure; offset is a positional cursor skipping back N from the newest event — drifts under live appends; budget window with truncated pointer; skippedEvents counts unnormalizable lines; olderEventsOmitted disclosed on every page when the tail window truncates the file); optional summary:\"wake\" adds a read-only wake-failure rollup grouped by target and stable reason code, deduplicated by nonce within each group; " +
     "view=status: compact status block (task counts by status / stalled / capacity level + watermark (+ memberTrees per-headless-process-tree bytes when the wake-lifecycle ledger is readable, R7) / offline members / member liveness in payload liveness block / headless-turn summary line + headlessTurns list (v0.10.0) / checkpoint ages / unread counts / outbox unseen (v0.10.6: caller's own queued/delivered messages sitting unread in member mailboxes, per-recipient oldest-first with age, max 8 listed, read-only zero-write) / context-size estimate (per-member mailbox bytes+messages, overThreshold facts + one advisory line when over threshold — suggests checkpoint then compress/new session, never auto-compresses, XC_CONTEXT_NUDGE=0 disables) — the no-statusline substitute). Does not require registration; writes snapshot.json (always the full board) only for view=team.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>
     handleOverview(deps, args as unknown as OverviewArgs, connectionKeyOf(extra));

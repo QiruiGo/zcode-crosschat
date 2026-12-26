@@ -24,6 +24,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { DOCTOR_ACTION_SHAPE, main } from "./server.js";
 import { registerDoctorTool, type CapacitySamplerFn } from "./doctor-tool.js";
 import { capacityCacheFile, type CapacitySample } from "../core/capacity.js";
+import { PLUGIN_VERSION } from "../core/version.js";
 import { namesFile, sessionFile, witnessFile } from "../core/paths.js";
 import { writeSession, writeSessionWitness } from "../core/registry.js";
 import type { SessionRecord } from "../core/types.js";
@@ -110,7 +111,7 @@ function greenSample(now: number): CapacitySample {
 /** 不落盘的采样缝（默认体检面照常挂容量，但零写盘、零子进程）。 */
 const memorySampler: CapacitySamplerFn = async (_env, _cacheFile, now) => greenSample(now);
 
-/** 像生产 sampleCapacity 一样把容量缓存写下去（缺省体检的既有写面），不真采样。 */
+/** 注入的写缓存采样缝，用于证明 prune-preview 绕开采样；不是缺省体检的生产行为。 */
 const cacheWritingSampler: CapacitySamplerFn = async (_env, cacheFile, now) => {
   const sample = greenSample(now);
   mkdirSync(dirname(cacheFile), { recursive: true });
@@ -310,7 +311,7 @@ describe("v0.10.9-02 xc_doctor action=prune-preview（真 MCP 协议面）", () 
       stateRoot, capacitySampler: cacheWritingSampler, actionShape: DOCTOR_ACTION_SHAPE,
     });
     try {
-      // 先调一次缺省 xc_doctor：容量缓存落定（这是缺省体检的既有写面）。
+      // 先调一次缺省 xc_doctor：本例注入的采样器写下容量缓存，供下一步验证 preview 零写入。
       const warm = (await handle.client.callTool({ name: "xc_doctor", arguments: {} })) as unknown as ToolCallResult;
       expect(warm.isError).toBeFalsy();
       expect(existsSync(capacityCacheFile(stateRoot))).toBe(true);
@@ -373,6 +374,7 @@ describe("v0.10.9 审查后修订（F3）：经真实 main() 的 xc_doctor prune
     try {
       await main({ transport: serverTransport, interruptRecovery: { loadSqlite: async () => undefined, stderr: () => {} } });
       await connection.connect(clientTransport);
+      expect(connection.getServerVersion()?.version).toBe(PLUGIN_VERSION);
 
       const result = (await connection.callTool({
         name: "xc_doctor", arguments: { action: "prune-preview" },

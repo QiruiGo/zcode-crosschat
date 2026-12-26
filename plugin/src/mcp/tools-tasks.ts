@@ -32,6 +32,7 @@ import {
 import {
   renderClaim,
   renderDispatch,
+  renderDispatchHints,
   renderReport,
   type DispatchDeferredState,
   type UrgentReportState,
@@ -44,12 +45,13 @@ import { requireCurrentMember } from "./member-binding.js";
 import { sanitizeKey } from "../core/sanitize.js";
 import { DEFAULT_TEAM_ID, memberState, TERMINAL_TASK_STATUSES, TASK_PRIORITIES, plausibleLivenessTs } from "../core/types.js";
 import { sessionTurnInProgress } from "../core/liveness.js";
-import type { EvidenceItem, TeamMessage, TeamState } from "../core/types.js";
+import type { EvidenceItem, Task, TeamMessage, TeamState } from "../core/types.js";
 import {
   appendTaskHistory,
   applyReport,
   beginTaskAttempt,
   findActiveDuplicateTask,
+  findDispatchRecoveryTasks,
   getTask,
   leadKeyOf,
   makeTask,
@@ -79,6 +81,7 @@ import { findInflightWakeNonce, readSession } from "../core/registry.js";
 import { receiverInjectBudget, contextCharsFromEnv, truncateField } from "../core/budget.js";
 import { sha256Of } from "../core/msgstore.js";
 import { deadlockedDependents } from "../core/graph.js";
+import { dispatchWriteOverlaps, parseWriteKeys } from "../core/write-overlap.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
 
@@ -102,6 +105,7 @@ export const DispatchShape = {
   prompt: z.string().min(1).describe("任务内容（要做什么）"),
   acceptance: z.string().optional().describe("验收标准（可检验）"),
   dependsOn: z.array(z.string()).optional().describe("依赖的任务 id 列表"),
+  writeKeys: z.array(z.string()).optional().describe("可选写入资源声明键（最多 32 项）。非字符串元素由入口 schema 拒绝；项数超限、空串、控制字符、根键由业务校验拒绝，两者都是整单拒绝、任务板零写入。每项 trim 后 1–160 字符并精确去重；按声明键做路径段比较，不代表文件系统真值，不构成排他或所有权保证；例如 src/App.ts 与 src/app.ts 在大小写敏感的文件系统上是两个文件。键团队可见，禁止填写凭据或私密正文。仅提示交叠，不拦、不锁、不授权。"),
   priority: z.enum(["high", "normal", "low"]).optional().describe("任务优先级；缺省 normal（影响展示/取单顺序，不做抢占）"),
   // v0.9.1（G-13）：查重硬闸的显式越权开关——同一受领人已有同票活任务时默认拒绝
   // （duplicate_active_task），传 true 才放行并落审计。**只**越过任务板查重这一层，
@@ -111,7 +115,7 @@ export const DispatchShape = {
 } as const;
 export const ClaimShape = { taskId: z.string().min(1).describe("要认领的任务 id") } as const;
 export const ReportShape = {
-  taskId: z.string().min(1),
+  taskId: z.string().min(1).describe("要回报的任务 id；须与当前认领的 attemptId 相符"),
   attemptId: z.string().min(1).describe("xc_claim 返回的 attempt 令牌；不匹配即硬拒"),
   status: z.enum(["in_progress", "completed", "failed", "blocked", "continuation"]).describe("continuation: one note from the revoked attempt after stale sweep; only while pending and before re-claim"),
   result: z.string().optional().describe("completed 必填；continuation 必填非空续接说明"),
@@ -139,7 +143,7 @@ export const ReportShape = {
   urgent: z.boolean().optional().describe("插队回单（v0.10.0 R8）：true 时回执消息 urgent 置顶 + 对任务创建者 urgent 唤醒尝试；创建者非 lead 时 lead 邮箱落一份不唤醒的通知。半截（in_progress/blocked）也可用。防风暴：同一成员 10 分钟内最多 5 次（XC_URGENT_REPORT_MAX 可调），超出自动降级为普通回单"),
 } as const;
 
-export type DispatchArgs = { to: string; title: string; prompt: string; acceptance?: string; dependsOn?: string[]; priority?: (typeof TASK_PRIORITIES)[number]; force?: boolean; delivery?: "auto" | "mailbox" };
+export type DispatchArgs = { to: string; title: string; prompt: string; acceptance?: string; dependsOn?: string[]; writeKeys?: string[]; priority?: (typeof TASK_PRIORITIES)[number]; force?: boolean; delivery?: "auto" | "mailbox" };
 export type ClaimArgs = { taskId: string };
 export type ReportArgs = {
   taskId: string;
@@ -371,6 +375,19 @@ async function recipientTurnInProgress(
 // ---------------------------------------------------------------------------
 // 核心实现（SDK 无关；原 tools.ts 平移 + 三处 v0.6 增量）
 // ---------------------------------------------------------------------------
+
+/** 交叠只消费锁内不可变快照；派生失败不影响已经提交的任务与信封。 */
+function deriveDispatchOverlap(tasks: readonly Pick<Task, "id" | "status" | "writeKeys" | "dependsOn">[] | undefined, taskId: string): {
+  writeOverlap: ReturnType<typeof dispatchWriteOverlaps>["writeOverlap"]; writeOverlapOmitted: number; warning?: string;
+} {
+  if (tasks === undefined) return { writeOverlap: [], writeOverlapOmitted: 0 };
+  try {
+    const result = dispatchWriteOverlaps(tasks, taskId);
+    return { writeOverlap: result.writeOverlap, writeOverlapOmitted: result.writeOverlapOmitted };
+  } catch {
+    return { writeOverlap: [], writeOverlapOmitted: 0, warning: "write overlap unavailable" };
+  }
+}
 
 /** 任务票文本：派发消息/唤醒 prompt 共用的稳定载荷（不含 taskId，保证重复派发幂等可判）。 */
 function ticketText(args: DispatchArgs): string {
@@ -684,6 +701,11 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
         return withSessionTurnGuard(stateRoot, me, "xc_dispatch", async () => {
           const toKey = sanitizeKey(args.to);
           if (toKey === me.agentKey) throw invalidParamsError("cannot dispatch to yourself");
+          const writeKeys = parseWriteKeys(args.writeKeys);
+          if (args.writeKeys !== undefined && writeKeys === undefined
+            && !(Array.isArray(args.writeKeys) && args.writeKeys.length === 0)) {
+            throw invalidParamsError("writeKeys must contain at most 32 non-empty strings, each 1-160 chars after trim, without control characters or root-only keys", { error: "invalid_write_keys" });
+          }
           const now = Date.now();
 
           // registry → team 是唯一合法锁序；与登记清理共用 registry 锁，
@@ -727,28 +749,59 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // 旧实现把 `m.from === me.agentKey` 与「发送方当前开放 attempt 快照」也算进键，
             // 于是两个会话把同一张票派给同一目标各建一单、各投一条（红队 b3scale 实测
             // team.json 2 单 / inbox 2 行）；同发送方换一条在途任务重派也会漏判。
+            const ticketFingerprint = taskTicketFingerprint({
+              title: args.title,
+              prompt: args.prompt,
+              acceptance: args.acceptance,
+            });
+            // v0.10.13：先找全部待落候选，避免未读信封或较早的活任务遮住补偿对象。
+            const recoveryTasks = findDispatchRecoveryTasks(team, {
+              to: toKey,
+              title: args.title,
+              prompt: args.prompt,
+              acceptance: args.acceptance,
+            });
+            if (recoveryTasks.length > 1) {
+              throw new ToolError({
+                error: "dispatch_recovery_ambiguous",
+                taskIds: recoveryTasks.map((candidate) => candidate.id),
+                ticketFingerprint,
+                message:
+                  `member "${toKey}" has multiple pending-delivery tasks for the exact same ticket: `
+                  + `${recoveryTasks.map((candidate) => candidate.id).join(", ")}; `
+                  + "dispatch refused without writing. Reconcile these tasks before retrying.",
+              });
+            }
+            const recoveryTask = recoveryTasks[0];
             const existing = await readMailbox(stateRoot, me.teamId, toKey);
             // 发送方当前开放 attempt 快照（source 字段透传；**不参与**去重键——见上）。
             // v0.10.10（补认暂停任务）：名下开放任务恰一张且带尝试才取——多任务
             // 发件人的派单信封不再猜绑数组第一张（soleOpenTaskWithAttempt）。
             const myOpen = soleOpenTaskWithAttempt(team.tasks, me.agentKey);
-            const dup = existing.find(
-              (m) =>
-                m.to === toKey &&
-                m.content === ticket &&
-                m.attemptId === undefined &&
-                isCurrentMail(team, m) &&
-                m.readAt === undefined,
-            );
+            const dup = existing.find((m) => {
+              if (
+                m.to !== toKey || m.content !== ticket || m.attemptId !== undefined
+                || !isCurrentMail(team, m) || m.readAt !== undefined
+              ) return false;
+              // 回池后旧信封可能仍未读且现行，但原定向投递义务已终止；终态历史单同理。
+              const assignedTask = getTask(team, m.taskId ?? "");
+              return assignedTask !== undefined && assignedTask.to === m.to
+                && !TERMINAL_TASK_STATUSES.includes(assignedTask.status);
+            });
             if (dup !== undefined) {
               const task = getTask(team, dup.taskId ?? "");
-              return {
-                kind: "duplicate" as const,
-                taskId: dup.taskId ?? "",
-                status: task?.status ?? "pending",
-                duplicateKey: dispatchDedupKey(toKey, ticket),
-                originalCreatedBy: task?.createdBy,
-              };
+              // v0.10.13：仅 pending 且信封待落的任务走补落；已有唯一候选时不得被旧信封挡成 duplicate。
+              if (recoveryTask === undefined && (task?.status !== "pending" || task.dispatchDelivery !== "pending")) {
+                return {
+                  kind: "duplicate" as const,
+                  overlapTasks: task?.writeKeys === undefined ? undefined : team.tasks.map((row) => ({ id: row.id, status: row.status, writeKeys: row.writeKeys, dependsOn: row.dependsOn })),
+                  taskId: dup.taskId ?? "",
+                  status: task?.status ?? "pending",
+                  duplicateKey: dispatchDedupKey(toKey, ticket),
+                  originalCreatedBy: task?.createdBy,
+                  declarationMismatch: JSON.stringify([...(task?.writeKeys ?? [])].sort()) !== JSON.stringify([...(writeKeys ?? [])].sort()),
+                };
+              }
             }
 
             // v0.9.1（G-13）：派单查重硬闸——**任务板**上的同票活任务。
@@ -761,18 +814,13 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             //
             // 判据与 force 语义见 core/teamstate.ts 的 findActiveDuplicateTask /
             // ACTIVE_DUPLICATE_TASK_STATUSES；force 只越本层，不越信封层。
-            const ticketFingerprint = taskTicketFingerprint({
-              title: args.title,
-              prompt: args.prompt,
-              acceptance: args.acceptance,
-            });
             const activeDup = findActiveDuplicateTask(team, {
               to: toKey,
               title: args.title,
               prompt: args.prompt,
               acceptance: args.acceptance,
             });
-            if (activeDup !== undefined && args.force !== true) {
+            if (activeDup !== undefined && recoveryTask === undefined && args.force !== true) {
               // 观测面留痕：谁在何时试图给同一成员派同一张票（与 dispatch-refused
               // member_removed 同族同事件名、不同 reason）。
               await logEngineEvent(stateRoot, {
@@ -796,7 +844,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                   `If you really need a second identical ticket, re-dispatch with force:true (audited as dispatch-force-duplicate).`,
               });
             }
-            if (activeDup !== undefined) {
+            if (activeDup !== undefined && recoveryTask === undefined) {
               // force 放行 = 显式越权，必须留痕（事件名与拒绝路径区分，便于审计
               // 「谁在什么时候绕过过查重硬闸」）。
               await logEngineEvent(stateRoot, {
@@ -810,24 +858,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               });
             }
 
-            // v0.10.10-05：先持久化序号，再写信封；即使最终写板失败，也不会复用该号。
-            await writeTeam(stateRoot, { ...team, seq: team.seq + 1 });
-            // 建任务（pending，M1 makeTask 推进 seq 并入队）+ 写 to 邮箱（§2.8）。
-            // v0.6（C2）：priority 透传（makeTask 防御性收敛，枚举外归 absent）。
-            // v0.6.1（红队四番战 安全对-3 修复）：受领人 toKey 落盘——xc_claim 只
-            // 允许受领人本人认领（与 xc_report 的 not_assignee 硬闸对齐），防他人
-            // 抢认 pending 任务把正主锁死在 task_not_pending。
-            const task = makeTask(team, {
-              title: args.title.trim(),
-              prompt: args.prompt,
-              acceptance: args.acceptance?.trim() || undefined,
-              dependsOn: args.dependsOn,
-              to: toKey,
-              createdBy: me.agentKey,
-              ...(args.priority !== undefined ? { priority: args.priority } : {}),
-            }, now);
-            appendTaskHistory(task, "created", me.agentKey, undefined, now);
-
             const toSessionId = team.members.find((m) => m.key === toKey)?.sessionId ?? null;
             const openTaskIds = team.tasks
               .filter((t) => t.assignee === toKey && (t.status === "claimed" || t.status === "in_progress"))
@@ -839,24 +869,127 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 sessionRunning = sessionTurnInProgress(record, now);
               } catch {
                 // 读盘失败 → 按不忙（fail-open：闸的失败方向是「多唤醒一次」而不是
-                // 「丢单/永不唤醒」，观测面故障不得让派单退化成只落邮箱）。
+                // 「丢单/永不唤醒」，观测面故障不得让派单退化成只落邮箱。
                 sessionRunning = false;
               }
             }
-            // source 字段快照（移植 dsh tools.js:2111-2114：发送者当前开放 attempt）。
-            // 忙闲判据与派单追加同在团队锁内：延后标记必须随消息首次落盘，不能锁外
-            // mutateMailbox（其整文件读改写会覆盖并发 appendMailbox 追加的消息）。
-            const messageExtras: MessageExtras = {
-              taskId: task.id,
-              deliveryClaimedAt: now,
-              ...(sessionRunning ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
-              ...(myOpen?.attemptId != null
-                ? { sourceTaskId: myOpen.id, sourceAttemptId: myOpen.attemptId, sourceTaskStatus: myOpen.status }
-                : {}),
-            };
-            const message = createMessage(me.agentKey, toKey, ticket, messageExtras);
-            await appendMailboxLocked(stateRoot, me.teamId, toKey, message);
-            await writeTeam(stateRoot, team);
+
+            let task: Task;
+            let message: TeamMessage;
+            let overlapTasks: Array<Pick<Task, "id" | "status" | "writeKeys" | "dependsOn">> | undefined;
+            let deliveryStateWarning: string | undefined;
+            let deliveryStateNote: string | undefined;
+            let recovered = false;
+            let envelopeReused = false;
+            let skipWake = false;
+            let declarationMismatch = false;
+            let priority = args.priority;
+            if (recoveryTask !== undefined) {
+              task = recoveryTask;
+              priority = task.priority;
+              recovered = true;
+              if (task.writeKeys !== undefined) overlapTasks = team.tasks.map((row) => ({ id: row.id, status: row.status, writeKeys: row.writeKeys, dependsOn: row.dependsOn }));
+              declarationMismatch = JSON.stringify([...(task.writeKeys ?? [])].sort()) !== JSON.stringify([...(writeKeys ?? [])].sort());
+              const assignment = ticketText({ to: toKey, title: task.title, prompt: task.prompt, acceptance: task.acceptance });
+              const priorCandidates = existing.filter((m) => m.taskId === task.id && m.from === task.createdBy
+                && m.to === toKey && m.content === assignment && m.attemptId === undefined && m.discardedAt === undefined
+                && isCurrentMail(team, m));
+              const prior = priorCandidates.find((m) => m.readAt === undefined) ?? priorCandidates[0];
+              envelopeReused = prior !== undefined;
+              // 已读信封只补投递状态，不再拿旧 messageId 唤醒。
+              skipWake = prior?.readAt !== undefined;
+              if (args.force === true) {
+                await logEngineEvent(stateRoot, {
+                  event: "dispatch-force-duplicate",
+                  teamId: me.teamId,
+                  from: me.agentKey,
+                  to: toKey,
+                  existingTaskId: task.id,
+                  existingStatus: task.status,
+                  ticketFingerprint,
+                });
+              }
+              const sourceOpen = soleOpenTaskWithAttempt(team.tasks, task.createdBy);
+              message = prior ?? createMessage(task.createdBy, toKey, assignment, {
+                taskId: task.id,
+                deliveryClaimedAt: now,
+                ...(sessionRunning ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
+                ...(sourceOpen?.attemptId != null
+                  ? { sourceTaskId: sourceOpen.id, sourceAttemptId: sourceOpen.attemptId, sourceTaskStatus: sourceOpen.status }
+                  : {}),
+              });
+            } else {
+              // v0.10.13：任务与「信封待落」事实一次提交；写板失败时邮箱与唤醒都尚未发生。
+              task = makeTask(team, {
+                title: args.title.trim(),
+                prompt: args.prompt,
+                acceptance: args.acceptance?.trim() || undefined,
+                dependsOn: args.dependsOn,
+                ...(writeKeys === undefined ? {} : { writeKeys }),
+                to: toKey,
+                createdBy: me.agentKey,
+                ...(args.priority !== undefined ? { priority: args.priority } : {}),
+              }, now);
+              task.dispatchDelivery = "pending";
+              appendTaskHistory(task, "created", me.agentKey, undefined, now);
+              if (task.writeKeys !== undefined) overlapTasks = team.tasks.map((row) => ({ id: row.id, status: row.status, writeKeys: row.writeKeys, dependsOn: row.dependsOn }));
+              // source 字段快照（移植 dsh tools.js:2111-2114：发送者当前开放 attempt）。
+              // 忙闲判据与派单追加同在团队锁内：延后标记必须随消息首次落盘，不能锁外
+              // mutateMailbox（其整文件读改写会覆盖并发 appendMailbox 追加的消息）。
+              message = createMessage(me.agentKey, toKey, ticket, {
+                taskId: task.id,
+                deliveryClaimedAt: now,
+                ...(sessionRunning ? { wakeDeferred: RECIPIENT_TURN_RUNNING } : {}),
+                ...(myOpen?.attemptId != null
+                  ? { sourceTaskId: myOpen.id, sourceAttemptId: myOpen.attemptId, sourceTaskStatus: myOpen.status }
+                  : {}),
+              });
+              await writeTeam(stateRoot, team);
+            }
+
+            if (!existing.some((m) => m.id === message.id)) {
+              try {
+                await appendMailboxLocked(stateRoot, me.teamId, toKey, message);
+              } catch (err) {
+                const detail = String(err instanceof Error ? err.message : err);
+                await logEngineEvent(stateRoot, {
+                  event: "dispatch-delivery-failed", teamId: me.teamId, taskId: task.id,
+                  from: task.createdBy, to: toKey, error: detail,
+                });
+                throw new ToolError({
+                  error: "receipt_delivery_failed", taskId: task.id, status: task.status,
+                  committed: true, to: toKey,
+                  message: `任务 ${task.id} 已建单并提交，派单信封未送达；用同一张票重派即可补落。dispatch delivery failed: ${detail}`,
+                });
+              }
+            }
+            task.dispatchDelivery = "sent";
+            try {
+              await writeTeam(stateRoot, team);
+            } catch (err) {
+              // 信封已落；状态补写失败只披露，不谎称未送达，同票重派会复用原信封补写。
+              const detail = String(err instanceof Error ? err.message : err);
+              deliveryStateNote = skipWake
+                ? "投递状态待补落；原信封已读，重派只补写投递状态、不再唤醒"
+                : "投递状态待补落；同票重派复用仍现行的原信封、只补写状态而不追加信封，成功后才由派单路径唤醒；看门狗仍可能按未读派单补醒";
+              deliveryStateWarning = `任务板已建单且信封已落，但投递状态补写失败；${deliveryStateNote}；同票重派可补写状态。dispatch delivery state update failed: ${detail}`;
+              await logEngineEvent(stateRoot, {
+                event: "dispatch-delivery-state-failed", teamId: me.teamId, taskId: task.id,
+                from: task.createdBy, to: toKey, committed: true, error: detail,
+              });
+            }
+            if (recovered) {
+              await logEngineEvent(stateRoot, {
+                event: "dispatch-recovered",
+                teamId: me.teamId,
+                taskId: task.id,
+                from: task.createdBy,
+                to: toKey,
+                envelopeReused,
+                declarationMismatch,
+                deliveryState: deliveryStateWarning === undefined ? "sent" : "pending",
+              });
+            }
             // v0.10.0（R2/G-28）：**忙闲闸判据采集**（锁内一次读盘；判据本身在锁外
             // wake 之前生效，采集放锁内是为了与建单用同一份 team 快照——两次读盘之间
             // 成员认领了任务会造成「以为不忙 → 还是 spawn 了第二路」的竞态）。
@@ -876,33 +1009,52 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // 消费（不能单独依赖，纳入只会误挡）。
             return {
               kind: "created" as const,
+              overlapTasks,
               taskId: task.id,
-              status: "pending" as const,
+              status: task.status,
               messageId: message.id,
               toSessionId,
               teamResetWarning,
               busy: openTaskIds.length > 0 || sessionRunning,
               openTaskIds,
               sessionRunning,
+              declarationMismatch,
+              recovered,
+              envelopeReused,
+              skipWake,
+              deliveryStateWarning,
+              deliveryStateNote,
+              priority,
+              title: task.title,
+              prompt: task.prompt,
+              acceptance: task.acceptance,
             };
           }), { waitMs: 15_000 });
 
           if (prepared.kind === "duplicate") {
+            const overlap = deriveDispatchOverlap(prepared.overlapTasks, prepared.taskId);
             // v0.7.1（规模压-B3）：回执披露去重键与首派方——键不含发送方，命中时调用方
             // 看到的可能是**别人**派的那一单，必须能看出「这一单已经有人派过了」。
             const by = prepared.originalCreatedBy;
             return okResult(
               `Task ${prepared.taskId} already dispatched (duplicate); no new task created.`
-                + (by !== undefined && by !== me.agentKey ? ` (first dispatched by "${by}")` : ""),
+                + (by !== undefined && by !== me.agentKey ? ` (first dispatched by "${by}")` : "")
+                + renderDispatchHints(overlap.writeOverlap, prepared.declarationMismatch, overlap.writeOverlapOmitted)
+                + (overlap.warning !== undefined ? ` WARNING ${overlap.warning}` : ""),
               {
                 taskId: prepared.taskId,
                 status: prepared.status,
                 delivered: "duplicate",
                 duplicateKey: prepared.duplicateKey,
                 ...(by !== undefined ? { originalCreatedBy: by } : {}),
+                ...(prepared.declarationMismatch ? { declarationMismatch: true } : {}),
+                ...(overlap.warning !== undefined ? { writeOverlapWarning: overlap.warning } : {}),
+                ...(overlap.writeOverlap.length > 0 ? { writeOverlap: overlap.writeOverlap } : {}), ...(overlap.writeOverlapOmitted > 0 ? { writeOverlapOmitted: overlap.writeOverlapOmitted } : {}),
               },
             );
           }
+
+          const overlap = deriveDispatchOverlap(prepared.overlapTasks, prepared.taskId);
 
           // 锁外投递（§2.5 三重启用条件由 M2 判定；wake 失败=mailbox，不丢消息）。
           // v0.10.0（R2/G-28）：**忙闲闸**——收方在途（在途任务/回合在跑）则跳过 spawn、
@@ -924,7 +1076,17 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             });
           }
           let sent: WakeReceipt;
-          if (mailboxOnly) {
+          if (prepared.deliveryStateWarning !== undefined) {
+            sent = {
+              delivered: "mailbox",
+              note: `${prepared.deliveryStateNote}；按需用 xc_read({scope:"mail", id, statusOnly:true}) 查询`,
+            };
+          } else if (prepared.skipWake) {
+            sent = {
+              delivered: "mailbox",
+              note: "派单信封已读，本次只补写投递状态、不重复唤醒；按需用 xc_read({scope:\"mail\", id, statusOnly:true}) 查询",
+            };
+          } else if (mailboxOnly) {
             sent = {
               delivered: "mailbox",
               note: "delivery=mailbox：本次只落邮箱、不尝试唤醒；之后是否取件以 xc_read({scope:\"mail\", id, statusOnly:true}) 的结果为准",
@@ -936,7 +1098,9 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               ? { delivered: "mailbox", note: NO_SESSION_NOTE }
               : { delivered: "mailbox" };
           } else {
-            sent = await wake(toKey, prepared.toSessionId, "dispatch", [prepared.messageId], ticketText(args));
+            sent = await wake(toKey, prepared.toSessionId, "dispatch", [prepared.messageId], ticketText({
+              to: toKey, title: prepared.title, prompt: prepared.prompt, acceptance: prepared.acceptance,
+            }));
           }
           await logEngineEvent(stateRoot, {
             event: "dispatch",
@@ -959,7 +1123,10 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
           const deferred: DispatchDeferredState | undefined = prepared.busy
             ? { reason: "busy", openTaskIds: prepared.openTaskIds }
             : undefined;
-          return okResult(renderDispatch(prepared.taskId, toKey, sent.delivered, sent, deferred), {
+          const deliveryWarning = prepared.deliveryStateWarning;
+          return okResult(renderDispatch(prepared.taskId, toKey, sent.delivered, sent, deferred) + renderDispatchHints(overlap.writeOverlap, prepared.declarationMismatch, overlap.writeOverlapOmitted)
+            + (overlap.warning !== undefined ? ` WARNING ${overlap.warning}` : "")
+            + (deliveryWarning !== undefined ? ` WARNING ${deliveryWarning}` : ""), {
             taskId: prepared.taskId,
             status: prepared.status,
             delivered: sent.delivered,
@@ -969,8 +1136,14 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             ...(prepared.busy || sent.wakeDeferredReason !== undefined
               ? { wakeDeferred: sent.wakeDeferredReason ?? RECIPIENT_TURN_RUNNING }
               : sent.wakeDeferred !== undefined ? { wakeDeferred: sent.wakeDeferred } : {}),
-            ...(args.priority !== undefined ? { priority: args.priority } : {}),
+            ...(overlap.warning !== undefined ? { writeOverlapWarning: overlap.warning } : {}),
+            ...(overlap.writeOverlap.length > 0 ? { writeOverlap: overlap.writeOverlap } : {}),
+            ...(overlap.writeOverlapOmitted > 0 ? { writeOverlapOmitted: overlap.writeOverlapOmitted } : {}),
+            ...(prepared.declarationMismatch ? { declarationMismatch: true } : {}),
+            ...(prepared.recovered ? { recovered: true, envelopeReused: prepared.envelopeReused } : {}),
+            ...(prepared.priority !== undefined ? { priority: prepared.priority } : {}),
             ...(prepared.teamResetWarning !== undefined ? { teamResetWarning: prepared.teamResetWarning } : {}),
+            ...(deliveryWarning !== undefined ? { deliveryState: "pending", warnings: [deliveryWarning] } : {}),
             ...(sent.wakeLog ? { wakeLog: sent.wakeLog } : {}),
             ...(sent.note ? { note: sent.note } : {}),
             ...(sent.wakeSuppressedCooldownMs !== undefined ? { wakeSuppressedCooldownMs: sent.wakeSuppressedCooldownMs } : {}),
@@ -1067,6 +1240,14 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 error: "already_has_open_task",
                 taskId: open.id,
                 message: `you already have open task ${open.id}; report it (xc_report) before claiming another`,
+              });
+            }
+            if (task.dispatchDelivery === "pending") {
+              throw new ToolError({
+                error: "dispatch_delivery_pending",
+                taskId: task.id,
+                status: task.status,
+                message: `任务 ${task.id} 已建单但派单信封尚未落盘；用同一张票重派即可补落，补落成功后再认领。`,
               });
             }
             const attemptId = beginTaskAttempt(task, me.agentKey, Date.now()); // attempt+1/assignee/pending→claimed
@@ -1800,13 +1981,13 @@ export function registerTaskTools(
   };
   reg(
     "xc_dispatch",
-    "Dispatch a verifiable task to a registered member (creates pending task + mailbox message, then optionally wakes the target). priority (high/normal/low, default normal) only orders presentation/claim suggestions - it never preempts. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}.",
+    "Dispatch a verifiable task to a registered member (commits the pending task with dispatchDelivery:pending, then appends the mailbox message, marks dispatchDelivery:sent, and finally optionally wakes the target outside the lock). If the board commit fails, no mailbox message or wake is attempted. receipt_delivery_failed with committed:true means the task exists but its assignment envelope did not land; re-dispatch the same ticket to recover that task and append the envelope instead of creating a duplicate. Repooling a reserved task clears its directed recipient and terminates any pending delivery obligation. If multiple same-ticket pending-delivery candidates exist, dispatch returns dispatch_recovery_ambiguous with all taskIds and makes no writes. A successful recovery returns recovered:true and envelopeReused; only a still-current envelope is reused. A reused unread envelope may be woken normally, while an already-read envelope only repairs delivery state and is not woken again. If the source attempt changed or the old envelope is otherwise stale, recovery creates a new envelope with the current source snapshot and leaves the stale envelope for recipient-side inbox discard. If the post-append delivery-state write fails, the receipt keeps deliveryState:pending and warnings and does not wake the recipient. With an unread original envelope, a successful same-ticket retry repairs delivery state without appending another envelope when the existing envelope is still current; only that dispatch-path retry wakes the recipient, while the watchdog may still wake it for the unread dispatch. With an already-read original envelope, retry only repairs delivery state and never wakes again. priority (high/normal/low, default normal) only orders presentation/claim suggestions - it never preempts. writeKeys optionally declares team-visible non-secret resource keys (non-empty strings, each 1-160 chars after trim, no control characters or root-only keys, exact deduplication). Non-string elements are rejected by the input schema; item-count overflow, empty strings, control characters, and root-only keys are rejected by business validation with invalid_write_keys; both reject the whole dispatch with zero task-board writes. Matching keys or directory-prefix pairs on unfinished tasks produce advisory writeOverlap entries (capped with writeOverlapOmitted), and team overview reports writeConflicts/undeclaredCount; each group includes true pairs and omission counts, and taskIds within a group are not necessarily pairwise overlapping. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem). Keys are team-visible: never include credentials or private content. Hints never reject, lock, or authorize work. When a same-ticket re-dispatch hits an existing task whose writeKeys declaration differs, the receipt carries declarationMismatch:true and the existing declaration is left unchanged. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}.",
     DispatchShape,
     async (args, extra) => taskCore.xc_dispatch(args as unknown as DispatchArgs, connectionKeyOf(extra)),
   );
   reg(
     "xc_claim",
-    "Atomically claim a pending task; returns the attempt token required by xc_report. If the task history contains continuation notes, read them with xc_read({scope:\"journal\", id:taskId}) before starting. When the task has an assignee, only that member may claim it (not_assignee otherwise, same gate as xc_report); a repooled task has no assignee and enters the shared pending pool. Refuses with rollback_conflict when the dispatcher's mailbox already holds a completed receipt for this task (team state was rolled back by a stale backup restore).",
+    "Atomically claim a pending task; returns the attempt token required by xc_report. Refuses dispatch_delivery_pending when the task board committed but its assignment envelope is still pending; re-dispatch the same ticket to land the envelope before claiming. If the task history contains continuation notes, read them with xc_read({scope:\"journal\", id:taskId}) before starting. When the task has an assignee, only that member may claim it (not_assignee otherwise, same gate as xc_report); a repooled task has no assignee and enters the shared pending pool. Refuses with rollback_conflict when the dispatcher's mailbox already holds a completed receipt for this task (team state was rolled back by a stale backup restore).",
     ClaimShape,
     async (args, extra) => taskCore.xc_claim(args as unknown as ClaimArgs, connectionKeyOf(extra)),
   );

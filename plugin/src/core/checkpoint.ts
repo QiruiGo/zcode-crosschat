@@ -62,6 +62,7 @@ import {
 // （core/mailbox.ts 的新鲜度裁决，1:1 移植）与读取面都从这里出，panel/板面/
 // checkpoint/守卫不再各写一份过滤条件（复制的判据必然漂移）。
 import { isCurrentMail, readMailbox } from './mailbox.js';
+import { formatWorktreeLine, type WorktreeFacts } from './worktree.js';
 import {
   DEFAULT_TEAM_ID,
   type MemberRole,
@@ -137,6 +138,9 @@ export const CHECKPOINT_TMP_MAX_AGE_MS = 60_000;
 const FRONT_MATTER_BLOCK_RE = /^---\r?\n([\s\S]*?)\r?\n---/;
 /** front-matter `createdAt:` 行（§3.3 冻结 7 键之一；年龄取数以此为准）。 */
 const FRONT_MATTER_CREATED_AT_RE = /^createdAt:\s*(\S+)\s*$/m;
+/** 第 1 章「身份」标题与其中的 `- sessionId: <id> | ...` 行（归属核验只读这一行）。 */
+const IDENTITY_HEADING_RE = /^##\s+1\.\s*身份\s*$/m;
+const IDENTITY_SESSION_ID_RE = /^-\s*sessionId:\s*([^|\r\n]+)/m;
 
 // --- 段闸（防御纵深：sanitizeKey + 断言级复核；调用方禁止自行 join）------------
 
@@ -312,6 +316,8 @@ export interface CheckpointData {
   note?: string;
   /** 检查点时刻（ms epoch；单测注入用）。 */
   now: number;
+  /** 工作树只读事实；仅 git 成功读取时新增第 8 章。 */
+  worktree?: WorktreeFacts;
 }
 
 export interface CheckpointWriteResult {
@@ -348,6 +354,8 @@ export interface CheckpointWriteResult {
    * （与 unread 读取失败同渠道）——「留档缺节不静默」。
    */
   journalSkips?: readonly string[];
+  /** 工具层注入的工作树只读事实（若有）。 */
+  worktree?: WorktreeFacts;
 }
 
 // --- 小工具 -------------------------------------------------------------------
@@ -401,6 +409,7 @@ export function normalizeCheckpointNote(note: string | undefined): string {
 export function buildCheckpointMarkdown(data: CheckpointData): string {
   const now = data.now;
   const key = safeCheckpointSegment(data.agentKey);
+  const claimablePool = data.pool.filter((task) => task.dispatchDelivery !== 'pending');
   const counts = { claimed: 0, in_progress: 0, blocked: 0 };
   for (const t of data.openTasks) {
     if (t.status === 'claimed' || t.status === 'in_progress' || t.status === 'blocked') counts[t.status] += 1;
@@ -453,10 +462,10 @@ export function buildCheckpointMarkdown(data: CheckpointData): string {
   out.push('');
 
   // 3. 待领池（前 10，priority → createdAt）
-  const pool = data.pool.slice(0, CHECKPOINT_POOL_MAX);
+  const pool = claimablePool.slice(0, CHECKPOINT_POOL_MAX);
   out.push('## 3. 待领池（前 10，priority → createdAt）');
   out.push('| taskId | 优先级 | 标题 | 依赖 |');
-  if (data.pool.length === 0) {
+  if (claimablePool.length === 0) {
     out.push('（待领池为空）');
   } else {
     const unmet = new Map<string, string[]>();
@@ -468,8 +477,8 @@ export function buildCheckpointMarkdown(data: CheckpointData): string {
         : deps.map((d) => (unmet.get(t.id)?.includes(d) ? `${d}!` : d)).join(', ');
       out.push(`| ${t.id} | ${t.priority ?? 'normal'} | ${foldLine(t.title)} | ${depCell} |`);
     }
-    if (data.pool.length > pool.length) {
-      out.push(`（待领池共 ${data.pool.length} 个，列前 ${CHECKPOINT_POOL_MAX}）`);
+    if (claimablePool.length > pool.length) {
+      out.push(`（待领池共 ${claimablePool.length} 个，列前 ${CHECKPOINT_POOL_MAX}）`);
     }
   }
   out.push('');
@@ -539,6 +548,13 @@ export function buildCheckpointMarkdown(data: CheckpointData): string {
   out.push('## 7. note');
   out.push(normalizeCheckpointNote(data.note) === '' ? '（未提供）' : normalizeCheckpointNote(data.note));
 
+  if (data.worktree?.kind === 'git' || data.worktree?.kind === 'workspace-unrelated') {
+    out.push('');
+    out.push('## 8. 工作树');
+    // 持久检查点只留整仓分支/提交与当前目录计数，不落具体路径，也不展示整仓 stash 计数。
+    out.push(`- ${formatWorktreeLine(data.worktree, false, false)}`);
+  }
+
   return `${out.join('\n')}\n`;
 }
 
@@ -565,9 +581,10 @@ function buildCheckpointSuggestions(data: CheckpointData): string[] {
   if (data.capacity?.level === 'RED') {
     items.push('容量 RED → 先按 longtask checklist 落盘再接受压缩');
   }
-  if (data.openTasks.length === 0 && data.pool.length > 0) {
+  const claimable = data.pool.find((task) => task.dispatchDelivery !== 'pending');
+  if (data.openTasks.length === 0 && claimable !== undefined) {
     items.push(
-      `无在途任务且有待领 → 可认领 ${data.pool[0]!.id}（注意单在途任务规则：认领前先 xc_report 收尾当前任务）`,
+      `无在途任务且有待领 → 可认领 ${claimable.id}（注意单在途任务规则：认领前先 xc_report 收尾当前任务）`,
     );
   }
   if (items.length === 0) return ['（暂无：按 journal 指针继续）'];
@@ -733,7 +750,46 @@ export async function readTaskJournalTail(
  * 的不变量成立；候选位全部占满（同毫秒并发上限 1000）才抛错，绝不静默覆写。
  * 实际撞名的轮次记入 `stampCollisions`（工具层审计 checkpoint-stamp-collision）。
  */
-export async function writeCheckpoint(stateRoot: string, data: CheckpointData): Promise<CheckpointWriteResult> {
+export interface WriteCheckpointOptions {
+  /** true = 只做落盘；目录清扫由调用方在锁外调 {@link maintainCheckpointDir}。 */
+  deferMaintenance?: boolean;
+}
+
+export interface CheckpointMaintenanceResult {
+  pruned: number;
+  pruneError?: string;
+  tmpRemoved?: number;
+  tmpSweepError?: string;
+}
+
+async function maintainCheckpointDirByKey(stateRoot: string, key: string, now: number): Promise<CheckpointMaintenanceResult> {
+  const dir = checkpointDir(stateRoot, key);
+  const prune = await pruneCheckpointFiles(dir, CHECKPOINT_KEEP_MAX);
+  // v0.8.1（C1-B02）：被杀进程残留的 .tmp 按年龄清扫（在途写只毫秒级，60s 阈值安全）。
+  const tmp = await sweepCheckpointTmpFiles(dir, now);
+  return {
+    pruned: prune.pruned,
+    ...(prune.error !== undefined ? { pruneError: prune.error } : {}),
+    ...(tmp.removed > 0 ? { tmpRemoved: tmp.removed } : {}),
+    ...(tmp.error !== undefined ? { tmpSweepError: tmp.error } : {}),
+  };
+}
+
+/** 检查点目录维护（滚动删除超帽份数 + 按年龄清扫残留 `.tmp`）：best-effort、不抛。
+ *  工具层在团队锁外调用（锁内只做重读任务板、核验身份与立即写盘）。 */
+export async function maintainCheckpointDir(
+  stateRoot: string,
+  agentKey: string,
+  now: number = Date.now(),
+): Promise<CheckpointMaintenanceResult> {
+  return maintainCheckpointDirByKey(stateRoot, safeCheckpointSegment(agentKey), now);
+}
+
+export async function writeCheckpoint(
+  stateRoot: string,
+  data: CheckpointData,
+  options: WriteCheckpointOptions = {},
+): Promise<CheckpointWriteResult> {
   const key = safeCheckpointSegment(data.agentKey);
   const dir = checkpointDir(stateRoot, key);
   await mkdir(dir, { recursive: true });
@@ -769,14 +825,10 @@ export async function writeCheckpoint(stateRoot: string, data: CheckpointData): 
     );
   }
   const bytes = Buffer.byteLength(markdown, 'utf8');
-
-  const prune = await pruneCheckpointFiles(dir, CHECKPOINT_KEEP_MAX);
-  // v0.8.1（C1-B02）：被杀进程残留的 .tmp 按年龄清扫（在途写只毫秒级，60s 阈值安全）。
-  const tmp = await sweepCheckpointTmpFiles(dir);
   // v0.9.3（C3）：体积超限未读入的 journal（第 4 章已留占位，此处把任务 id 交工具层
   // 透出到 payload warnings[]——缺节不静默）。
   const journalSkips = journalTails.filter((tail) => tail.status === 'skipped').map((tail) => tail.taskId);
-  return {
+  const base: CheckpointWriteResult = {
     path,
     createdAt: effectiveNow,
     stamp,
@@ -784,13 +836,14 @@ export async function writeCheckpoint(stateRoot: string, data: CheckpointData): 
     openTasks: data.openTasks.length,
     unread: data.unreadTotal,
     capacity: data.capacity,
-    pruned: prune.pruned,
-    ...(prune.error !== undefined ? { pruneError: prune.error } : {}),
+    pruned: 0,
     ...(collisions > 0 ? { stampCollisions: collisions } : {}),
-    ...(tmp.removed > 0 ? { tmpRemoved: tmp.removed } : {}),
-    ...(tmp.error !== undefined ? { tmpSweepError: tmp.error } : {}),
     ...(journalSkips.length > 0 ? { journalSkips } : {}),
+    ...(data.worktree !== undefined ? { worktree: data.worktree } : {}),
   };
+  if (options.deferMaintenance === true) return base;
+  const maintenance = await maintainCheckpointDirByKey(stateRoot, key, Date.now());
+  return { ...base, ...maintenance };
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -828,6 +881,119 @@ export function checkpointCreatedAtFromMarkdown(text: string, mtimeMs: number): 
     }
   }
   return mtimeMs;
+}
+
+/** 从检查点正文第 1 章「身份」读取写者 sessionId；缺章/缺行/`(unknown)` → undefined。
+ *  只解析该行（不返回章节正文）；旧格式短 id 原样返回，由归属判据按前缀匹配。 */
+export function checkpointSessionIdFromMarkdown(text: string): string | undefined {
+  const heading = IDENTITY_HEADING_RE.exec(text);
+  if (heading === null) return undefined;
+  const rest = text.slice(heading.index + heading[0].length);
+  const nextHeading = /^##\s+/m.exec(rest);
+  const section = nextHeading === null ? rest : rest.slice(0, nextHeading.index);
+  const match = IDENTITY_SESSION_ID_RE.exec(section);
+  if (match === null) return undefined;
+  const value = match[1]!.trim().replace(/^`+|`+$/g, '');
+  return value === '' || value === '(unknown)' ? undefined : value;
+}
+
+/** 检查点归属裁决（v0.10.13）：matched / mismatch / unknown / none。
+ *  - 身份归属：第 1 章 sessionId 与成员行当前 sessionId 完整相等；旧格式恰好 8 字符的短 id 可作为当前会话号前缀；
+ *  - 时刻归属：createdAt 不早于「会话记录开始时刻、成员行供给时刻、成员行加入时刻」三者最大值；
+ *  - 任一判据解析不出（缺身份章、缺会话记录）→ unknown；目录无检查点 → none；调用方保守按不满足处理。 */
+export type CheckpointOwnership = 'matched' | 'mismatch' | 'unknown' | 'none';
+
+export interface CheckpointOwnershipInput {
+  createdAt: number;
+  /** 检查点第 1 章写下的 sessionId（undefined = 旧格式/解析不出）。 */
+  checkpointSessionId?: string;
+  /** 成员行当前 sessionId。 */
+  currentSessionId: string;
+  /** 会话记录开始时刻（缺记录/不可解析 = undefined）。 */
+  sessionStartedAt?: number;
+  /** 成员行供给时刻（旧行可缺省）。 */
+  provisionedAt?: number;
+  /** 成员行加入时刻。 */
+  joinedAt?: number;
+}
+
+export function checkpointOwnershipVerdict(input: CheckpointOwnershipInput): CheckpointOwnership {
+  const current = typeof input.currentSessionId === 'string' ? input.currentSessionId.trim() : '';
+  const recorded = typeof input.checkpointSessionId === 'string' ? input.checkpointSessionId.trim() : '';
+  if (current === '' || recorded === '' || recorded === '(unknown)') return 'unknown';
+  const identityMatches = recorded === current
+    || (recorded.length === 8 && current.startsWith(recorded));
+  if (!identityMatches) return 'mismatch';
+  if (!Number.isFinite(input.createdAt) || !Number.isFinite(input.sessionStartedAt)) return 'unknown';
+  const floors = [input.sessionStartedAt!, input.joinedAt, input.provisionedAt]
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+  const floor = Math.max(...floors);
+  return input.createdAt < floor ? 'mismatch' : 'matched';
+}
+
+/** 扫描某成员目录的全部检查点（最新在前），逐份解析 createdAt/身份并给出归属裁决。 */
+export interface CheckpointCandidate {
+  path: string;
+  stamp: string;
+  createdAt: number;
+  ageMin: number;
+  bytes: number;
+  ownership: CheckpointOwnership;
+}
+
+export interface CheckpointOwnershipContext {
+  currentSessionId: string;
+  sessionStartedAt?: number;
+  provisionedAt?: number;
+  joinedAt?: number;
+}
+
+export async function listCheckpoints(
+  stateRoot: string,
+  agentKey: string,
+  now: number,
+  context: CheckpointOwnershipContext,
+): Promise<CheckpointCandidate[]> {
+  const key = safeCheckpointSegment(agentKey);
+  const dir = checkpointDir(stateRoot, key);
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const stamps = names
+    .map((name) => (name.endsWith('.md') ? name.slice(0, -'.md'.length) : undefined))
+    .filter((stamp): stamp is string => stamp !== undefined && CHECKPOINT_STAMP_RE.test(stamp))
+    .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0)); // 最新在前
+  const out: CheckpointCandidate[] = [];
+  for (const stamp of stamps) {
+    const path = checkpointFile(stateRoot, key, stamp);
+    try {
+      const info = await stat(path);
+      let createdAt = info.mtimeMs;
+      let checkpointSessionId: string | undefined;
+      try {
+        const text = await readFile(path, 'utf8');
+        createdAt = checkpointCreatedAtFromMarkdown(text, info.mtimeMs);
+        checkpointSessionId = checkpointSessionIdFromMarkdown(text);
+      } catch {
+        // 读失败 → 保持 mtime 口径 + 身份 unknown（保守不通过）
+      }
+      const ownership = checkpointOwnershipVerdict({
+        createdAt,
+        ...(checkpointSessionId !== undefined ? { checkpointSessionId } : {}),
+        currentSessionId: context.currentSessionId,
+        ...(context.sessionStartedAt !== undefined ? { sessionStartedAt: context.sessionStartedAt } : {}),
+        ...(context.provisionedAt !== undefined ? { provisionedAt: context.provisionedAt } : {}),
+        ...(context.joinedAt !== undefined ? { joinedAt: context.joinedAt } : {}),
+      });
+      out.push({ path, stamp, createdAt, ageMin: relMinutes(now, createdAt), bytes: info.size, ownership });
+    } catch {
+      // 单份 stat 失败（权限/竞态删除）→ 跳过继续找更旧的一份
+    }
+  }
+  return out;
 }
 
 /** 最新一份检查点的 stat 快照（无 → null）。文件名升序取最新（stamp 字典序=时间序）。

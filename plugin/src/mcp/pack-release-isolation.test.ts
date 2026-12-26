@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -18,6 +19,12 @@ type ReleaseLib = {
   tarOwnersAreZero: (listing: string) => boolean;
   resolveTarCommand: () => string;
   tarProcessEnv: () => NodeJS.ProcessEnv;
+  stripReleaseStage: (stage: string) => {
+    nodeModules: number;
+    testFileCount: number;
+    vitestConfig: number;
+    testOnlyPaths: string[];
+  };
 };
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -33,7 +40,7 @@ async function releaseLib(): Promise<ReleaseLib> {
   return await import(libUrl) as ReleaseLib;
 }
 
-describe('v0.10.11-08 发布冒测隔离', () => {
+describe('发布冒测隔离', () => {
   it('场景根深于向上发现上限，HOME 与消息根均在场景内且不继承会话锚', async () => {
     const lib = await releaseLib();
     workspace = lib.createSmokeWorkspace();
@@ -96,7 +103,118 @@ describe('v0.10.11-08 发布冒测隔离', () => {
   });
 });
 
-describe('v0.10.11-08 发布包数字属主', () => {
+describe('发布包裁包', () => {
+  const testOnlyPaths = [
+    'scripts/verify-kit',
+    'scripts/verify-kit.test.mjs',
+    'plugin/src/test-setup',
+    'plugin/src/mcp/peer-envelope-v01012-child.ts',
+    'plugin/src/mcp/write-overlap-golden.json',
+  ];
+  const productionPaths = [
+    'README.md',
+    'plugin/package.json',
+    'plugin/src/core/version.ts',
+    'plugin/src/mcp/server.ts',
+    'scripts/build.mjs',
+  ];
+
+  function writeFixture(root: string, file: string, contents = 'fixture\n') {
+    const target = join(root, file);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, contents, 'utf8');
+  }
+
+  function createStage() {
+    workspace = {
+      root: mkdtempSync(join(tmpdir(), 'zcode-crosschat-pack-stage-')),
+      cwd: '',
+      env: {},
+      cleanup: () => rmSync(workspace!.root, { recursive: true, force: true }),
+    };
+    for (const file of [
+      'plugin/node_modules/dependency/index.js',
+      'plugin/src/core/version.test.ts',
+      'plugin/src/mcp/nested/tools.test.ts',
+      'plugin/vitest.config.ts',
+      'scripts/verify-kit/run.mjs',
+      'scripts/verify-kit/lib.mjs',
+      'scripts/verify-kit/checks.mjs',
+      'scripts/verify-kit/config.json',
+      'scripts/verify-kit/README.md',
+      'scripts/verify-kit.test.mjs',
+      'plugin/src/test-setup/mcp-client.ts',
+      'plugin/src/test-setup/helpers.ts',
+      'plugin/src/test-setup/fixtures.ts',
+      'plugin/src/mcp/peer-envelope-v01012-child.ts',
+      'plugin/src/mcp/write-overlap-golden.json',
+      ...productionPaths,
+    ]) writeFixture(workspace.root, file);
+    return workspace.root;
+  }
+
+  it('删除清单内全部路径，保留生产文件并返回准确统计', async () => {
+    const lib = await releaseLib();
+    const stage = createStage();
+
+    expect(lib.stripReleaseStage(stage)).toEqual({
+      nodeModules: 1,
+      testFileCount: 2,
+      vitestConfig: 1,
+      testOnlyPaths,
+    });
+    for (const file of [
+      'plugin/node_modules',
+      'plugin/src/core/version.test.ts',
+      'plugin/src/mcp/nested/tools.test.ts',
+      'plugin/vitest.config.ts',
+      ...testOnlyPaths,
+    ]) expect(existsSync(join(stage, file)), file).toBe(false);
+    for (const file of productionPaths) {
+      expect(readFileSync(join(stage, file), 'utf8'), file).toBe('fixture\n');
+    }
+  });
+
+  it('裁包后任何目录残留测试文件都报错', async () => {
+    const lib = await releaseLib();
+    const stage = createStage();
+    writeFixture(stage, 'docs/guide.test.mjs');
+
+    expect(() => lib.stripReleaseStage(stage)).toThrow(/测试文件残留/);
+  });
+
+  it.each(testOnlyPaths)('清单路径 %s 缺失时裁包报错', async (file) => {
+    const lib = await releaseLib();
+    const stage = createStage();
+    rmSync(join(stage, file), { recursive: true, force: true });
+
+    expect(() => lib.stripReleaseStage(stage)).toThrow(file);
+  });
+
+  it('生产源码不引用移出发布包的测试支撑文件', () => {
+    const forbidden = ['test-setup', 'peer-envelope-v01012-child', 'write-overlap-golden.json'];
+    const productionFiles: string[] = [];
+    const stack = [join(repoRoot, 'plugin/src')];
+    while (stack.length > 0) {
+      const dir = stack.pop()!;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const file = join(dir, entry.name);
+        if (entry.isDirectory()) stack.push(file);
+        else if (!entry.name.endsWith('.test.ts')) productionFiles.push(file);
+      }
+    }
+    expect(productionFiles.length).toBeGreaterThan(0);
+    for (const file of productionFiles) {
+      const rel = relative(join(repoRoot, 'plugin/src'), file).replace(/\\/g, '/');
+      if (rel.startsWith('test-setup/') || rel.endsWith('/peer-envelope-v01012-child.ts')
+        || rel.endsWith('/write-overlap-golden.json')) continue;
+      const source = readFileSync(file, 'utf8');
+      for (const marker of forbidden) expect(source, rel).not.toContain(marker);
+    }
+  });
+});
+
+describe('发布包数字属主', () => {
   it('真实 tar 生成的包各条目属主与组均为数字 0，且没有用户名或主机名', async () => {
     const lib = await releaseLib();
     workspace = lib.createSmokeWorkspace();

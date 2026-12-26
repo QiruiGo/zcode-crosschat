@@ -86,6 +86,19 @@ export function renderDispatch(
   return `Task ${taskId} dispatched to ${to} via ${delivered}.`;
 }
 
+/** 声明提示仅供协调，不暗示排他或所有权。 */
+export function renderDispatchHints(
+  writeOverlap: ReadonlyArray<{ key: string; withTask: string; relation: string }> = [],
+  declarationMismatch = false,
+  omitted = 0,
+): string {
+  const overlap = writeOverlap.length > 0
+    ? `\nWrite declaration overlap: ${writeOverlap.map((hint) => `${JSON.stringify(hint.key)} with ${hint.withTask} (${hint.relation})`).join(", ")}${omitted > 0 ? `; omitted=${omitted}` : ""}. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee.`
+    : "";
+  const mismatch = declarationMismatch ? "\nDeclaration mismatch: the existing task's writeKeys were not changed." : "";
+  return overlap + mismatch;
+}
+
 export function renderInbox(consumed: number, discarded: number, unread: number, malformed = 0, batchPointer = ""): string {
   // v0.10.7（N6/P4）：stale 段只在**本次新丢弃 > 0** 时出现（与 malformed 段同款条件拼接）
   // ——discarded 的计数口径已改为「本次才打标的新丢弃」（core/mailbox.ts
@@ -368,8 +381,13 @@ export function renderMessage(
   startConfirmed?: boolean,
   wake?: WakeReceiptState,
   steer?: SteerReceiptState,
+  frame?: string,
 ): string {
   const steerPhrase = steerReceiptPhrase(steer);
+  if (delivered === "not_delivered") {
+    return `Message ${from} → ${to} 未投递（请求方已停员，无法读取邮箱；执行结果已记入台账）`
+      + (steerPhrase !== undefined ? `；${steerPhrase}` : "") + ".";
+  }
   if (delivered === "mailbox") {
     const hasSnapshotNote = note?.includes(MAILBOX_RECEIPT_PHRASE) === true;
     const reason = note !== undefined && note.trim() !== "" ? `：${note}` : "";
@@ -380,7 +398,10 @@ export function renderMessage(
       + (steerPhrase !== undefined ? `；${steerPhrase}` : "") + ".";
   }
   if (delivered === "duplicate") {
-    return `Message ${shortId(messageId)} ${from} → ${to} 未重发（已存在同文未读件，duplicate；pull 兜底可读）`
+    const detail = frame === "tool_result"
+      ? `已有同文结果，messageId=${messageId}`
+      : "已存在同文未读件，duplicate；pull 兜底可读";
+    return `Message ${shortId(messageId)} ${from} → ${to} 未重发（${detail}）`
       + (steerPhrase !== undefined ? `；${steerPhrase}` : "") + ".";
   }
   const reason = note !== undefined && note.trim() !== "" ? `：${note}` : "";
@@ -408,7 +429,7 @@ export interface PanoramaExtras {
   /** 任务 DAG 的派生视图：任务 id → 其依赖 id 列表（§7.3.1 "dag"）。 */
   dag?: Record<string, string[]>;
   /** 引擎/配置面信息（§7.3.1 "engine"）。 */
-  engine?: { wakeEnabled?: boolean; maxMembers?: number; inboundMode?: string };
+  engine?: { wakeEnabled?: boolean; maxMembers?: number; inboundMode?: string; inboundSource?: string };
   /**
    * v0.5.3（A13 修复）：任务板窗口化时的任务总数。摘要行 `tasks=` 恒显示该总数，
    * 窗口行数另列 `shown=`——此前 tasks=N 显示的是注入窗口行数（201 单显示 tasks=53），
@@ -463,8 +484,10 @@ export function renderPanorama(snapshot: StatusSnapshot & PanoramaExtras): strin
   );
   if (snapshot.engine !== undefined) {
     const e = snapshot.engine;
+    const inbound = e.inboundMode ?? "accept";
+    const inboundSource = e.inboundSource === undefined ? "" : ` source=${e.inboundSource}`;
     lines.push(
-      `Engine: wake=${e.wakeEnabled === true ? "on" : "off"} maxMembers=${e.maxMembers ?? "?"} inbound=${e.inboundMode ?? "accept"}`,
+      `Engine: wake=${e.wakeEnabled === true ? "on" : "off"} maxMembers=${e.maxMembers ?? "?"} inbound=${inbound}${inboundSource}`,
     );
   }
   // 成员状态表：key(state, openTaskId, unread)；lead 加 ★。
@@ -545,9 +568,10 @@ export function statusTaskRowText(task: StatusSnapshotTask): string {
   // v0.7.2（C9-B1）：RESULT/ERROR 不截断——journal 指针必须在文本面可定位；
   // 仍折叠为单行（多行 result 不破坏板面一行一任务的形态）。
   const outcomeOneLine = outcome.replace(/\s+/g, " ").trim();
+  const deliveryPending = task.dispatchDelivery === "pending" ? " [dispatch-delivery:pending；同票重派补落]" : "";
   return (
     `${padId(task.id, COL.id)}  ${pad(task.status, COL.status)}  ${pad(task.assignee ?? "-", COL.assignee)}  `
-    + `${pad(att, COL.att)}  ${outcomeOneLine}  ${task.title}`
+    + `${pad(att, COL.att)}  ${outcomeOneLine}  ${task.title}${deliveryPending}`
   );
 }
 

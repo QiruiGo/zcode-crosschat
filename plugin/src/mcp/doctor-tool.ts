@@ -6,14 +6,14 @@
  *
  * v0.7.2（C9-B6 修复，25-能力反向检验）：容量挂载。PROTOCOL §5 承诺容量采样
  * 「仅在 xc_overview/xc_doctor 调用时惰性采样」——此前 doctor 这一半完全不成立
- * （既不采样也不展示）。现在 doctor 与 overview 走同一 `sampleCapacity` 入口
- * （同一 `capacity/sample.json` 缓存、同一 `XC_MEM_SAMPLE_MIN_MS` 窗口、同一
- * judgeCapacity 判定），采样/判定任何意外都按 overview 同纪律降级为「不挂载」，
- * 体检其余面不受影响。唯一写入是那份**派生缓存**（非状态真源；与 overview 共用
- * 同一文件，先跑 doctor 还能替后续 overview 暖缓存），已在模块注释与 PROTOCOL §5
- * 如实披露。
+ * （既不采样也不展示）。现在 doctor 与 overview 走同一容量采样/判定入口，但 doctor
+ * 使用禁写缓存形态：冷/过期时仍完整采样，不创建或改写 capacity/sample.json。
+ * overview 继续维护派生缓存。采样/判定任何意外都按 overview 同纪律降级为
+ * 「不挂载」，体检其余面不受影响。
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { lstat, readdir, readFile } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 // v0.8.1（M01 修复）：zod **只作类型**导入（编译期擦除，不进 bundle）。
 // 刻意不在本模块 import zod 运行时：doctor-tool 是 server.ts 静态导入链的末端，新增
 // zod 主入口的运行时依赖边会翻转 esbuild 的模块初始化次序，使 SDK types.js 的模块体
@@ -21,14 +21,19 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 // server 起不来）。action 的 zod shape 由入口模块 server.ts 构建后经参数传入。
 import type { z } from "zod";
 import { locateZcodePair, type LocateAttempt } from "../engine/zcode-locate.js";
+import { engineLogFile, sessionsDir } from "../core/paths.js";
+import { readSession } from "../core/registry.js";
+import { readTimelineTailWindow } from "../core/timeline.js";
 import { DEFAULT_TEAM_ID } from "../core/types.js";
+import { scanTextSecrets } from "../core/sanitize.js";
+import { peerRootFromEnv } from "../core/peerdir.js";
 import {
   capacityCacheFile,
   formatCapacityLines,
   judgeCapacity,
   memWarnWatermarkInfoFromEnv,
   MEM_WATERMARK_FALLBACK_WARNING,
-  sampleCapacity,
+  sampleCapacityWithoutCache,
   type CapacitySample,
   type CapacityVerdict,
 } from "../core/capacity.js";
@@ -51,6 +56,137 @@ export interface DoctorCapacity {
   memWarnWatermarkFallback?: boolean;
 }
 
+export interface DoctorHooks {
+  serverVersion: string;
+  /** Live registrations only (running/idle/legacy absent); records marked dead are excluded. */
+  sessionsByPluginVersion: Record<string, number> | null;
+  staleSessions: number | null;
+  staleSessionsUnknown: number | null;
+  recentHookActivity: {
+    count: number | null;
+    windowMinutes: number;
+    skippedEvents?: number;
+    olderEventsOmitted?: boolean;
+    note?: string;
+  };
+  skippedUnreadable?: number;
+  summary: string;
+}
+
+function validIdentifiers(value: string, forbidNumericLeadingZero: boolean): boolean {
+  return value.split(".").every((part) =>
+    /^[0-9A-Za-z-]+$/.test(part)
+    && (!forbidNumericLeadingZero || !/^\d+$/.test(part) || part.length === 1 || !part.startsWith("0")));
+}
+function parseVersion(version: string): Array<number | string> | undefined {
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(version);
+  if (match === null) return undefined;
+  const core = [match[1]!, match[2]!, match[3]!].map(Number);
+  if (core.some((part) => !Number.isSafeInteger(part))) return undefined;
+  const pre = match[4];
+  const build = match[5];
+  if ((pre !== undefined && !validIdentifiers(pre, true)) || (build !== undefined && !validIdentifiers(build, false))) return undefined;
+  if ([pre, build].some((ids) => ids?.split(".").some((part) =>
+    /^\d+$/.test(part) && !Number.isSafeInteger(Number(part))))) return undefined;
+  return [...core, ...(pre === undefined ? [1] : [
+    0, ...pre.split(".").map((part) => /^\d+$/.test(part) ? Number(part) : part),
+  ])];
+}
+
+/** Registration versions are bounded plain semver strings, never opaque object keys. */
+function validPluginVersion(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 32
+    && /^\d/.test(value) && parseVersion(value) !== undefined;
+}
+
+/** Semantic-version precedence; -1/0/1, or undefined when either side is not comparable. */
+export function comparePluginVersions(left: string, right: string): -1 | 0 | 1 | undefined {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  if (a === undefined || b === undefined) return undefined;
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+    if (typeof x === "number" && typeof y === "number") {
+      if (x !== y) return x < y ? -1 : 1;
+    } else if (x !== y) {
+      // Numeric prerelease identifiers sort before alphanumeric identifiers.
+      const xn = typeof x === "number";
+      const yn = typeof y === "number";
+      if (xn !== yn) return xn ? -1 : 1;
+      return String(x) < String(y) ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/** Read-only hook/version view. All failures degrade to unavailable rather than breaking doctor. */
+export async function inspectDoctorHooks(stateRoot: string, serverVersion: string, now = Date.now()): Promise<DoctorHooks> {
+  let entries: string[] = [];
+  let sessionsUnavailable = false;
+  try {
+    entries = await readdir(sessionsDir(stateRoot));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") sessionsUnavailable = true;
+  }
+  const sessionsByPluginVersion = new Map<string, number>();
+  let staleSessions = 0;
+  let staleSessionsUnknown = 0;
+  let skippedUnreadable = 0;
+  const sessionFiles = entries.filter((entry) => entry.endsWith(".json"));
+  // Bound pending reads; version keys are sorted below for deterministic text/JSON output.
+  for (let offset = 0; offset < sessionFiles.length; offset += 32) {
+    await Promise.all(sessionFiles.slice(offset, offset + 32).map(async (entry) => {
+      try {
+        const record = await readSession(stateRoot, entry.slice(0, -5));
+        if (record === undefined) {
+          skippedUnreadable += 1;
+          return;
+        }
+        if (record.liveness === "dead") return;
+        const version = validPluginVersion(record.pluginVersion) ? record.pluginVersion : "unknown";
+        sessionsByPluginVersion.set(version, (sessionsByPluginVersion.get(version) ?? 0) + 1);
+        const order = version === "unknown" ? undefined : comparePluginVersions(version, serverVersion);
+        if (order === undefined) staleSessionsUnknown += 1;
+        else if (order < 0) staleSessions += 1;
+      } catch {
+        skippedUnreadable += 1;
+      }
+    }));
+  }
+  const tail = await readTimelineTailWindow(engineLogFile(stateRoot));
+  const activity = tail === null
+    ? { count: null, windowMinutes: 60, note: "engine log unavailable" }
+    : {
+      count: tail.events.filter((event) =>
+        (event.event === "hook-session-start" || event.event === "hook-stop-probe")
+        && event.ts >= now - 3_600_000 && event.ts <= now).length,
+      windowMinutes: 60,
+      ...(tail.skippedEvents > 0 ? { skippedEvents: tail.skippedEvents } : {}),
+      ...(tail.olderEventsOmitted ? { olderEventsOmitted: true } : {}),
+    };
+  const versions = sessionsUnavailable ? null : Object.fromEntries(
+    [...sessionsByPluginVersion].sort(([left], [right]) =>
+      left === "unknown" ? 1 : right === "unknown" ? -1 : comparePluginVersions(left, right) ?? left.localeCompare(right)),
+  );
+  const total = [...sessionsByPluginVersion.values()].reduce((sum, count) => sum + count, 0);
+  const summary = sessionsUnavailable
+    ? `MCP 服务 ${serverVersion}；部分会话登记不可读，版本统计不完整。`
+    : `MCP 服务 ${serverVersion}；登记会话 ${total} 个，其中 ${staleSessions} 个由旧版钩子登记，`
+      + `${staleSessionsUnknown} 个版本未知；旧版登记可能尚未随升级生效，重启宿主后生效。`
+      + (skippedUnreadable > 0 ? `另有 ${skippedUnreadable} 个登记文件不可读，已跳过。` : "");
+  return {
+    serverVersion,
+    sessionsByPluginVersion: versions,
+    staleSessions: sessionsUnavailable ? null : staleSessions,
+    staleSessionsUnknown: sessionsUnavailable ? null : staleSessionsUnknown,
+    ...(skippedUnreadable > 0 ? { skippedUnreadable } : {}),
+    recentHookActivity: activity,
+    summary,
+  };
+}
+
 export interface DoctorReport {
   plugin: { name: string; version: string };
   runtime: { node: string; execPath: string; platform: string; cwd: string };
@@ -69,10 +205,12 @@ export interface DoctorReport {
    * absent——按 overview 同纪律「不挂载、不报错」。
    */
   capacity?: DoctorCapacity;
+  /** Default read-only hook/version view; absent only for state-root-less unit construction. */
+  hooks?: DoctorHooks;
   guidance: string;
 }
 
-/** 容量采样缝（单测注入；生产 = sampleCapacity 真采样 + 缓存写入）。 */
+/** 容量采样缝（单测注入；生产 = 完整采样 + 禁写缓存）。 */
 export type CapacitySamplerFn = (
   env: NodeJS.ProcessEnv,
   cacheFile: string,
@@ -90,7 +228,7 @@ export async function sampleDoctorCapacity(input: {
   capacitySampler?: CapacitySamplerFn;
 }): Promise<DoctorCapacity | null> {
   try {
-    const sampler = input.capacitySampler ?? sampleCapacity;
+    const sampler = input.capacitySampler ?? sampleCapacityWithoutCache;
     const sample = await sampler(input.env, capacityCacheFile(input.stateRoot), input.now ?? Date.now());
     const verdict = judgeCapacity(sample, input.env);
     // v0.8.1（29 红队 C4-O1 修复）：XC_MEM_WARN_WATERMARK 越界（0/负数/≥1/非数字）
@@ -123,6 +261,7 @@ export function buildDoctorReport(input: {
   cwd: string;
   /** v0.7.2（C9-B6）：已采样的容量块（由 sampleDoctorCapacity 产出）；absent=不挂载。 */
   capacity?: DoctorCapacity | null;
+  hooks?: DoctorHooks;
 }): DoctorReport {
   const exeSet = (input.env["XC_ZCODE_EXE"] ?? "").trim() !== "";
   const cjsSet = (input.env["XC_ZCODE_CJS"] ?? "").trim() !== "";
@@ -145,6 +284,7 @@ export function buildDoctorReport(input: {
       },
     },
     ...(input.capacity != null ? { capacity: input.capacity } : {}),
+    ...(input.hooks !== undefined ? { hooks: input.hooks } : {}),
     guidance: outcome.guidance,
   };
 }
@@ -186,6 +326,22 @@ export function renderDoctorText(report: DoctorReport): string {
     lines.push(...formatCapacityLines(sample, verdict));
     // v0.8.1（C4-O1）：水位预警线越界回落披露（与 xc_overview 的 capacityMount 同句）。
     if (cap.memWarnWatermarkFallback === true) lines.push(MEM_WATERMARK_FALLBACK_WARNING);
+  }
+  if (report.hooks !== undefined) {
+    const hooks = report.hooks;
+    lines.push(
+      "hooks:",
+      `- serverVersion: ${hooks.serverVersion}`,
+      `- sessionsByPluginVersion: ${hooks.sessionsByPluginVersion === null ? "unavailable" : JSON.stringify(hooks.sessionsByPluginVersion)} (live registrations; dead excluded)`,
+      `- staleSessions: ${hooks.staleSessions ?? "unknown"} (below serverVersion)`,
+      `- staleSessionsUnknown: ${hooks.staleSessionsUnknown ?? "unknown"}`
+        + (hooks.skippedUnreadable !== undefined ? `; skippedUnreadable=${hooks.skippedUnreadable}` : ""),
+      `- recentHookActivity: ${hooks.recentHookActivity.count ?? "unknown"} (last 60m; hook-session-start + hook-stop-probe)`
+        + (hooks.recentHookActivity.skippedEvents !== undefined ? `; skippedEvents=${hooks.recentHookActivity.skippedEvents}` : "")
+        + (hooks.recentHookActivity.olderEventsOmitted === true ? "; olderEventsOmitted=true" : "")
+        + (hooks.recentHookActivity.note !== undefined ? `; ${hooks.recentHookActivity.note}` : ""),
+      `- ${hooks.summary}`,
+    );
   }
   return lines.join("\n");
 }
@@ -336,6 +492,298 @@ export function prunePreviewToolResult(preview: DoctorPrunePreview): {
  */
 export type DoctorActionShape = z.ZodRawShape;
 
+// ---------------------------------------------------------------------------
+// 按需只读密钥形状扫描：只遍历状态根与 peer 根，不跟随链接，不写盘、不审计。
+// ---------------------------------------------------------------------------
+
+export interface SecretScanLimits {
+  maxFileBytes: number;
+  maxFiles: number;
+  maxTotalBytes: number;
+}
+
+const SECRET_SCAN_DEFAULT_LIMITS: SecretScanLimits = {
+  maxFileBytes: 2 * 1024 * 1024,
+  maxFiles: 5000,
+  maxTotalBytes: 64 * 1024 * 1024,
+};
+const SECRET_PREVIEW_CONTEXT = 24;
+const SECRET_SCAN_EXCLUDED_DIRS = new Set(["node_modules", ".git", "dist"]);
+
+type SecretScanRoot = "state" | "peer";
+type SecretScanRootStatus = "scanned" | "missing" | "relative-root" | "unreadable" | "stopped" | "not-scanned";
+
+export interface DoctorSecretHit {
+  root: SecretScanRoot;
+  /** Relative to the identified state or peer root. */
+  file: string;
+  line: number;
+  /** One-based UTF-16 column. */
+  column: number;
+  ruleId: string;
+  /** Present only for the first hit on a line; never includes following text. */
+  maskedPreview?: string;
+}
+
+export interface DoctorSecretScan {
+  ok: boolean;
+  roots: Record<SecretScanRoot, SecretScanRootStatus>;
+  scannedFiles: number;
+  skippedFiles: number;
+  hitCount: number;
+  byRule: Record<string, number>;
+  hits: DoctorSecretHit[];
+  skipped: Array<{
+    root: SecretScanRoot;
+    file: string;
+    reason: "too-large" | "binary" | "unreadable" | "symbolic-link" | "missing" | "relative-root" | "excluded-directory";
+  }>;
+  stoppedAt?: { root: SecretScanRoot; file: string; limit: "files" | "bytes" };
+}
+
+/** Replace terminal controls and Unicode line separators before displaying scan output. */
+function sanitizeSecretScanText(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+}
+
+/** Use one sanitized report for both the human-readable and structured output blocks. */
+function sanitizeSecretScanReport(report: DoctorSecretScan): DoctorSecretScan {
+  return {
+    ...report,
+    hits: report.hits.map((hit) => ({
+      ...hit,
+      file: sanitizeSecretScanText(hit.file),
+      ...(hit.maskedPreview !== undefined
+        ? { maskedPreview: sanitizeSecretScanText(hit.maskedPreview) }
+        : {}),
+    })),
+    skipped: report.skipped.map((entry) => ({
+      ...entry,
+      file: sanitizeSecretScanText(entry.file),
+    })),
+    ...(report.stoppedAt !== undefined
+      ? { stoppedAt: { ...report.stoppedAt, file: sanitizeSecretScanText(report.stoppedAt.file) } }
+      : {}),
+  };
+}
+
+/** Keep only pre-match context, rescan and redact that prefix, then stop at the match. */
+function secretPreview(line: string, matches: ReturnType<typeof scanTextSecrets>): string {
+  const first = matches[0]!;
+  const prefix = line.slice(0, first.start);
+  const priorMatches = scanTextSecrets(prefix);
+  let cursor = 0;
+  let safePrefix = "";
+  for (const match of priorMatches) {
+    safePrefix += `${prefix.slice(cursor, match.start)}[redacted: ${match.end - match.start} chars]`;
+    cursor = match.end;
+  }
+  safePrefix += prefix.slice(cursor);
+  return `${safePrefix.slice(-SECRET_PREVIEW_CONTEXT)}[redacted: ${first.end - first.start} chars]...`;
+}
+
+function configuredPeerRoot(env: NodeJS.ProcessEnv): string {
+  const messaging = env["XC_MESSAGING_DIR"]?.trim();
+  if (messaging) return messaging;
+  const pluginData = env["ZCODE_PLUGIN_DATA"]?.trim();
+  if (pluginData) return join(pluginData, "peers");
+  return peerRootFromEnv(env);
+}
+
+/** Scan only existing absolute plugin-owned roots, with hard traversal budgets. */
+export async function runSecretScan(
+  stateRoot: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  limits: SecretScanLimits = SECRET_SCAN_DEFAULT_LIMITS,
+): Promise<DoctorSecretScan> {
+  const report: DoctorSecretScan = {
+    ok: true,
+    roots: { state: "not-scanned", peer: "not-scanned" },
+    scannedFiles: 0, skippedFiles: 0, hitCount: 0, byRule: {}, hits: [], skipped: [],
+  };
+  let seenFiles = 0;
+  let readBytes = 0;
+  let stopped = false;
+  const skip = (
+    root: SecretScanRoot,
+    file: string,
+    reason: DoctorSecretScan["skipped"][number]["reason"],
+    failsOk = true,
+  ): void => {
+    report.skippedFiles += 1;
+    report.skipped.push({ root, file, reason });
+    if (failsOk) report.ok = false;
+  };
+  const stop = (root: SecretScanRoot, file: string, limit: "files" | "bytes"): void => {
+    stopped = true;
+    report.ok = false;
+    report.roots[root] = "stopped";
+    report.stoppedAt = { root, file, limit };
+  };
+  const walk = async (absolute: string, base: string, root: SecretScanRoot, isRoot: boolean): Promise<void> => {
+    if (stopped) return;
+    const identity = resolve(absolute);
+    const file = relative(base, absolute).split("\\").join("/") || ".";
+    let stat;
+    try {
+      stat = await lstat(absolute);
+    } catch (error) {
+      const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable";
+      report.roots[root] = reason;
+      skip(root, file, reason, reason !== "missing" || root === "state");
+      return;
+    }
+    if (stat.isSymbolicLink()) {
+      report.roots[root] = "unreadable";
+      skip(root, file, "symbolic-link");
+      return;
+    }
+    if (isRoot && !stat.isDirectory()) {
+      report.roots[root] = "unreadable";
+      skip(root, file, "unreadable");
+      return;
+    }
+    if (isRoot && stat.isDirectory() && SECRET_SCAN_EXCLUDED_DIRS.has(basename(identity))) {
+      report.roots[root] = "not-scanned";
+      skip(root, ".", "excluded-directory");
+      return;
+    }
+    if (visited.has(identity)) {
+      if (isRoot) report.roots[root] = "scanned";
+      return;
+    }
+    visited.add(identity);
+    if (stat.isDirectory()) {
+      if (SECRET_SCAN_EXCLUDED_DIRS.has(basename(absolute))) {
+        skip(root, file, "excluded-directory", false);
+        return;
+      }
+      let entries;
+      try {
+        entries = await readdir(absolute, { withFileTypes: true });
+      } catch (error) {
+        const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable";
+        if (isRoot) report.roots[root] = reason;
+        skip(root, file, reason, !isRoot || reason !== "missing" || root === "state");
+        return;
+      }
+      if (isRoot) report.roots[root] = "scanned";
+      entries.sort((left, right) => left.name.localeCompare(right.name));
+      for (const entry of entries) {
+        await walk(join(absolute, entry.name), base, root, false);
+        if (stopped) return;
+      }
+      return;
+    }
+    if (!stat.isFile()) {
+      skip(root, file, "unreadable");
+      return;
+    }
+    seenFiles += 1;
+    if (seenFiles >= limits.maxFiles) {
+      // The current file is still scanned; the next one is beyond the budget.
+      if (seenFiles > limits.maxFiles) {
+        seenFiles -= 1;
+        stop(root, file, "files");
+        return;
+      }
+    }
+    if (stat.size > limits.maxFileBytes) {
+      skip(root, file, "too-large");
+      return;
+    }
+    if (readBytes + stat.size > limits.maxTotalBytes) {
+      stop(root, file, "bytes");
+      return;
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(absolute);
+    } catch {
+      skip(root, file, "unreadable");
+      return;
+    }
+    readBytes += bytes.length;
+    if (readBytes > limits.maxTotalBytes) {
+      stop(root, file, "bytes");
+      return;
+    }
+    if (bytes.length > limits.maxFileBytes) {
+      skip(root, file, "too-large");
+      return;
+    }
+    const text = bytes.toString("utf8");
+    if (text.includes("\0") || text.includes("\ufffd")) {
+      skip(root, file, "binary");
+      return;
+    }
+    report.scannedFiles += 1;
+    let lineIndex = 0;
+    for (const line of text.split(/\r?\n/)) {
+      const matches = scanTextSecrets(line);
+      for (const [matchIndex, match] of matches.entries()) {
+        report.hitCount += 1;
+        report.byRule[match.ruleId] = (report.byRule[match.ruleId] ?? 0) + 1;
+        report.hits.push({
+          root, file, line: lineIndex + 1, column: match.start + 1, ruleId: match.ruleId,
+          ...(matchIndex === 0 ? { maskedPreview: secretPreview(line, matches) } : {}),
+        });
+      }
+      lineIndex += 1;
+    }
+  };
+  const visited = new Set<string>();
+  const roots: Array<[SecretScanRoot, string | undefined]> = [
+    ["state", stateRoot], ["peer", configuredPeerRoot(env)],
+  ];
+  for (const [root, configured] of roots) {
+    if (stopped) break;
+    if (configured === undefined || configured.trim() === "") {
+      report.roots[root] = "missing";
+      skip(root, ".", "missing", root === "state");
+      continue;
+    }
+    if (!isAbsolute(configured)) {
+      report.roots[root] = "relative-root";
+      skip(root, ".", "relative-root", root === "state");
+      continue;
+    }
+    const absolute = resolve(configured);
+    await walk(absolute, absolute, root, true);
+  }
+  return report;
+}
+
+export function renderSecretScanText(report: DoctorSecretScan): string {
+  report = sanitizeSecretScanReport(report);
+  const lines = [
+    "secret-scan (read-only; credential-shaped matches, not proof of a live credential):",
+    `roots: state=${report.roots.state}; peer=${report.roots.peer}`,
+    `scannedFiles: ${report.scannedFiles}; skippedFiles: ${report.skippedFiles}; hitCount: ${report.hitCount}`,
+    `ok: ${report.ok}`,
+  ];
+  if (report.stoppedAt !== undefined) {
+    lines.push(`stoppedAt: ${report.stoppedAt.root}/${report.stoppedAt.file} (${report.stoppedAt.limit})`);
+  }
+  for (const hit of report.hits) {
+    lines.push(`- ${hit.root}/${hit.file}:${hit.line}:${hit.column} [${hit.ruleId}] ${hit.maskedPreview ?? "(preview omitted)"}`);
+  }
+  for (const entry of report.skipped) lines.push(`- skipped ${entry.root}/${entry.file}: ${entry.reason}`);
+  return lines.join("\n");
+}
+
+export function secretScanToolResult(report: DoctorSecretScan): {
+  content: Array<{ type: "text"; text: string }>;
+} {
+  const sanitized = sanitizeSecretScanReport(report);
+  return {
+    content: [
+      { type: "text" as const, text: renderSecretScanText(sanitized) },
+      { type: "text" as const, text: JSON.stringify(sanitized) },
+    ],
+  };
+}
+
 /** 注册（server.ts 调用；与 tools.ts 的 server.tool 形态一致）。 */
 export function registerDoctorTool(server: McpServer, input: {
   version: string;
@@ -346,13 +794,18 @@ export function registerDoctorTool(server: McpServer, input: {
   capacitySampler?: CapacitySamplerFn;
   /** v0.8.1（M01 修复）：action 入参形状（server.ts 构建）；缺省 = 空 shape（无 action 面）。 */
   actionShape?: DoctorActionShape;
+  /** Internal scan budgets for tests; never exposed through the tool schema. */
+  secretScanLimits?: SecretScanLimits;
 }): void {
   const shape = input.actionShape ?? {};
   server.tool(
     "xc_doctor",
-    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules). Does not require registration. The default call writes nothing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
+    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"secret-scan\" scans only the plugin state and peer roots for high-confidence credential shapes and returns masked findings without writing or auditing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
     shape,
-    async (args: { action?: "repair-team" | "prune-preview" }) => {
+    async (args: { action?: "repair-team" | "prune-preview" | "secret-scan" }) => {
+      if (args.action === "secret-scan") {
+        return secretScanToolResult(await runSecretScan(input.stateRoot, input.env, input.secretScanLimits));
+      }
       if (args.action === "repair-team") {
         if (input.stateRoot === undefined) {
           return teamRepairToolResult({
@@ -384,11 +837,15 @@ export function registerDoctorTool(server: McpServer, input: {
           ...(input.capacitySampler !== undefined ? { capacitySampler: input.capacitySampler } : {}),
         })
         : null;
+      const hooks = input.stateRoot !== undefined
+        ? await inspectDoctorHooks(input.stateRoot, input.version)
+        : undefined;
       return doctorToolResult(buildDoctorReport({
         version: input.version,
         env: input.env,
         cwd: input.cwd,
         capacity,
+        hooks,
       }));
     },
   );

@@ -423,6 +423,7 @@ describe("v0.10.8-02：旧 attempt 续接说明（xc_report status=continuation�
     expect(toolPayload(claim)).toEqual({
       taskId, attemptId, attempt: 1, title: "无续接单", dependsOn: [],
       prompt: "做 无续接单", acceptance: "",
+      pendingActionable: { currentTurn: 0, earlier: 1, interrupt: 0, total: 1 },
     });
   });
 

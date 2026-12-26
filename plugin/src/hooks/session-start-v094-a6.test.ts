@@ -89,6 +89,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  delete process.env["CLAUDE_SESSION_ID"];
   delete process.env["XC_ADOPT_BY_PPID"];
 });
 
@@ -161,6 +162,7 @@ function readEngineEvents(): Array<Record<string, unknown>> {
 
 async function runHook(sessionId: string): Promise<void> {
   h.sessionId = sessionId;
+  process.env["CLAUDE_SESSION_ID"] = sessionId;
   const { runSessionStartHook } = await importHook();
   await runSessionStartHook();
 }
@@ -177,7 +179,7 @@ describe("v0.9.4 A6：唤醒票据一次性消费 + 自动绑定身份（队内�
   });
 
   it("【锚点】目标 sid 的票据 → 一次性消费（used=true）+ 队内轴/peer 轴绑定落地", async () => {
-    await seedTeam("sess_old_b"); // 成员 b 在册但 sid 是旧值（重绑形态）
+    await seedTeam("sess_b"); // 合法首次绑定：成员行当前 sid 与票据一致
     const token = await seedTicket({ agentKey: "b", sid: "sess_b", issuedToSid: "sess_b", name: "b" });
 
     await runHook("sess_b");
@@ -236,7 +238,7 @@ describe("v0.9.4 A6：唤醒票据一次性消费 + 自动绑定身份（队内�
   });
 
   it("旧 nonce（无 issuedToSid/name）→ sid 兜底匹配 + agentKey 兜底取名（兼容 v0.9.3 票据）", async () => {
-    await seedTeam("sess_old_b");
+    await seedTeam("sess_b");
     const token = await seedTicket({ agentKey: "b", sid: "sess_b", withLegacyShape: true });
     await runHook("sess_b");
     expect(await readNonceUsed(token)).toBe(true);

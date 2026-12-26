@@ -1,0 +1,4 @@
+{
+  "runtimeDependencies": ["@modelcontextprotocol/sdk", "zod"],
+  "requiredFiles": ["marketplace.json", "plugin/.zcode-plugin/plugin.json", "plugin/package.json", "plugin/package-lock.json", "plugin/hooks/hooks.json", "plugin/scripts/build.mjs", "plugin/tsconfig.json", "plugin/src/core/version.ts"]
+}

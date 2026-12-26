@@ -13,6 +13,7 @@
  * Pure types + validators only: no filesystem, no engine, no MCP imports.
  * @module core/types
  */
+import { parseWriteKeys } from './write-overlap.js';
 
 /**
  * Task machine statuses (DESIGN.md §2.6).
@@ -182,6 +183,8 @@ export interface Task {
   prompt: string;
   acceptance?: string;
   dependsOn: string[];
+  /** 团队可见的非秘密写入资源声明；缺失、空数组或损坏均按未声明。 */
+  writeKeys?: string[];
   status: TaskStatus;
   /** Sanitized member key, or `null` while unassigned. */
   assignee: string | null;
@@ -232,6 +235,8 @@ export interface Task {
    * absent = 旧记录（v0.6.1 之前落盘）或已回池任务，无受领人信息，认领面兼容开放。
    */
   to?: string;
+  /** v0.10.13：派单信封投递状态；absent=旧记录，pending=已建单待补落，sent=已落。 */
+  dispatchDelivery?: 'pending' | 'sent';
 }
 
 /**
@@ -312,6 +317,8 @@ export interface TeamMember {
    * absent = 不在压缩；陈旧值（超窗/异常未来值）按 absent 对待（fail-open）。
    */
   compactInProgressAt?: number;
+  /** v0.10.12-07: identity of this exact compaction; finally/notices never match a later mark. */
+  compactOperationId?: string;
 }
 
 /**
@@ -343,6 +350,22 @@ export interface TeamState {
   /** Monotonic counter used to allocate task ids (`<era>-t1`, `<era>-t2`, ...). */
   seq: number;
   createdAt: number;
+  /** v0.10.12-08: durable stop facts used to repair notices after a committed stop. */
+  stopNotices?: StopNoticeRecord[];
+}
+
+/** Internal recovery evidence for one member-stop commit; never projected to members. */
+export interface StopNoticeRecord {
+  stopId: string;
+  targetKey: string;
+  targetSessionId: string;
+  leadKey: string;
+  stoppedAt: number;
+  reason?: string;
+  taskIds: string[];
+  revokedReceiptMessageIds: string[];
+  shutdownMessageId: string;
+  notices: TeamMessage[];
 }
 
 /** v0.5（R-6）：lead 变更史条目（宽容解析：event 枚举外/ts 非数字整条丢弃）。 */
@@ -446,6 +469,8 @@ export interface SessionRecord {
   cwd: string;
   startedAt: number;
   lastSeen: number;
+  /** Version of the SessionStart hook that last registered this session; absent = legacy/unknown. */
+  pluginVersion?: string;
   /** Set once the session has bound a name via xc_register. */
   boundName?: string;
   /**
@@ -464,7 +489,7 @@ export interface SessionRecord {
    * v0.10.0（组 A / R6/G-24）：新增第三态 **`dead`**——看门狗判亡（member-dead）后
    * **注册表即时翻转**并落盘（engine/watchdog.ts 判死路径调 core/registry.ts
    * markSessionDead 与 member-dead 事件同临界段双写）。修掉 G-24 的形态：
-   * 「member-dead 后 registry 仍标 running」（监督侧实测 xingtai/m7 等
+   * 「member-dead 后 registry 仍标 running」（监督侧实测多个成员会话
    * 多次被判亡而 sessions/<sid>.json 的 Running 不翻）。翻转由引擎自写，属
    * 同机信任域内的状态真源（README 已知限制 12 同族）；重新 register
    * （xc_identify wakeToken 路径经 anchorSessionForRegister）或下一回合边界
@@ -820,6 +845,7 @@ function coerceTask(value: unknown, now: number = Date.now()): Task | undefined 
   if (typeof status !== 'string' || !TASK_STATUSES.includes(status as TaskStatus)) return undefined;
   const dependsOn = coerceDependsOn(value['dependsOn']);
   if (dependsOn === undefined) return undefined;
+  const writeKeys = parseWriteKeys(value['writeKeys']);
   const evidence = coerceEvidence(value['evidence'] ?? []);
   if (evidence === undefined) return undefined;
   const historyRaw = value['history'] ?? [];
@@ -869,6 +895,11 @@ function coerceTask(value: unknown, now: number = Date.now()): Task | undefined 
   // v0.6.1（安全对-3 修复）：受领人字段宽容读取——非法值丢弃（absent=无受领人
   // 信息，认领面兼容开放），绝不整文件拒绝（§11.1 纪律）。
   const to = optionalString(value['to']);
+  // v0.10.13：派单投递状态宽容增量；非法值丢弃，旧任务板行为不变。
+  const dispatchDeliveryRaw = value['dispatchDelivery'];
+  const dispatchDelivery = dispatchDeliveryRaw === 'pending' || dispatchDeliveryRaw === 'sent'
+    ? dispatchDeliveryRaw
+    : undefined;
   // v0.7.2（C8-B2 修复）：lastProgressTs 宽容读取——非有限数/非安全整数即丢弃
   // （absent=存量记录，读取方按 history 末条推导兜底），不整文件拒绝。
   const lastProgressTsRaw = value['lastProgressTs'];
@@ -886,6 +917,7 @@ function coerceTask(value: unknown, now: number = Date.now()): Task | undefined 
     prompt,
     ...(acceptance === undefined ? {} : { acceptance }),
     dependsOn,
+    ...(writeKeys === undefined ? {} : { writeKeys }),
     status: status as TaskStatus,
     assignee,
     attempt,
@@ -903,6 +935,7 @@ function coerceTask(value: unknown, now: number = Date.now()): Task | undefined 
     ...(blockedAt === undefined ? {} : { blockedAt }),
     ...(preBlockedStatus === undefined ? {} : { preBlockedStatus }),
     ...(to === undefined ? {} : { to }),
+    ...(dispatchDelivery === undefined ? {} : { dispatchDelivery }),
     ...(offlineNoticeAt === undefined ? {} : { offlineNoticeAt }),
   };
 }
@@ -976,6 +1009,7 @@ function coerceMember(value: unknown): TeamMember | undefined {
   const compactRaw = value['compact'];
   const compact = compactRaw === true || compactRaw === false ? compactRaw : undefined;
   const compactInProgressAt = optionalFinite(value['compactInProgressAt']);
+  const compactOperationId = optionalString(value['compactOperationId']);
   return {
     key,
     sessionId,
@@ -993,6 +1027,7 @@ function coerceMember(value: unknown): TeamMember | undefined {
     ...(duty === undefined || duty.trim() === '' ? {} : { duty }),
     ...(compact === undefined ? {} : { compact }),
     ...(compactInProgressAt === undefined ? {} : { compactInProgressAt }),
+    ...(compactOperationId === undefined ? {} : { compactOperationId }),
   };
 }
 
@@ -1062,6 +1097,7 @@ export function coerceTeamState(value: unknown, expectedTeamId: string, now: num
   if (!isFiniteNumber(seq) || !Number.isSafeInteger(seq) || seq < 0) {
     return { ok: false, defect: 'field "seq" is not a safe non-negative integer' };
   }
+  const stopNotices = coerceStopNotices(value['stopNotices']);
   return {
     ok: true,
     state: {
@@ -1077,8 +1113,47 @@ export function coerceTeamState(value: unknown, expectedTeamId: string, now: num
       tasks,
       seq,
       createdAt,
+      ...(stopNotices === undefined ? {} : { stopNotices }),
     },
   };
+}
+
+/** v0.10.12-08: malformed recovery entries are discarded, never guessed into notices. */
+function coerceStopNotices(value: unknown): StopNoticeRecord[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: StopNoticeRecord[] = [];
+  for (const raw of value) {
+    if (!isRecord(raw)) continue;
+    const stopId = optionalString(raw['stopId']);
+    const targetKey = optionalString(raw['targetKey']);
+    const targetSessionId = optionalString(raw['targetSessionId']);
+    const leadKey = optionalString(raw['leadKey']);
+    const stoppedAt = optionalFinite(raw['stoppedAt']);
+    const shutdownMessageId = optionalString(raw['shutdownMessageId']);
+    const taskIds = optionalStringArray(raw['taskIds']);
+    const revokedReceiptMessageIds = optionalStringArray(raw['revokedReceiptMessageIds']);
+    if (stopId === undefined || targetKey === undefined || targetSessionId === undefined
+      || leadKey === undefined || stoppedAt === undefined || shutdownMessageId === undefined
+      || taskIds === undefined || revokedReceiptMessageIds === undefined || !Array.isArray(raw['notices'])) continue;
+    const notices: TeamMessage[] = [];
+    let valid = true;
+    for (const candidate of raw['notices']) {
+      if (!isTeamMessage(candidate)) { valid = false; break; }
+      notices.push(normalizeMessage(candidate));
+    }
+    if (!valid || !notices.some((notice) => notice.id === shutdownMessageId && notice.to === targetKey)) continue;
+    out.push({
+      stopId, targetKey, targetSessionId, leadKey, stoppedAt, shutdownMessageId,
+      taskIds, revokedReceiptMessageIds, notices,
+      ...(typeof raw['reason'] === 'string' ? { reason: raw['reason'] } : {}),
+    });
+  }
+  return out;
+}
+
+function optionalStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string' && entry.trim() !== '')) return undefined;
+  return [...value];
 }
 
 /** R-6：宽容解析 leadHistory——条目缺字段/枚举外整条丢弃；超 32 条取尾部。 */
@@ -1170,6 +1245,7 @@ export function coerceSessionRecord(value: unknown, expectedSessionId: string, n
   const boundName = optionalString(value['boundName']);
   // v0.5.3（a6）：regToken 可选透传——旧格式记录（升级前锚定）缺该字段照常解析。
   const regToken = optionalString(value['regToken']);
+  const pluginVersion = optionalString(value['pluginVersion']);
   // v0.9（G-9）：活性三字段宽容增量（§11.1 纪律）——旧记录缺省照读；在场时取值
   // 非法（liveness 枚举外 / 时间戳非有限数）整字段丢弃，绝不整文件拒绝。
   // v0.10.0（组 A / R6）：枚举收 `dead`——看门狗判亡后注册表翻转的落盘值
@@ -1230,6 +1306,7 @@ export function coerceSessionRecord(value: unknown, expectedSessionId: string, n
       lastSeen,
       ...(boundName === undefined ? {} : { boundName }),
       ...(regToken === undefined ? {} : { regToken }),
+      ...(pluginVersion === undefined ? {} : { pluginVersion }),
       ...(liveness === undefined ? {} : { liveness }),
       ...(livenessTs === undefined ? {} : { livenessTs }),
       ...(lastEventTs === undefined ? {} : { lastEventTs }),

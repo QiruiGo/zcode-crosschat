@@ -45,7 +45,10 @@ async function runPromptSubmit(stateRoot: string, workspace: string, sessionId: 
   vi.resetModules();
   process.env.XC_MESSAGING_DIR = peerRoot;
   const sharedFresh = await import('./shared.js');
-  vi.spyOn(sharedFresh, 'readStdinPayload').mockReturnValue(undefined);
+  vi.spyOn(sharedFresh, 'readStdinPayload').mockReturnValue({
+    raw: { session_id: sessionId },
+    str: (keySnake, keyCamel) => keySnake === 'session_id' || keyCamel === 'sessionId' ? sessionId : undefined,
+  });
   vi.spyOn(sharedFresh, 'resolveHookContext').mockReturnValue({ workspace, stateRoot, sessionId, event: 'UserPromptSubmit' });
   const writes: string[] = [];
   const spy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => {

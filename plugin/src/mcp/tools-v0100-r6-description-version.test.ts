@@ -65,14 +65,16 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.10（05 改板后通知收口）：取消补发与通知失败披露增量，xc_team 描述 duty 行号 3136→3273，内容断言不变。
  *  v0.10.10（05 复审后修订）：级联写板失败披露、多收件人补发、通知审计与唤醒门增量，xc_team 描述 duty 行号 3273→3399，内容断言不变。
  *  v0.10.10（05 收口修订）：审计字段恢复、warnings 合并与多目标唤醒增量，xc_report urgent 参数 137→138、工具描述 1793→1799、xc_team 描述 duty 3399→3484，内容断言不变。
- *  v0.10.10（05 收口补丁）：completed 重报条件与下游读失败文案增量，xc_team 描述 duty 3484→3504，内容断言不变。v0.10.11 容量延后对象透传并拆分审计字段，xc_report 工具描述 1801→1813，内容断言不变。v0.10.11 派单回报新增 messageId，xc_report 工具描述 1813→1815，内容断言不变。v0.10.11 通知类失败第三态与回执文案增量，xc_team 描述 duty 行号 3548→3558，内容断言不变。v0.10.11 取消补发失败字段与通知接线用例增量，xc_team 描述 duty 行号 3558→3570，内容断言不变。 */
+ *  v0.10.10（05 收口补丁）：completed 重报条件与下游读失败文案增量，xc_team 描述 duty 3484→3504，内容断言不变。v0.10.11 容量延后对象透传并拆分审计字段，xc_report 工具描述 1801→1813，内容断言不变。v0.10.11 派单回报新增 messageId，xc_report 工具描述 1813→1815，内容断言不变。v0.10.11 通知类失败第三态与回执文案增量，xc_team 描述 duty 行号 3548→3558，内容断言不变。v0.10.11 取消补发失败字段与通知接线用例增量，xc_team 描述 duty 行号 3558→3570，内容断言不变。
+ *  v0.10.13：01 派单声明写入资源使 xc_report 相关行号变为 142/1832，02 交接工作树事实使 xc_team 描述 duty 行号变为 3701；03 交叠修订使 xc_overview 两处描述行号变为 1593/1597；内容断言不变。
+ *  v0.10.13 第二代：参数描述补全与 policyRaw 清洗未改变六处锚点行号（142/1951/3714/1007/1603/1607）；内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 139, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1815, what: "xc_report 工具描述" },
-  { file: "plugin/src/mcp/tools-team.ts", line: 3570, what: "xc_team 描述 duty" },
-  { file: "plugin/src/mcp/tools-identify.ts", line: 980, what: "xc_identify duty 参数 describe" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1527, what: "xc_overview 描述 duty/headlessTurn（两处）" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1531, what: "xc_overview status 视图描述" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 143, what: "xc_report urgent 参数 describe" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1996, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-team.ts", line: 3869, what: "xc_team 描述 duty" },
+  { file: "plugin/src/mcp/tools-identify.ts", line: 1007, what: "xc_identify duty 参数 describe" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1659, what: "xc_overview 描述 duty/headlessTurn（两处）" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1663, what: "xc_overview status 视图描述" },
 ];
 
 function readRepo(rel: string): string {
@@ -175,12 +177,12 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
   it("这 6 处合共 7 个版本标签（1527 行有两处：duty 与 headlessTurn）", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
-      ["plugin/src/mcp/tools-tasks.ts", 139, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1815, 1],
-      ["plugin/src/mcp/tools-team.ts", 3570, 1],
-      ["plugin/src/mcp/tools-identify.ts", 980, 1],
-      ["plugin/src/mcp/tools-overview.ts", 1527, 2],
-      ["plugin/src/mcp/tools-overview.ts", 1531, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 143, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1996, 1],
+      ["plugin/src/mcp/tools-team.ts", 3869, 1],
+      ["plugin/src/mcp/tools-identify.ts", 1007, 1],
+      ["plugin/src/mcp/tools-overview.ts", 1659, 2],
+      ["plugin/src/mcp/tools-overview.ts", 1663, 1],
     ];
     for (const [file, line, count] of expected) {
       const text = readRepo(file).split("\n")[line - 1]!;

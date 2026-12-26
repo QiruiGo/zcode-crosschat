@@ -250,6 +250,25 @@ describe("v0.9.9 V098-07：看门狗判死路径回池未认领单 + 死亡告�
     expect(repooled.assignee).toBeNull();
   });
 
+  it("pending-delivery task is repooled on confirmed death with its delivery obligation history", async () => {
+    await seedTeam();
+    const unclaimed = await addTask({ title: "pending delivery", to: "b", createdBy: "a" });
+    const team = (await readTeam(root, "default"))!;
+    const task = team.tasks.find((item) => item.id === unclaimed.id)!;
+    task.dispatchDelivery = "pending";
+    await writeTeam(root, team);
+    await seedCrashedMember("sess_b", { lastEventAgeMs: 90_000 });
+
+    expect((await sweepMembersOnce(deps())).deathSuspects).toEqual(["b"]);
+    expect((await sweepMembersOnce(deps())).dead).toEqual(["b"]);
+    const repooled = (await readTeam(root, "default"))!.tasks.find((item) => item.id === unclaimed.id)!;
+    expect(repooled.dispatchDelivery).toBeUndefined();
+    expect(repooled.to).toBeUndefined();
+    expect(repooled.history).toEqual(expect.arrayContaining([
+      expect.objectContaining({ event: "dispatch-delivery-repooled" }),
+    ]));
+  });
+
   it("无未认领单 → 零回池零审计；死亡告警保持 v0.9.6 A8 原文案（名下任务已冻结待回池）", async () => {
     await seedTeam();
     await seedCrashedMember("sess_b", { lastEventAgeMs: 90_000 });

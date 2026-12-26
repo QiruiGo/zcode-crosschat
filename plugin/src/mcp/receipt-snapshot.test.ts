@@ -129,7 +129,7 @@ async function runDisabledPair(): Promise<{ messages: number; wakes: number }> {
   return { messages: after.length - before.length, wakes: wakeSpawns.count };
 }
 
-describe("v0.10.11-05 receipt snapshot", () => {
+describe("receipt snapshot", () => {
   it("real MCP entry: the same disabled-wake operations have stable message and zero-wake deltas", async () => {
     const first = await runDisabledPair();
     expect(first).toEqual({ messages: 2, wakes: 0 });

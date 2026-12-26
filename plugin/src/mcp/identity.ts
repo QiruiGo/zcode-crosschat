@@ -62,6 +62,7 @@ import { DEFAULT_TEAM_ID, memberState } from "../core/types.js";
 import type { MemberRole, SessionRecord, TeamMember, TeamState } from "../core/types.js";
 import { describeSessionIdConflict, findLiveSessionIdHolder, scanPeers } from "../core/peerregistry.js";
 import type { PeerRecord } from "../core/peerregistry.js";
+import { authorizeWakeTicket, type WakeTicketAuthorization } from "../core/wake-ticket-authorization.js";
 
 export { DEFAULT_TEAM_ID };
 
@@ -81,6 +82,26 @@ const PROTOCOL_CANON = [
   "evidence>=1+file-path-on-completion",
 ].join(";");
 export const PROTOCOL_DIGEST = createHash("sha256").update(PROTOCOL_CANON).digest("hex").slice(0, 12);
+
+export function wakeTicketAuthorizationMessage(
+  agentKey: string,
+  reason: Exclude<WakeTicketAuthorization, { ok: true }>['reason'],
+  member: TeamMember | undefined,
+  ticketSessionId: string,
+): string {
+  const messages: Record<typeof reason, string> = {
+    'member-missing': `member "${agentKey}" has no roster row; a wake ticket cannot create or bootstrap it`,
+    'empty-session-id': ticketSessionId.trim() === ''
+      ? `wake ticket for "${agentKey}" has no target session id`
+      : `member "${agentKey}" has no session id yet; its current row cannot authorize this wake ticket`,
+    'session-mismatch': `wake ticket session does not match the current member row (holder: ${member?.sessionId})`,
+    'provisioning': `member "${agentKey}" is provisioning; only its current welcome ticket may bind it`,
+    'attempt-mismatch': `member "${agentKey}" welcome ticket does not match the current provisioning attempt`,
+    'removed': `member "${agentKey}" is removed; re-enable it via member-add first`,
+    'failed': `member "${agentKey}" provisioning failed; re-enable it via member-add first`,
+  };
+  return messages[reason];
+}
 
 /** 已绑定到某条连接的身份（§2.3-2）。 */
 export interface BoundIdentity {
@@ -492,7 +513,7 @@ export async function xcRegisterLocked(
   stateRoot: string,
   args: RegisterArgs,
   connectionKey: string,
-  options: { peerRoot?: string } = {},
+  options: { peerRoot?: string; allowMemberRebind?: boolean; preparedTeam?: TeamState } = {},
   locksHeld = false,
 ): Promise<RegisterOutcome> {
   const name = args.name.trim();
@@ -536,7 +557,7 @@ export async function xcRegisterLocked(
     // xc_team member-add 幂等重供给——供给流程会先把 roster state 置回 provisioning
     // 再发欢迎 prompt（W2 契约 §6.4），故正常的重供给注册不受此门影响。
     // 先于 wake/hook 分支：不给 removed 会话消费任何一次性 nonce 的机会。
-    const teamNow = await readTeam(stateRoot, teamId);
+    const teamNow = options.preparedTeam ?? await readTeam(stateRoot, teamId);
     if (teamNow !== undefined) {
       const stopped = teamNow.members.find((m) => m.key === agentKey && memberState(m) === "removed");
       if (stopped !== undefined) {
@@ -565,20 +586,30 @@ export async function xcRegisterLocked(
       if (stored.agentKey !== agentKey || stored.sid !== sessionId) {
         throw invalidParamsError("wakeToken does not match this name/sessionId");
       }
-      // v0.10.3：欢迎票据携带 member-add attempt id。旧 attempt 的欢迎回合可能在新
-      // attempt 已 ready 后才迟到注册；必须在 registry→team 锁内、消费票据与任何
-      // names.json/成员行写入之前否决，避免旧 sid 覆盖新绑定。
-      if (stored.provisionAttemptId !== undefined) {
-        const member = teamNow?.members.find((row) => row.key === agentKey);
-        const currentAttemptId = member?.provisionAttemptId ?? null;
-        if (member?.state !== "provisioning" || member.provisionAttemptId !== stored.provisionAttemptId) {
+      const member = teamNow?.members.find((row) => row.key === agentKey);
+      // The roster is authoritative even when the team has no rows yet. A
+      // one-shot ticket cannot create a missing member or bootstrap an identity.
+      const authorization = authorizeWakeTicket(stored, member);
+      if (!authorization.ok) {
+        if (authorization.reason === "session-mismatch" && stored.provisionAttemptId === undefined) {
+          await logEngineEvent(stateRoot, {
+            event: "wake-target-rebound", teamId, name: agentKey,
+            ticketSessionId: stored.sid, holderSessionId: member?.sessionId,
+          });
+          throw new ToolError({
+            error: "wake_target_rebound", name: agentKey,
+            ticketSessionId: stored.sid, holderSessionId: member?.sessionId,
+            message: `wake ticket for "${agentKey}" targets ${stored.sid}, but the member now belongs to ${member?.sessionId}; the ticket was not consumed`,
+          });
+        }
+        if (authorization.reason === "attempt-mismatch") {
           await logEngineEvent(stateRoot, {
             event: "member-add-superseded",
             teamId,
             name: agentKey,
             sessionId,
             attemptId: stored.provisionAttemptId,
-            currentAttemptId,
+            currentAttemptId: member?.provisionAttemptId ?? null,
             via: "welcome-register",
           });
           throw new ToolError({
@@ -587,25 +618,18 @@ export async function xcRegisterLocked(
             sessionId,
             teamId,
             attemptId: stored.provisionAttemptId,
-            currentAttemptId,
+            currentAttemptId: member?.provisionAttemptId ?? null,
             message: `member "${agentKey}" provisioning attempt ${stored.provisionAttemptId} is no longer current; late welcome registration was refused`,
           });
         }
-      }
-      // 04：普通票据只以成员行当前持有者复验；名字表可能陈旧，不作拒绝依据。
-      if (stored.provisionAttemptId === undefined) {
-        const holder = teamNow?.members.find((row) => row.key === agentKey);
-        if (holder !== undefined && holder.sessionId !== "" && holder.sessionId !== stored.sid) {
-          await logEngineEvent(stateRoot, {
-            event: "wake-target-rebound", teamId, name: agentKey,
-            ticketSessionId: stored.sid, holderSessionId: holder.sessionId,
-          });
-          throw new ToolError({
-            error: "wake_target_rebound", name: agentKey,
-            ticketSessionId: stored.sid, holderSessionId: holder.sessionId,
-            message: `wake ticket for "${agentKey}" targets ${stored.sid}, but the member now belongs to ${holder.sessionId}; the ticket was not consumed`,
-          });
-        }
+        throw new ToolError({
+          error: "wake_ticket_not_authorized",
+          name: agentKey,
+          sessionId,
+          reason: authorization.reason,
+          holderSessionId: member?.sessionId,
+          message: `${wakeTicketAuthorizationMessage(agentKey, authorization.reason, member, stored.sid)}; the ticket was not consumed`,
+        });
       }
       // ---- v0.9.1 打回第 1 轮（V091-01/V091-02）：活会话跨 sid 冒名闸 ----
       // 背景（adv-1 裁决实测）：wake 路径明示不设 sid 活性闸（本分支下方注释），
@@ -752,6 +776,23 @@ export async function xcRegisterLocked(
       });
     }
 
+    if (via === "hook" && options.allowMemberRebind !== true) {
+      const member = teamNow?.members.find((row) => row.key === agentKey);
+      if (member !== undefined && (member.state === "provisioning"
+        || (member.sessionId !== "" && member.sessionId !== sessionId))) {
+        throw new ToolError({
+          error: "name_taken",
+          name: agentKey,
+          boundSessionId: member.sessionId,
+          message:
+            `name "${agentKey}" is held by member session "${member.sessionId}"` +
+            (member.state === "provisioning"
+              ? " while provisioning; only its current welcome ticket may bind it"
+              : " — a missing names.json entry does not release an occupied roster row; use the explicit takeover flow if that holder is dead"),
+        });
+      }
+    }
+
     // ---- v0.6.1（安全对-1 修复，P0）：sid 归属/活性硬闸的抛错点 ----
     // 放在名字/sid 交叉校验之后：文档化的 name_taken / session_already_bound 先行
     // （保住 v0.6.0 错误码契约），本闸兜住「同花名 + 他人 sid」的零凭据冒名
@@ -774,7 +815,7 @@ export async function xcRegisterLocked(
     let team: TeamState;
     let join: Awaited<ReturnType<typeof joinTeam>>;
     try {
-      join = await joinTeam(stateRoot, teamId, agentKey, sessionId, role, now, warnings);
+      join = await joinTeam(stateRoot, teamId, agentKey, sessionId, role, now, warnings, options.preparedTeam);
       team = join.team;
     } catch (err) {
       await unbindName(stateRoot, agentKey, sessionId); // 条件回滚：仍指向本 sid 才删
@@ -867,9 +908,13 @@ export async function xcRegisterLocked(
     // `teamAxis.rolledBack:false`。
     const rollback = async (): Promise<{ ok: boolean; error?: string }> => {
       try {
+        let holderChanged = false;
         await withRegistryThenTeamLocks(stateRoot, teamId, async () => {
-          await unbindName(stateRoot, agentKey, sessionId);
           const current = await readTeam(stateRoot, teamId);
+          const row = current?.members.find((m) => m.key === agentKey);
+          holderChanged = row !== undefined && row.sessionId !== sessionId;
+          if (holderChanged) return;
+          await unbindName(stateRoot, agentKey, sessionId);
           if (current === undefined) return;
           if (join.memberExisted) {
             // 既有成员行：只把 sid 恢复原值（这行可能是别人的在途状态载体）。
@@ -889,6 +934,16 @@ export async function xcRegisterLocked(
           }
           await writeTeam(stateRoot, current);
         });
+        if (holderChanged) {
+          await logEngineEvent(stateRoot, {
+            event: "register-rollback-refused",
+            teamId,
+            agentKey,
+            sessionId,
+            reason: "member-holder-changed",
+          });
+          return { ok: false, error: `member "${agentKey}" is no longer held by session "${sessionId}"; rollback refused to overwrite the new holder` };
+        }
         identityStore.unbind(connectionKey);
         await logEngineEvent(stateRoot, {
           event: "register-rolled-back",
@@ -938,8 +993,9 @@ async function joinTeam(
   role: MemberRole,
   now: number,
   warnings: string[],
+  prepared?: TeamState,
 ): Promise<{ team: TeamState; created: boolean; memberExisted: boolean; previousSessionId?: string }> {
-  const found = await readTeam(stateRoot, teamId);
+  const found = prepared ?? await readTeam(stateRoot, teamId);
   if (found === undefined) {
     const resetWarning = await noteTeamReset(stateRoot, teamId);
     if (resetWarning !== undefined) warnings.push(resetWarning);

@@ -13,7 +13,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamMessage } from "../core/types.js";
 
 const sharedMocks = vi.hoisted(() => ({
-  readStdinPayload: vi.fn((): import("./shared.js").HookStdin | undefined => undefined),
+  readStdinPayload: vi.fn(() => ({
+    raw: { session_id: "sess-a" },
+    str: (keySnake: string, keyCamel: string) => keySnake === "session_id" || keyCamel === "sessionId" ? "sess-a" : undefined,
+  })),
   resolveHookContext: vi.fn(() => ({
     workspace: "ws",
     stateRoot: "<stateRoot>",
@@ -23,6 +26,8 @@ const sharedMocks = vi.hoisted(() => ({
   logHookEvent: vi.fn(async (_stateRoot: string, _event: unknown) => {}),
   auditHookFailure: vi.fn(async () => {}),
   boundNamesForSession: vi.fn(async () => ["alice"]),
+  boundOrStoppedNamesForSession: vi.fn(async () => sharedMocks.boundNamesForSession()),
+  readBoundStoppedMemberFinalMessages: vi.fn(async () => ({ names: [] as string[], messages: [] as never[] })),
   boundNameStillOwned: vi.fn(async () => true),
   unreadSummary: vi.fn(async () => ({
     count: 0,

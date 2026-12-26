@@ -482,6 +482,8 @@ export interface NewTaskInput {
   prompt: string;
   acceptance?: string;
   dependsOn?: string[];
+  /** 可选的非秘密资源声明；调用方须先校验，空数组不落盘。 */
+  writeKeys?: string[];
   /**
    * v0.6.1（红队四番战 安全对-3 修复）：派发时指定的受领成员（sanitized key）。
    * xc_claim 据此校验「只有受领人可认领」（与 xc_report 的 not_assignee 对齐）；
@@ -521,6 +523,7 @@ export function makeTask(team: TeamState, input: NewTaskInput, now: number = Dat
     prompt: input.prompt,
     ...(input.acceptance === undefined ? {} : { acceptance: input.acceptance }),
     dependsOn: [...(input.dependsOn ?? [])],
+    ...(input.writeKeys === undefined ? {} : { writeKeys: [...input.writeKeys] }),
     status: 'pending',
     assignee: null,
     attempt: 0,
@@ -642,6 +645,11 @@ export function releaseUnclaimedTask(
   if (task.status !== 'pending' || task.assignee !== null || task.to === undefined) return false;
   const now = options.now ?? Date.now();
   delete task.to; // 引擎回池 = 共享待领池（与 graph.revokeAttempt 同口径）
+  if (task.dispatchDelivery === 'pending') {
+    // 原定向投递义务随受领人一起终止；共享池任务不必等原收方补落信封。
+    delete task.dispatchDelivery;
+    appendTaskHistory(task, 'dispatch-delivery-repooled', options.by ?? 'engine', undefined, now);
+  }
   appendTaskHistory(task, options.event ?? 'released-unclaimed', options.by ?? 'engine', undefined, now);
   return true;
 }
@@ -672,36 +680,50 @@ export async function repoolUnclaimedTasksLocked(
   key: string,
   input: { reason: string; detail?: string; by?: string; now?: number },
 ): Promise<{ taskId: string; title: string; createdBy: string }[]> {
+  const prepared = prepareUnclaimedRepoolLocked(team, key, input);
+  if (prepared.released.length === 0) return prepared.released;
+  await writeTeam(stateRoot, team);
+  for (const receipt of prepared.receipts) {
+    await appendMailboxLocked(stateRoot, team.teamId, receipt.to, receipt);
+  }
+  return prepared.released;
+}
+
+/**
+ * v0.10.12-08: prepare releases and creator receipts without I/O. member-stop uses
+ * this to persist removed + every task mutation before any notice is appended.
+ */
+export function prepareUnclaimedRepoolLocked(
+  team: TeamState,
+  key: string,
+  input: { reason: string; detail?: string; by?: string; now?: number },
+): { released: { taskId: string; title: string; createdBy: string }[]; receipts: TeamMessage[] } {
   const released: { taskId: string; title: string; createdBy: string }[] = [];
   const now = input.now ?? Date.now();
   for (const task of memberUnclaimedTasks(team.tasks, key)) {
     if (!releaseUnclaimedTask(task, { by: input.by ?? 'engine', now, event: 'released-member-unavailable' })) continue;
     released.push({ taskId: task.id, title: task.title, createdBy: task.createdBy });
   }
-  if (released.length === 0) return released;
-  await writeTeam(stateRoot, team);
   const detail = input.detail !== undefined && input.detail.trim() !== '' ? `: ${input.detail.trim().slice(0, 300)}` : '';
-  for (const entry of released) {
-    await appendMailboxLocked(stateRoot, team.teamId, entry.createdBy, createMessage(
-      key,
-      entry.createdBy,
-      JSON.stringify({
-        type: 'task-receipt',
-        teamId: team.teamId,
-        taskId: entry.taskId,
-        status: 'failed',
-        error: `revoked: member "${key}" became unavailable (${input.reason})${detail}; task returned to the pending pool`,
-        title: entry.title,
-      }),
-      {
-        taskId: entry.taskId,
-        sourceTaskId: entry.taskId,
-        sourceTaskStatus: 'pending',
-        deliveryClaimedAt: now,
-      },
-    ));
-  }
-  return released;
+  const receipts = released.map((entry) => createMessage(
+    key,
+    entry.createdBy,
+    JSON.stringify({
+      type: 'task-receipt',
+      teamId: team.teamId,
+      taskId: entry.taskId,
+      status: 'failed',
+      error: `revoked: member "${key}" became unavailable (${input.reason})${detail}; task returned to the pending pool`,
+      title: entry.title,
+    }),
+    {
+      taskId: entry.taskId,
+      sourceTaskId: entry.taskId,
+      sourceTaskStatus: 'pending',
+      deliveryClaimedAt: now,
+    },
+  ));
+  return { released, receipts };
 }
 
 /**
@@ -837,6 +859,26 @@ export function findActiveDuplicateTask(
     )
     .sort((a, b) => (a.createdAt === b.createdAt ? (a.id < b.id ? -1 : 1) : a.createdAt - b.createdAt));
   return hits[0];
+}
+
+/**
+ * v0.10.13：同票、同受领人的全部投递待落候选（纯函数；锁内调用）。
+ * 与活任务查重正交：较早的已投递活任务不能遮住后建的待落任务。
+ */
+export function findDispatchRecoveryTasks(
+  team: TeamState,
+  input: { to: string; title: string; prompt: string; acceptance?: string },
+): Task[] {
+  const fingerprint = taskTicketFingerprint(input);
+  return team.tasks
+    .filter(
+      (task) =>
+        task.to === input.to
+        && task.status === 'pending'
+        && task.dispatchDelivery === 'pending'
+        && taskTicketFingerprint(task) === fingerprint,
+    )
+    .sort((a, b) => (a.createdAt === b.createdAt ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.createdAt - b.createdAt));
 }
 
 // ---------------------------------------------------------------------------

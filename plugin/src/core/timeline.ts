@@ -184,6 +184,18 @@ export interface TimelineReadOptions {
   budgetChars: number;
 }
 
+export interface TimelineTailWindow {
+  events: TimelineEvent[];
+  records: unknown[];
+  skippedEvents: number;
+  olderEventsOmitted: boolean;
+}
+
+/** Date 可安全表示的时间戳边界；越界时间戳按坏行处理。 */
+export function isTimelineTs(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15;
+}
+
 // ---------------------------------------------------------------------------
 // 归一化（纯函数）
 // ---------------------------------------------------------------------------
@@ -284,8 +296,8 @@ function summarize(event: string, rec: Record<string, unknown>, actor: string | 
 export function normalizeTimelineEvent(value: unknown): TimelineEvent | undefined {
   if (!isRecord(value)) return undefined;
   const event = strField(value['event']);
-  const ts = numField(value['ts']);
-  if (event === undefined || ts === undefined) return undefined;
+  const ts = value['ts'];
+  if (event === undefined || !isTimelineTs(ts)) return undefined;
   const actor = actorOf(value);
   return {
     ts,
@@ -325,8 +337,29 @@ async function readTail(file: string): Promise<TailRead | null> {
     const buffer = Buffer.alloc(TAIL_READ_MAX_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, TAIL_READ_MAX_BYTES, start);
     return { text: buffer.subarray(0, bytesRead).toString('utf8'), windowed: true, fileBytes: size };
+  } catch {
+    return null; // 打开成功后的取大小或读取失败同样按日志不可读处理
   } finally {
-    await handle.close();
+    await handle.close().catch(() => {});
+  }
+}
+
+/** 完整尾窗（归一化事件 + 原始记录）；null 表示日志不可读。 */
+export async function readTimelineTailWindow(file: string): Promise<TimelineTailWindow | null> {
+  try {
+    const tail = await readTail(file);
+    if (tail === null) return null;
+    const text = tail.windowed ? tail.text.slice(tail.text.indexOf('\n') + 1) : tail.text;
+    const { values, malformed } = parseJsonl(text);
+    const events = values.map(normalizeTimelineEvent).filter((event): event is TimelineEvent => event !== undefined);
+    return {
+      events,
+      records: values,
+      skippedEvents: malformed.length + values.length - events.length,
+      olderEventsOmitted: tail.windowed,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -335,7 +368,11 @@ async function readTail(file: string): Promise<TailRead | null> {
  * 文件不存在 → 空结果（total 0）。坏行/形状不符行跳过并计数披露（skippedEvents）；
  * 文件被尾窗截断 ⇒ 每页披露 tailWindowBytes + olderEventsOmitted（v0.8.1 C3-B6）。
  */
-export async function readTimeline(file: string, options: TimelineReadOptions): Promise<TimelineResult> {
+export async function readTimeline(
+  file: string,
+  options: TimelineReadOptions,
+  onTail?: (tail: TimelineTailWindow | null) => void,
+): Promise<TimelineResult> {
   const budgetChars = Math.max(1, Math.trunc(options.budgetChars));
   const requestedLimit = options.limit === undefined
     ? TIMELINE_DEFAULT_LIMIT
@@ -348,6 +385,7 @@ export async function readTimeline(file: string, options: TimelineReadOptions): 
 
   const tail = await readTail(file);
   if (tail === null) {
+    onTail?.(null);
     return {
       events: [], shown: 0, total: 0, offset, limit, budgetChars,
       ...(limitClamped !== undefined ? { limitClamped } : {}),
@@ -371,6 +409,7 @@ export async function readTimeline(file: string, options: TimelineReadOptions): 
   // 非单调日志（手改/合并/时钟漂移）下「newest-first」承诺仍然成立。
   normalized.reverse();
   normalized.sort((a, b) => b.ts - a.ts);
+  onTail?.({ events: normalized, records: values, skippedEvents, olderEventsOmitted: tail.windowed });
   const total = normalized.length;
 
   const page = normalized.slice(offset, offset + limit);

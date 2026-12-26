@@ -110,7 +110,7 @@ export async function writeSession(stateRoot: string, record: SessionRecord): Pr
 export async function refreshSessionLastSeen(
   stateRoot: string,
   sessionId: string,
-  options: { cwd?: string; now?: number; ensureRegToken?: boolean; liveness?: StoredLiveness | 'none'; pid?: number } = {},
+  options: { cwd?: string; now?: number; ensureRegToken?: boolean; liveness?: StoredLiveness | 'none'; pid?: number; pluginVersion?: string } = {},
 ): Promise<SessionRecord> {
   const now = options.now ?? Date.now();
   const existing = await readSession(stateRoot, sessionId);
@@ -119,6 +119,7 @@ export async function refreshSessionLastSeen(
     : { ...existing, lastSeen: now, ...(options.cwd !== undefined && existing.cwd === '' ? { cwd: options.cwd } : {}) };
   // v0.9.4（A1）：pid 证据读改写同点落盘（与 lastEventTs 同一原子写）。
   if (options.pid !== undefined) base.pid = options.pid;
+  if (options.pluginVersion !== undefined) base.pluginVersion = options.pluginVersion;
   const liveness = options.liveness ?? 'running';
   const applied = liveness === 'none'
     ? { record: { ...base, lastEventTs: now }, transition: null }
@@ -424,7 +425,7 @@ export async function markSessionHeartbeat(
  * v0.10.0（组 A / R6/G-24）：**判亡后注册表活性翻转**（member-dead 的注册表侧双写）。
  *
  * 缺陷形态（G-24，监督侧实测）：看门狗发 member-dead 后 registry 仍标 running
- * （今日 xingtai、m7 等被判亡多次而 sessions/<sid>.json 的 Running 不翻）——
+ * （多个成员会话多次被判亡而 sessions/<sid>.json 的 Running 不翻）——
  * 「engine 事件说亡、注册表说活」，R3 若要改判据，这个前置不修则换了 pid 来源也未必准。
  *
  * 口径（写死）：

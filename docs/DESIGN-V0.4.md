@@ -801,7 +801,7 @@ console.log("  后续步骤见 docs/RELEASING.md §5-§6");
 ## 文档 / License            —— 仓内文档索引（全部为仓内相对路径，零外部死链）
 ```
 
-硬性写法规则：版本与资产名用 `0.4.0` 实值（发布时已定版）；**零悬空引用**（§4.2）；零内部编号（E3b/V9/V13/V15/V20/E-e/E-b/R-34/Q=100/§ 编号一律不出现，pain-audit P5 量化 pain-audit.md:188-189）；零本机信息（`qdqir`/`E:\ZCode`/`D:\tools`/`C:\Users` 不出现，README 本体现状已干净，pain-audit.md:179）；「仅 Windows 实测」保留现表述（README.md:326 在位，pain-audit.md:192 确认对新用户可理解）。
+硬性写法规则：版本与资产名用 `0.4.0` 实值（发布时已定版）；**零悬空引用**（§4.2）；零内部编号（E3b/V9/V13/V15/V20/E-e/E-b/R-34/Q=100/§ 编号一律不出现）；零本机信息（`<用户名>`/`<安装目录>`/`<本机工作区>`/`<用户主目录>` 不出现，README 本体现状已干净）；「仅 Windows 实测」保留现表述（README.md:326 在位）。
 
 ### 4.2 死链治理（pain-audit P4：12 处悬空引用）
 
@@ -825,7 +825,7 @@ pain-audit 实测 docs/ 8 文件 49 处本机信息命中（pain-audit.md:180）
 
 - [ ] `grep -nE 'deepseek-crosschat|evidence/|reports/' README.md` = 0 命中
 - [ ] `grep -nE 'E3b|V9|V13|V15|V20|E-e|E-b|R-34|Q=100|FEASIBILITY|§[0-9]' README.md` = 0 命中
-- [ ] `grep -rlF -e 'qdqir' -e 'E:\ZCode' -e 'D:\tools' -e 'C:\Users' README.md demo/` = 0 文件命中
+- [ ] `grep -rlF -e '<用户名>' -e '<安装目录>' -e '<本机工作区>' -e '<用户主目录>' README.md demo/` = 0 文件命中
 - [ ] 三问直答：「下载哪个」（Release 资产名）/「怎么装」（3 步）/「怎么验证」（plugins list `[enabled]`）各能在 30 秒内定位
 - [ ] 快速开始 3 步在**隔离沙箱**实测可走通（§5-S1 同款）
 - [ ] 「仅 Windows 实测」在位；无任何「已支持 Linux/macOS」式无证据宣称

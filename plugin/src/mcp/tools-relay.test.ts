@@ -13,7 +13,7 @@
  * - forwardOf 移除守卫（v0.7：旧名垫片删除后改挂 xc_relay 主路径）；
  * - splitAxisSuffix 用例。
  */
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -23,6 +23,7 @@ import { identityStore } from './identity.js';
 import { writeSession } from '../core/registry.js';
 import { newTeamState, writeTeam, readTeam } from '../core/teamstate.js';
 import { readMailbox, urgentFirst } from '../core/mailbox.js';
+import { writeInboundPolicy } from '../core/policy.js';
 import { localPidDomain, peerInboxFile } from '../core/peerdir.js';
 import { writePeerKeyFile, writePeerRecord } from '../core/peerregistry.js';
 import { uservoiceWrite } from '../core/uservoice.js';
@@ -287,6 +288,86 @@ describe('xc_relay 双轴路由', () => {
     await writeTeam(stateRoot, team);
     const result = await xcRelay(relayDeps(), core(), { to: 'b', msg: 'x' }, 'conn-a', false);
     expect(payloadOf_(result)['error']).toBe('member_removed');
+  });
+});
+
+// ─────────────────────────── 入站策略隔离回执 ───────────────────────────
+
+describe('xc_relay 入站策略隔离回执（策略文件损坏/不可读）', () => {
+  it('损坏 policy.json：回执带 policyReason 与 policyRaw，文本含修复指引', async () => {
+    await seedTeam();
+    bindIdentity();
+    const { policyFile } = await import('../core/policy.js');
+    mkdirSync(join(stateRoot, 'teams', 'default'), { recursive: true });
+    writeFileSync(policyFile(stateRoot, 'default'), '{not json', 'utf8');
+
+    const result = await core().xc_message({ to: 'b', msg: '被暂存' }, 'conn-a');
+    const payload = payloadOf_(result);
+    expect(payload['delivered']).toBe('held');
+    expect(payload['policy']).toBe('hold');
+    expect(payload).toMatchObject({ policyReason: 'not-a-mode-record', policyRaw: '<redacted: 9 chars>' });
+    const text = result.content[0]!.text;
+    expect(text).toContain('not a valid mode record');
+    expect(text).toContain('{"mode":"accept"}');
+    expect(text).toContain('xc_review');
+    expect(await readMailbox(stateRoot, 'default', 'b')).toHaveLength(0);
+  });
+
+  it('不可读 policy.json：回执带 policyReason 且不带 policyRaw，文本含修复指引', async () => {
+    await seedTeam();
+    bindIdentity();
+    const { policyFile } = await import('../core/policy.js');
+    mkdirSync(policyFile(stateRoot, 'default'), { recursive: true });
+
+    const result = await core().xc_message({ to: 'b', msg: '被暂存' }, 'conn-a');
+    const payload = payloadOf_(result);
+    expect(payload['delivered']).toBe('held');
+    expect(payload['policy']).toBe('hold');
+    expect(payload['policyReason']).toBe('unreadable');
+    expect(payload).not.toHaveProperty('policyRaw');
+    const text = result.content[0]!.text;
+    expect(text).toContain('could not be read');
+    expect(text).toContain('xc_review');
+    expect(await readMailbox(stateRoot, 'default', 'b')).toHaveLength(0);
+  });
+
+  it('直调内核（无守卫层）时非法 env 仍由内核前置裁决写恰好一条环境值审计', async () => {
+    await seedTeam();
+    bindIdentity();
+    const result = await core({ XC_INBOUND_MODE: 'true' }).xc_message({ to: 'b', msg: '被暂存' }, 'conn-a');
+    const payload = payloadOf_(result);
+    expect(payload['delivered']).toBe('held');
+    expect(payload).toMatchObject({ policyReason: 'not-an-enum-value', policyRaw: 'true' });
+    const file = join(stateRoot, 'logs', 'engine.jsonl');
+    const audits = existsSync(file)
+      ? readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((event) => event['event'] === 'policy-invalid' && event['source'] === 'env')
+      : [];
+    expect(audits).toEqual([
+      expect.objectContaining({ teamId: 'default', source: 'env', reason: 'not-an-enum-value', raw: 'true' }),
+    ]);
+  });
+
+  it('直调内核塞入 inboundPolicyAdjudicated:true 不能跳过环境值审计', async () => {
+    await seedTeam();
+    bindIdentity();
+    await writeInboundPolicy(stateRoot, 'default', 'accept');
+    const injected = { to: 'b', msg: '注入字段', inboundPolicyAdjudicated: true } as unknown as RelayArgs;
+    const result = await core({ XC_INBOUND_MODE: 'true' }).xc_message(injected, 'conn-a');
+    const payload = payloadOf_(result);
+    expect(payload['delivered']).toBe('mailbox');
+    const file = join(stateRoot, 'logs', 'engine.jsonl');
+    const audits = existsSync(file)
+      ? readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((event) => event['event'] === 'policy-invalid')
+      : [];
+    expect(audits).toEqual([
+      expect.objectContaining({
+        teamId: 'default', source: 'env', reason: 'not-an-enum-value', raw: 'true', shadowedBy: 'policy',
+      }),
+    ]);
   });
 });
 

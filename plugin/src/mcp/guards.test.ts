@@ -7,17 +7,18 @@
  * v0.7（M6）：held 队列审阅入口自 v0.6 起并入 xc_review；guards.ts 的
  * registerSecurityTools 死代码已删（见 legacy-removal.test.ts 断言）。
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createToolCore, type ToolCore, type ToolDeps } from "./core.js";
+import { composeCore, createToolCore, type ToolCore, type ToolDeps } from "./core.js";
 import type { PrimaryRegistry } from "./core.js";
 import { FRAME_TYPES, withGuards } from "./guards.js";
 import { ReviewShape, registerReviewTools } from "./tools-review.js";
 import { payloadOf, type ToolResult } from "./protocol.js";
-import { heldInboxFile, policyFile, writeInboundPolicy } from "../core/policy.js";
+import { heldInboxFile, policyFile, readHeldMessages, writeInboundPolicy } from "../core/policy.js";
+import { refreshSnapshot } from "../core/snapshot.js";
 import { writeSession } from "../core/registry.js";
 import { FRAME_TYPES as CORE_FRAME_TYPES } from "../core/mailbox.js";
 
@@ -251,14 +252,125 @@ describe("withGuards: refuse 策略（§7.4-I4，错误码 inbound_refused）", 
   });
 });
 
-describe("入站策略解析（policy.json > env > default，fail-open）", () => {
-  it("policy.json 损坏 → 审计 policy-invalid 并回落（env 无值 → accept）", async () => {
+describe("入站策略解析（policy.json > env > default，显式非法 fail-closed）", () => {
+  it.each(["", "   ", "unset", "${user_config.inbound_mode}"])("未设 env %j → 正常入箱且不审计", async (raw) => {
     const { connA } = await registerTeam();
-    writeFileSync(policyFile(stateRoot, "default"), "{not json", "utf8");
-    const res = await guarded.xc_message({ to: "b", msg: "still delivered" }, connA);
+    deps = { ...deps, env: { ...deps.env, XC_INBOUND_MODE: raw } };
+    guarded = withGuards(createToolCore(deps), deps);
+
+    const res = await guarded.xc_message({ to: "b", msg: "unset stays compatible" }, connA);
     expect(res.isError).toBeFalsy();
     expect(payloadOf(res)["delivered"]).toBe("mailbox");
-    expect(engineLog()).toContain('"policy-invalid"');
+    expect(mainInboxLines("b")).toHaveLength(1);
+    expect(engineLog()).not.toContain('"policy-invalid"');
+  });
+
+  it.each([
+    {
+      name: "未知 env",
+      setup: async (): Promise<void> => {
+        deps = { ...deps, env: { ...deps.env, XC_INBOUND_MODE: "true" } };
+        guarded = withGuards(createToolCore(deps), deps);
+      },
+    },
+    {
+      name: "损坏 policy.json",
+      setup: async (): Promise<void> => {
+        writeFileSync(policyFile(stateRoot, "default"), "{not json", "utf8");
+      },
+    },
+    {
+      name: "不可读 policy.json",
+      setup: async (): Promise<void> => {
+        mkdirSync(policyFile(stateRoot, "default"), { recursive: true });
+      },
+    },
+  ])("$name → 主邮箱零投递、held 一件、xc_review 可见、恰好一条策略审计", async ({ name, setup }) => {
+    const { connA, connB } = await registerTeam();
+    await setup();
+
+    const res = await guarded.xc_message({ to: "b", msg: "must stay quarantined" }, connA);
+    expect(res.isError).toBeFalsy();
+    expect(payloadOf(res)["delivered"]).toBe("held");
+    if (name === "未知 env") {
+      expect(payloadOf(res)).toMatchObject({ policyReason: "not-an-enum-value", policyRaw: "true" });
+      expect(JSON.stringify(res)).toContain("XC_INBOUND_MODE only accepts accept/hold/refuse");
+    }
+    if (name === "损坏 policy.json") {
+      expect(payloadOf(res)).toMatchObject({ policyReason: "not-a-mode-record", policyRaw: "<redacted: 9 chars>" });
+      expect(JSON.stringify(res)).toContain("not a valid mode record");
+    }
+    if (name === "不可读 policy.json") {
+      const payload = payloadOf(res);
+      expect(payload["policyReason"]).toBe("unreadable");
+      expect(payload).not.toHaveProperty("policyRaw");
+      expect(JSON.stringify(res)).toContain("could not be read");
+    }
+    expect(mainInboxLines("b")).toHaveLength(0);
+    expect(await readHeldMessages(stateRoot, "default", "b")).toEqual([
+      expect.objectContaining({ content: "must stay quarantined" }),
+    ]);
+    const review = await securityCall(connB, { action: "list" });
+    expect(review["count"]).toBe(1);
+    const events = engineLog().split("\n").filter((line) => line.trim() !== "")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const audits = events.filter((event) => event["event"] === "policy-invalid");
+    expect(audits).toHaveLength(1);
+    if (name === "未知 env") {
+      expect(events.filter((event) => event["event"] === "inbound-held")).toEqual([
+        expect.objectContaining({ policySource: "env", policyReason: "not-an-enum-value", policyRaw: "true" }),
+      ]);
+    }
+  });
+
+  it("合法策略文件 + 非法环境值：完整组装链只写一条环境值审计，快照刷新不追加", async () => {
+    const { connA } = await registerTeam();
+    await writeInboundPolicy(stateRoot, "default", "accept");
+    const composed = composeCore({ ...deps, env: { ...deps.env, XC_INBOUND_MODE: "true" } });
+    const envAudits = (): Array<Record<string, unknown>> =>
+      engineLog().split("\n").filter((line) => line.trim() !== "")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((event) => event["event"] === "policy-invalid" && event["source"] === "env");
+
+    const res = await composed.xc_message({ to: "b", msg: "audit once" }, connA);
+    expect(res.isError).toBeFalsy();
+    expect(payloadOf(res)["delivered"]).toBe("mailbox");
+    expect(mainInboxLines("b")).toHaveLength(1);
+    expect(envAudits()).toEqual([
+      expect.objectContaining({
+        teamId: "default", source: "env", reason: "not-an-enum-value", raw: "true", shadowedBy: "policy",
+      }),
+    ]);
+
+    const saved = process.env.XC_INBOUND_MODE;
+    process.env.XC_INBOUND_MODE = "true";
+    try {
+      await refreshSnapshot(stateRoot);
+    } finally {
+      if (saved === undefined) delete process.env.XC_INBOUND_MODE;
+      else process.env.XC_INBOUND_MODE = saved;
+    }
+    expect(envAudits()).toHaveLength(1);
+  });
+
+  it("入参塞入 inboundPolicyAdjudicated:true：完整组装链仍只写一条环境值审计", async () => {
+    const { connA } = await registerTeam();
+    await writeInboundPolicy(stateRoot, "default", "accept");
+    const composed = composeCore({ ...deps, env: { ...deps.env, XC_INBOUND_MODE: "true" } });
+    const injected = {
+      to: "b", msg: "injected flag", inboundPolicyAdjudicated: true,
+    } as unknown as Parameters<ToolCore["xc_message"]>[0];
+    const res = await composed.xc_message(injected, connA);
+    expect(res.isError).toBeFalsy();
+    expect(payloadOf(res)["delivered"]).toBe("mailbox");
+    const envAudits = engineLog().split("\n").filter((line) => line.trim() !== "")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((event) => event["event"] === "policy-invalid" && event["source"] === "env");
+    expect(envAudits).toEqual([
+      expect.objectContaining({
+        teamId: "default", source: "env", reason: "not-an-enum-value", raw: "true", shadowedBy: "policy",
+      }),
+    ]);
   });
 
   it("无 policy.json 时 env XC_INBOUND_MODE 生效（hold）", async () => {

@@ -33,10 +33,10 @@ import { readFileSync } from 'node:fs';
 import { isSameAbsolutePath, isUsableStateRootAnchor, resolveStateRootWithDiscovery, workspaceFromEnv, type StateRootVia } from '../core/paths.js';
 import { readPeerStateRootAnchorSync } from '../core/peerdir.js';
 import { readNames, namesBoundToSession, readSession, refreshSessionLastSeen } from '../core/registry.js';
-import { readMailboxStrict, readUnreadMailbox, urgentFirst, markMailboxConsumed } from '../core/mailbox.js';
+import { readMailboxStrict, readUnreadMailbox, urgentFirst, markMailboxConsumed, markMailboxGuarded } from '../core/mailbox.js';
 import { scanPeers } from '../core/peerregistry.js';
 import { renderMailSummary, type MailSummary } from '../core/mail-summary.js';
-import { withRegistryLock, withTeamLock, LockBusyError } from '../core/lock.js';
+import { withRegistryLock, withRegistryThenTeamLocks, withTeamLock, LockBusyError } from '../core/lock.js';
 import { logEngineEvent, type EngineEvent } from '../core/log.js';
 import { DEFAULT_TEAM_ID, type NameBindings, type SessionRecord, type TeamMessage } from '../core/types.js';
 import {
@@ -322,7 +322,7 @@ export async function refreshSessionRegistration(
   stateRoot: string,
   sessionId: string,
   cwd: string,
-  options: { ensureRegToken?: boolean; pid?: number } = {},
+  options: { ensureRegToken?: boolean; pid?: number; pluginVersion?: string } = {},
 ): Promise<SessionRecord | undefined> {
   let upserted: SessionRecord | undefined;
   await withRegistryLock(
@@ -332,6 +332,7 @@ export async function refreshSessionRegistration(
         cwd,
         ensureRegToken: options.ensureRegToken,
         ...(options.pid !== undefined ? { pid: options.pid } : {}),
+        ...(options.pluginVersion !== undefined ? { pluginVersion: options.pluginVersion } : {}),
       });
     },
     { waitMs: HOOK_LOCK_WAIT_MS },
@@ -367,16 +368,25 @@ export async function boundNameStillOwned(
   stateRoot: string,
   sessionId: string,
   name: string,
-  knownNames?: Record<string, { sessionId: string }>,
+  knownNames?: NameBindings,
 ): Promise<boolean> {
-  const [names, team] = await Promise.all([
-    knownNames === undefined ? readNames(stateRoot).catch(() => NO_NAMES) : Promise.resolve(knownNames),
-    readTeam(stateRoot, DEFAULT_TEAM_ID).catch(() => undefined),
-  ]);
+  if (sessionId.trim() === '') return false;
+  let names: NameBindings;
+  try {
+    names = knownNames === undefined ? await readNames(stateRoot) : knownNames;
+  } catch {
+    return false;
+  }
+  let team;
+  try {
+    team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+  } catch {
+    return false;
+  }
   const binding = names[name];
   if (binding !== undefined && binding.sessionId !== sessionId) return false;
   const member = team?.members.find((row) => row.key === name);
-  return member === undefined || member.sessionId === "" || member.sessionId === sessionId;
+  return member !== undefined && member.state !== 'removed' && member.sessionId !== '' && member.sessionId === sessionId;
 }
 
 export interface UnreadSummary {
@@ -461,10 +471,127 @@ export async function collectBoundUnread(
   };
 }
 
+/** Current bound names plus removed names whose durable SID still belongs to this session. */
+export async function boundOrStoppedNamesForSession(stateRoot: string, sessionId: string): Promise<string[]> {
+  if (sessionId.trim() === '') return [];
+  const bound = await boundNamesForSession(stateRoot, sessionId);
+  try {
+    const [names, team] = await Promise.all([readNames(stateRoot), readTeam(stateRoot, DEFAULT_TEAM_ID)]);
+    const stopped = Object.entries(names)
+      .filter(([name, binding]) => binding.sessionId === sessionId && team?.members.some((member) =>
+        member.key === name && member.state === 'removed' && member.sessionId === sessionId))
+      .map(([name]) => name);
+    return [...new Set([...bound, ...stopped])];
+  } catch {
+    return bound;
+  }
+}
+
+/** Resolve the durable stop fact's explicit final-message whitelist; missing facts fail closed. */
+export async function finalMessageIdsForStoppedMember(
+  stateRoot: string,
+  sessionId: string,
+  agentKey: string,
+): Promise<string[]> {
+  if (sessionId.trim() === '' || agentKey.trim() === '') return [];
+  try {
+    return await withTeamLock(stateRoot, DEFAULT_TEAM_ID, async () => {
+      const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+      const member = team?.members.find((row) => row.key === agentKey);
+      if (member?.state !== 'removed' || member.sessionId === '' || member.sessionId !== sessionId) return [];
+      const ids = (team?.stopNotices ?? [])
+        .filter((fact) => fact.targetKey === agentKey && fact.targetSessionId === sessionId)
+        .flatMap((fact) => [...fact.notices.map((notice) => notice.id), fact.shutdownMessageId])
+        .filter((id) => id !== '');
+      return [...new Set(ids)];
+    }, { waitMs: HOOK_LOCK_WAIT_MS });
+  } catch {
+    return [];
+  }
+}
+
+/** Collect only explicitly authorized final mail for removed members bound to this session. */
+export async function readBoundStoppedMemberFinalMessages(
+  stateRoot: string,
+  sessionId: string,
+  candidateNames: readonly string[],
+): Promise<{ names: string[]; messages: TeamMessage[] }> {
+  const team = await readTeam(stateRoot, DEFAULT_TEAM_ID).catch(() => undefined);
+  const names = candidateNames.filter((name) => team?.members.some((member) =>
+    member.key === name && member.state === 'removed' && member.sessionId !== '' && member.sessionId === sessionId));
+  const messages: TeamMessage[] = [];
+  for (const name of names) {
+    const ids = await finalMessageIdsForStoppedMember(stateRoot, sessionId, name);
+    messages.push(...(await readStoppedMemberFinalMessages(stateRoot, sessionId, name, ids))
+      .filter((message) => message.guardAt === undefined));
+  }
+  return { names, messages };
+}
+
+/**
+ * Record the one-time, non-blocking Stop display of authorized final mail.
+ * guardAt is only a display receipt here: readAt/consumedAt stay untouched, and
+ * the caller never turns these messages into a blocking delivery-guard set.
+ */
+export async function markStoppedMemberFinalMessagesShown(
+  stateRoot: string,
+  sessionId: string,
+  agentKey: string,
+  messageIds: readonly string[],
+  now: number = Date.now(),
+): Promise<void> {
+  if (sessionId.trim() === '' || messageIds.length === 0) return;
+  const requestedIds = new Set(messageIds);
+  const allowedIds = new Set(await finalMessageIdsForStoppedMember(stateRoot, sessionId, agentKey));
+  await withRegistryThenTeamLocks(stateRoot, DEFAULT_TEAM_ID, async () => {
+    const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+    const member = team?.members.find((row) => row.key === agentKey);
+    if (member?.state !== 'removed' || member.sessionId === '' || member.sessionId !== sessionId) return;
+    const names = await readNames(stateRoot);
+    const binding = names[agentKey];
+    if (binding !== undefined && binding.sessionId !== sessionId) return;
+    const ids = (await readMailboxStrict(stateRoot, DEFAULT_TEAM_ID, agentKey))
+      .filter((message) => message.to === agentKey && requestedIds.has(message.id) && allowedIds.has(message.id))
+      .map((message) => message.id);
+    if (ids.length > 0) await markMailboxGuarded(stateRoot, DEFAULT_TEAM_ID, agentKey, ids, now);
+  }, { waitMs: HOOK_LOCK_WAIT_MS });
+}
+
+/**
+ * The only stopped-member mailbox read exception: the original stopped session
+ * may read explicitly named final messages. Missing/empty/corrupt ownership
+ * evidence and unlisted messages fail closed.
+ */
+export async function readStoppedMemberFinalMessages(
+  stateRoot: string,
+  sessionId: string,
+  agentKey: string,
+  messageIds?: readonly string[],
+): Promise<TeamMessage[]> {
+  if (sessionId.trim() === '') return [];
+  const requestedIds = messageIds ?? await finalMessageIdsForStoppedMember(stateRoot, sessionId, agentKey);
+  if (requestedIds.length === 0) return [];
+  const requested = new Set(requestedIds);
+  try {
+    return await withRegistryThenTeamLocks(stateRoot, DEFAULT_TEAM_ID, async () => {
+      const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+      const member = team?.members.find((row) => row.key === agentKey);
+      if (member?.state !== 'removed' || member.sessionId === '' || member.sessionId !== sessionId) return [];
+      const names = await readNames(stateRoot);
+      const binding = names[agentKey];
+      if (binding !== undefined && binding.sessionId !== sessionId) return [];
+      return (await readMailboxStrict(stateRoot, DEFAULT_TEAM_ID, agentKey))
+        .filter((message) => message.to === agentKey && requested.has(message.id));
+    }, { waitMs: HOOK_LOCK_WAIT_MS });
+  } catch {
+    return [];
+  }
+}
+
 /** One summary call site policy for both hooks; rendering itself lives in core. */
 export function summarizeBoundUnread(
   collection: BoundUnreadCollection,
-  options: { twoStepAction?: boolean; messages?: readonly TeamMessage[] } = {},
+  options: { twoStepAction?: boolean; messages?: readonly TeamMessage[]; stoppedNames?: readonly string[]; activeNames?: readonly string[] } = {},
 ): MailSummary {
   return renderMailSummary({
     messages: options.messages ?? collection.messages,
@@ -472,6 +599,8 @@ export function summarizeBoundUnread(
     ...(collection.team !== undefined ? { team: collection.team } : {}),
     peers: collection.peers,
     ...(options.twoStepAction === true ? { twoStepAction: true } : {}),
+    ...(options.stoppedNames !== undefined ? { stoppedNames: options.stoppedNames } : {}),
+    ...(options.activeNames !== undefined ? { activeNames: options.activeNames } : {}),
   });
 }
 
@@ -496,19 +625,28 @@ export async function markInjectedConsumed(
   agentKey: string,
   injectedIds: readonly string[],
   now: number = Date.now(),
+  options: { sessionId?: string } = {},
 ): Promise<number> {
+  if (options.sessionId !== undefined && options.sessionId.trim() === '') return 0;
   try {
     const requestedIds = new Set(injectedIds);
     if (requestedIds.size === 0) return 0;
     let marked = 0;
-    await withTeamLock(
+    await withRegistryThenTeamLocks(
       stateRoot,
       DEFAULT_TEAM_ID,
       async () => {
         const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
-        if (team === undefined) return;
+        const member = team?.members.find((row) => row.key === agentKey);
+        if (member === undefined || member.sessionId === '') return;
+        if (member.state === 'removed' || member.state === 'failed') return;
+        if (options.sessionId !== undefined && member.sessionId !== options.sessionId) return;
+        const expectedSid = options.sessionId ?? member.sessionId;
+        const names = await readNames(stateRoot);
+        const binding = names[agentKey];
+        if (binding !== undefined && binding.sessionId !== expectedSid) return;
         const ids = (await readUnreadMailbox(stateRoot, DEFAULT_TEAM_ID, agentKey))
-          .filter((m) => m.consumedAt === undefined && requestedIds.has(m.id))
+          .filter((m) => m.to === agentKey && m.consumedAt === undefined && requestedIds.has(m.id))
           .map((m) => m.id);
         if (ids.length === 0) return;
         await markMailboxConsumed(stateRoot, DEFAULT_TEAM_ID, agentKey, ids, now);

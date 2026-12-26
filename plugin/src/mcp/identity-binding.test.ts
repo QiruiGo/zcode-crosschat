@@ -32,7 +32,7 @@ let root: string;
 let stateRoot: string;
 let peerRoot: string;
 let deps: ToolDeps;
-let clients: Array<Awaited<ReturnType<typeof connectToolClient>>>;
+let clients: Array<{ client: Client; close(): Promise<void> }>;
 let saved: Array<[string, string | undefined]>;
 
 beforeEach(async () => {

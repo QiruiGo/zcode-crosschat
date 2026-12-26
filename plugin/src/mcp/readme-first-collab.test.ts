@@ -63,7 +63,7 @@ const TICKET = {
   acceptance: "result-a2b.txt 内容为 391",
 } as const;
 
-describe("v0.10.11-06 README first collaboration example", () => {
+describe("README first collaboration example", () => {
   it("completes the documented flow and pins both duplicate gates plus force audit", async () => {
     const first = await callTool(client, "xc_dispatch", TICKET);
     expect(first.isError).toBeFalsy();

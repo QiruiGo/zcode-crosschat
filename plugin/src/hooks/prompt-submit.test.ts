@@ -13,7 +13,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const sharedMocks = vi.hoisted(() => ({
-  readStdinPayload: vi.fn((): import("./shared.js").HookStdin | undefined => undefined),
+  readStdinPayload: vi.fn((): import("./shared.js").HookStdin | undefined => ({
+    raw: { session_id: "sess-a" },
+    str: (keySnake, keyCamel) => keySnake === "session_id" || keyCamel === "sessionId" ? "sess-a" : undefined,
+  })),
   resolveHookContext: vi.fn(() => ({
     workspace: "ws",
     stateRoot: "<stateRoot>",
@@ -23,6 +26,9 @@ const sharedMocks = vi.hoisted(() => ({
   logHookEvent: vi.fn(async (_stateRoot: string, _event: unknown) => {}),
   auditHookFailure: vi.fn(async (_stateRoot: string, _reason: string, _error: unknown) => {}),
   boundNamesForSession: vi.fn(async () => ["alice"]),
+  boundOrStoppedNamesForSession: vi.fn(async () => sharedMocks.boundNamesForSession()),
+  readBoundStoppedMemberFinalMessages: vi.fn(async () => ({ names: [] as string[], messages: [] as never[] })),
+  boundNameStillOwned: vi.fn(async () => true),
   unreadSummary: vi.fn(async () => ({
     count: 1,
     senders: ["bob"],
@@ -35,6 +41,7 @@ const sharedMocks = vi.hoisted(() => ({
     }));
     return { names: ['alice'], messages, history: messages, team: undefined, peers: [] };
   }),
+  summarizeCalls: [] as unknown[],
   summarizeBoundUnread: vi.fn(() => ({
     text: "[zcode-crosschat] 未读 1 条（urgent 0，须处理 0）\n行动提示：请按组调用 xc_read({scope:\"inbox\"}) 读取正文。",
     groups: [], count: 1, urgentCount: 0, mustProcessCount: 0,
@@ -114,7 +121,10 @@ vi.mock("./shared.js", async () => {
   const summaryActual = await vi.importActual<typeof import("../core/mail-summary.js")>("../core/mail-summary.js");
   return {
     ...actual, ...sharedMocks,
-    summarizeBoundUnread: (collection: Parameters<typeof actual.summarizeBoundUnread>[0]) => summaryActual.renderMailSummary(collection),
+    summarizeBoundUnread: (collection: Parameters<typeof actual.summarizeBoundUnread>[0]) => {
+      sharedMocks.summarizeCalls.push(collection);
+      return summaryActual.renderMailSummary(collection);
+    },
   };
 });
 
@@ -247,7 +257,6 @@ describe("UserPromptSubmit 钩子：stdout 契约（§11.3 硬约束 1）", () =
 
 describe("UserPromptSubmit 钩子：v0.5 盖章记录与预算排布", () => {
   it("载荷无提示文本键 → 审计 hook-uservoice-no-prompt 且不写 uservoice 记录（V-4 回落安全方向）", async () => {
-    sharedMocks.readStdinPayload.mockReturnValueOnce(undefined);
     await runHook();
     expect(uservoiceMocks.uservoiceWrite).not.toHaveBeenCalled();
     const events = sharedMocks.logHookEvent.mock.calls.map((call) => call[1] as { event?: string });
@@ -257,7 +266,10 @@ describe("UserPromptSubmit 钩子：v0.5 盖章记录与预算排布", () => {
   it("载荷带 prompt 键 → uservoiceWrite 以（root, sessionId, 原文, now）被调用", async () => {
     sharedMocks.readStdinPayload.mockReturnValueOnce({
       raw: { prompt: "把我的话带给 bob" },
-      str: (keySnake: string) => (keySnake === "prompt" ? "把我的话带给 bob" : undefined),
+      str: (keySnake: string, keyCamel: string) => {
+        if (keySnake === "session_id" || keyCamel === "sessionId") return "sess-a";
+        return keySnake === "prompt" ? "把我的话带给 bob" : undefined;
+      },
     });
     await runHook();
     expect(uservoiceMocks.uservoiceWrite).toHaveBeenCalledWith(
@@ -578,7 +590,21 @@ describe("UserPromptSubmit 钩子：未读注入的 consumedAt 回写接线", ()
     peerMocks.drainPeerQueue.mockResolvedValue([]);
     await runHook();
     expect(sharedMocks.markInjectedConsumed).toHaveBeenCalledTimes(1);
-    expect(sharedMocks.markInjectedConsumed).toHaveBeenCalledWith("<stateRoot>", "alice", ["mock-0"]);
+    expect(sharedMocks.markInjectedConsumed).toHaveBeenCalledWith("<stateRoot>", "alice", ["mock-0"], expect.any(Number), { sessionId: "sess-a" });
+  });
+
+  it("归属在收集后失效 → 不渲染旧集合、不盖消费章", async () => {
+    sharedMocks.markInjectedConsumed.mockClear();
+    sharedMocks.summarizeCalls.length = 0;
+    sharedMocks.boundNameStillOwned.mockResolvedValueOnce(false);
+    sharedMocks.unreadSummary.mockResolvedValue({ count: 1, senders: ["bob"], messages: [] });
+    peerMocks.drainPeerQueue.mockResolvedValue([]);
+    const writes = await runHook();
+    expect(sharedMocks.markInjectedConsumed).not.toHaveBeenCalled();
+    expect(sharedMocks.summarizeCalls).toHaveLength(1);
+    expect(sharedMocks.summarizeCalls[0]).toMatchObject({ names: [], messages: [], history: [] });
+    expect(writes.join("")).not.toContain("未读 1 条");
+    expect(writes.join("")).not.toContain("mock message 0");
   });
 
   it("零未读 → 不回写（无需证明）", async () => {

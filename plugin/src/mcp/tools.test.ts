@@ -245,6 +245,18 @@ describe("tools: 闭环主流程（register→dispatch→claim→report→inbox�
     const claimDep = await core.xc_claim({ taskId: t3 }, "conn-b");
     expect(payloadOf(claimDep).error).toBe("dependencies_unmet");
   });
+
+  it.each(["cancelled", "failed"] as const)("refuses claiming a dependent whose upstream is %s", async (status) => {
+    await hookRegister("conn-a", "a", "sess-a");
+    await hookRegister("conn-b", "b", "sess-b");
+    const upstreamId = payloadOf(await core.xc_dispatch({ to: "b", title: "upstream", prompt: "p" }, "conn-a")).taskId as string;
+    const downstreamId = payloadOf(await core.xc_dispatch({ to: "b", title: "downstream", prompt: "p", dependsOn: [upstreamId] }, "conn-a")).taskId as string;
+    const team = await readTeam(stateRoot, "default");
+    const upstream = team!.tasks.find((task) => task.id === upstreamId)!;
+    upstream.status = status;
+    await writeTeam(stateRoot, team!);
+    expect(payloadOf(await core.xc_claim({ taskId: downstreamId }, "conn-b")).error).toBe("dependencies_unmet");
+  });
 });
 
 // ---------------------------------------------------------------------------

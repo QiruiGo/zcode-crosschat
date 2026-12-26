@@ -174,10 +174,10 @@ function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs = 3000, st
 // ─────────────────────── A2：三级指标 ───────────────────────
 
 describe("v0.9.3 A2：唤醒三级指标（spawn-ok / child-alive / consumed）", () => {
-  it("纯判据：provider 限流关键词命中（RateLimitError/quota/额度/429），正常文本不误报", () => {
+  it("纯判据：provider 限流关键词命中（RateLimitError/429），额度另归 quota，正常文本不误报", () => {
     expect(findProviderRateLimitEvidence("Error: RateLimitError: 429 Too Many Requests\n")).toContain("RateLimitError");
-    expect(findProviderRateLimitEvidence('{"error":"quota exceeded for this billing period"}\n')).toContain("quota");
-    expect(findProviderRateLimitEvidence("上游返回：额度不足，请充值\n")).toContain("额度");
+    expect(findProviderRateLimitEvidence('{"error":"quota exceeded for this billing period"}\n')).toBeUndefined();
+    expect(findProviderRateLimitEvidence("上游返回：额度不足，请充值\n")).toBeUndefined();
     expect(findProviderRateLimitEvidence("HTTP 429 too many requests\n")).toContain("429");
     // 正常唤醒输出（CLI 单对象 JSON 结果 / 普通告警）不含关键词 → 不误报
     expect(findProviderRateLimitEvidence('{"sessionId":"sess_b","response":"ok"}\n')).toBeUndefined();
@@ -314,7 +314,7 @@ describe("v0.9.3 A2：provider 限流致死回读（wake-degraded）", () => {
       wakeSlowMs: 3_600_000,
       fakeSuccessMs: 3_600_000,
       lifecycleWindowMs: 1_000,
-      spawn: fakeSpawnWritingLog("Error: RateLimitError: 429 Too Many Requests (quota exceeded)\n"),
+      spawn: fakeSpawnWritingLog("Error: RateLimitError: 429 Too Many Requests\n"),
     }));
 
     //  degraded 事件（根因 + 证据 + where）
@@ -475,7 +475,7 @@ describe("v0.9.3 A3：假成功检测（delivery-unconfirmed）", () => {
       fakeSuccessMs: 300,
       lifecyclePollMs: 20,
       lifecycleWindowMs: 3_000,
-      spawn: fakeSpawnWritingLog("Error: RateLimitError: quota exceeded\n"),
+      spawn: fakeSpawnWritingLog("Error: RateLimitError: too many requests\n"),
     }));
 
     expect(await waitUntil(() => eventsOf("wake-degraded").length === 1)).toBe(true);
