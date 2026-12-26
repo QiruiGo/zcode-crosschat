@@ -1149,7 +1149,7 @@ v0.8.0 冻结链缺后三键，dispatch/message/tool-approval/tool-executed 等�
 需要严格不重不漏就加大 `limit` 一次取足。截断尾注文本与本节双面披露该语义。
 预算：`receiverInjectBudget` + `batchWindowCount` 对 `JSON.stringify(entry).length` 开窗；刻度优先取**调用方经 `xc_identify` 逐会话声名的
 `contextChars`**（§8「逐会话覆盖声明值」；v0.8.1 C3-B8 修复——v0.8.0 的 timeline 只认 env，逐会话声明被忽略），回落 env `XC_CONTEXT_CHARS`/200k。
-请求 `summary:"wake"` 时，正文预算为总预算减去换行与一行短披露（17 字符）；正文按渲染后的实际长度整行适配，载荷的保留行数与文本一致。超限给 `truncated: {shown, total, budgetChars}` + 续读指针 `xc_overview({view:"timeline", offset:<shown+offset>})`；`truncated.budgetChars` 与文本截断披露里的字符数均为正文预算。摘要上限为余量减一，渲染器下限也放不下时只展示短披露；总预算连一行短披露都放不下时只返回按预算截取的短披露。
+请求 `summary:"wake"` 时：总预算小于 17 字符只返回按预算截取的短披露行；否则正文预算为总预算减 17（换行加一行短披露），正文按渲染后的实际长度整行适配——先从最旧的事件行起整行丢弃，再依次丢跳过披露、尾窗披露、截断披露，表头最后让位，不按字符硬切；表头与截断披露里的数字随保留行数重算，截断披露里的字符数为正文预算（与载荷 `truncated.budgetChars` 同值）。超限给 `truncated: {shown, total, budgetChars}` + 续读指针 `xc_overview({view:"timeline", offset:<shown+offset>})`；`truncated.budgetChars` 为正文预算。因整行适配丢弃行或总预算小于 17 时载荷 `truncated` 必有，`shown` 为保留行之后的绝对位置（原本没有 `truncated` 时新建），载荷 `events`、`count` 只含文本保留的事件行；一条完整事件行都放不下时不给续读指针，截断披露写明本次没有可续读的位置，`shown` 等于 `offset`。摘要上限为余量减一，渲染器下限也放不下时只展示短披露；正文为空时不带前导换行。不请求摘要时预算与输出口径不变。
 **跳过披露**（v0.8.1 C3-B3）：窗口内非空行中未能归一化的条数（坏 JSON 行 + 形状不符：非对象/缺 `event`/`ts` 非有限数）计
 `skippedEvents`，>0 时随 payload 与文本视图披露——`total` 只计归一化成功事件，两者相加才与窗口内非空行数对账（空行按 `parseJsonl` 纪律不计）。
 **尾窗披露**（v0.8.1 C3-B6/M04 修复）：文件确被尾部窗口截断（size > `TAIL_READ_MAX_BYTES`）时，**每一页**都披露
