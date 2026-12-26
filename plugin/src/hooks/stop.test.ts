@@ -258,7 +258,7 @@ describe('v0.10.4 Stop delivery guard', () => {
     await runStopHook();
     expect(sharedMocks.summarizeBoundUnread).toHaveBeenCalledWith(
       expect.objectContaining({ messages: [urgent, ordinary] }),
-      { twoStepAction: true, stoppedNames: [] },
+      { twoStepAction: true, stoppedNames: [], activeNames: ['lead'] },
     );
   });
 

@@ -591,7 +591,7 @@ export async function readStoppedMemberFinalMessages(
 /** One summary call site policy for both hooks; rendering itself lives in core. */
 export function summarizeBoundUnread(
   collection: BoundUnreadCollection,
-  options: { twoStepAction?: boolean; messages?: readonly TeamMessage[]; stoppedNames?: readonly string[] } = {},
+  options: { twoStepAction?: boolean; messages?: readonly TeamMessage[]; stoppedNames?: readonly string[]; activeNames?: readonly string[] } = {},
 ): MailSummary {
   return renderMailSummary({
     messages: options.messages ?? collection.messages,
@@ -600,6 +600,7 @@ export function summarizeBoundUnread(
     peers: collection.peers,
     ...(options.twoStepAction === true ? { twoStepAction: true } : {}),
     ...(options.stoppedNames !== undefined ? { stoppedNames: options.stoppedNames } : {}),
+    ...(options.activeNames !== undefined ? { activeNames: options.activeNames } : {}),
   });
 }
 

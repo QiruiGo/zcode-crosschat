@@ -174,7 +174,8 @@ describe('stopped final hook injection', () => {
     expect(output.trim().split('\n')).toHaveLength(1);
     const payload = JSON.parse(output.trim()) as Record<string, unknown>;
     expect(payload['decision']).toBe('block');
-    expect(String(payload['reason'])).toContain('本会话的成员身份已停用，队内工具不可用，不要重试');
+    expect(String(payload['reason'])).toContain('已停用的成员身份 worker 不可再用队内工具');
+    expect(String(payload['reason'])).not.toContain('本会话的成员身份已停用');
     expect(String(payload['reason'])).toContain('xc_read(');
   });
 

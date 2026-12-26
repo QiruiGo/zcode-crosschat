@@ -136,7 +136,7 @@ export async function runStopHook(): Promise<void> {
       }
       const blocking = collected.messages.filter((message) =>
         ownedNames.includes(message.to) && mustProcessMessage(message) && message.guardAt === undefined);
-      const summaryOptions = { twoStepAction: true, stoppedNames: stopped.names };
+      const summaryOptions = { twoStepAction: true, stoppedNames: stopped.names, activeNames: ownedNames };
       if (blocking.length === 0) {
         if (stopped.messages.length > 0) {
           const stoppedSummary = summarizeBoundUnread(collection, {

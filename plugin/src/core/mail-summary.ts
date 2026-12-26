@@ -29,6 +29,8 @@ export interface MailSummaryInput {
   twoStepAction?: boolean;
   /** Removed recipients: final mail is display-only and never gets an xc_read action. */
   stoppedNames?: readonly string[];
+  /** Active identities still owned by this session; omitted preserves recipient-based inference. */
+  activeNames?: readonly string[];
 }
 
 export interface MailSummaryGroup {
@@ -349,19 +351,25 @@ export function renderMailSummary(input: MailSummaryInput): MailSummary {
   }
   const stoppedNames = new Set(input.stoppedNames ?? []);
   const activeGroups = groups.filter((group) => group.messages.some((message) => !stoppedNames.has(message.to)));
-  const stoppedOnly = stoppedNames.size > 0 && activeGroups.length === 0;
+  const stoppedOnly = stoppedNames.size > 0
+    && (input.activeNames === undefined ? activeGroups.length === 0 : input.activeNames.length === 0);
+  const stoppedFinalOnly = !stoppedOnly && stoppedNames.size > 0
+    && input.activeNames !== undefined && input.activeNames.length > 0 && activeGroups.length === 0;
   const action = stoppedOnly
     ? '本会话的成员身份已停用，队内工具不可用，不要重试。以上收尾消息仅展示一次。'
-    : input.twoStepAction === true
-      ? '按组处理：对每个须处理的组调 xc_read({scope:"inbox", thread:"<线索键>"}) 取正文，处理完再进下一组；不要一次取全部'
-      : '本回合已经开始；请先按组调用 xc_read({scope:"inbox", thread:"<线索键>"}) 读取正文，再处理下一组。';
+    : stoppedFinalOnly
+      ? '活跃成员身份照常可用；已停用成员的收尾消息仅展示一次，不要对已停用成员调用 xc_read。'
+      : input.twoStepAction === true
+        ? '按组处理：对每个须处理的组调 xc_read({scope:"inbox", thread:"<线索键>"}) 取正文，处理完再进下一组；不要一次取全部'
+        : '本回合已经开始；请先按组调用 xc_read({scope:"inbox", thread:"<线索键>"}) 读取正文，再处理下一组。';
   const keys = activeGroups.map((group) => group.key);
   const shownKeys = keys.slice(0, 12);
   const readCalls = activeGroups.slice(0, 12)
     .map((group) => `xc_read({scope:"inbox", thread:${JSON.stringify(group.key)}})`)
     .join('\n');
-  const stoppedAction = !stoppedOnly && stoppedNames.size > 0
-    ? '\n本会话的成员身份已停用，队内工具不可用，不要重试；已停用成员的收尾消息仅展示一次，不要调用 xc_read。'
+  const stoppedList = [...stoppedNames].join('、');
+  const stoppedAction = !stoppedOnly && stoppedNames.size > 0 && !stoppedFinalOnly
+    ? `\n已停用的成员身份 ${stoppedList} 不可再用队内工具，不要以${stoppedNames.size === 1 ? '它' : '它们'}重试；其收尾消息仅展示一次，不要调用 xc_read。`
     : '';
   const readAction = readCalls === ''
     ? ''
@@ -424,7 +432,8 @@ export function compactStopReasonWithDisplay(
     .map((line) => ({ text: line, ids: idsByLine.get(line)?.splice(0, 1) ?? [] }));
   const actionLines = lines.slice(actionIndex);
   const actionIntro = actionLines[0] ?? '';
-  const stoppedAction = actionLines.find((line) => line.startsWith('本会话的成员身份已停用'));
+  const stoppedAction = actionLines.find((line) => line.startsWith('本会话的成员身份已停用')
+    || line.startsWith('已停用的成员身份 '));
   const calls = actionLines.slice(1)
     .map((line) => line.split('。平台边界：')[0] ?? line)
     .filter((line) => line.startsWith('xc_read('));
