@@ -21,6 +21,10 @@ const SUCCESS_WITH_TRAP_WORDS = `${JSON.stringify({
 })}\n`;
 const DETAIL_FIRST_SUCCESS = '{\n  "detail": "APICallError HTTP 401 Unauthorized",\n  "response": "ok",\n  "usage": {"total_tokens": 1}\n}\n';
 
+function credentialShape(): string {
+  return ['sk', 'PROBESECRET123456'].join('-');
+}
+
 function nestedMalformed(depth: number): string {
   return '{\n'.repeat(depth) + '}\n'.repeat(depth);
 }
@@ -197,7 +201,7 @@ async function runCredentialProbe(padding: number): Promise<void> {
   await seedIdleBob();
   const message = createMessage('lead', 'bob', 'credential probe', { deliveryClaimedAt: Date.now() });
   await appendMailbox(root, 'default', 'bob', message);
-  const text = `Error: APICallError: 502 Bad Gateway ${'x'.repeat(padding)} sk-PROBESECRET123456\n`;
+  const text = `Error: APICallError: 502 Bad Gateway ${'x'.repeat(padding)} ${credentialShape()}\n`;
   const request = wakeRequest(text, () => {});
   request.pidAliveProbe = () => false;
   let inputLogFile = '';
@@ -527,7 +531,7 @@ describe('v0.10.13 provider reason classification', () => {
     const message = createMessage('lead', 'bob', 'spawn credential', { deliveryClaimedAt: Date.now() });
     await appendMailbox(root, 'default', 'bob', message);
     const request = wakeRequest('', () => {});
-    request.spawn = () => { throw new Error('spawn failed sk-PROBESECRET123456'); };
+    request.spawn = () => { throw new Error(`spawn failed ${credentialShape()}`); };
     const result = await attemptWake(request);
     expect(result.note).toContain('spawn failed');
     expect(result.note).not.toContain('sk-PROB');
@@ -640,11 +644,11 @@ describe('v0.10.13 provider reason classification', () => {
 
   it('redacts credentials from all wake audit files but keeps diagnostics', async () => {
     await seedTeam();
-    await runWatch('Error: APICallError: 502 Bad Gateway sk-PROBESECRET123456\n');
+    await runWatch(`Error: APICallError: 502 Bad Gateway ${credentialShape()}\n`);
     const lifecycle = readFileSync(join(root, 'logs', 'wake-lifecycle-bob-1.jsonl'), 'utf8');
     const engine = readFileSync(engineLogFile(root), 'utf8');
-    expect(lifecycle).not.toContain('sk-PROBESECRET123456');
-    expect(engine).not.toContain('sk-PROBESECRET123456');
+    expect(lifecycle).not.toContain(credentialShape());
+    expect(engine).not.toContain(credentialShape());
     expect(lifecycle).toContain('Bad Gateway');
     expect(engine).toContain('Bad Gateway');
   });
@@ -665,9 +669,9 @@ describe('v0.10.13 provider reason classification', () => {
   });
 
   it.each([
-    ['Error: APICallError: AuthenticationError: invalid api key sk-PROBESECRET123456\n', 'provider-auth', 'invalid api key'],
-    ['Error: APICallError: 402 insufficient_quota sk-PROBESECRET123456\n', 'provider-quota', 'insufficient_quota'],
-    ['Error: APICallError: 502 Bad Gateway sk-PROBESECRET123456\n', 'provider-http-502', 'Bad Gateway'],
+    [`Error: APICallError: AuthenticationError: invalid api key ${credentialShape()}\n`, 'provider-auth', 'invalid api key'],
+    [`Error: APICallError: 402 insufficient_quota ${credentialShape()}\n`, 'provider-quota', 'insufficient_quota'],
+    [`Error: APICallError: 502 Bad Gateway ${credentialShape()}\n`, 'provider-http-502', 'Bad Gateway'],
   ])('fatal monitor carries reason %s without new urgent path', async (text, reason, diagnostic) => {
     await seedTeam();
     await seedIdleBob();
@@ -679,7 +683,7 @@ describe('v0.10.13 provider reason classification', () => {
     await attemptWake(request);
     expect(await waitUntil(() => events('wake-failed').length === 1)).toBe(true);
     expect(events('wake-failed')[0]).toMatchObject({ reason, where: 'wake-child' });
-    expect(JSON.stringify(events('wake-failed'))).not.toContain('sk-PROBESECRET123456');
+    expect(JSON.stringify(events('wake-failed'))).not.toContain(credentialShape());
     expect(String(events('wake-failed')[0]!['error'])).toContain(diagnostic);
     expect(await waitUntil(() => lifecycleExited())).toBe(true);
     if (reason === "provider-auth" || reason === "provider-quota") {

@@ -3,9 +3,10 @@ import { foldHomoglyphs, maskTextSecrets, sanitizeKey } from './sanitize.js';
 
 describe('maskTextSecrets', () => {
   it('masks credential shapes while preserving diagnostic text', () => {
-    const masked = maskTextSecrets('Bad Gateway sk-PROBESECRET123456 token=secretvalue123');
+    const credential = ['sk', 'PROBESECRET123456'].join('-');
+    const masked = maskTextSecrets(`Bad Gateway ${credential} token=secretvalue123`);
     expect(masked).toContain('Bad Gateway');
-    expect(masked).not.toContain('sk-PROBESECRET123456');
+    expect(masked).not.toContain(credential);
     expect(masked).not.toContain('secretvalue123');
     expect(masked).toContain('[redacted]');
   });
