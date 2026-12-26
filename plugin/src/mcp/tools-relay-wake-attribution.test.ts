@@ -19,7 +19,7 @@ let b: ToolClientConnection;
 let priorPluginRoot: string | undefined;
 beforeEach(async () => {
   priorPluginRoot = process.env.ZCODE_PLUGIN_ROOT;
-  root = createTemporaryFixtureRoot('xc-v01012-04-relay-');
+  root = createTemporaryFixtureRoot('xc-relay-attribution-');
   stateRoot = join(root, 'state');
   captureFile = join(root, 'wake-captures.jsonl');
   const fixturePluginRoot = join(root, 'fixture-plugin');
@@ -96,7 +96,7 @@ async function waitForRetryFinished(): Promise<void> {
   }
 }
 
-describe('v0.10.12-04 real MCP relay attribution', () => {
+describe('real MCP relay attribution', () => {
   it('ordinary urgent passes the sender and states limited authority in the action line', async () => {
     await callToolWithWire(a, 'xc_relay', { to: 'b', msg: 'urgent body', urgent: true });
     await waitForRetryFinished();

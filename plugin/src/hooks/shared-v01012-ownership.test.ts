@@ -1,4 +1,4 @@
-/** v0.10.12-06: consumption stamps require the calling session's current member binding. */
+/** consumption stamps require the calling session's current member binding. */
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { watch } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -106,7 +106,7 @@ async function expectLockRecheckRefusal(mutate: (team: TeamState) => void): Prom
   expect((await readMailbox(root, 'default', 'm')).every((message) => message.guardAt === undefined)).toBe(true);
 }
 
-describe('v0.10.12-06 current-holder consumption', () => {
+describe('current-holder consumption', () => {
   it('an old session cannot stamp the new holder\'s message', async () => {
     const id = await seed();
     await bindName(root, 'm', { sessionId: 'sid-old', role: 'worker', registeredAt: 1 });

@@ -1,4 +1,4 @@
-/** v0.10.12-06/12: ticket authorization, occupied names, and conditional rollback. */
+/** ticket authorization, occupied names, and conditional rollback. */
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -88,7 +88,7 @@ async function renameWithTransferState(patch: Partial<ToolRequestLedger>) {
   return { renamed, namesBefore, ledgerBefore, requestId };
 }
 
-describe('v0.10.12-06 ticket authorization', () => {
+describe('ticket authorization', () => {
   it('ordinary ticket cannot occupy a provisioning member; a current welcome ticket can', async () => {
     await seedMember({ sessionId: '', state: 'provisioning', provisionAttemptId: 'attempt-1' });
     await writeSession(stateRoot, { sessionId: 'sid-current', cwd: root, startedAt: 1, lastSeen: Date.now() });
@@ -187,7 +187,7 @@ describe('v0.10.12-06 ticket authorization', () => {
   });
 });
 
-describe('v0.10.12-12 registration occupancy and rollback', () => {
+describe('registration occupancy and rollback', () => {
   it('a missing names entry does not overwrite an occupied member row', async () => {
     await seedMember();
     await writeSession(stateRoot, { sessionId: 'sid-new', cwd: root, startedAt: 1, lastSeen: Date.now() });
@@ -244,7 +244,7 @@ describe('v0.10.12-12 registration occupancy and rollback', () => {
   });
 });
 
-describe('v0.10.12-12 rename guard answered-state matrix', () => {
+describe('rename guard answered-state matrix', () => {
   it('a gate refusal remains in flight and blocks rename', async () => {
     const { renamed, namesBefore, ledgerBefore, requestId } = await renameWithTransferState({
       state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing',
@@ -286,7 +286,7 @@ describe('v0.10.12-12 rename guard answered-state matrix', () => {
   });
 });
 
-describe('v0.10.12-12 in-flight tool transfer rename guard', () => {
+describe('in-flight tool transfer rename guard', () => {
   it('real identify and relay refuse rename for either side of an in-flight transfer', async () => {
     const alpha = await connect('rename-alpha-client');
     const beta = await connect('rename-beta-client');

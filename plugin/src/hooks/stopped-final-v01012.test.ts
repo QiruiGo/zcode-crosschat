@@ -1,4 +1,4 @@
-/** v0.10.12-06: prompt/stop consume only stopNotices-authorized final messages. */
+/** prompt/stop consume only stopNotices-authorized final messages. */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

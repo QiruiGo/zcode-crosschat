@@ -104,7 +104,7 @@ const held = (id: string, content: string) => ({
   id, from: 'bob', to: 'alice', content, ts: Date.now(), deliveryClaimedAt: Date.now(),
 });
 
-describe('v0.10.12-01 real-link selected-axis gates', () => {
+describe('real-link selected-axis gates', () => {
   it('axis team with omitted ids leaves peer queue and peer audit unchanged', async () => {
     const connection = await connect('alice');
     await registerPeer();
@@ -354,7 +354,7 @@ describe('v0.10.12-01 real-link selected-axis gates', () => {
   });
 });
 
-describe('v0.10.12-01 real-link approval matrix', () => {
+describe('real-link approval matrix', () => {
   it('refused with a resultMessageId is final for approve and deny with zero writes', async () => {
     await seedRequest('answered', 'refused');
     await updateToolRequest(stateRoot, 'answered', (l) => ({ ...l, decidedBy: 'bob', resultMessageId: 'result-one' }));
@@ -502,7 +502,7 @@ describe('v0.10.12-01 real-link approval matrix', () => {
   });
 });
 
-describe('v0.10.12-01 real-link approval party membership', () => {
+describe('real-link approval party membership', () => {
   it('approve and deny refuse when either request party is absent or removed', async () => {
     const baseTeam = await readTeam(stateRoot, 'default');
     for (const party of ['from', 'to'] as const) {
@@ -526,7 +526,7 @@ describe('v0.10.12-01 real-link approval party membership', () => {
   });
 });
 
-describe('v0.10.12-01 real-link legacy approval path listing', () => {
+describe('real-link legacy approval path listing', () => {
   it('keeps legacy custom-path rows and reports missing, malformed, approved, or denied status', async () => {
     mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
     const cases = [
@@ -560,7 +560,7 @@ describe('v0.10.12-01 real-link legacy approval path listing', () => {
   });
 });
 
-describe('v0.10.12-01 real-link held ownership', () => {
+describe('real-link held ownership', () => {
   it('same-name reprovision makes the old list refuse instead of exposing the new holder held body', async () => {
     const { appendHeldMessage } = await import('../core/policy.js');
     await appendHeldMessage(stateRoot, 'default', 'alice', held('11111111-1111-4111-8111-111111111111', 'new holder private body'));

@@ -1,4 +1,4 @@
-/** v0.10.12-09：接管与 stale 清扫先写板、后追加回执。 */
+/** 接管与 stale 清扫先写板、后追加回执。 */
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -57,8 +57,8 @@ vi.mock('../core/mailbox.js', async (importOriginal) => {
   };
 });
 
-const OLD = 'sess-v01012-09-old';
-const NEW = 'sess-v01012-09-new';
+const OLD = 'sess-notice-old';
+const NEW = 'sess-notice-new';
 const HOME_KEYS = ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOMEDRIVE', 'HOMEPATH'] as const;
 let root: string;
 let stateRoot: string;
@@ -68,7 +68,7 @@ let clients: Array<Awaited<ReturnType<typeof connectToolClient>>> = [];
 let savedEnv: Array<[string, string | undefined]>;
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), 'xc-v01012-09-'));
+  root = await mkdtemp(join(tmpdir(), 'xc-notice-'));
   stateRoot = join(root, '.crosschat');
   savedEnv = HOME_KEYS.map((key) => [key, process.env[key]]);
   for (const key of HOME_KEYS) process.env[key] = join(root, 'fake-home');
@@ -97,7 +97,7 @@ afterEach(async () => {
   faults.failAppendText = null;
   for (const client of clients) await client.close();
   for (const key of ['conn-a', 'conn-b', 'conn-c', 'conn-m1']) identityStore.unbind(key);
-  identityStore.unbind('transport-v01012-09');
+  identityStore.unbind('transport-notice');
   for (const [key, value] of savedEnv) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -139,7 +139,7 @@ async function backdate(taskId: string): Promise<void> {
 }
 
 async function takeoverFixture(): Promise<{ taskId: string; run: () => ReturnType<typeof callTool> }> {
-  await register('conn-a', 'a', 'sess-v01012-09-a');
+  await register('conn-a', 'a', 'sess-notice-a');
   await register('conn-m1', 'm1', OLD);
   const taskId = await dispatch('conn-a', 'm1', 'takeover task');
   await claim('conn-m1', taskId);
@@ -148,7 +148,7 @@ async function takeoverFixture(): Promise<{ taskId: string; run: () => ReturnTyp
   return {
     taskId,
     run: async () => {
-      const connection = await connectToolClient(deps, { transportSessionId: 'transport-v01012-09' });
+      const connection = await connectToolClient(deps, { transportSessionId: 'transport-notice' });
       clients.push(connection);
       return callTool(connection.client, 'xc_identify', { name: 'm1', sessionId: NEW, takeover: true });
     },
@@ -159,9 +159,9 @@ async function staleFixture(entry: 'timer' | 'report'): Promise<{
   taskId: string;
   run: () => Promise<unknown>;
 }> {
-  await register('conn-a', 'a', 'sess-v01012-09-a');
-  await register('conn-b', 'b', 'sess-v01012-09-b');
-  await register('conn-c', 'c', 'sess-v01012-09-c');
+  await register('conn-a', 'a', 'sess-notice-a');
+  await register('conn-b', 'b', 'sess-notice-b');
+  await register('conn-c', 'c', 'sess-notice-c');
   const taskId = await dispatch('conn-a', 'b', 'stale task');
   await claim('conn-b', taskId);
   faults.observeBoardTaskId = taskId;
@@ -200,7 +200,7 @@ function receipts(taskId: string, text: string) {
   }));
 }
 
-describe('v0.10.12-09 takeover write-before-notice', () => {
+describe('takeover write-before-notice', () => {
   it('写板失败：任务与名字绑定原状、零回执', async () => {
     const fixture = await takeoverFixture();
     faults.failBoardTaskId = fixture.taskId;
@@ -244,7 +244,7 @@ describe('v0.10.12-09 takeover write-before-notice', () => {
 });
 
 for (const entry of ['timer', 'report'] as const) {
-  describe(`v0.10.12-09 stale sweep write-before-notice (${entry})`, () => {
+  describe(`stale sweep write-before-notice (${entry})`, () => {
     it('写板失败：任务原状、零回执', async () => {
       const fixture = await staleFixture(entry);
       faults.failBoardTaskId = fixture.taskId;

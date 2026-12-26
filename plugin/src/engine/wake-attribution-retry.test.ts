@@ -1,5 +1,5 @@
 /**
- * v0.10.12-04: urgent attribution is descriptive, never an authorization grant;
+ * urgent attribution is descriptive, never an authorization grant;
  * sessionNotFound retries only replay still-deliverable message bodies.
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -17,7 +17,7 @@ import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 
 let root: string;
 const fixtureTimers: NodeJS.Timeout[] = [];
-beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'xc-v01012-04-')); mkdirSync(join(root, 'logs'), { recursive: true }); });
+beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'xc-wake-attribution-')); mkdirSync(join(root, 'logs'), { recursive: true }); });
 afterEach(() => {
   for (const timer of fixtureTimers.splice(0)) clearTimeout(timer);
   rmSync(root, { recursive: true, force: true });
@@ -33,7 +33,7 @@ const base = {
 } as const;
 type SourcedPrompt = Parameters<typeof buildWakePrompt>[0] & { source?: { by: string; stampHit?: boolean } };
 
-describe('v0.10.12-04 urgent attribution', () => {
+describe('urgent attribution', () => {
   it('ordinary urgent wake names its sender and limits authority in the action line', () => {
     const prompt = buildWakePrompt({ ...base, source: { by: 'lead' } } as SourcedPrompt);
     expect(URGENT_WAKE_BANNER).not.toContain('用户紧急介入');
@@ -155,7 +155,7 @@ async function waitFor(predicate: () => boolean): Promise<void> {
   throw new Error('timed out waiting for wake event');
 }
 
-describe('v0.10.12-04 retry eligibility', () => {
+describe('retry eligibility', () => {
   it('a second sessionNotFound remains a qualified single retry and never reappends mail', async () => {
     const id = await seed();
     const captured: SpawnResumeOptions[] = [];

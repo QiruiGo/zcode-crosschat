@@ -1,5 +1,5 @@
 /**
- * v0.10.12-07: real two-connection tool calls, with only external protocol/wake
+ * real two-connection tool calls, with only external protocol/wake
  * effects mocked. The lock boundary is the real team lock held by the fixture.
  */
 import { mkdir, rm, writeFile } from 'node:fs/promises';
@@ -67,7 +67,7 @@ let member: ToolClientConnection;
 let team: TeamState;
 
 beforeEach(async () => {
-  root = createTemporaryFixtureRoot('xc-v01012-07-');
+  root = createTemporaryFixtureRoot('xc-authority-revalidation-');
   stateRoot = join(root, 'state');
   deps = { stateRoot, workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers'), XC_WAKE_ENABLED: 'false', XC_MEM_WAKE_GATE: 'off' } };
   team = newTeamState({ teamId: 'default', founderKey: 'lead', now: Date.now() });
@@ -145,7 +145,7 @@ async function atLockBoundary<T>(run: () => Promise<T>, change: () => Promise<vo
   }
 }
 
-describe('v0.10.12-07 steer authority revalidation', () => {
+describe('steer authority revalidation', () => {
   it('production relay refuses the former lead after transfer under the lock, with zero writes/wakes', async () => {
     const response = await atLockBoundary(() => relaySteer(lead), transfer);
     const wire = response as Awaited<ReturnType<typeof relaySteer>>;
@@ -178,7 +178,7 @@ describe('v0.10.12-07 steer authority revalidation', () => {
   });
 });
 
-describe('v0.10.12-07 compact object revalidation', () => {
+describe('compact object revalidation', () => {
   it('checkpoint_required revalidates before writing or waking; replacement sid is untouched', async () => {
     const replacementMark = Date.now() - 1_000;
     const response = await atLockBoundary(
