@@ -1095,61 +1095,108 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
       deps.env,
     );
     let wakeSummary: WakeSummary | undefined;
+    const wakeDisclosure = "[唤醒摘要未展示：预算余量不足]";
+    const bodyBudget = args.summary === "wake"
+      ? Math.max(0, budget.total - wakeDisclosure.length - 1)
+      : budget.total;
     const result = await readTimeline(engineLogFile(deps.stateRoot), {
       ...(args.limit !== undefined ? { limit: args.limit } : {}),
       ...(args.offset !== undefined ? { offset: args.offset } : {}),
-      budgetChars: budget.total,
+      budgetChars: bodyBudget,
     }, args.summary === "wake" ? (tail) => { wakeSummary = summarizeWakeTail(tail); } : undefined);
-    // v0.8.1（C3-B4）：文本视图控制字符清洗（JSON payload 保持原值）。
-    const lines = result.events.map(
-      (e) =>
-        `${new Date(e.ts).toISOString()} | ${timelineTextField(e.event)} | ${e.family} | ${timelineTextField(e.actor ?? "-")} | ${timelineTextField(e.taskId ?? "-")} | ${timelineTextField(e.summary)}`,
-    );
-    const parts: string[] = [
-      result.total === 0
-        ? "引擎日志暂无事件（engine.jsonl 空或不在尾部窗口内）。"
-        : `引擎事件（窗口内 ${result.total} 条，新→旧；本页 ${result.events.length} 条，offset ${result.offset}）：`,
-    ];
-    if (lines.length > 0) parts.push(lines.join("\n"));
-    if (result.truncated !== undefined) {
-      parts.push(
-        `[时间线已按注入预算（${budget.total} 字符）截断：本页 ${result.truncated.shown}/${result.truncated.total} 条`
-        + `——用 xc_overview({view:"timeline", offset:${result.truncated.shown}}) 续读]`
-        // v0.8.1（C3-B7）：位置游标语义披露——offset 是「自最新往回跳过 N 条」，
-        // 日志实时追加时跳号/重叠都可能发生（静态日志下精确）。
-        + `[续读 offset 为位置游标（自最新往回跳过 N 条）：期间若有新事件追加，可能跳号或重叠]`,
+    let visibleEventCount = result.events.length;
+    let includeTruncated = result.truncated !== undefined;
+    let includeOlderEventsOmitted = result.olderEventsOmitted === true;
+    let includeSkippedEvents = result.skippedEvents !== undefined && result.skippedEvents > 0;
+    const zeroRetained = wakeSummary !== undefined && budget.total < wakeDisclosure.length + 1;
+    if (zeroRetained) visibleEventCount = 0;
+    const visibleTruncated = (): typeof result.truncated => {
+      const dropped = result.events.length - visibleEventCount;
+      if (zeroRetained) {
+        return result.total > 0
+          ? { shown: result.offset, total: result.total, offset: result.offset, budgetChars: bodyBudget }
+          : undefined;
+      }
+      if (result.truncated !== undefined) {
+        return { ...result.truncated, shown: result.truncated.shown - dropped };
+      }
+      if (dropped > 0 && visibleEventCount < result.total) {
+        return { shown: result.offset + visibleEventCount, total: result.total, offset: result.offset, budgetChars: bodyBudget };
+      }
+      return undefined;
+    };
+    const renderBody = (): string => {
+      // v0.8.1（C3-B4）：文本视图控制字符清洗（JSON payload 保持原值）。
+      const lines = result.events.slice(0, visibleEventCount).map(
+        (e) =>
+          `${new Date(e.ts).toISOString()} | ${timelineTextField(e.event)} | ${e.family} | ${timelineTextField(e.actor ?? "-")} | ${timelineTextField(e.taskId ?? "-")} | ${timelineTextField(e.summary)}`,
       );
-    }
-    if (result.olderEventsOmitted === true) {
-      parts.push(
-        `[尾部窗口 ${result.tailWindowBytes ?? 0} 字节：更早事件未读入（olderEventsOmitted）`
-        + `——引擎日志无上界，时间线只保最近窗口]`,
-      );
-    }
-    // v0.8.1（C3-B3）：跳过披露——坏行/形状不符行不计入 total，此处显式留数。
-    if (result.skippedEvents !== undefined && result.skippedEvents > 0) {
-      parts.push(
-        `[窗口内 ${result.skippedEvents} 行未能归一化（坏行/缺 ts/缺 event）已跳过——total 只计成功事件]`,
-      );
-    }
-    let text = parts.join("\n");
+      const parts: string[] = [
+        result.total === 0
+          ? "引擎日志暂无事件（engine.jsonl 空或不在尾部窗口内）。"
+          : `引擎事件（窗口内 ${result.total} 条，新→旧；本页 ${visibleEventCount} 条，offset ${result.offset}）：`,
+      ];
+      if (lines.length > 0) parts.push(lines.join("\n"));
+      const truncated = visibleTruncated();
+      if (includeTruncated && truncated !== undefined) {
+        parts.push(
+          wakeSummary !== undefined && visibleEventCount === 0
+            ? `[时间线已按注入预算（${truncated.budgetChars} 字符）截断：本页 0/${truncated.total} 条——预算放不下任何一条完整事件行，本次没有可续读的位置]`
+            : `[时间线已按注入预算（${truncated.budgetChars} 字符）截断：本页 ${truncated.shown}/${truncated.total} 条`
+              + `——用 xc_overview({view:"timeline", offset:${truncated.shown}}) 续读]`
+              // v0.8.1（C3-B7）：位置游标语义披露——offset 是「自最新往回跳过 N 条」，
+              // 日志实时追加时跳号/重叠都可能发生（静态日志下精确）。
+              + `[续读 offset 为位置游标（自最新往回跳过 N 条）：期间若有新事件追加，可能跳号或重叠]`,
+        );
+      }
+      if (includeOlderEventsOmitted) {
+        parts.push(
+          `[尾部窗口 ${result.tailWindowBytes ?? 0} 字节：更早事件未读入（olderEventsOmitted）`
+          + `——引擎日志无上界，时间线只保最近窗口]`,
+        );
+      }
+      // v0.8.1（C3-B3）：跳过披露——坏行/形状不符行不计入 total，此处显式留数。
+      if (includeSkippedEvents) {
+        parts.push(
+          `[窗口内 ${result.skippedEvents} 行未能归一化（坏行/缺 ts/缺 event）已跳过——total 只计成功事件]`,
+        );
+      }
+      return parts.join("\n");
+    };
+    let text = renderBody();
     if (wakeSummary !== undefined) {
-      const remaining = Math.max(0, budget.total - text.length);
-      const rendered = renderWakeSummary(wakeSummary, Math.min(1000, remaining));
-      const disclosure = "[唤醒摘要未展示：预算余量不足]";
-      if (rendered.length + 1 <= remaining) text += `\n${rendered}`;
-      else if (disclosure.length + 1 <= remaining) text += `\n${disclosure}`;
-      else if (budget.total < disclosure.length + 1) text = disclosure.slice(0, budget.total);
-      else text = `${text.slice(0, Math.max(0, budget.total - disclosure.length - 1))}\n${disclosure}`;
+      if (budget.total < wakeDisclosure.length + 1) {
+        text = wakeDisclosure.slice(0, budget.total);
+      } else {
+        while (text.length > bodyBudget) {
+          if (visibleEventCount > 0) {
+            visibleEventCount -= 1;
+            if (result.truncated === undefined && visibleEventCount < result.total) includeTruncated = true;
+          }
+          else if (includeSkippedEvents) includeSkippedEvents = false;
+          else if (includeOlderEventsOmitted) includeOlderEventsOmitted = false;
+          else if (includeTruncated) includeTruncated = false;
+          else {
+            text = "";
+            break;
+          }
+          text = renderBody();
+        }
+        const remaining = Math.max(0, budget.total - text.length);
+        const rendered = renderWakeSummary(wakeSummary, Math.min(1000, remaining - 1));
+        if (rendered.length <= remaining - 1) text = text === "" ? rendered : `${text}\n${rendered}`;
+        else text = text === "" ? wakeDisclosure : `${text}\n${wakeDisclosure}`;
+      }
     }
+    const truncated = wakeSummary === undefined ? result.truncated : visibleTruncated();
     return okResult(wakeSummary === undefined ? text : text.slice(0, budget.total), {
-      count: result.events.length,
-      events: result.events,
+      count: wakeSummary === undefined ? result.events.length : visibleEventCount,
+      events: wakeSummary === undefined ? result.events : result.events.slice(0, visibleEventCount),
       total: result.total,
       offset: result.offset,
       limit: result.limit,
       ...(result.limitClamped !== undefined ? { limitClamped: result.limitClamped } : {}),
-      ...(result.truncated !== undefined ? { truncated: result.truncated } : {}),
+      ...(truncated !== undefined ? { truncated } : {}),
       ...(result.skippedEvents !== undefined ? { skippedEvents: result.skippedEvents } : {}),
       ...(result.tailWindowBytes !== undefined ? { tailWindowBytes: result.tailWindowBytes } : {}),
       ...(result.olderEventsOmitted !== undefined ? { olderEventsOmitted: result.olderEventsOmitted } : {}),

@@ -287,11 +287,12 @@ describe("xc_overview timeline summary=wake", () => {
     expect(text.length).toBeLessThanOrEqual(2000);
     expect(text).toContain("[唤醒摘要未展示：预算余量不足]");
   });
-  it("余量连短披露都不够时裁正文并保留短披露", async () => {
+  it("正文适配后摘要仍可完整展示", async () => {
     deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "2000", XC_INJECT_TOTAL_CHARS: "2000" };
     const text = textOf(await viewWithBodyLength(1990, 700, true));
     expect(text.length).toBeLessThanOrEqual(2000);
-    expect(text).toContain("[唤醒摘要未展示：预算余量不足]");
+    expect(text).toContain("唤醒失败归并（");
+    expect(text).not.toContain("[唤醒摘要未展示：预算余量不足]");
   });
   it("总预算为 20 时仍保留短披露", async () => {
     deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "20", XC_INJECT_TOTAL_CHARS: "20" };
@@ -316,11 +317,11 @@ describe("xc_overview timeline summary=wake", () => {
     expect(text).not.toMatch(/^\n/);
     expect(text.endsWith("]")).toBe(true);
   });
-  it("总预算为短披露长度加 1 时保留原分支的前导换行", async () => {
+  it("总预算为短披露长度加 1 时正文为空且不加前导换行", async () => {
     deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "17", XC_INJECT_TOTAL_CHARS: "17" };
     await writeLog([{ ts: 1, event: "wake-deferred", teamId: "default", to: "alice", reason: "capacity-red", nonce: "n1" }]);
     const text = textOf(await view({ view: "timeline", summary: "wake" }));
-    expect(text).toBe("\n[唤醒摘要未展示：预算余量不足]");
+    expect(text).toBe("[唤醒摘要未展示：预算余量不足]");
   });
   it("摘要上限大于文本长度时不披露截断，默认渲染不设上限", async () => {
     deps.env = { ...deps.env, XC_INJECT_ITEM_CHARS: "1000", XC_INJECT_TOTAL_CHARS: "1000" };
