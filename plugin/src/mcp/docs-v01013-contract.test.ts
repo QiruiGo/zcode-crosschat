@@ -264,9 +264,13 @@ describe('public document contracts', () => {
     const disclosureStart = docs.approvalDecision.indexOf('export function approvalOperationDisclosure');
     if (disclosureStart >= 0) {
       const disclosure = docs.approvalDecision.slice(disclosureStart, docs.approvalDecision.indexOf('\n}', disclosureStart));
-      for (const field of ['ledger.state', 'ledger.decidedAt', 'ledger.decidedBy', 'ledger.decisionSource', 'ledger.reviewOperation?.operationId']) {
+      expect(disclosure).toContain('const operation = ledger.reviewOperation');
+      for (const field of ['ledger.state', 'ledger.decidedAt', 'ledger.decidedBy', 'ledger.decisionSource']) {
         expect(disclosure).toContain(field);
       }
+      expect(disclosure).toContain('operation.operationId !== (approval.reviewOperationId ?? operation.operationId)');
+      expect(disclosure).toContain('return { ledgerPendingRecovery: true }');
+      expect(disclosure).toContain('return operation.receiptConfirmed');
     }
   });
 
