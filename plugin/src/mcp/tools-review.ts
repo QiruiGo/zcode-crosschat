@@ -47,7 +47,7 @@ import {
   type ApprovalFile,
 } from "../core/toolapproval.js";
 import { buildApprovalResult, isSafeToolIdentifier, safeToolIdentifier, safeToolRequestReason } from "../core/toolrelay.js";
-import { planApprovalDecision } from "../core/approval-decision.js";
+import { approvalOperationDisclosure, planApprovalDecision } from "../core/approval-decision.js";
 import { checkToolRequestBinding, recoverLandedGateReceipt } from "../core/toolgate.js";
 import { renderReviewSummary } from "./peer-services.js";
 import { getPeerServices } from "./peer-services.js";
@@ -188,11 +188,16 @@ async function assertApprovalFileUnchanged(
 }
 
 
-function approvalPlanError(requestId: string, reason: 'approval_window_closed' | 'approval_decision_conflict' | 'approval_window_exceeds_request' | 'request_already_finalized', notificationPending = false): ToolError {
-  if (notificationPending) {
+function approvalPlanError(requestId: string, reason: 'approval_window_closed' | 'approval_decision_conflict' | 'approval_window_exceeds_request' | 'request_already_finalized', notificationPending = false, decisionCommitted = false): ToolError {
+  if (decisionCommitted) {
     return new ToolError({
-      error: 'approval_notification_pending', requestId, decisionCommitted: true, notificationPending: true,
-      message: `the decision for tool-transfer request "${requestId}" is committed, but its approval_result notification is not confirmed; the approval window is closed, so do not renew it`,
+      error: notificationPending ? 'approval_notification_pending' : reason,
+      requestId,
+      decisionCommitted: true,
+      ...(notificationPending ? { notificationPending: true } : {}),
+      message: notificationPending
+        ? `the decision for tool-transfer request "${requestId}" is committed, but its notification is not confirmed and the window is closed; no historical success receipt will be sent — ask the requester to send a fresh request`
+        : `the decision for tool-transfer request "${requestId}" is committed and its notification was already confirmed; the window is closed, so no new receipt will be sent`,
     });
   }
   if (reason === 'request_already_finalized') {
@@ -673,7 +678,7 @@ async function handleApprovalDecision(
         ttlMs: requestedTtl,
         now: checkedAt,
       });
-      if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true);
+      if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true, plan.kind === 'closed' && plan.decisionCommitted === true);
       let ttlMs: number;
       let expiresAt: number;
       let clamped: boolean;
@@ -758,6 +763,17 @@ async function handleApprovalDecision(
     // The approval-file read is asynchronous: an expired window no longer requires lead revocation.
     const deniedAt = Date.now();
     if (ledger.expiresAt <= deniedAt) {
+      if (approvalRead.status === 'ok'
+        && approvalRead.approval.requestId === requestId
+        && approvalRead.approval.decision === 'denied'
+        && approvalRead.approval.approvedBy === me.agentKey
+        && approvalRead.approval.tool === ledger.tool
+        && approvalRead.approval.note === args.note) {
+        const disclosure = approvalOperationDisclosure(approvalRead.approval, ledger);
+        if (disclosure !== undefined) {
+          throw approvalPlanError(requestId, 'approval_window_closed', disclosure.notificationPending === true, true);
+        }
+      }
       throw new ToolError({
         error: "approval_window_closed",
         requestId,
@@ -789,7 +805,7 @@ async function handleApprovalDecision(
       note: args.note,
       now: decidedAt,
     });
-    if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true);
+    if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true, plan.kind === 'closed' && plan.decisionCommitted === true);
     const existing = plan.kind === 'recover' || plan.kind === 'replay' ? plan.approval : undefined;
     if (existing !== undefined) decidedAt = existing.decidedAt;
     const initialApproval = existing ?? buildApprovalFile({
