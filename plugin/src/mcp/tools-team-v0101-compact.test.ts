@@ -52,7 +52,7 @@ import { readTeam, writeTeam } from "../core/teamstate.js";
 import { checkpointFile, engineLogFile, lockFile, teamLockNames } from "../core/paths.js";
 import { checkpointStamp } from "../core/checkpoint.js";
 import { LockBusyError, sessionTurnLockName } from "../core/lock.js";
-import { appendMailbox, createMessage, readMailbox } from "../core/mailbox.js";
+import { appendMailbox, createMessage, readCurrentMailbox, readMailbox } from "../core/mailbox.js";
 import { readJsonl } from "../core/jsonl.js";
 import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome } from "../engine/compact.js";
 import { attemptWake } from "../engine/wake.js";
@@ -450,10 +450,36 @@ describe("v0.10.1 G-26：checkpoint_required 闸（唤醒去落检查点，不�
     expect(wakeCall.ticket).toContain("保持空闲");
     expect(mail[0]!.content).toContain('xc_team({action:"checkpoint"');
     expect(mail[0]!.content).toContain("保持空闲");
+    expect(mail[0]!.content).toContain("完成状态由主控读取");
+    expect(mail[0]!.content).toContain("下次正常回合");
+    expect(mail[0]!.content).not.toContain("完成后会再通知你");
     // 审计：member-compact-checkpoint-required
     const events = auditOf(await auditEvents(), "member-compact-checkpoint-required");
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ name: "m1", by: "ldr1", delivered: "wake", checkpointOwnership: "none", maxAgeMinutes: 30 });
+  });
+
+  it.each([
+    ["replacement session", { sessionId: "sess_replacement" }],
+    ["replacement supply", { provisionAttemptId: "replacement-supply" }],
+    ["missing row", null],
+  ] as const)("7i. a stale checkpoint request is retained in history but discarded for a %s", async (_label, replacement) => {
+    await compact("m1");
+    const mail = await mailboxOf("m1");
+    expect(mail).toHaveLength(1);
+    if (replacement === null) {
+      const team = await readTeam(stateRoot, "default");
+      team!.members = team!.members.filter((row) => row.key !== "m1");
+      await writeTeam(stateRoot, team!);
+    } else {
+      await patchMember("m1", replacement);
+    }
+    const ordinary = createMessage("ldr1", "m1", "ordinary current mail");
+    await appendMailbox(stateRoot, "default", "m1", ordinary);
+    const current = await readCurrentMailbox(stateRoot, "default", "m1");
+    expect(current.map((message) => message.id)).toEqual([ordinary.id]);
+    const retained = await readMailbox(stateRoot, "default", "m1");
+    expect(retained.find((message) => message.id === mail[0]!.id)?.discardedAt).toEqual(expect.any(Number));
   });
 
   it("7b. 检查点超龄（> XC_COMPACT_CHECKPOINT_MAX_AGE_MIN）同闸；env 可调窗；非法 env 回落缺省", async () => {

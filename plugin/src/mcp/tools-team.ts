@@ -3464,9 +3464,9 @@ export async function handleTeamCompact(
       const wakeText =
         `主控 ${me.agentKey} 要求你立刻执行 xc_team({action:"checkpoint", note:"<当前进度与下一步>"}) 落一份新检查点。\n`
         + `背景：主控准备压缩你的上下文（xc_team compact）。压缩说明将按：${instructions}\n`
-        + "落完检查点后保持空闲、不要领取新任务；主控看到你回到空闲后会压缩你的上下文，完成后会再通知你。";
+        + "落完检查点后保持空闲、不要领取新任务；主控看到你回到空闲后会压缩你的上下文。完成状态由主控读取（拉取式），不会另发完成通知；请在下次正常回合按需核对状态。";
       // No checkpoint instruction may outlive the exact preflight supply.
-      const message = createMessage(me.agentKey, key, wakeText, { deliveryClaimedAt: now });
+      const message = createMessage(me.agentKey, key, wakeText, { deliveryClaimedAt: now, compactTarget: target });
       await withTeamLock(stateRoot, me.teamId, async () => {
         const lockedTeam = await readTeam(stateRoot, me.teamId);
         if (lockedTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });

@@ -5029,6 +5029,15 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       }
       const currentTeam = await readTeam(stateRoot, req.teamId);
       const holder = currentTeam?.members.find((member) => member.key === toKey);
+      if (req.compactTarget !== undefined
+        && (!compactWakeTargetMatches(holder, req.compactTarget)
+          || (holder?.state !== undefined && holder.state !== "ready"))) {
+        await logEngineEvent(stateRoot, {
+          event: "wake-skipped", reason: "compact-target-changed",
+          scene: req.reason, teamId: req.teamId, to: toKey,
+        });
+        return { kind: "abandoned" };
+      }
       if (holder !== undefined && holder.sessionId !== "" && holder.sessionId !== req.toSessionId) {
         await logEngineEvent(stateRoot, { event: "wake-abandoned-rebound", teamId: req.teamId, to: toKey });
         return { kind: "abandoned" };

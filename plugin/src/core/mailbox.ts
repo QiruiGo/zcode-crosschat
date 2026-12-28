@@ -155,7 +155,7 @@ export function createMessage(
   from: string,
   to: string,
   content: string,
-  extra: Partial<Pick<TeamMessage, 'taskId' | 'attemptId' | 'sourceTaskId' | 'sourceAttemptId' | 'sourceTaskStatus' | 'deliveryClaimedAt' | 'origin' | 'originSessionId' | 'urgent' | 'interrupt' | 'replyTo'>> = {},
+  extra: Partial<Pick<TeamMessage, 'taskId' | 'attemptId' | 'sourceTaskId' | 'sourceAttemptId' | 'sourceTaskStatus' | 'deliveryClaimedAt' | 'origin' | 'originSessionId' | 'urgent' | 'interrupt' | 'replyTo' | 'compactTarget'>> = {},
 ): TeamMessage {
   return { id: randomUUID(), from, to, content, ts: Date.now(), ...extra };
 }
@@ -275,6 +275,14 @@ export async function countPendingInterrupts(
  */
 export function isCurrentMail(team: TeamState, message: TeamMessage): boolean {
   if (message.discardedAt !== undefined) return false;
+  if (message.compactTarget !== undefined) {
+    const target = message.compactTarget;
+    const holder = team.members.find((member) => member.key === target.key);
+    if (holder === undefined || holder.key !== target.key || holder.sessionId !== target.sessionId
+      || holder.joinedAt !== target.joinedAt || holder.provisionedAt !== target.provisionedAt
+      || holder.provisionAttemptId !== target.provisionAttemptId
+      || (holder.state !== undefined && holder.state !== 'ready')) return false;
+  }
   if (message.sourceAttemptId !== undefined
     && !team.tasks.some((task) => task.id === message.sourceTaskId
       && task.attemptId === message.sourceAttemptId

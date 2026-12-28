@@ -417,6 +417,15 @@ export interface MessageRef {
   note?: string;
 }
 
+/** Exact member identity captured by a compact checkpoint request. */
+export interface CompactTargetIdentity {
+  key: string;
+  sessionId: string;
+  joinedAt?: number;
+  provisionedAt?: number;
+  provisionAttemptId?: string;
+}
+
 /**
  * One mailbox message (one JSONL line in `inbox/<agentKey>.jsonl`,
  * DESIGN.md §2.4). Fields that dsh leaves absent are absent here too; the
@@ -467,6 +476,8 @@ export interface TeamMessage {
   wakeDeferred?: "recipient-turn-running";
   /** v0.10.4: first Stop interception time; hooks never write readAt. */
   guardAt?: number;
+  /** v0.10.13: exact compact object; stale checkpoint requests never transfer to a replacement. */
+  compactTarget?: CompactTargetIdentity;
   /** v0.9.1（G-10）：随消息传递的文件引用（可选）——只传路径与 sha256，不内联内容；
    *  读取面渲染「用 Read 打开该路径」提示（PROTOCOL §15.1）。absent=无引用。 */
   refs?: MessageRef[];
@@ -710,6 +721,7 @@ export function isTeamMessage(value: unknown): value is TeamMessage {
   // v0.9.1（G-10）：refs 宽容增量——旧记录缺省照读；在场时必须是数组且每条含非空
   // path（interrupt 同款纪律：取值非法整行拒绝，不做静默裁剪）。
   const refs = absent(value['refs']);
+  const compactTarget = absent(value['compactTarget']);
   return (
     isNonBlankString(value['id'])
     && isNonBlankString(value['from'])
@@ -740,6 +752,12 @@ export function isTeamMessage(value: unknown): value is TeamMessage {
     && (value['wakeDeferred'] === undefined || value['wakeDeferred'] === 'recipient-turn-running')
     && absentOrFinite(value['guardAt'])
     && (refs === undefined || isMessageRefList(refs))
+    && (compactTarget === undefined || (isRecord(compactTarget)
+      && isNonBlankString(compactTarget['key'])
+      && isNonBlankString(compactTarget['sessionId'])
+      && absentOrFinite(compactTarget['joinedAt'])
+      && absentOrFinite(compactTarget['provisionedAt'])
+      && absentOrString(compactTarget['provisionAttemptId'])))
   );
 }
 
@@ -802,6 +820,15 @@ export function normalizeMessage(value: TeamMessage): TeamMessage {
   if (typeof value.replyToFrom === 'string') out.replyToFrom = value.replyToFrom;
   if (typeof value.replyToExcerpt === 'string') out.replyToExcerpt = value.replyToExcerpt;
   if (value.wakeDeferred === 'recipient-turn-running') out.wakeDeferred = value.wakeDeferred;
+  if (isRecord(value.compactTarget)) {
+    out.compactTarget = {
+      key: value.compactTarget.key,
+      sessionId: value.compactTarget.sessionId,
+      ...(typeof value.compactTarget.joinedAt === 'number' ? { joinedAt: value.compactTarget.joinedAt } : {}),
+      ...(typeof value.compactTarget.provisionedAt === 'number' ? { provisionedAt: value.compactTarget.provisionedAt } : {}),
+      ...(typeof value.compactTarget.provisionAttemptId === 'string' ? { provisionAttemptId: value.compactTarget.provisionAttemptId } : {}),
+    };
+  }
   if (typeof value.guardAt === 'number' && Number.isFinite(value.guardAt)) out.guardAt = value.guardAt;
   // v0.9.1（G-10）：refs 宽容拷贝（数组原样保留——形状已由 isTeamMessage 把关；
   // 条目内的可选串缺省归 absent，与 originSessionId 同口径）。

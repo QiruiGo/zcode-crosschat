@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
-import type { TeamMessage } from '../core/types.js';
+import type { TeamMessage, TeamState } from '../core/types.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { deleteMailboxMessagesLocked } from '../core/mailbox.js';
 import { withTeamLock } from '../core/lock.js';
@@ -235,6 +235,38 @@ describe('retry eligibility', () => {
     expect(samples).toBeGreaterThanOrEqual(2);
     expect(captured).toHaveLength(1);
     expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('message-not-deliverable');
+  });
+  it.each([
+    ['missing row', (row: TeamState['members'][number]): TeamState['members'][number] | undefined => undefined],
+    ['failed state', (row: TeamState['members'][number]): TeamState['members'][number] => ({ ...row, state: 'failed' as const })],
+    ['replacement key', (row: TeamState['members'][number]): TeamState['members'][number] => ({ ...row, key: 'replacement' })],
+    ['replacement session', (row: TeamState['members'][number]): TeamState['members'][number] => ({ ...row, sessionId: 'sid-replacement' })],
+    ['replacement supply', (row: TeamState['members'][number]): TeamState['members'][number] => ({ ...row, provisionAttemptId: 'replacement-supply' })],
+    ['replacement join time', (row: TeamState['members'][number]): TeamState['members'][number] => ({ ...row, joinedAt: row.joinedAt + 1 })],
+    ['replacement provision time', (row: TeamState['members'][number]): TeamState['members'][number] => ({ ...row, provisionedAt: 123 })],
+  ] as const)('the first compact ticket revalidates the full target after capacity sampling: %s', async (_label, replace) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const target = { key: 'b', sessionId: 'sid-b', joinedAt: team.members[1]!.joinedAt };
+    const captured: SpawnResumeOptions[] = [];
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      const replacement = replace(team.members[1]!);
+      if (replacement === undefined) team.members.splice(1, 1);
+      else team.members[1] = replacement;
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    request.reason = 'compact-checkpoint';
+    request.compactTarget = target;
+    const result = await attemptWake(request);
+    expect(samples).toBe(1);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+    expect(events().some((event) => event['event'] === 'wake-skipped' && event['reason'] === 'compact-target-changed')).toBe(true);
   });
   it('the primary wake also rejects a same-session replacement supply generation', async () => {
     const id = await seed();
