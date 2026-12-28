@@ -162,7 +162,7 @@ export class ToolRequestListUnavailableError extends Error {
 
 type ToolRequestUnreadable = 'shape-mismatch' | 'unparseable-json' | 'read-failed';
 
-async function readToolRequestStatus(
+export async function readToolRequestStatus(
   stateRoot: string,
   requestId: string,
 ): Promise<{ ledger?: ToolRequestLedger; unreadable?: ToolRequestUnreadable }> {
@@ -270,7 +270,7 @@ export async function hasToolResultHistory(
 
 /** 变更提交遇到不可读台账时显式失败，不能与文件缺失或 mutate 放弃混同。 */
 export class ToolRequestUpdateUnavailableError extends Error {
-  constructor(readonly reason: ToolRequestUnreadable) {
+  constructor(readonly reason: ToolRequestUnreadable, readonly requestId?: string) {
     super(`tool request ledger update unavailable: ${reason}`);
     this.name = 'ToolRequestUpdateUnavailableError';
   }
@@ -279,23 +279,24 @@ export class ToolRequestUpdateUnavailableError extends Error {
 /**
  * 读改写一条台账（mutate 返回 undefined = 放弃本次写入）。
  * 返回写入后的台账；文件缺失 → undefined。审批文件已落盘的调用方使用
- * failOnUnreadable，使读取故障显式失败，以便披露半提交而不是宣布成功。
+ * failOnUnreadable，使读取故障显式失败，以便披露半提交而不是宣布成功；
+ * requireMutation 使 mutate 放弃也返回 undefined，供审批提交确认本次确实迁移。
  */
 export async function updateToolRequest(
   stateRoot: string,
   requestId: string,
   mutate: (ledger: ToolRequestLedger) => ToolRequestLedger | undefined,
-  options: { failOnUnreadable?: boolean } = {},
+  options: { failOnUnreadable?: boolean; requireMutation?: boolean } = {},
 ): Promise<ToolRequestLedger | undefined> {
   const current = await readToolRequestStatus(stateRoot, requestId);
   if (current.unreadable !== undefined) {
     await logEngineEvent(stateRoot, { event: 'tool-ledger-unreadable', requestId, reason: current.unreadable });
-    if (options.failOnUnreadable === true) throw new ToolRequestUpdateUnavailableError(current.unreadable);
+    if (options.failOnUnreadable === true) throw new ToolRequestUpdateUnavailableError(current.unreadable, requestId);
     return undefined;
   }
   if (current.ledger === undefined) return undefined;
   const next = mutate(current.ledger);
-  if (next === undefined) return current.ledger;
+  if (next === undefined) return options.requireMutation === true ? undefined : current.ledger;
   await writeFileAtomic(toolRequestFile(stateRoot, requestId), JSON.stringify(next, null, 2));
   return next;
 }

@@ -32,7 +32,7 @@ import { acceptHeldMessages, discardHeldMessages, readHeldMessages } from "../co
 import { appendMailboxLocked, createMessage } from "../core/mailbox.js";
 import { leadKeyOf, readTeam } from "../core/teamstate.js";
 import { approvalsFile } from "../core/paths.js";
-import { appendGateReceiptMessageId, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, updateToolRequest, type ToolRequestLedger, type ToolRequestState } from "../core/toolledger.js";
+import { appendGateReceiptMessageId, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, ToolRequestUpdateUnavailableError, updateToolRequest, type ToolRequestLedger, type ToolRequestState } from "../core/toolledger.js";
 import {
   approvalFilePresence,
   buildApprovalFile,
@@ -178,7 +178,7 @@ async function commitApprovalDecision(
 ): Promise<ToolRequestLedger> {
   let next: ToolRequestLedger | undefined;
   try {
-    next = await updateToolRequest(stateRoot, requestId, mutate, { failOnUnreadable: true });
+    next = await updateToolRequest(stateRoot, requestId, mutate, { failOnUnreadable: true, requireMutation: true });
   } catch {
     throw approvalHalfCommit(requestId, approvalFile, previous);
   }
@@ -435,7 +435,7 @@ async function handleApprovalDecision(
     const next = await commitApprovalDecision(
       stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, (l) =>
         !isApprovalAnswered(l)
-          && (l.state === "pending" || l.state === "approved" || l.state === "refused")
+          && (l.state === "pending" || l.state === "approved" || l.state === "refused" || l.state === "denied")
           ? {
             ...l,
             state: "denied",
@@ -572,7 +572,7 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
         : "legacy custom approval path: file-track repair is required; the tool track neither writes nor migrates it",
       ...(pathInvalid ? {
         ...(typeof l.approvalFile === 'string' ? { approvalFile: l.approvalFile } : {}),
-        approvalPathCanonical: false,
+        approvalPathCanonical: l.approvalFileInvalid !== true && canonicalPath,
         approvalPathStatus: 'malformed',
       } : legacyRead !== undefined ? {
         approvalFile: l.approvalFile,
@@ -819,6 +819,14 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
 /** 兼容出口：runCore 错误映射（旧 guards.test 直接驱动的同款口径）。 */
 export function mapReviewError(err: unknown): ToolResult {
   if (err instanceof LockBusyError) return errorResult(err.toStructured());
+  if (err instanceof ToolRequestUpdateUnavailableError) {
+    return errorResult({
+      error: 'approval_ledger_unavailable',
+      requestId: err.requestId,
+      approvalFileWritten: false,
+      message: 'the tool request ledger could not be verified before the approval decision; no decision was written, retry after storage is available',
+    });
+  }
   return mapToolError(err);
 }
 

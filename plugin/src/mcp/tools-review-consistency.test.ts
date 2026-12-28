@@ -1,4 +1,4 @@
-import { readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, toolPayload, type ToolClientConnection } from '../test-setup/mcp-client.js';
@@ -10,14 +10,17 @@ import { approvalsFile, engineLogFile, toolRequestFile } from '../core/paths.js'
 import { readJsonl } from '../core/jsonl.js';
 import * as approval from '../core/toolapproval.js';
 
-const ledgerIo = vi.hoisted(() => ({ fail: false }));
+const ledgerIo = vi.hoisted(() => ({ fail: false, reads: 0, failAtRead: 0 }));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...original,
     readFile: vi.fn(async (file: unknown, options: unknown) => {
-      if (ledgerIo.fail && String(file).replaceAll('\\', '/').endsWith('/toolrequests/req-consistency.json')) {
-        throw Object.assign(new Error('ledger io failure'), { code: 'EIO' });
+      if (String(file).replaceAll('\\', '/').endsWith('/toolrequests/req-consistency.json')) {
+        ledgerIo.reads += 1;
+        if (ledgerIo.fail || ledgerIo.failAtRead === ledgerIo.reads) {
+          throw Object.assign(new Error('ledger io failure'), { code: 'EIO' });
+        }
       }
       return await (original.readFile as (path: unknown, opts: unknown) => Promise<unknown>)(file, options);
     }),
@@ -55,6 +58,8 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   ledgerIo.fail = false;
+  ledgerIo.reads = 0;
+  ledgerIo.failAtRead = 0;
   await Promise.all(clients.map((client) => client.close()));
   await rm(root, { recursive: true, force: true });
 });
@@ -132,6 +137,69 @@ describe('approval commit consistency', () => {
       return JSON.parse(entry.content).type === 'approval_result';
     })).toHaveLength(1);
     expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('aborts before writing when the pending receipt check hits a transient ledger EIO', async () => {
+    const receiptId = await seed(true);
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const beforeMail = (await readMailbox(stateRoot, 'default', 'a')).map((entry) => entry.id);
+    ledgerIo.reads = 0;
+    ledgerIo.failAtRead = 2;
+    let response: Awaited<ReturnType<typeof callToolWithWire>>;
+    try {
+      response = await callToolWithWire(clients[2]!, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
+    } finally {
+      ledgerIo.failAtRead = 0;
+    }
+    expect(ledgerIo.reads).toBe(2);
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'approval_ledger_unavailable', requestId: REQUEST, approvalFileWritten: false,
+    });
+    await expect(readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    expect((await readMailbox(stateRoot, 'default', 'a')).map((entry) => entry.id)).toEqual(beforeMail);
+    expect(await successAudits()).toEqual([]);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'pending', gateReceiptPendingMessageId: receiptId });
+  });
+
+  it('marks a non-string approvalFile malformed without reading it as a canonical file', async () => {
+    await seed();
+    const ledger = JSON.parse(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
+    ledger['approvalFile'] = 123;
+    await writeFile(toolRequestFile(stateRoot, REQUEST), JSON.stringify(ledger), 'utf8');
+    const presence = vi.spyOn(approval, 'approvalFilePresence');
+    const listed = await callToolWithWire(clients[0]!, 'xc_review', { action: 'list', axis: 'approval' });
+    expect(listed.result.isError).not.toBe(true);
+    const row = (toolPayload(listed.result)['rows'] as Array<Record<string, unknown>>)[0];
+    expect(row).toMatchObject({
+      requestId: REQUEST, approvable: false, bindingReason: 'invalid_approval_path',
+      approvalPathCanonical: false, approvalPathStatus: 'malformed',
+    });
+    expect(row).not.toHaveProperty('approvalFile');
+    expect(presence).not.toHaveBeenCalled();
+    const rejected = await callToolWithWire(clients[2]!, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
+    expect(toolPayload(rejected.result)).toMatchObject({ error: 'invalid_approval_path', requestId: REQUEST });
+    await expect(readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'pending', approvalFileInvalid: true });
+  });
+
+  it('keeps a canonical approval path canonical when a directory occupies the file location', async () => {
+    await seed();
+    await mkdir(approvalsFile(stateRoot, REQUEST), { recursive: true });
+    const listed = await callToolWithWire(clients[0]!, 'xc_review', { action: 'list', axis: 'approval' });
+    expect(listed.result.isError).not.toBe(true);
+    const row = (toolPayload(listed.result)['rows'] as Array<Record<string, unknown>>)[0];
+    expect(row).toMatchObject({
+      requestId: REQUEST, approvable: false, bindingReason: 'invalid_approval_path',
+      approvalPathCanonical: true, approvalPathStatus: 'malformed',
+    });
+    expect(row?.['approveHow']).not.toContain('legacy');
+    const text = JSON.stringify(listed.result);
+    expect(text).not.toContain('legacy');
+    const rejected = await callToolWithWire(clients[2]!, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
+    expect(toolPayload(rejected.result)).toMatchObject({ error: 'invalid_approval_path', requestId: REQUEST });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'pending' });
   });
 
   it('lists a row as lapsed when approval reading crosses the request window', async () => {

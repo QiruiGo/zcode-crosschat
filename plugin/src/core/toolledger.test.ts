@@ -215,6 +215,22 @@ describe('toolledger v0.7: 终态清理（7 天）', () => {
 // ---------------------------------------------------------------------------
 
 describe('toolledger v0.7.2 (B-02): 过期迁移只有一个赢家', () => {
+  it('updateToolRequest can require an actual same-state decision migration', async () => {
+    await createToolRequest(stateRoot, ledger({
+      state: 'denied', decidedBy: 'aye', decidedAt: 900_000, decisionReason: 'first deny',
+    }));
+    const abandoned = await updateToolRequest(stateRoot, 'r-001', () => undefined, { requireMutation: true });
+    expect(abandoned).toBeUndefined();
+    expect((await readToolRequest(stateRoot, 'r-001'))?.decidedBy).toBe('aye');
+    const migrated = await updateToolRequest(stateRoot, 'r-001', (current) => ({
+      ...current, decidedBy: 'lead', decidedAt: 1_000_001, decisionReason: 'second deny',
+    }), { requireMutation: true });
+    expect(migrated).toMatchObject({
+      state: 'denied', decidedBy: 'lead', decidedAt: 1_000_001, decisionReason: 'second deny',
+    });
+    expect(await readToolRequest(stateRoot, 'r-001')).toEqual(migrated);
+  });
+
   it('transitionToolRequest：闸命中才写才返回；未命中不写不返回', async () => {
     await createToolRequest(stateRoot, ledger());
     const first = await transitionToolRequest(stateRoot, 'r-001', ['pending'], (l) => ({ ...l, state: 'expired', decidedAt: 2_000_000 }));

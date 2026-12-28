@@ -23,6 +23,7 @@ import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { readMailbox, appendMailboxLocked, createMessage } from '../core/mailbox.js';
 import { readToolRequest, toolRequestFingerprint } from '../core/toolledger.js';
 import { readApprovalFile } from '../core/toolapproval.js';
+import { readJsonl } from '../core/jsonl.js';
 import { approvalsFile, engineLogFile, inboxFile, toolRequestFile } from '../core/paths.js';
 import { handleReview, mapReviewError } from './tools-review.js';
 
@@ -122,6 +123,41 @@ describe('xc_review v0.7: axis approval 待批清单', () => {
   it('空清单 → 零行（不缺省炸）', async () => {
     const result = await review( { action: 'list', axis: 'approval' }, 'conn-bee');
     expect(payloadOf(result)['count']).toBe(0);
+  });
+});
+
+describe('xc_review approval decision replacement', () => {
+  it('replaces a previous deny with the second member decision in the file, ledger, and receipt', async () => {
+    await seedRequest();
+    const first = await review({ action: 'deny', axis: 'approval', id: REQUEST_ID, note: '第一次拒绝' }, 'conn-aye');
+    expect(first.isError, JSON.stringify(payloadOf(first))).not.toBe(true);
+    const firstDecidedAt = (await readToolRequest(stateRoot, REQUEST_ID))?.decidedAt;
+    vi.spyOn(Date, 'now').mockReturnValue(NOW + 1_000);
+    const second = await review({ action: 'deny', axis: 'approval', id: REQUEST_ID, note: '第二次拒绝' }, 'conn-lead');
+    expect(second.isError, JSON.stringify(payloadOf(second))).not.toBe(true);
+    expect(payloadOf(second)).toMatchObject({ decision: 'denied', approvedBy: 'lead', ledgerState: 'denied' });
+    const file = await readApprovalFile(stateRoot, REQUEST_ID);
+    expect(file.status).toBe('ok');
+    if (file.status !== 'ok') return;
+    expect(file.approval).toMatchObject({
+      decision: 'denied', approvedBy: 'lead', decidedAt: NOW + 1_000, note: '第二次拒绝',
+    });
+    expect(file.approval.decidedAt).not.toBe(firstDecidedAt);
+    expect(await readToolRequest(stateRoot, REQUEST_ID)).toMatchObject({
+      state: 'denied', decidedBy: 'lead', decisionReason: '第二次拒绝', decidedAt: file.approval.decidedAt,
+    });
+    const results = (await readMailbox(stateRoot, 'default', 'bee'))
+      .map((entry) => JSON.parse(entry.content) as Record<string, unknown>)
+      .filter((frame) => frame['type'] === 'approval_result');
+    expect(results).toHaveLength(2);
+    expect(results[1]).toMatchObject({ requestId: REQUEST_ID, decision: 'denied', decidedBy: 'lead' });
+    const events = await readJsonl<Record<string, unknown>>(
+      engineLogFile(stateRoot), (value): value is Record<string, unknown> => !!value && typeof value === 'object',
+    );
+    expect(events.filter((event) => event['event'] === 'tool-approval')).toHaveLength(2);
+    expect(events.filter((event) => event['event'] === 'tool-approval')[1]).toMatchObject({
+      requestId: REQUEST_ID, decision: 'denied', approvedBy: 'lead',
+    });
   });
 });
 

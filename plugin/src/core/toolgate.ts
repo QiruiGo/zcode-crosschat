@@ -31,6 +31,8 @@ import {
   appendGateReceiptMessageId,
   createToolRequest,
   readToolRequest,
+  readToolRequestStatus,
+  ToolRequestUpdateUnavailableError,
   toolRequestFingerprint,
   transitionToolRequest,
   updateToolRequest,
@@ -140,7 +142,12 @@ export async function checkToolRequestBinding(
  * 本函数不写台账，批准窗最终判断前调用不会产生关窗写账。
  */
 export async function recoverLandedGateReceipt(stateRoot: string, teamId: string, requestId: string): Promise<string | undefined> {
-  const ledger = await readToolRequest(stateRoot, requestId);
+  const result = await readToolRequestStatus(stateRoot, requestId);
+  if (result.unreadable !== undefined) {
+    await logEngineEvent(stateRoot, { event: 'tool-ledger-unreadable', requestId, reason: result.unreadable });
+    throw new ToolRequestUpdateUnavailableError(result.unreadable, requestId);
+  }
+  const ledger = result.ledger;
   const pending = ledger?.gateReceiptPendingMessageId;
   if (ledger === undefined || pending === undefined) return undefined;
   const history = await readMailbox(stateRoot, teamId, ledger.from);
