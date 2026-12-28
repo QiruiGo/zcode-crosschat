@@ -50,3 +50,22 @@
 - **测试环境默认关容量闸**：vitest 配置注入 `XC_MEM_WAKE_GATE=off`。经 `process.env` 读闸的路径（钩子真入口、真实子进程）由它统一覆盖；显式传 env 的用例在各自请求 env 里声明闸状态（不带该键即闸开）。原因：单元测试不得依赖宿主当时的可用内存——可用内存跌破 15% 预警线时唤醒路径会静默降级 mailbox，同机跑点别的任务就把套件染红。容量闸专项用例显式打开：请求 env 不带该键（闸开）并注入红/绿容量样本成对断言「内存红 → 只入箱」与「内存充足 → 照常唤醒」（见 `plugin/src/engine/wake-v092-capacity.test.ts`、`plugin/src/engine/watchdog.test.ts` 容量闸锚点）。
 - **时间敏感用例红了怎么判**：先单独重跑该文件（`npx vitest run <文件>`）。稳定红是真问题，按回归修；单独跑绿、只在全量负载下红，是隔离缺陷（真实定时器窗口太紧、依赖宿主状态、清理竞态等），只在测试侧修——轮询到事实成立或到期限、确定性夹具、清理用带重试的 `fs.rm`——并如实上报，不许忽略。
 - **硬规则**：单元测试不得依赖宿主可用内存或过紧的真实时间窗口。需要容量语义就注入容量样本，需要时间语义就用注入的超时/窗口参数并按事实轮询。
+
+## 5. 跨阶段回归矩阵
+
+唤醒与审批分别使用共享确定性夹具，夹具位于 `plugin/src/test-setup/`：
+
+- `wake-attempt-fixture.ts` 在 `os.tmpdir()` 下创建独立状态根，提供签票与消费统计、文件操作和锁的注入点、受控 Promise、模拟时钟及 steer 终止探针。场景可在签票前、签票后、终止等待和最终准备阶段暂停；`evidence()` 汇总签票数、消费数、抢占标记、终止数、spawn 数、租约前后值、生命周期事件与落箱回执数。
+- `approval-recovery-fixture.ts` 通过真实 MCP Client/InMemoryTransport 调用工具，提供审批文件、台账提交、回执与审计的观测点，可在文件写入、台账提交、回执落箱和写后复验处注入故障。
+
+矩阵入口为 `src/engine/wake-attempt-matrix.test.ts` 与 `src/mcp/approval-recovery-matrix.test.ts`。覆盖按等价类与相邻阶段成对选择，不生成完整笛卡尔积；新增相邻阶段缺口时，优先向现有场景表添加一行参数，复用夹具的暂停点和证据读取，不复制整套流程。
+
+关键并发矩阵在发布前重复运行至少 20 次；确定性暂停与真实多进程锁竞争两类用例都须保留。平台专属用例必须实际执行，`skipIf` 跳过的 Windows 或大小写敏感平台用例不能计为通过。
+
+定向命令（在 `plugin/` 下执行，固定 `retry 0`）：
+
+```bash
+npx vitest run src/engine/wake-attempt-matrix.test.ts src/mcp/approval-recovery-matrix.test.ts
+```
+
+矩阵测试只使用显式临时状态根，不读写真实用户目录；发现生产缺陷时保留失败复现并记录，不以修改断言掩盖行为变化。
