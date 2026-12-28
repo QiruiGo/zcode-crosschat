@@ -641,6 +641,7 @@ export async function unbindName(stateRoot: string, name: string, sessionId: str
 export function newWakeNonce(input: {
   teamId: string; agentKey: string; sid: string; now?: number; voiceOwner?: string;
   issuedToSid?: string; name?: string; provisionAttemptId?: string;
+  steerPreemptionExpiresAt?: number; steerPreemptionStage?: WakeNonce['steerPreemptionStage'];
 }): { token: string; nonce: WakeNonce } {
   const token = randomUUID();
   return {
@@ -654,6 +655,8 @@ export function newWakeNonce(input: {
       ...(input.issuedToSid !== undefined ? { issuedToSid: input.issuedToSid } : {}),
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.provisionAttemptId !== undefined ? { provisionAttemptId: input.provisionAttemptId } : {}),
+      ...(input.steerPreemptionExpiresAt !== undefined ? { steerPreemptionExpiresAt: input.steerPreemptionExpiresAt } : {}),
+      ...(input.steerPreemptionStage !== undefined ? { steerPreemptionStage: input.steerPreemptionStage } : {}),
     },
   };
 }
@@ -675,6 +678,7 @@ export async function createWakeNonce(
   input: {
     teamId: string; agentKey: string; sid: string; now?: number; voiceOwner?: string;
     issuedToSid?: string; name?: string; provisionAttemptId?: string;
+    steerPreemptionExpiresAt?: number; steerPreemptionStage?: WakeNonce['steerPreemptionStage'];
   },
 ): Promise<{ token: string; nonce: WakeNonce }> {
   const { token, nonce } = newWakeNonce(input);
@@ -778,6 +782,7 @@ export async function consumeWakeNonce(
 ): Promise<WakeNonce | undefined> {
   const existing = await readWakeNonce(stateRoot, token);
   if (existing === undefined) return undefined;
+  if (existing.steerPreemptionStage === 'prepared') return undefined;
   if (existing.used === true) return undefined;
   if (!isWakeNonceFresh(existing, now)) return undefined;
   if (existing.teamId !== match.teamId || existing.agentKey !== match.agentKey || existing.sid !== match.sid) {
@@ -848,6 +853,7 @@ export async function consumeWakeTicketForSession(
         const token = entry.slice(0, -'.json'.length);
         const nonce = await readWakeNonce(stateRoot, token);
         if (nonce === undefined) continue;
+        if (nonce.steerPreemptionStage === 'prepared') continue;
         if (!isWakeNonceFresh(nonce, now)) continue;
         // 非目标 sid 拒：sid 与 issuedToSid（缺省 = sid）都必须指向本会话。
         if (nonce.sid !== options.sid) continue;

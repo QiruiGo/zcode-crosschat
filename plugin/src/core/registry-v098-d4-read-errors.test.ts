@@ -24,6 +24,7 @@ import {
   consumeWakeTicketForSession,
   createWakeNonce,
   readWakeNonce,
+  restoreWakeNonce,
   writeSession,
 } from "../core/registry.js";
 import { newTeamState, writeTeam } from "../core/teamstate.js";
@@ -212,6 +213,27 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ nonce: wakeNonceDigest("wake-broken"), error: "EINVAL", reason: "parse-failed" });
     expect(events[0]!["path"]).toBeUndefined();
+  });
+
+  it("preserves the issuer deadline and stage through consume and restore", async () => {
+    const now = Date.now();
+    const created = await createWakeNonce(root, {
+      teamId: "default", agentKey: "b", sid: "sess_b", now,
+      issuedToSid: "sess_b", name: "b",
+      steerPreemptionExpiresAt: now + 180_000, steerPreemptionStage: "committed",
+    });
+    expect(await readWakeNonce(root, created.token)).toMatchObject({
+      steerPreemptionExpiresAt: now + 180_000, steerPreemptionStage: "committed",
+    });
+    const consumed = await consumeWakeTicketForSession(root, { sid: "sess_b", now });
+    expect(consumed?.nonce).toMatchObject({
+      steerPreemptionExpiresAt: now + 180_000, steerPreemptionStage: "committed", used: true,
+    });
+    await restoreWakeNonce(root, consumed!);
+    expect(await readWakeNonce(root, created.token)).toMatchObject({
+      steerPreemptionExpiresAt: now + 180_000, steerPreemptionStage: "committed",
+    });
+    expect((await readWakeNonce(root, created.token))?.used).toBeUndefined();
   });
 
   it("【硬回归】目录票不掩盖好票（同目录好票照常可读、在途判定不受扰）", async () => {

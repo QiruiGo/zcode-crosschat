@@ -640,6 +640,10 @@ export interface WakeNonce {
   name?: string;
   /** v0.10.3: member-add attempt that issued this welcome ticket (absent on normal wakes). */
   provisionAttemptId?: string;
+  /** Original issuer deadline for steer preemption; absent on legacy tickets. */
+  steerPreemptionExpiresAt?: number;
+  /** Prepared tickets cannot be consumed; committed means its own spawn was submitted. */
+  steerPreemptionStage?: 'prepared' | 'committed';
 }
 
 /**
@@ -1457,6 +1461,16 @@ export function coerceWakeNonce(value: unknown): ParsedNonce | RejectedNonce {
   }
   // v0.10.3: optional attempt identity; non-string values are discarded, not coerced.
   const provisionAttemptId = optionalString(value['provisionAttemptId']);
+  const preemptionExpiry = optionalFinite(value['steerPreemptionExpiresAt']);
+  if (value['steerPreemptionExpiresAt'] !== undefined && value['steerPreemptionExpiresAt'] !== null
+    && preemptionExpiry === undefined) {
+    return { ok: false, defect: 'field "steerPreemptionExpiresAt" is not a finite number' };
+  }
+  const preemptionStage = value['steerPreemptionStage'];
+  if (preemptionStage !== undefined && preemptionStage !== null
+    && preemptionStage !== 'prepared' && preemptionStage !== 'committed') {
+    return { ok: false, defect: 'field "steerPreemptionStage" is not prepared or committed' };
+  }
   return {
     ok: true,
     nonce: {
@@ -1466,6 +1480,8 @@ export function coerceWakeNonce(value: unknown): ParsedNonce | RejectedNonce {
       ...(issuedToSidRaw === undefined ? {} : { issuedToSid: issuedToSidRaw }),
       ...(nameRaw === undefined ? {} : { name: nameRaw }),
       ...(provisionAttemptId === undefined ? {} : { provisionAttemptId }),
+      ...(preemptionExpiry === undefined ? {} : { steerPreemptionExpiresAt: preemptionExpiry }),
+      ...(preemptionStage === undefined || preemptionStage === null ? {} : { steerPreemptionStage: preemptionStage }),
     },
   };
 }

@@ -16,7 +16,7 @@ import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { renderMailSummary } from '../core/mail-summary.js';
 import { deleteMailboxMessagesLocked } from '../core/mailbox.js';
 import { LockBusyError, withRegistryLock, withTeamLock } from '../core/lock.js';
-import { newWakeNonce, createWakeNonce, findInflightWakeNonce, consumeWakeTicketForSession } from '../core/registry.js';
+import { newWakeNonce, createWakeNonce, findInflightWakeNonce, consumeWakeTicketForSession, readWakeNonce } from '../core/registry.js';
 import { engineLogFile, lockFile, registryLockNames, sessionFile, teamFile, teamLockNames, wakeDir, wakeFile, wakeLifecycleFile } from '../core/paths.js';
 import { attemptWake, buildWakePrompt, findLiveInflightWakeNonce, readDeliveryAttemptLedger, URGENT_WAKE_BANNER, wakeNonceDigest, type WakeRequest } from './wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
@@ -164,15 +164,14 @@ function mutateSeededMessage(id: string, mutate: (message: TeamMessage) => TeamM
   }).join('\n') + '\n');
 }
 async function createPendingPreemption(ticketAgeMs = 0): Promise<{ token: string; file: string }> {
+  const issuedAt = Date.now() - ticketAgeMs;
+  const expiresAt = issuedAt + 120_000;
   const created = await createWakeNonce(root, {
-    teamId: 'default', agentKey: 'b', sid: 'sid-b', now: Date.now() - ticketAgeMs,
+    teamId: 'default', agentKey: 'b', sid: 'sid-b', now: issuedAt,
     voiceOwner: 'sid-b', issuedToSid: 'sid-b', name: 'b',
+    steerPreemptionExpiresAt: expiresAt, steerPreemptionStage: 'prepared',
   });
   const file = wakeFile(root, `${created.token}.steer-preempting`);
-  const expiresAt = Date.now() - ticketAgeMs + 120_000;
-  const ticketFile = wakeFile(root, created.token);
-  const stored = JSON.parse(readFileSync(ticketFile, 'utf8')) as Record<string, unknown>;
-  writeFileSync(ticketFile, JSON.stringify({ ...stored, steerPreemptionExpiresAt: expiresAt }));
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify({
     teamId: 'default', to: 'b', sid: 'sid-b', expiresAt,
@@ -746,7 +745,7 @@ describe('retry eligibility', () => {
     expect(captured).toHaveLength(0);
     expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('团队锁竞争');
   });
-  it('revalidates a steer target after a registry-lock timeout instead of signing directly', async () => {
+  it('a registry-lock timeout stops before target revalidation and destructive signing', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;
     const captured: SpawnResumeOptions[] = [];
@@ -772,9 +771,9 @@ describe('retry eligibility', () => {
     expect(result.delivered).toBe('mailbox');
     expect(result.nonce).toBeUndefined();
     expect(captured).toHaveLength(0);
-    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('member-state:removed');
-    expect(result.note).toContain('member-state:removed');
-    expect(result.steer?.reason).toContain('member-state:removed');
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('注册表锁竞争');
+    expect(result.note).toContain('注册表锁竞争');
+    expect(result.steer?.reason).toContain('注册表锁竞争');
   });
 function writeLiveSession(): void {
   const file = sessionFile(root, 'sid-b');
@@ -926,7 +925,7 @@ describe('final signing revalidation', () => {
     expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
   });
 
-  it('a registry-timeout steer signing failure rolls back the claimed lease without kill or spawn', async () => {
+  it('a registry timeout refuses destructive steer signing before claiming mail', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;
     team.members[1]!.identity = 'engine';
@@ -942,15 +941,17 @@ describe('final signing revalidation', () => {
       .mockRejectedValueOnce(new LockBusyError('registry'));
     const registryModule = await import('../core/registry.js');
     const create = vi.spyOn(registryModule, 'createWakeNonce').mockRejectedValueOnce(new Error('signing failed'));
-    await expect(attemptWake(request)).rejects.toThrow('signing failed');
-    expect(create).toHaveBeenCalledTimes(1);
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.note).toContain('注册表锁竞争');
+    expect(create).not.toHaveBeenCalled();
     expect(captured).toHaveLength(0);
     expect(killCalls).toBe(0);
     expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
     expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
   });
 
-  it('a registry-timeout steer uses the final idle classification instead of an earlier live pid', async () => {
+  it('a registry timeout does not continue to the final idle classification', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;
     team.members[1]!.identity = 'engine';
@@ -971,14 +972,14 @@ describe('final signing revalidation', () => {
       .mockResolvedValueOnce(live as never)
       .mockResolvedValueOnce({ sessionId: 'sid-b', cwd: root, startedAt: 1, lastSeen: Date.now(), liveness: 'idle', livenessTs: Date.now() });
     const result = await attemptWake(request);
-    expect(result.delivered).toBe('wake');
-    expect(result.steer?.result).toBe('deferred-next-turn');
-    expect(captured).toHaveLength(1);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.note).toContain('注册表锁竞争');
+    expect(captured).toHaveLength(0);
     expect(killCalls).toBe(0);
     expect(events().some((event) => event['event'] === 'steer-stopped')).toBe(false);
   });
 
-  it('a registry-timeout steer claim failure leaves no nonce, kill, spawn or claimed mailbox lease', async () => {
+  it('a registry timeout leaves the lease unclaimed without nonce, kill or spawn', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;
     team.members[1]!.identity = 'engine';
@@ -1000,7 +1001,8 @@ describe('final signing revalidation', () => {
     const claim = vi.spyOn(mailboxModule, 'claimMailboxDelivery').mockRejectedValueOnce(new Error('claim failed'));
     const result = await attemptWake(request);
     expect(registry).toHaveBeenCalled();
-    expect(claim).toHaveBeenCalledTimes(1);
+    expect(claim).not.toHaveBeenCalled();
+    expect(result.note).toContain('注册表锁竞争');
     expect(result.delivered).toBe('mailbox');
     expect(result.nonce).toBeUndefined();
     expect(captured).toHaveLength(0);
@@ -1100,8 +1102,9 @@ describe('signing regressions', () => {
     expect(result.nonce).toBeUndefined();
     expect(captured).toHaveLength(1);
     expect(kills).toEqual([]);
-    expect(result.note).toContain('steer-target-unconfirmed');
-    expect(events().some((event) => String(event['reason']).includes('steer-target-unconfirmed'))).toBe(true);
+    expect(result.note).toContain(path === 'registry-timeout' ? '注册表锁竞争' : 'steer-target-unconfirmed');
+    expect(events().some((event) => String(event['reason']).includes(
+      path === 'registry-timeout' ? '注册表锁竞争' : 'steer-target-unconfirmed'))).toBe(true);
   });
 
   it.each(['primary', 'retry'] as const)('%s claim failure leaves no new nonce, kill, spawn or lease', async (path) => {
@@ -1135,6 +1138,94 @@ describe('signing regressions', () => {
     expect(kills).toEqual(path === 'retry' ? [5252] : []);
     expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
     expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+
+  it('does not revive a prepared ticket when SessionStart consumption overlaps its first marker write', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'steer';
+    let token = '';
+    let entered!: () => void;
+    const writing = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let preparing!: () => void;
+    const prepared = new Promise<void>((resolve) => { preparing = resolve; });
+    const atomic = await import('../core/atomic.js');
+    const realWrite = (await vi.importActual<typeof atomic>('../core/atomic.js')).writeFileAtomic;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (...args) => {
+      await realWrite(...args);
+      if (String(args[0]).endsWith('.steer-preempting.json')) {
+        token = String(args[0]).slice(0, -'.steer-preempting.json'.length).split(/[\\/]/).pop()!;
+        entered();
+        await held;
+      }
+    });
+    request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {
+      livePids.delete(5252);
+      preparing();
+    } };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    const waking = attemptWake(request);
+    await writing;
+    const consuming = consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' });
+    release();
+    await prepared;
+    expect(await consuming).toBeUndefined();
+    expect(await readWakeNonce(root, token)).toMatchObject({ steerPreemptionStage: 'prepared' });
+    expect((await readWakeNonce(root, token))?.used).toBeUndefined();
+    expect((await waking).delivered).toBe('wake');
+    expect(captured).toHaveLength(1);
+  });
+
+  it('an expired first operation cannot spawn after a second operation takes over', async () => {
+    const firstId = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    const kills: number[] = [];
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const firstRequest = req(firstId, spawnLog(captured, 'host accepted'));
+    firstRequest.reason = 'steer';
+    firstRequest.env = { ...firstRequest.env, XC_STEER_GRACE_MS: '31000' };
+    firstRequest.steer = { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => {
+      firstSleeping();
+      await releaseSleep;
+      livePids.delete(5252);
+    } };
+    firstRequest.pidAliveProbe = (pid) => livePids.has(pid);
+    let signalSleeping!: () => void;
+    const sleeping = new Promise<void>((resolve) => { signalSleeping = resolve; });
+    let releaseSleep!: () => void;
+    const allowed = new Promise<void>((resolve) => { releaseSleep = resolve; });
+    const firstSleeping = (): void => { signalSleeping(); };
+    const first = attemptWake(firstRequest);
+    await sleeping;
+    clock += 151_001;
+    writeLiveSession();
+    const second = createMessage('a', 'b', 'second correction');
+    await appendMailbox(root, 'default', 'b', second);
+    const secondResult = await attemptWake({ ...req(second.id, spawnLog(captured, 'host accepted')),
+      ticket: second.content, reason: 'steer', now: clock,
+      steer: { by: 'lead', kill: (pid) => { kills.push(pid); livePids.delete(pid); return { ok: true }; }, sleep: async () => {} },
+      pidAliveProbe: (pid) => livePids.has(pid) });
+    releaseSleep();
+    const firstResult = await first;
+    expect(secondResult.delivered).toBe('wake');
+    expect(firstResult.delivered).toBe('mailbox');
+    expect(firstResult.note).toContain('抢占资格已过期或被替代');
+    expect(kills.length).toBeGreaterThan(0);
+    expect(captured).toHaveLength(1);
   });
 
   it('stops a retry when the first body reread fails even if a later reread would recover', async () => {
@@ -1400,7 +1491,7 @@ describe('signing regressions', () => {
     expect(existsSync(markerFile)).toBe(false);
   });
 
-  it('recognizes retry lifecycle start evidence behind an unreadable preemption marker', async () => {
+  it('ordinary lifecycle start evidence does not release an unreadable preemption marker', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;
     team.members[1]!.identity = 'engine';
@@ -1408,12 +1499,14 @@ describe('signing regressions', () => {
     writeLiveSession();
     const captured: SpawnResumeOptions[] = [];
     const livePids = new Set([5252]);
+    let pendingFile = '';
     const request = req(id, spawnLog(captured, 'host accepted'));
     request.reason = 'steer';
     request.steer = { by: 'lead', kill: (pid) => { livePids.delete(pid); return { ok: true }; }, sleep: async () => {} };
     request.pidAliveProbe = (pid) => livePids.has(pid);
     request.beforeNonceCreate = async () => {
       const pending = await createPendingPreemption();
+      pendingFile = pending.file;
       preemptionReadFault.path = pending.file;
       const stored = JSON.parse(readFileSync(wakeFile(root, pending.token), 'utf8')) as { ts: number };
       appendFileSync(wakeLifecycleFile(root, 'b', stored.ts), JSON.stringify({
@@ -1421,8 +1514,9 @@ describe('signing regressions', () => {
       }) + '\n');
     };
     const result = await attemptWake(request);
-    expect(result.delivered).toBe('wake');
-    expect(captured).toHaveLength(1);
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    expect(existsSync(pendingFile)).toBe(true);
   });
 
   it('ordinary retry preemption skips audit the blocking marker digest', async () => {
@@ -1699,8 +1793,11 @@ describe('signing regressions', () => {
     preemptionReadFault.path = pending.file;
     expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toMatchObject({ token: pending.token });
     expect(await findLiveInflightWakeNonce(root, 'b', { teamId: 'default' })).toMatchObject({ token: pending.token });
-    expect((await readDeliveryAttemptLedger(root, 'b', Date.now())).inflightNonce).toBe(true);
-    expect(await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' })).toMatchObject({ token: pending.token });
+  expect((await readDeliveryAttemptLedger(root, 'b', Date.now())).inflightNonce).toBe(true);
+  const ticketFile = wakeFile(root, pending.token);
+  const stored = JSON.parse(readFileSync(ticketFile, 'utf8')) as Record<string, unknown>;
+  writeFileSync(ticketFile, JSON.stringify({ ...stored, steerPreemptionStage: 'committed' }));
+  expect(await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' })).toMatchObject({ token: pending.token });
     const corrupt = events().filter((event) => event['event'] === 'wake-ticket-corrupt');
     expect(corrupt).toEqual([]);
     expect(JSON.stringify(events())).not.toContain(pending.token);

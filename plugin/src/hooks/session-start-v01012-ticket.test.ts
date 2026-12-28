@@ -176,6 +176,32 @@ function expectBindingSnapshotUnchanged(before: Awaited<ReturnType<typeof bindin
 }
 
 describe('SessionStart ticket authorization', () => {
+  it('does not consume a prepared preemption ticket until its spawn is committed', async () => {
+    const stateRoot = await seed({ sessionId: 'sid-current' });
+    const now = Date.now();
+    const created = await createWakeNonce(stateRoot, {
+      teamId: 'default', agentKey: 'm', sid: 'sid-current', now,
+      issuedToSid: 'sid-current', name: 'm',
+      steerPreemptionExpiresAt: now + 120_000, steerPreemptionStage: 'prepared',
+    });
+    const before = await runHook();
+    expect(before.status, before.stderr).toBe(0);
+    expect(before.stdout).not.toContain('XC_TEST_CONSUMED:');
+    expect(await readWakeNonce(stateRoot, created.token)).toMatchObject({
+      steerPreemptionStage: 'prepared', steerPreemptionExpiresAt: now + 120_000,
+    });
+    expect((await readWakeNonce(stateRoot, created.token))?.used).toBeUndefined();
+    const file = join(stateRoot, 'registry', 'wake', `${created.token}.json`);
+    const stored = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    await writeFile(file, JSON.stringify({ ...stored, steerPreemptionStage: 'committed' }));
+    const after = await runHook();
+    expect(after.status, after.stderr).toBe(0);
+    expect(after.stdout).toContain(`XC_TEST_CONSUMED:${created.token}`);
+    expect(await readWakeNonce(stateRoot, created.token)).toMatchObject({
+      steerPreemptionStage: 'committed', steerPreemptionExpiresAt: now + 120_000, used: true,
+    });
+  });
+
   it('real member-add writes an empty provisioning row and the hook binds its welcome ticket', async () => {
     await seed({ sessionId: 'lead-sid' });
     await memberAddWelcome();

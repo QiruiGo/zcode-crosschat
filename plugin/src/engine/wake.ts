@@ -202,6 +202,7 @@ import {
   WAKE_INFLIGHT_MS,
 } from "../core/registry";
 import { maskTextSecrets, sanitizeKey } from "../core/sanitize";
+import { decideWakePreemption, type WakePreemptionMarkerRead } from "./wake-preemption";
 import { wakeDegradedRecoveryNote } from "../core/wake-summary";
 import {
   memberState,
@@ -4592,7 +4593,7 @@ function steerPreemptionFile(stateRoot: string, token: string): string {
 }
 
 type SteerPreemptionNonceRead =
-  | { kind: 'nonce'; nonce: WakeNonce; expiresAt?: number }
+  | { kind: 'nonce'; nonce: WakeNonce }
   | { kind: 'missing' }
   | { kind: 'invalid' }
   | { kind: 'error' };
@@ -4606,40 +4607,41 @@ async function readSteerPreemptionNonce(stateRoot: string, token: string): Promi
     return { kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'error' };
   }
   try {
-    const value: unknown = JSON.parse(raw);
-    const parsed = coerceWakeNonce(value);
-    if (!parsed.ok) return { kind: 'invalid' };
-    const expiresAt = typeof value === 'object' && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)['steerPreemptionExpiresAt'] : undefined;
-    return { kind: 'nonce', nonce: parsed.nonce,
-      ...(typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? { expiresAt } : {}) };
+    const parsed = coerceWakeNonce(JSON.parse(raw));
+    return parsed.ok ? { kind: 'nonce', nonce: parsed.nonce } : { kind: 'invalid' };
   } catch {
     return { kind: 'invalid' };
   }
 }
 
-type PreemptionOwnership = 'active' | 'other-target' | 'orphan' | 'unknown';
-
-/** A readable ticket proves ownership; a corrupt sidecar never proves that it is disposable. */
-async function pendingPreemptionNonce(
-  stateRoot: string, token: string, teamId: string, toKey: string, now: number,
-): Promise<PreemptionOwnership> {
-  const nonceRead = await readSteerPreemptionNonce(stateRoot, token);
-  if (nonceRead.kind === 'missing') return 'orphan';
-  if (nonceRead.kind === 'invalid' || nonceRead.kind === 'error') return 'unknown';
-  const nonce = nonceRead.nonce;
-  if (nonce.used === true) return 'orphan';
-  // 先按可读期限回收，再判断归属：其他目标的过期坏标记也应被无关扫描清理。
-  // 新格式信任票据内原期限；旧格式没有该事实时用票据 TTL 封顶，避免永久互斥。
-  const expiresAt = nonceRead.expiresAt ?? nonce.ts + LEGACY_STEER_PREEMPTION_EXPIRY_MS;
-  if (expiresAt <= now) return 'orphan';
-  if (nonce.teamId !== teamId || nonce.agentKey !== toKey) return 'other-target';
-  const lines = await readTicketLifecycleLines(stateRoot, nonce.agentKey, nonce.ts);
-  if (wakeTicketHasStartEvidence(lines, wakeNonceDigest(token))) return 'orphan';
-  return 'active';
+async function readSteerPreemptionMarker(
+  stateRoot: string, token: string,
+): Promise<WakePreemptionMarkerRead> {
+  let raw: string;
+  try {
+    raw = await readFile(steerPreemptionFile(stateRoot, token), 'utf8');
+  } catch (error) {
+    return { kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'error' };
+  }
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return { kind: 'invalid' };
+    const marker = value as Record<string, unknown>;
+    if (typeof marker['teamId'] !== 'string' || marker['teamId'] === ''
+      || typeof marker['to'] !== 'string' || marker['to'] === ''
+      || typeof marker['sid'] !== 'string' || marker['sid'] === ''
+      || typeof marker['expiresAt'] !== 'number' || !Number.isFinite(marker['expiresAt'])) {
+      return { kind: 'invalid' };
+    }
+    return { kind: 'valid', marker: {
+      teamId: marker['teamId'], to: marker['to'], sid: marker['sid'], expiresAt: marker['expiresAt'],
+    } };
+  } catch {
+    return { kind: 'invalid' };
+  }
 }
 
-/** Scan the sidecars directly: a long graceful stop can outlive the ticket grace window. */
+/** Scan sidecars directly: a long graceful stop can outlive the ticket TTL. */
 async function findPendingSteerPreemption(
   stateRoot: string, teamId: string, toKey: string,
 ): Promise<string | undefined> {
@@ -4655,63 +4657,56 @@ async function findPendingSteerPreemption(
     const fileSuffix = `${STEER_PREEMPTION_SUFFIX}.json`;
     if (!entry.endsWith(fileSuffix)) continue;
     const token = entry.slice(0, -fileSuffix.length);
-    const file = steerPreemptionFile(stateRoot, token);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await readFile(file, 'utf8'));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      // 标记身份不可读：只按可读 nonce 证明同目标且尚未启动，不能扩大成全队互斥。
-      const pending = await pendingPreemptionNonce(stateRoot, token, teamId, toKey, now);
-      if (pending === 'orphan') await rmAsync(file, { force: true }).catch(() => undefined);
-      // other-target/unknown 都保留；active 是否阻断由 nonce 归属判断。
-      if (pending === 'active') return token;
-      continue;
+    const decision = decideWakePreemption({
+      teamId, to: toKey, now,
+      marker: await readSteerPreemptionMarker(stateRoot, token),
+      nonce: await readSteerPreemptionNonce(stateRoot, token),
+      legacyExpiryMs: LEGACY_STEER_PREEMPTION_EXPIRY_MS,
+    });
+    if (decision === 'reclaim') {
+      await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
+    } else if (decision === 'block') {
+      return token;
+    } else if (decision === 'uncertain') {
+      await logEngineEvent(stateRoot, {
+        event: 'wake-skipped',
+        reason: 'steer-preemption-ownership-unknown: 标记与票据归属无法证明，保留证据且不扩大阻断',
+        teamId, to: toKey, inflightNonce: wakeNonceDigest(token),
+      });
     }
-    const marker = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : undefined;
-    const markerExpiresAt = marker?.['expiresAt'];
-    const valid = marker !== undefined
-      && typeof marker['teamId'] === 'string' && marker['teamId'] !== ''
-      && typeof marker['to'] === 'string' && marker['to'] !== ''
-      && typeof marker['sid'] === 'string' && marker['sid'] !== ''
-      && typeof markerExpiresAt === 'number' && Number.isFinite(markerExpiresAt);
-    if (!valid || marker === undefined || typeof markerExpiresAt !== 'number') {
-      // 坏标记不阻断目录；同目标未启动 nonce 保守互斥，仅确定孤儿才删除。
-      const pending = await pendingPreemptionNonce(stateRoot, token, teamId, toKey, now);
-      if (pending === 'orphan') await rmAsync(file, { force: true }).catch(() => undefined);
-      if (pending === 'active') return token;
-      continue;
-    }
-    if (marker['teamId'] !== teamId || marker['to'] !== toKey) continue;
-    // 显式过期先于 nonce 读取：持续读错也不能让已过期标记永久阻塞目标。
-    // 墙钟过期是有意取舍：崩溃或主机休眠不能留下永久互斥，但极端挂起超过
-    // grace + 120s 时可能提前放行。单调心跳无法跨进程恢复，故保留可审计的有界兜底。
-    if (markerExpiresAt <= now) {
-      await rmAsync(file, { force: true }).catch(() => undefined);
-      continue;
-    }
-    const nonceRead = await readSteerPreemptionNonce(stateRoot, token);
-    if (nonceRead.kind === 'error') return token; // 瞬时读错保守互斥，标记留待恢复后重新核对
-    if (nonceRead.kind !== 'nonce') {
-      await rmAsync(file, { force: true }).catch(() => undefined);
-      continue;
-    }
-    const nonce = nonceRead.nonce;
-    if (nonce.used === true
-      || nonce.teamId !== teamId || nonce.agentKey !== toKey) {
-      await rmAsync(file, { force: true }).catch(() => undefined);
-      continue;
-    }
-    const lines = await readTicketLifecycleLines(stateRoot, nonce.agentKey, nonce.ts);
-    if (wakeTicketHasStartEvidence(lines, wakeNonceDigest(token))) {
-      await rmAsync(file, { force: true }).catch(() => undefined);
-      continue;
-    }
-    return token;
   }
   return undefined;
+}
+
+/** Revalidate ownership immediately before a destructive action or spawn commit. */
+async function ownsSteerPreemption(
+  stateRoot: string, token: string, teamId: string, toKey: string,
+): Promise<boolean> {
+  const decision = decideWakePreemption({
+    teamId, to: toKey, now: Date.now(),
+    marker: await readSteerPreemptionMarker(stateRoot, token),
+    nonce: await readSteerPreemptionNonce(stateRoot, token),
+    legacyExpiryMs: LEGACY_STEER_PREEMPTION_EXPIRY_MS,
+  });
+  return decision === 'block';
+}
+
+/** This operation alone records its final spawn commit, without a stale snapshot overwrite. */
+async function commitSteerPreemption(stateRoot: string, token: string): Promise<boolean> {
+  const existing = await readSteerPreemptionNonce(stateRoot, token);
+  if (existing.kind !== 'nonce' || existing.nonce.used === true
+    || existing.nonce.steerPreemptionStage !== 'prepared') return false;
+  const committed: WakeNonce = { ...existing.nonce, steerPreemptionStage: 'committed' };
+  await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify(committed, null, 2));
+  return true;
+}
+
+/** Record this operation's explicit failure without allowing prepared-ticket consumption. */
+async function failSteerPreemption(stateRoot: string, token: string): Promise<void> {
+  const existing = await readSteerPreemptionNonce(stateRoot, token);
+  if (existing.kind !== 'nonce') return;
+  await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify({ ...existing.nonce, used: true }, null, 2));
+  await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
 }
 
 function messageBodyDigest(content: string): string {
@@ -5428,29 +5423,28 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       return { kind: "abandoned", reason };
     }
     let created: Awaited<ReturnType<typeof createWakeNonce>>;
+    const preemptionExpiresAt = preempting
+      ? at + steerGraceMsFromEnv(req.env) + STEER_PREEMPTION_EXPIRY_MARGIN_MS
+      : undefined;
     try {
       created = await createWakeNonce(stateRoot, {
         teamId: req.teamId, agentKey: toKey, sid, now: at,
         voiceOwner: sid, issuedToSid: sid, name: toKey,
+        ...(preemptionExpiresAt !== undefined ? { steerPreemptionExpiresAt: preemptionExpiresAt } : {}),
+        ...(preempting ? { steerPreemptionStage: 'prepared' as const } : {}),
       });
     } catch (error) {
       await releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]).catch(() => undefined);
       throw error;
     }
-    if (preempting) {
-      const expiresAt = at + steerGraceMsFromEnv(req.env) + STEER_PREEMPTION_EXPIRY_MARGIN_MS;
+    if (preempting && preemptionExpiresAt !== undefined) {
       try {
-        // 期限与票据同源：其他进程只读到损坏标记时，也能核对原抢占方的确定截止时间。
-        await writeFileAtomic(wakeFile(stateRoot, created.token), JSON.stringify({
-          ...created.nonce, steerPreemptionExpiresAt: expiresAt,
-        }, null, 2));
         await writeFileAtomic(steerPreemptionFile(stateRoot, created.token), JSON.stringify({
-          teamId: req.teamId, to: toKey, sid, pid: steerClass?.pid, at, expiresAt,
+          teamId: req.teamId, to: toKey, sid, pid: steerClass?.pid, at, expiresAt: preemptionExpiresAt,
         }));
       } catch {
         await releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]).catch(() => undefined);
-        await consumeWakeNonce(stateRoot, created.token, { teamId: req.teamId, agentKey: toKey, sid }, at).catch(() => undefined);
-        await rmAsync(steerPreemptionFile(stateRoot, created.token), { force: true }).catch(() => undefined);
+        await failSteerPreemption(stateRoot, created.token).catch(() => undefined);
         const reason = "steer-target-unconfirmed: preemption-marker-write-failed（抢占标记未落盘，本次不终止或启动，消息留邮箱）";
         await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
         return { kind: "abandoned", reason };
@@ -5567,70 +5561,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     const reason = teamLockBusy
       ? "inflight-nonce: 团队锁竞争，本次不唤醒（消息留邮箱）"
       : "inflight-nonce: 注册表锁竞争，疑似已有在途唤醒，不重复 --resume（消息留邮箱）";
-    if (teamLockBusy) {
-      await logEngineEvent(stateRoot, {
-        event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
-      });
-      return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
-    }
-    if (req.steer !== undefined) {
-      // registry 锁超时仍保留 steer 的既有抢占例外，但不能直接签票：先在团队锁内
-      // 重新复验目标并完成 claim，再签发；team 锁也竞争则保守降级邮箱。
-      try {
-        nonceIssue = await withTeamLock(stateRoot, req.teamId, async (): Promise<NonceIssue> => {
-          const targetIssue = await primaryTargetIssue();
-          if (targetIssue !== undefined) return { kind: "abandoned", reason: targetIssue };
-          const lockedInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
-            teamId: req.teamId, now, auditCorrupt: false,
-          });
-          const pendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey);
-          if (pendingPreemption !== undefined) {
-            const reason = "steer-target-unconfirmed: 上一张纠偏票正在抢占，本次保留邮箱、不重复终止或启动";
-            await logEngineEvent(stateRoot, {
-              event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
-              inflightNonce: wakeNonceDigest(pendingPreemption),
-            });
-            return { kind: "abandoned", reason };
-          }
-          let steerSnapshot: SteerTargetSnapshot | undefined;
-          const finalSteer = await currentSteerClassification(stateRoot, req.toSessionId, primaryHolder, Date.now(), req.pidAliveProbe,
-            (target) => { steerSnapshot = target; });
-          if (finalSteer === undefined) {
-            const reason = "steer-target-unconfirmed: 无法读取当前会话运行记录，本次不终止也不发起新回合";
-            await logEngineEvent(stateRoot, {
-              event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
-            });
-            return { kind: "abandoned", reason };
-          }
-          if (lockedInflight !== undefined && (finalSteer.result !== "preempted" || steerSnapshot === undefined)) {
-            const reason = "steer-target-unconfirmed: 已确认在途启动但未登记可抢占 PID，本次不终止也不发起新回合";
-            await logEngineEvent(stateRoot, {
-              event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
-            });
-            return { kind: "abandoned", reason };
-          }
-          steerClass = finalSteer;
-          const signed = await signWithLease(now, req.receiptIds, req.toSessionId, "wake-skipped", finalSteer?.result === "preempted");
-          if (signed.kind === "abandoned") return signed;
-          return { ...signed,
-            ...(lockedInflight !== undefined ? { inflight: lockedInflight } : {}),
-            ...(finalSteer.result === "preempted" ? { steerTarget: finalSteer } : {}),
-            ...(steerSnapshot !== undefined ? { steerSnapshot } : {}) };
-        }, { waitMs: 2_000 });
-      } catch (fallbackError) {
-        if (!(fallbackError instanceof LockBusyError)) throw fallbackError;
-        const fallbackReason = "inflight-nonce: 团队锁竞争，本次不唤醒（消息留邮箱）";
-        await logEngineEvent(stateRoot, {
-          event: "wake-skipped", reason: fallbackReason, scene: req.reason, teamId: req.teamId, to: toKey,
-        });
-        return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(fallbackReason) }, { skipReason: fallbackReason });
-      }
-    } else {
-      await logEngineEvent(stateRoot, {
-        event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
-      });
-      return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
-    }
+    await logEngineEvent(stateRoot, {
+      event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+    });
+    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: [...req.receiptIds] }, { skipReason: reason });
   }
   if (nonceIssue.kind === "abandoned") {
     const rebound = nonceIssue.reason === "target-member-changed";
@@ -5661,7 +5595,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // 释放租约 + 消费 nonce，回退软中断（S5：失败不假装成功）。
   if (req.steer !== undefined && steerClass !== undefined && steerClass.result === "preempted" && steerClass.pid !== undefined) {
     const steer = req.steer;
-    if (nonceIssue.steerSnapshot === undefined || !(await steerTargetStillCurrent(
+    if (nonceIssue.steerSnapshot === undefined || !(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey))
+      || !(await steerTargetStillCurrent(
       stateRoot, req.teamId, nonceIssue.steerSnapshot, req.pidAliveProbe,
     ))) {
       const reason = "steer-target-unconfirmed: 签票后运行对象已变化或无法确认，未终止旧 PID、未发起新回合";
@@ -5670,8 +5605,17 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       await withLockBestEffort(stateRoot, req.teamId, () =>
         releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]));
-      await consumeWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
-      await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
+      await failSteerPreemption(stateRoot, token).catch(() => undefined);
+      return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: ids }, { skipReason: reason });
+    }
+    if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey))) {
+      const reason = "steer-target-unconfirmed: 终止前抢占资格已过期或被替代，未终止旧 PID、未发起新回合";
+      await logEngineEvent(stateRoot, {
+        event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+      });
+      await withLockBestEffort(stateRoot, req.teamId, () =>
+        releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]));
+      await failSteerPreemption(stateRoot, token).catch(() => undefined);
       return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: ids }, { skipReason: reason });
     }
     const stop = await stopTurnForSteer(steerClass.pid, steerGraceMsFromEnv(req.env), {
@@ -5698,7 +5642,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       await withLockBestEffort(stateRoot, req.teamId, () =>
         releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]));
       try {
-        await consumeWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now);
+        await failSteerPreemption(stateRoot, token).catch(() => undefined);
       } catch {
         /* 尽力而为 */
       }
@@ -5743,8 +5687,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       await withLockBestEffort(stateRoot, req.teamId, () =>
         releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]));
-      await consumeWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
-      await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
+      await failSteerPreemption(stateRoot, token).catch(() => undefined);
       return attachSteer(
         { delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: ids },
         { result: "deferred-next-turn", reason, stopped: steerStopped },
@@ -5857,12 +5800,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...lease.ids]));
     // 同步/异步 spawn 失败=没有真正的唤醒在途：立即消费 nonce，别让 15min 在途标记
     // 挡住租约（60s）承诺的重试资格（§2.5 mailbox 行"投递租约到期后可重试"）。
-    try {
-      await consumeWakeNonce(stateRoot, lease.nonce, { teamId: req.teamId, agentKey: toKey, sid: lease.sid }, lease.now);
-    } catch {
-      /* 尽力而为 */
-    }
-    await rmAsync(steerPreemptionFile(stateRoot, lease.nonce), { force: true }).catch(() => undefined);
+    await failSteerPreemption(stateRoot, lease.nonce).catch(() => undefined);
     await logEngineEvent(stateRoot, {
       event, where, scene: req.reason, teamId: req.teamId,
       // 供应商失败只记稳定原因；原始日志可能带路径或凭据，不进入审计。
@@ -5926,6 +5864,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 所有慢准备已在锁外完成；停员提交与最终资格读取 + spawn 发起按同一锁序排序。
     const spawned = await withTeamLock(stateRoot, req.teamId, async () => {
       await assertSpawnMemberCurrent(stateRoot, req.teamId, toKey, req.toSessionId, nonceIssue.steerSnapshot);
+      if (nonceIssue.steerTarget !== undefined) {
+        if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey))) {
+          throw new Error('steer-target-unconfirmed: 启动前抢占资格已过期或被替代');
+        }
+        if (!(await commitSteerPreemption(stateRoot, token))) {
+          throw new Error('steer-target-unconfirmed: 启动前抢占票据已被替代或消费');
+        }
+      }
       appendWakeLifecycle(lifecycleFile, {
         event: "wake-child-start",
         nonce: wakeNonceDigest(token),
@@ -5975,8 +5921,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       const reason = "steer-target-unconfirmed: 启动前最终复验命中成员已停员、换人或供给代次变化，未发起替代回合";
       await withLockBestEffort(stateRoot, req.teamId, () =>
         releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]));
-      await consumeWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
-      await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
+      await failSteerPreemption(stateRoot, token).catch(() => undefined);
       const unsupported = steerClass?.result === 'unsupported' ? steerClass : undefined;
       const steerReason = unsupported?.reason ?? reason;
       await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey });
@@ -6234,8 +6179,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       at: number,
       snapshot: SteerTargetSnapshot,
       expectedSnapshot: SteerTargetSnapshot,
+      token: string,
     ): Promise<boolean> => {
       if (req.steer === undefined) return true;
+      if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey))) return false;
       const classification = await classifyRetryInflight(candidate, member, at);
       if (classification === undefined) return false;
       const steer = req.steer;
@@ -6248,6 +6195,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         });
         return false;
       }
+      if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey))) return false;
       const stop = await stopTurnForSteer(snapshot.pid, steerGraceMsFromEnv(req.env), {
         ...(steer.kill !== undefined ? { kill: steer.kill } : {}),
         ...(steer.sleep !== undefined ? { sleep: steer.sleep } : {}),
@@ -6547,18 +6495,12 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         retryNow,
         signedRetry.steerTarget.snapshot,
         retryExpectedSnapshot ?? signedRetry.steerTarget.snapshot,
+        signedRetry.token,
       );
       if (!stopped) {
         await withLockBestEffort(stateRoot, req.teamId, () =>
           releaseMailboxDelivery(stateRoot, req.teamId, toKey, retryIds));
-        try {
-          await consumeWakeNonce(stateRoot, signedRetry.token, {
-            teamId: req.teamId, agentKey: toKey, sid,
-          }, retryNow);
-        } catch {
-          /* 尽力而为 */
-        }
-        await rmAsync(steerPreemptionFile(stateRoot, signedRetry.token), { force: true }).catch(() => undefined);
+        await failSteerPreemption(stateRoot, signedRetry.token).catch(() => undefined);
         return;
       }
     }
@@ -6613,6 +6555,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       // 与首次启动相同：最终成员资格和 spawn 提交在 member-stop 之后串行化。
       const spawned = await withTeamLock(stateRoot, req.teamId, async () => {
         await assertSpawnMemberCurrent(stateRoot, req.teamId, toKey, sid, signedRetry.memberSnapshot);
+        if (signedRetry.steerTarget !== undefined) {
+          if (!(await ownsSteerPreemption(stateRoot, retryToken, req.teamId, toKey))) {
+            throw new Error('steer-target-unconfirmed: 重试启动前抢占资格已过期或被替代');
+          }
+          if (!(await commitSteerPreemption(stateRoot, retryToken))) {
+            throw new Error('steer-target-unconfirmed: 重试启动前抢占票据已被替代或消费');
+          }
+        }
         // v0.9.4（A4）：spawn 时刻（调 spawnResume 前取；审计面披露重试自身的发起时刻）。
         retrySpawnedAt = Date.now();
         return (req.spawn ?? spawnResume)({
@@ -6670,7 +6620,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         const reason = "steer-target-unconfirmed: 重试启动前最终复验命中成员已停员、换人或供给代次变化，未发起替代回合";
         await withLockBestEffort(stateRoot, req.teamId, () =>
           releaseMailboxDelivery(stateRoot, req.teamId, toKey, retryIds));
-        await consumeWakeNonce(stateRoot, retryToken, { teamId: req.teamId, agentKey: toKey, sid }, retryNow).catch(() => undefined);
+        await failSteerPreemption(stateRoot, retryToken).catch(() => undefined);
         await rmAsync(steerPreemptionFile(stateRoot, retryToken), { force: true }).catch(() => undefined);
         await logEngineEvent(stateRoot, { event: "wake-retry-skipped", reason, scene: req.reason,
           teamId: req.teamId, to: toKey, attempt: 1, trigger: "session-not-found" });
