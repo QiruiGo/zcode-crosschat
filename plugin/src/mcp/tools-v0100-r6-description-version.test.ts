@@ -70,11 +70,11 @@ const REPO_ROOT = join(SRC, "..", "..");
  *  v0.10.13 第二代：参数描述补全与 policyRaw 清洗未改变六处锚点行号（142/1951/3714/1007/1603/1607）；内容断言不变。 */
 const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 143, what: "xc_report urgent 参数 describe" },
-  { file: "plugin/src/mcp/tools-tasks.ts", line: 1996, what: "xc_report 工具描述" },
-  { file: "plugin/src/mcp/tools-team.ts", line: 3869, what: "xc_team 描述 duty" },
-  { file: "plugin/src/mcp/tools-identify.ts", line: 1007, what: "xc_identify duty 参数 describe" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1659, what: "xc_overview 描述 duty/headlessTurn（两处）" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1663, what: "xc_overview status 视图描述" },
+  { file: "plugin/src/mcp/tools-tasks.ts", line: 1922, what: "xc_report 工具描述" },
+  { file: "plugin/src/mcp/tools-team.ts", line: 3912, what: "xc_team 描述 duty" },
+  { file: "plugin/src/mcp/tools-identify.ts", line: 1037, what: "xc_identify duty 参数 describe" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1663, what: "xc_overview 描述 duty/headlessTurn（两处）" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1667, what: "xc_overview status 视图描述" },
 ];
 
 function readRepo(rel: string): string {
@@ -178,11 +178,11 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
     // 防「行号漂移后只改到一处」：逐处数标签个数。
     const expected: Array<[string, number, number]> = [
       ["plugin/src/mcp/tools-tasks.ts", 143, 1],
-      ["plugin/src/mcp/tools-tasks.ts", 1996, 1],
-      ["plugin/src/mcp/tools-team.ts", 3869, 1],
-      ["plugin/src/mcp/tools-identify.ts", 1007, 1],
-      ["plugin/src/mcp/tools-overview.ts", 1659, 2],
-      ["plugin/src/mcp/tools-overview.ts", 1663, 1],
+      ["plugin/src/mcp/tools-tasks.ts", 1922, 1],
+      ["plugin/src/mcp/tools-team.ts", 3912, 1],
+      ["plugin/src/mcp/tools-identify.ts", 1037, 1],
+      ["plugin/src/mcp/tools-overview.ts", 1663, 2],
+      ["plugin/src/mcp/tools-overview.ts", 1667, 1],
     ];
     for (const [file, line, count] of expected) {
       const text = readRepo(file).split("\n")[line - 1]!;
