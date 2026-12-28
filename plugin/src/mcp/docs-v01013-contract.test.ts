@@ -17,6 +17,7 @@ const docs = {
   design: read('docs/DESIGN.md'),
   skill: read('plugin/skills/crosschat/SKILL.md'),
   relay: read('plugin/src/mcp/tools-relay.ts'),
+  review: read('plugin/src/mcp/tools-review.ts'),
 };
 
 describe('public document contracts', () => {
@@ -197,14 +198,33 @@ describe('public document contracts', () => {
     expect(decideWakePreemption({ ...base, now: 2_000 })).toBe('reclaim');
   });
 
-  it('distinguishes pre-commit closure from post-commit notification closure', () => {
+  it('distinguishes all three approval closure stages and their payload facts', () => {
     for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
       expect(text).not.toContain('关窗时台账原文不变');
       expect(text).not.toContain('`approval_window_closed` 时台账原文不变');
-      expect(text).toContain('提交前关窗');
-      expect(text).toContain('提交后');
-      expect(text).toContain('notificationPending');
+      expect(text).not.toContain('提交前关窗返回 `approval_window_closed`，不写审批文件、台账、回执或审批审计');
+      expect(text).toContain('写文件前关窗');
+      expect(text).toContain('文件已写、台账提交前关窗');
+      expect(text).toContain('approvalFileWritten:true');
+      expect(text).toContain('ledgerPendingRecovery:true');
+      expect(text).toContain('台账未变');
+      expect(text).toContain('台账提交后、通知前关窗');
+      expect(text).toContain('decisionCommitted:true');
+      expect(text).toContain('notificationPending:true');
+      expect(text).toContain('不补发成功批准回执');
     }
+    const helperStart = docs.review.indexOf('function approvalClosedAfterWrite');
+    const helper = docs.review.slice(helperStart, docs.review.indexOf('/**', helperStart));
+    expect(helper).toContain("...(fileWritten ? { approvalFileWritten: true } : {})");
+    expect(helper).toContain("...(decisionCommitted ? { decisionCommitted: true, notificationPending: true } : { ledgerPendingRecovery: true })");
+    const writeStart = docs.review.indexOf('const shouldWrite = existing === undefined || identityChanged');
+    const commitStart = docs.review.indexOf('const committed = await commitApprovalDecision', writeStart);
+    const finishStart = docs.review.indexOf('const finished = await finishApprovalReceipt', commitStart);
+    const beforeCommit = docs.review.slice(writeStart, commitStart);
+    const afterCommit = docs.review.slice(commitStart, finishStart);
+    expect(beforeCommit).toContain('await writeApprovalFile');
+    expect(beforeCommit).toContain('approvalClosedAfterWrite(requestId, file, ledger, false, shouldWrite)');
+    expect(afterCommit).toContain('approvalClosedAfterWrite(requestId, file, committed.ledger, true, shouldWrite)');
   });
 
   it('limits old-turn preservation to skips before termination', () => {
