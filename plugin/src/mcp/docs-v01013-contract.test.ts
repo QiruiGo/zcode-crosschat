@@ -247,6 +247,28 @@ describe('public document contracts', () => {
     }
   });
 
+  it('returns non-recoverable guidance when approval expires during receipt reads', () => {
+    for (const text of [docs.protocol, docs.skill]) {
+      expect(text).toContain('读取回执邮箱期间过期');
+      expect(text).toContain('approval_window_closed');
+      expect(text).toContain('decisionCommitted:true');
+      expect(text).toContain('notificationPending:true');
+      expect(text).toContain('不再要求重试同一决定');
+      expect(text).toContain('请求方重发');
+      expect(text).not.toContain('读取回执邮箱期间过期后仍要求重试同一决定');
+    }
+  });
+
+  it('documents stopped-turn cancellation outcomes and persistent evidence failure', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
+      for (const term of ['cancelled', 'no-match', 'transferred', 'evidence-error', '单次证据读取错误最多重验一次', '重验仍失败', '阻断替代回合启动', '取消本次票据', '签发时间不晚于本操作票据', 'committed', '持续读取失败', '不会继续启动']) {
+        expect(text).toContain(term);
+      }
+      expect(text).not.toContain('单次读取失败可忽略');
+      expect(text).not.toContain('取消结果不参与启动判定');
+    }
+  });
+
   it('limits old-turn preservation to skips before termination', () => {
     for (const text of [docs.protocol, docs.changelog]) {
       expect(text).not.toContain('未发起新回合（如容量不足等跳过）时旧回合保持不动');
