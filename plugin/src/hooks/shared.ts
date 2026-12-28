@@ -612,7 +612,8 @@ export async function readStoppedMemberFinalMessages(
  * Recheck the collected mail under the registry/team locks. The returned
  * collection is the exact display/blocking set; consumption stamping is a
  * separate best-effort step used only by UserPromptSubmit. Lock/read failures
- * retain ordinary mail but fail closed for unverifiable control envelopes.
+ * retain ordinary mail only for names whose ownership can still be read, and
+ * always fail closed for unverifiable control envelopes.
  */
 export async function confirmBoundUnread(
   stateRoot: string,
@@ -630,17 +631,27 @@ export async function confirmBoundUnread(
     }
     return { ...collection, names, messages: [], history: collection.history.filter((message) => names.includes(message.to)) };
   }
-  const withoutControls = (): BoundUnreadCollection => ({
-    ...collection,
-    team: undefined,
-    messages: collection.messages.filter((message) => message.compactTarget === undefined),
-    history: collection.history.filter((message) => message.compactTarget === undefined),
-  });
+  const withoutControls = async (): Promise<BoundUnreadCollection> => {
+    const ownedNames: string[] = [];
+    for (const name of collection.names) {
+      if (await boundNameStillOwned(stateRoot, sessionId, name)) ownedNames.push(name);
+    }
+    return {
+      ...collection,
+      team: undefined,
+      names: ownedNames,
+      messages: collection.messages.filter((message) => message.compactTarget === undefined
+        && ownedNames.includes(message.to)),
+      history: collection.history.filter((message) => message.compactTarget === undefined
+        && ownedNames.includes(message.to)),
+    };
+  };
   let team: BoundUnreadCollection['team'];
   let names: string[] = [];
   let stateUnreadable = false;
   let bindings: NameBindings;
   const current = new Map<string, TeamMessage>();
+  const currentHistory = new Map<string, TeamMessage[]>();
   const toConsume = new Map<string, TeamMessage[]>();
   try {
     await withRegistryThenTeamLocks(stateRoot, DEFAULT_TEAM_ID, async () => {
@@ -659,8 +670,11 @@ export async function confirmBoundUnread(
         if ((binding !== undefined && binding.sessionId !== sessionId)
           || member === undefined || !activeMemberOwnsSession(member, sessionId)) continue;
         names.push(name);
-        const allowed = (await readMailboxStrict(stateRoot, DEFAULT_TEAM_ID, name))
+        const history = await readMailboxStrict(stateRoot, DEFAULT_TEAM_ID, name);
+        currentHistory.set(name, history);
+        const allowed = history
           .filter((message) => message.to === name && requestedIds.has(message.id)
+            && message.readAt === undefined && message.discardedAt === undefined
             && isCurrentCompactTarget(team, message));
         if (allowed.length === 0) continue;
         for (const message of allowed) current.set(message.id, message);
@@ -679,7 +693,8 @@ export async function confirmBoundUnread(
     }, { waitMs: HOOK_LOCK_WAIT_MS });
   } catch {
     // Lock contention or unreadable state/mailbox: ordinary mail remains
-    // actionable, but no unverifiable compact control envelope may be shown.
+    // actionable only where independent ownership reads still succeed; no
+    // unverifiable compact control envelope may be shown.
     return withoutControls();
   }
   if (stateUnreadable) return { ...collection, names: [], messages: [], history: [] };
@@ -688,9 +703,11 @@ export async function confirmBoundUnread(
     ...collection,
     team,
     names,
-    messages: collection.messages.filter((message) => allowedIds.has(message.id)),
-    history: collection.history.filter((message) => names.includes(message.to)
-      && isCurrentCompactTarget(team, message)),
+    messages: collection.messages.filter((message) => allowedIds.has(message.id))
+      .map((message) => current.get(message.id)!),
+    history: names.flatMap((name) => currentHistory.get(name) ?? [])
+      .filter((message) => names.includes(message.to) && message.discardedAt === undefined
+        && isCurrentCompactTarget(team, message)),
   };
 }
 

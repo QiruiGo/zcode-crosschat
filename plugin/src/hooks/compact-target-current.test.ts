@@ -8,8 +8,9 @@ import { identityStore } from '../mcp/identity.js';
 import { attemptWake } from '../engine/wake.js';
 import { writeSession, writeNames } from '../core/registry.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
-import { appendMailbox, createMessage, mutateMailbox, readCurrentMailbox, readMailbox } from '../core/mailbox.js';
+import { appendMailbox, createMessage, discardMailboxMessages, mutateMailbox, readCurrentMailbox, readMailbox } from '../core/mailbox.js';
 import { withRegistryLock } from '../core/lock.js';
+import { handleRead } from '../mcp/tools-read.js';
 import { collectBoundUnread, confirmBoundUnread, markInjectedConsumed, summarizeBoundUnread } from './shared.js';
 import type { ToolDeps } from '../mcp/core.js';
 import type { TeamMember } from '../core/types.js';
@@ -97,6 +98,7 @@ async function runHook(
   beforeHook?: (shared: typeof import('./shared.js')) => void | Promise<void>,
 ): Promise<string> {
   vi.resetModules();
+  const sid = (await readTeam(stateRoot, 'default'))!.members.find((row) => row.key === 'b')!.sessionId;
   const shared = await import('./shared.js');
   if (afterCollect !== undefined) {
     const actualCollect = shared.collectBoundUnread;
@@ -106,7 +108,6 @@ async function runHook(
       return collection;
     });
   }
-  const sid = (await readTeam(stateRoot, 'default'))!.members.find((row) => row.key === 'b')!.sessionId;
   vi.spyOn(shared, 'readStdinPayload').mockReturnValue({
     raw: { session_id: sid },
     str: (snake: string, camel: string) => snake === 'session_id' || camel === 'sessionId' ? sid : undefined,
@@ -236,6 +237,118 @@ it.each(['UserPromptSubmit', 'Stop'] as const)('%s keeps ordinary urgent mail ac
   const rows = await readMailbox(stateRoot, 'default', 'b');
   expect(rows.find((row) => row.id === id)?.guardAt).toBeUndefined();
   expect(rows.every((row) => row.consumedAt === undefined)).toBe(true);
+});
+
+it.each([
+  ['UserPromptSubmit', 'holder session'],
+  ['Stop', 'holder session'],
+  ['UserPromptSubmit', 'binding only'],
+  ['Stop', 'binding only'],
+] as const)('%s hides ordinary mail when the %s changes before a lock-busy confirmation', async (event, change) => {
+  const ordinary = createMessage('lead', 'b', 'ordinary unread');
+  const urgent = createMessage('lead', 'b', JSON.stringify({ type: 'lead-transfer', teamId: 'default' }), { urgent: true });
+  await appendMailbox(stateRoot, 'default', 'b', ordinary);
+  await appendMailbox(stateRoot, 'default', 'b', urgent);
+  const output = await runHook(event, async () => {
+    if (change === 'holder session') {
+      await replaceHolder({ sessionId: 'sid-replacement' });
+    } else {
+      await writeNames(stateRoot, {
+        lead: { sessionId: 'sid-lead', role: 'peer', registeredAt: 1 },
+        b: { sessionId: 'sid-replacement', role: 'worker', registeredAt: 1 },
+      });
+    }
+  }, async () => {
+    const lock = await import('../core/lock.js');
+    vi.spyOn(lock, 'withRegistryThenTeamLocks').mockRejectedValue(new lock.LockBusyError('default'));
+  });
+  expect(output).not.toContain('ordinary unread');
+  expect(output).not.toContain('lead-transfer');
+  if (event === 'Stop') expect(output.trim()).toBe('');
+});
+
+it.each(['UserPromptSubmit', 'Stop'] as const)('%s excludes mail read after collection from summary and blocking', async (event) => {
+  const id = await requestCheckpoint();
+  const ordinary = createMessage('lead', 'b', 'ordinary read after collection');
+  await appendMailbox(stateRoot, 'default', 'b', ordinary);
+  const output = await runHook(event, async () => {
+    await handleRead(deps, { scope: 'inbox' }, 'conn-b');
+    const rows = await readMailbox(stateRoot, 'default', 'b');
+    expect(rows.every((row) => row.readAt !== undefined)).toBe(true);
+  });
+  expect(output).not.toContain('ordinary read after collection');
+  expect(output).not.toContain('xc_team({action:"checkpoint"');
+  if (event === 'Stop') expect(output.trim()).toBe('');
+});
+
+it.each(['UserPromptSubmit', 'Stop'] as const)('%s excludes mail discarded after collection from summary and blocking', async (event) => {
+  const id = await requestCheckpoint();
+  const ordinary = createMessage('lead', 'b', 'ordinary discarded after collection');
+  await appendMailbox(stateRoot, 'default', 'b', ordinary);
+  const output = await runHook(event, async () => {
+    await discardMailboxMessages(stateRoot, 'default', 'b', [id, ordinary.id]);
+  });
+  expect(output).not.toContain('ordinary discarded after collection');
+  expect(output).not.toContain('xc_team({action:"checkpoint"');
+  if (event === 'Stop') expect(output.trim()).toBe('');
+});
+
+it('confirmation returns locked unread objects and excludes history retired after collection', async () => {
+  const parentId = await requestCheckpoint();
+  const reply = createMessage('lead', 'b', 'reply to retired checkpoint', { replyTo: parentId });
+  await appendMailbox(stateRoot, 'default', 'b', reply);
+  const collection = await collectBoundUnread(stateRoot, SID);
+  await discardMailboxMessages(stateRoot, 'default', 'b', [parentId]);
+  const confirmed = await confirmBoundUnread(stateRoot, SID, collection, Date.now(), { consume: false });
+  expect(confirmed.messages.map((message) => message.id)).toEqual([reply.id]);
+  expect(confirmed.history.map((message) => message.id)).toEqual([reply.id]);
+  const summary = summarizeBoundUnread(confirmed);
+  expect(summary.text).toContain('reply to retired checkpoint');
+  expect(summary.text).not.toContain('回复 lead的xc_team');
+  expect(summary.text).not.toContain('xc_team({action:"checkpoint"');
+});
+
+it('confirmation uses freshly read unread fields rather than collected objects', async () => {
+  const message = createMessage('lead', 'b', 'fresh unread fields');
+  await appendMailbox(stateRoot, 'default', 'b', message);
+  const collection = await collectBoundUnread(stateRoot, SID);
+  await handleRead(deps, { scope: 'inbox' }, 'conn-b');
+  const confirmed = await confirmBoundUnread(stateRoot, SID, collection, Date.now(), { consume: false });
+  expect(confirmed.messages).toEqual([]);
+  expect(confirmed.history).toHaveLength(1);
+  expect(confirmed.history[0]?.readAt).toEqual(expect.any(Number));
+});
+
+it('a mailbox read failure cannot restore a replaced name during confirmation', async () => {
+  const team = (await readTeam(stateRoot, 'default'))!;
+  team.members.find((row) => row.key === 'lead')!.sessionId = SID;
+  await writeTeam(stateRoot, team);
+  await writeNames(stateRoot, {
+    lead: { sessionId: SID, role: 'peer', registeredAt: 1 },
+    b: { sessionId: SID, role: 'worker', registeredAt: 1 },
+  });
+  const leadMail = createMessage('b', 'lead', 'still owned mail');
+  const replacedMail = createMessage('b', 'b', 'replaced owner mail');
+  await appendMailbox(stateRoot, 'default', 'lead', leadMail);
+  await appendMailbox(stateRoot, 'default', 'b', replacedMail);
+  const collection = await collectBoundUnread(stateRoot, SID);
+  await replaceHolder({ sessionId: 'sid-replacement' });
+  await writeNames(stateRoot, {
+    lead: { sessionId: SID, role: 'peer', registeredAt: 1 },
+    b: { sessionId: 'sid-replacement', role: 'worker', registeredAt: 1 },
+  });
+  vi.resetModules();
+  const mailbox = await import('../core/mailbox.js');
+  const actualRead = mailbox.readMailboxStrict;
+  vi.spyOn(mailbox, 'readMailboxStrict').mockImplementation(async (...args) => {
+    if (args[2] === 'lead') throw new Error('mailbox read failed');
+    return actualRead(...args);
+  });
+  const shared = await import('./shared.js');
+  const confirmed = await shared.confirmBoundUnread(stateRoot, SID, collection, Date.now(), { consume: false });
+  expect(confirmed.names).toEqual(['lead']);
+  expect(confirmed.messages.map((message) => message.id)).toEqual([leadMail.id]);
+  expect(confirmed.history.map((message) => message.id)).toEqual([leadMail.id]);
 });
 
 it.each(['UserPromptSubmit', 'Stop'] as const)('%s rejects unread mail when names become unreadable after collection', async (event) => {
