@@ -12,7 +12,7 @@ import {
   withTeamLock,
   UNPARSEABLE_LOCK_GRACE_MS,
 } from './lock.js';
-import { lockFile, teamLockNames } from './paths.js';
+import { lockFile, registryLockNames, teamLockNames } from './paths.js';
 
 let dir: string;
 
@@ -284,4 +284,50 @@ describe('withTeamLock / withRegistryThenTeamLocks (fixed registry -> team order
     expect(value).toBe(1);
     expect(ran).toBe(1);
   });
+
+  it('withRegistryThenTeamLocks times out on a same-process team holder without running late', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const ready = new Promise<void>((resolve) => { entered = resolve; });
+    const holding = withTeamLock(dir, 'default', async () => { entered(); await held; });
+    await ready;
+    let ran = false;
+    const pending = withRegistryThenTeamLocks(dir, 'default', async () => { ran = true; }, { waitMs: 200 })
+      .then(() => undefined, (error: unknown) => error);
+    try {
+      const outcome = await Promise.race([
+        pending,
+        new Promise<'still-waiting'>((resolve) => setTimeout(() => resolve('still-waiting'), 800)),
+      ]);
+      expect(outcome).toBeInstanceOf(LockBusyError);
+      release();
+      await holding;
+      await pending;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(ran).toBe(false);
+    } finally {
+      release();
+      await holding;
+      await pending;
+    }
+  });
+
+  it('withRegistryThenTeamLocks shares one budget across both cross-process file locks', async () => {
+    mkdirSync(join(dir, 'locks'), { recursive: true });
+    const registry = registryLockNames(dir);
+    const team = teamLockNames(dir, 'default');
+    await spawnChildHolder(lockFile(dir, registry.file), 300);
+    await spawnChildHolder(lockFile(dir, team.file), 2000);
+    await until(() => existsSync(lockFile(dir, registry.file)) && existsSync(lockFile(dir, team.file)));
+    let ran = false;
+    const started = Date.now();
+    const outcome = await withRegistryThenTeamLocks(dir, 'default', async () => { ran = true; }, { waitMs: 500 })
+      .then(() => undefined, (error: unknown) => error);
+    const elapsed = Date.now() - started;
+    expect(outcome).toBeInstanceOf(LockBusyError);
+    expect(elapsed).toBeGreaterThanOrEqual(400);
+    expect(elapsed).toBeLessThan(900);
+    expect(ran).toBe(false);
+  }, 15000);
 });

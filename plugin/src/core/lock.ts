@@ -48,6 +48,15 @@ export async function withProcessLock<T>(
   fn: () => Promise<T> | T,
   options: { waitMs?: number } = {},
 ): Promise<T> {
+  return withProcessLockUntil(key, fn, options.waitMs === undefined ? undefined : Date.now() + options.waitMs);
+}
+
+/** In-process queue with an absolute deadline shared by nested lock scopes. */
+async function withProcessLockUntil<T>(
+  key: string,
+  fn: () => Promise<T> | T,
+  deadlineAt?: number,
+): Promise<T> {
   const previous = processLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -57,13 +66,13 @@ export async function withProcessLock<T>(
     // 只有 tail 自身走完才能删槽；前任仍挂起时删除会让后到者跳过前任。
     if (processLocks.get(key) === tail) processLocks.delete(key);
   };
-  if (options.waitMs !== undefined) {
+  if (deadlineAt !== undefined) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         previous.catch(() => undefined),
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new LockBusyError(key, `process lock "${key}" is busy`)), Math.max(0, options.waitMs!));
+          timer = setTimeout(() => reject(new LockBusyError(key, `process lock "${key}" is busy`)), Math.max(0, deadlineAt - Date.now()));
         }),
       ]);
     } catch (error) {
@@ -571,10 +580,26 @@ export function withRegistryThenTeamLocks<T>(
 ): Promise<T> {
   const registry = registryLockNames(stateRoot);
   const team = teamLockNames(stateRoot, teamId);
-  return withProcessLock(registry.processKey, () =>
-    withProcessLock(team.processKey, () =>
+  const deadlineAt = options.waitMs === undefined ? undefined : Date.now() + options.waitMs;
+  const remainingOptions = (lock: string): FileLockOptions => {
+    if (deadlineAt === undefined) return options;
+    const waitMs = Math.max(0, deadlineAt - Date.now());
+    if (options.waitMs !== undefined && options.waitMs > 0 && waitMs === 0) {
+      throw new LockBusyError(lock, `composite lock budget exhausted: ${lock}`);
+    }
+    return { ...options, waitMs };
+  };
+  return withProcessLockUntil(registry.processKey, () =>
+    withProcessLockUntil(team.processKey, () =>
       withFileLock(stateRoot, registry.file, () =>
-        withFileLock(stateRoot, team.file, fn, options), options)));
+        withFileLock(stateRoot, team.file, fn, remainingOptions(team.file)), remainingOptions(registry.file)),
+      deadlineAt), deadlineAt).catch((error: unknown) => {
+    if (error instanceof LockBusyError) {
+      if (error.lock === registry.processKey) return Promise.reject(new LockBusyError(registry.file, error.message));
+      if (error.lock === team.processKey) return Promise.reject(new LockBusyError(team.file, error.message));
+    }
+    return Promise.reject(error);
+  });
 }
 
 // ---------------------------------------------------------------------------
