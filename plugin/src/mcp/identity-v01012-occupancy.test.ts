@@ -255,6 +255,63 @@ describe('registration occupancy and rollback', () => {
     expect((await readNames(stateRoot))['m']).toBeUndefined();
   });
 
+  it('restores the complete previous name binding when wake member binding fails', async () => {
+    const now = Date.now();
+    const member: TeamMember = {
+      key: 'b', sessionId: 'sid-b', role: 'worker', joinedAt: 1, lastSeen: 1, state: 'ready',
+    };
+    await writeTeam(stateRoot, newTeamState({ teamId: 'default', founderKey: 'b', now, founder: member }));
+    const previousBinding = { sessionId: 'sid-b', role: 'worker' as const, registeredAt: 1 };
+    await bindName(stateRoot, 'b', previousBinding);
+    const teamBefore = await readFile(join(stateRoot, 'teams', 'default', 'team.json'), 'utf8');
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'b', sid: 'sid-b' });
+    fault.failMemberBind = true;
+
+    await expect(xcRegister(stateRoot, {
+      name: 'b', sessionId: 'sid-b', role: 'peer', wakeToken: ticket.token,
+    }, 'wake-member-rollback-restore')).rejects.toMatchObject({
+      payload: expect.objectContaining({
+        error: 'wake_ticket_commit_failed', ticketConsumed: true, stage: 'member-bind',
+      }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBe(true);
+    expect((await readNames(stateRoot))['b']).toEqual(previousBinding);
+    expect(await readFile(join(stateRoot, 'teams', 'default', 'team.json'), 'utf8')).toBe(teamBefore);
+  });
+
+  it('restores the complete previous name binding when hook member binding fails', async () => {
+    await seedMember({ sessionId: 'sid-current', state: 'ready' });
+    await writeSession(stateRoot, { sessionId: 'sid-current', cwd: root, startedAt: 1, lastSeen: Date.now() });
+    const previousBinding = { sessionId: 'sid-current', role: 'worker' as const, registeredAt: 1 };
+    await bindName(stateRoot, 'm', previousBinding);
+    const teamBefore = await readFile(join(stateRoot, 'teams', 'default', 'team.json'), 'utf8');
+    fault.failMemberBind = true;
+
+    await expect(xcRegister(stateRoot, {
+      name: 'm', sessionId: 'sid-current', role: 'peer',
+    }, 'hook-member-rollback-restore')).rejects.toThrow('injected member binding commit failure');
+    expect((await readNames(stateRoot))['m']).toEqual(previousBinding);
+    expect(await readFile(join(stateRoot, 'teams', 'default', 'team.json'), 'utf8')).toBe(teamBefore);
+  });
+
+  it('removes the new name binding when wake member binding fails without a previous binding', async () => {
+    await seedMember({ sessionId: 'sid-current', state: 'ready' });
+    const teamBefore = await readFile(join(stateRoot, 'teams', 'default', 'team.json'), 'utf8');
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current' });
+    fault.failMemberBind = true;
+
+    await expect(xcRegister(stateRoot, {
+      name: 'm', sessionId: 'sid-current', wakeToken: ticket.token,
+    }, 'wake-member-rollback-remove')).rejects.toMatchObject({
+      payload: expect.objectContaining({
+        error: 'wake_ticket_commit_failed', ticketConsumed: true, stage: 'member-bind',
+      }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBe(true);
+    expect((await readNames(stateRoot))['m']).toBeUndefined();
+    expect(await readFile(join(stateRoot, 'teams', 'default', 'team.json'), 'utf8')).toBe(teamBefore);
+  });
+
   it('discloses both member-bind and rollback failures after ticket consumption', async () => {
     await seedMember({ sessionId: 'sid-current', state: 'ready' });
     const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current' });

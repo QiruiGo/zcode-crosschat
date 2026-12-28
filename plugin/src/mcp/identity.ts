@@ -59,7 +59,7 @@ import { teamFile } from "../core/paths.js";
 import { newTeamState, noteTeamReset, readTeam, writeTeam } from "../core/teamstate.js";
 import { logEngineEvent } from "../core/log.js";
 import { DEFAULT_TEAM_ID, memberState } from "../core/types.js";
-import type { MemberRole, SessionRecord, TeamMember, TeamState } from "../core/types.js";
+import type { MemberRole, NameBinding, SessionRecord, TeamMember, TeamState } from "../core/types.js";
 import { describeSessionIdConflict, findLiveSessionIdHolder, scanPeers } from "../core/peerregistry.js";
 import type { PeerRecord } from "../core/peerregistry.js";
 import { authorizeWakeTicket, type WakeTicketAuthorization } from "../core/wake-ticket-authorization.js";
@@ -562,6 +562,8 @@ export async function xcRegisterLocked(
     // v0.9.1（G-11）：wakeToken 路径从消费掉的 nonce 取到的 voiceOwner（唤醒续跑
     // 证明；hook 路径恒 undefined）。绑定身份时转记到连接上。
     let consumedVoiceOwner: string | undefined;
+    // 本次 bindName 写入前的完整记录；成员板提交失败时恢复原值，而非删除同 SID 旧绑定。
+    let previousBinding: NameBinding | undefined;
 
     // ---- v0.2（DESIGN-V0.2 §7.4-I5/§7.3.3）：removed 成员的注册一律拒绝 ----
     // xc_team member-stop 后花名不释放（roster 记录保留）；重新启用必须由 lead 走
@@ -684,6 +686,7 @@ export async function xcRegisterLocked(
       // consumption, under the same registry -> team combined lock.
       const names = await readNames(stateRoot);
       const existingBinding = names[agentKey];
+      previousBinding = existingBinding;
       if (via !== "wake" && existingBinding && existingBinding.sessionId !== sessionId) {
         throw new ToolError({
           error: "name_taken",
@@ -786,6 +789,7 @@ export async function xcRegisterLocked(
     if (via === "hook") {
       const hookNames = await readNames(stateRoot);
       const hookBinding = hookNames[agentKey];
+      previousBinding = hookBinding;
       if (hookBinding && hookBinding.sessionId !== sessionId) {
         throw new ToolError({
           error: "name_taken",
@@ -844,7 +848,16 @@ export async function xcRegisterLocked(
     // 同一对重绑照常刷新 lastSeen/成员记录；不同 sid 抢名仍 name_taken 显式拒）。
     // 威胁模型声明随 README 更新：同机冒充不做密码学防御（与 v0.5 L2 口径延续）。
 
-    // 先绑名（registry），后 team 入队；入队失败经 unbindName 回滚（§2.7-3 原顺序）。
+    // 先绑名（registry），后 team 入队；入队失败时恢复写入前的名字记录（§2.7-3 原顺序）。
+    const rollbackNameBinding = async (): Promise<void> => {
+      const currentNames = await readNames(stateRoot);
+      if (currentNames[agentKey]?.sessionId !== sessionId) return;
+      if (previousBinding !== undefined) {
+        await bindName(stateRoot, agentKey, previousBinding);
+      } else {
+        await unbindName(stateRoot, agentKey, sessionId);
+      }
+    };
     try {
       await bindName(stateRoot, agentKey, { sessionId, role, registeredAt: now });
     } catch (error) {
@@ -860,7 +873,7 @@ export async function xcRegisterLocked(
       if (via === "wake") {
         let rollbackError: string | undefined;
         try {
-          await unbindName(stateRoot, agentKey, sessionId); // 条件回滚：仍指向本 sid 才删
+          await rollbackNameBinding();
         } catch (error) {
           rollbackError = error instanceof Error ? error.message : String(error);
         }
@@ -872,7 +885,7 @@ export async function xcRegisterLocked(
         }
         throw failure;
       }
-      await unbindName(stateRoot, agentKey, sessionId);
+      await rollbackNameBinding();
       throw err;
     }
 
