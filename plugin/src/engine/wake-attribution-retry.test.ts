@@ -17,7 +17,7 @@ import { renderMailSummary } from '../core/mail-summary.js';
 import { deleteMailboxMessagesLocked } from '../core/mailbox.js';
 import { LockBusyError, withRegistryLock, withTeamLock } from '../core/lock.js';
 import { newWakeNonce, createWakeNonce, findInflightWakeNonce, consumeWakeTicketForSession, readWakeNonce } from '../core/registry.js';
-import { engineLogFile, lockFile, registryLockNames, sessionFile, teamFile, teamLockNames, wakeDir, wakeFile, wakeLifecycleFile } from '../core/paths.js';
+import { engineLogFile, lockFile, registryLockNames, sessionFile, teamBackupFile, teamFile, teamLockNames, wakeDir, wakeFile, wakeLifecycleFile } from '../core/paths.js';
 import { attemptWake, buildWakePrompt, findLiveInflightWakeNonce, readDeliveryAttemptLedger, URGENT_WAKE_BANNER, wakeNonceDigest, type WakeRequest } from './wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 
@@ -307,7 +307,7 @@ describe('retry eligibility', () => {
       expect(options.prompt).not.toContain('用户紧急介入');
     }
   });
-  it('a retry uses the rebound session id in spawn and prompt attribution', async () => {
+  it('a retry rejects a rebound session instead of authorizing the replacement supply', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;
     team.members.find((member) => member.key === 'b')!.sessionId = 'sid-b-new';
@@ -316,11 +316,10 @@ describe('retry eligibility', () => {
       writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
       return spawnLog(captured, 'Error: Session not found: sid-b')(opts);
     }));
-    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-failed'));
-    expect(captured.length, JSON.stringify(events())).toBe(2);
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-skipped'));
+    expect(captured.length, JSON.stringify(events())).toBe(1);
     expect(captured[0]!.sessionId).toBe('sid-b');
-    expect(captured[1]!.sessionId).toBe('sid-b-new');
-    expect(captured[1]!.prompt).toContain('sid-b-new');
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('target-member-changed');
   });
   it('a compact retry never rebinds a checkpoint instruction to a replacement session', async () => {
     const id = await seed();
@@ -2045,7 +2044,7 @@ describe('signing regressions', () => {
     expect(existsSync(marker)).toBe(false);
   });
 
-  it('primary ordinary spawn rechecks a member missing at signing', async () => {
+  it('rejects a member already missing before signing without creating a ticket', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;
     team.members = team.members.filter((member) => member.key !== 'b');
@@ -2055,8 +2054,7 @@ describe('signing regressions', () => {
     const result = await attemptWake({ ...req(id, spawnLog(captured, 'host accepted')), now, receiptIds: [] });
     expect(result.delivered).toBe('mailbox');
     expect(captured).toHaveLength(0);
-    const token = readdirSync(wakeDir(root)).find((entry) => entry.endsWith('.json') && !entry.endsWith('.steer-preempting.json'))!.slice(0, -5);
-    expect(JSON.parse(readFileSync(wakeFile(root, token), 'utf8'))['used']).toBe(true);
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
   });
 
   it('spawn team-lock contention writes no orphan exit and redacts lock paths', async () => {
@@ -2150,6 +2148,181 @@ describe('signing regressions', () => {
     if (change === 'replaced-by-ticket') expect(result.nonce).toBeUndefined();
   });
 });
+
+  it.each(['ordinary-first', 'ordinary-retry', 'steer-first', 'steer-retry', 'compact-first', 'compact-retry'] as const)(
+    '%s rejects every same-session supply replacement after signing', async (path) => {
+      const id = await seed();
+      const retry = path.endsWith('retry');
+      const steer = path.startsWith('steer');
+      const team = (await readTeam(root, 'default'))!;
+      team.members[1]!.identity = 'engine';
+      team.members[1]!.provisionedAt = Date.now();
+      team.members[1]!.provisionAttemptId = 'supply-a';
+      await writeTeam(root, team);
+      if (steer) writeLiveSession();
+      const captured: SpawnResumeOptions[] = [];
+      const livePids = new Set([5252]);
+      const kills: number[] = [];
+      const request = req(id, spawnLog(captured, retry ? 'Error: Session not found: sid-b' : 'host accepted'));
+      request.reason = path === 'compact-first' ? 'compact-checkpoint' : path === 'compact-retry' ? 'compact-resume' : steer ? 'steer' : 'message';
+      if (path.startsWith('compact')) request.compactTarget = {
+        key: 'b', sessionId: 'sid-b', joinedAt: team.members[1]!.joinedAt,
+        provisionedAt: team.members[1]!.provisionedAt, provisionAttemptId: 'supply-a', identity: 'engine',
+      };
+      if (steer) request.steer = { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => { livePids.delete(5252); } };
+      request.pidAliveProbe = (pid) => livePids.has(pid);
+      let mutated = false;
+      const mutate = (): void => {
+        if (mutated || captured.length !== (retry ? 1 : 0)) return;
+        mutated = true;
+        const current = (awaitReadTeam());
+        current.members[1]!.provisionAttemptId = 'supply-b';
+        writeFileSync(teamFile(root, 'default'), JSON.stringify(current));
+      };
+      const awaitReadTeam = (): TeamState => JSON.parse(readFileSync(teamFile(root, 'default'), 'utf8')) as TeamState;
+      if (retry) {
+        const realRead = jsonlModule.readJsonl;
+        vi.spyOn(jsonlModule, 'readJsonl').mockImplementation(async (...args) => {
+          const result = await realRead(...args);
+          if (String(args[0]).endsWith('b.jsonl')) mutate();
+          return result;
+        });
+      } else {
+        const realLog = logModule.logEngineEvent;
+        vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+          if (args[1].event === 'zcode-locate') mutate();
+          return realLog(...args);
+        });
+      }
+      const result = await attemptWake(request);
+      if (retry) await waitForRetryOutcome(captured);
+      expect(mutated, JSON.stringify({ result, events: events() })).toBe(true);
+      expect(captured).toHaveLength(retry ? 1 : 0);
+      expect(kills).toHaveLength(steer ? 1 : 0);
+      if (retry) expect(events().some((event) => event['event'] === 'wake-retry-skipped')).toBe(true);
+      else expect(result.delivered).toBe('mailbox');
+    },
+  );
+
+  it.each(['joinedAt', 'provisionedAt', 'provisionAttemptId', 'identity', 'missing', 'replacement'] as const)(
+    'ordinary first wake rejects a post-signing %s change before spawn', async (change) => {
+      const id = await seed();
+      const team = (await readTeam(root, 'default'))!;
+      team.members[1]!.identity = 'engine';
+      team.members[1]!.provisionedAt = Date.now();
+      team.members[1]!.provisionAttemptId = 'supply-a';
+      await writeTeam(root, team);
+      const captured: SpawnResumeOptions[] = [];
+      const request = req(id, spawnLog(captured, 'host accepted'));
+      const realLog = logModule.logEngineEvent;
+      let mutated = false;
+      vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+        if (args[1].event === 'zcode-locate' && !mutated) {
+          mutated = true;
+          const current = JSON.parse(readFileSync(teamFile(root, 'default'), 'utf8')) as TeamState;
+          const row = current.members[1]!;
+          if (change === 'missing') current.members.splice(1, 1);
+          else if (change === 'replacement') current.members[1] = { ...row, joinedAt: row.joinedAt + 1 };
+          else if (change === 'identity') row.identity = 'self';
+          else if (change === 'joinedAt') row.joinedAt += 1;
+          else if (change === 'provisionedAt') row.provisionedAt = (row.provisionedAt ?? 0) + 1;
+          else row.provisionAttemptId = 'supply-b';
+          writeFileSync(teamFile(root, 'default'), JSON.stringify(current));
+        }
+        return realLog(...args);
+      });
+      const result = await attemptWake(request);
+      expect(mutated).toBe(true);
+      expect(result.delivered).toBe('mailbox');
+      expect(captured).toHaveLength(0);
+    },
+  );
+
+  it('refuses signing from a ready backup after the primary board is corrupt', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.state = 'removed';
+    writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+    writeFileSync(teamFile(root, 'default'), '{broken');
+    const captured: SpawnResumeOptions[] = [];
+    const result = await attemptWake(req(id, spawnLog(captured, 'host accepted')));
+    expect(result.delivered).toBe('mailbox');
+    expect(result.note).toContain('team-state-unconfirmed');
+    expect(captured).toHaveLength(0);
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+    expect(readFileSync(teamBackupFile(root, 'default'), 'utf8')).not.toContain('"state":"removed"');
+  });
+
+  it.each(['ordinary', 'steer'] as const)('%s retry rejects a supply replaced after its own ticket signing', async (kind) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const steer = kind === 'steer';
+    if (steer) writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    const kills: number[] = [];
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    if (steer) {
+      request.reason = 'steer';
+      request.steer = { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => { livePids.delete(5252); } };
+      request.pidAliveProbe = (pid) => livePids.has(pid);
+    }
+    const registry = await import('../core/registry.js');
+    const realCreate = (await vi.importActual<typeof registry>('../core/registry.js')).createWakeNonce;
+    let signings = 0;
+    vi.spyOn(registry, 'createWakeNonce').mockImplementation(async (...args) => {
+      const created = await realCreate(...args);
+      signings++;
+      if (signings === 2) {
+        const current = JSON.parse(readFileSync(teamFile(root, 'default'), 'utf8')) as TeamState;
+        current.members[1]!.provisionAttemptId = 'replacement-after-signing';
+        writeFileSync(teamFile(root, 'default'), JSON.stringify(current));
+      }
+      return created;
+    });
+    await attemptWake(request);
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-skipped'));
+    expect(signings).toBe(2);
+    expect(captured).toHaveLength(1);
+    expect(kills).toHaveLength(steer ? 1 : 0);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('供给代次');
+  });
+
+  it('refuses final spawn when only a stale ready backup remains after signing', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    const realLog = logModule.logEngineEvent;
+    vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+      if (args[1].event === 'zcode-locate') writeFileSync(teamFile(root, 'default'), '{broken');
+      return realLog(...args);
+    });
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    expect(events().some((event) => String(event['reason']).includes('启动前最终复验'))).toBe(true);
+  });
+
+  it('allows a committed spawn to precede a queued member stop', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    let stopping: Promise<void> | undefined;
+    const result = await attemptWake(req(id, (opts) => {
+      captured.push(opts);
+      stopping = withTeamLock(root, 'default', async () => {
+        const current = (await readTeam(root, 'default'))!;
+        current.members[1]!.state = 'removed';
+        await writeTeam(root, current);
+      });
+      return { pid: 4242, logFile: opts.logFile };
+    }));
+    await stopping;
+    expect(result.delivered).toBe('wake');
+    expect(captured).toHaveLength(1);
+    expect((await readTeam(root, 'default'))!.members[1]!.state).toBe('removed');
+  });
 
   it('the primary wake also rejects a same-session replacement supply generation', async () => {
     const id = await seed();

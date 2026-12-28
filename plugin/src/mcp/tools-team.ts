@@ -48,6 +48,7 @@ import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, isCur
 import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
 import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, prepareUnclaimedRepoolLocked, readTeam, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
+import { sameMemberSupply, type MemberSnapshot } from "../core/member-snapshot.js";
 import { taskJournalPath, writeArchive } from "../core/archive.js";
 // v0.8.0（A1，DESIGN-V0.8.md §3）：checkpoint 服务端落盘 + 容量水位推导（与 handoff/status 共用同一助手）。
 // v0.9.8（组 O D7/V097-21）：未读裁决统一到 core/checkpoint.ts 单一真源
@@ -3267,19 +3268,10 @@ async function catchUpWakeAfterCompact(
  * 置位在团队锁内做 lead/在册/标记/活性的权威复验（评审 F14/F6/F13 缩窗）并顺路清扫
  * 陈旧残留；无论成功失败都解除（finally，清标记自兜错不掩盖主结果，评审 F5）。
  */
-interface CompactObject {
-  key: string;
-  sessionId: string;
-  joinedAt?: number;
-  provisionedAt?: number;
-  provisionAttemptId?: string;
-}
+interface CompactObject extends MemberSnapshot {}
 
 function compactObjectMatches(row: TeamMember, target: CompactObject): boolean {
-  return row.key === target.key && row.sessionId === target.sessionId
-    && row.joinedAt === target.joinedAt
-    && row.provisionedAt === target.provisionedAt
-    && row.provisionAttemptId === target.provisionAttemptId;
+  return sameMemberSupply(target.teamId, row, target);
 }
 
 function compactCompletionObjectCurrent(row: TeamMember, target: CompactObject, operationId: string, markedAt: number): boolean {
@@ -3488,8 +3480,10 @@ export async function handleTeamCompact(
     // Freeze every object field before the first checkpoint lookup. The locked
     // mark revalidates this snapshot rather than adopting a replacement supply.
     const target: CompactObject = {
+      teamId: me.teamId,
       key, sessionId: member.sessionId, joinedAt: member.joinedAt,
       provisionedAt: member.provisionedAt, provisionAttemptId: member.provisionAttemptId,
+      identity: memberIdentity(member),
     };
     const maxAgeMinutes = compactCheckpointMaxAgeMinutes(env);
     const candidates = await listCheckpoints(stateRoot, key, now, {

@@ -187,7 +187,8 @@ import {
   workspaceConfigFile,
   type WakeGate,
 } from "../core/config";
-import { readTeam, leadKeyOf, orderedExecutingTasks } from "../core/teamstate";
+import { readTeam, leadKeyOf, orderedExecutingTasks, readTeamObservation } from "../core/teamstate";
+import { memberAllowsWake, memberSnapshotOf, readMemberSnapshot, sameMemberSupply, type MemberSnapshot } from "../core/member-snapshot";
 import {
   adoptByPpidEnabledFromEnv,
   consumeWakeNonce,
@@ -4375,6 +4376,7 @@ export interface CompactWakeTarget {
   joinedAt?: number;
   provisionedAt?: number;
   provisionAttemptId?: string;
+  identity?: TeamMember['identity'];
 }
 
 export interface WakeRequest {
@@ -4713,13 +4715,7 @@ function messageBodyDigest(content: string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-interface SteerTargetSnapshot {
-  sid: string;
-  key: string;
-  joinedAt: number;
-  provisionedAt?: number;
-  provisionAttemptId?: string;
-  identity?: TeamMember['identity'];
+interface SteerTargetSnapshot extends MemberSnapshot {
   pid: number;
   startedAt: number;
   liveness?: SessionRecord['liveness'];
@@ -4727,66 +4723,36 @@ interface SteerTargetSnapshot {
   boundName?: string;
 }
 
-/** After the old process exits, only membership identity remains a spawn prerequisite. */
-async function steerMemberStillCurrent(stateRoot: string, teamId: string, target: Omit<SteerTargetSnapshot, 'pid' | 'startedAt'>): Promise<boolean> {
-  let member: TeamMember | undefined;
-  try {
-    member = (await readTeam(stateRoot, teamId))?.members.find((row) => row.key === target.key);
-  } catch {
-    return false;
-  }
-  return member !== undefined && memberState(member) === "ready" && member.sessionId === target.sid
-    && member.joinedAt === target.joinedAt && member.provisionedAt === target.provisionedAt
-    && member.provisionAttemptId === target.provisionAttemptId
-    && memberIdentity(member) === target.identity;
+/** After the old process exits, only exact supply identity remains a spawn prerequisite. */
+async function steerMemberStillCurrent(stateRoot: string, teamId: string, target: MemberSnapshot): Promise<boolean> {
+  const current = await readMemberSnapshot(stateRoot, teamId, target.key);
+  return current.kind === 'ready' && sameMemberSupply(teamId, current.member, target);
 }
 
 class WakeMemberRemovedError extends Error {
   constructor() { super('member removed before spawn'); }
 }
 
-function steerSnapshotOf(member: TeamMember): Omit<SteerTargetSnapshot, 'pid' | 'startedAt'> {
-  return {
-    sid: member.sessionId, key: member.key, joinedAt: member.joinedAt,
-    provisionedAt: member.provisionedAt, provisionAttemptId: member.provisionAttemptId,
-    identity: memberIdentity(member),
-  };
-}
-
-/** The last membership read and the synchronous spawn commit share member-stop's lock order. */
+/** The last trusted membership read and synchronous spawn commit share member-stop's lock. */
 async function assertSpawnMemberCurrent(
-  stateRoot: string, teamId: string, toKey: string, sid: string, snapshot?: Omit<SteerTargetSnapshot, 'pid' | 'startedAt'>,
+  stateRoot: string, teamId: string, snapshot: MemberSnapshot,
 ): Promise<void> {
-  if (snapshot !== undefined) {
-    if (!(await steerMemberStillCurrent(stateRoot, teamId, snapshot))) throw new WakeMemberRemovedError();
-    return;
-  }
-  const member = (await readTeam(stateRoot, teamId))?.members.find((row) => row.key === toKey && row.sessionId === sid && memberState(row) === 'ready');
-  if (member === undefined) throw new WakeMemberRemovedError();
+  if (!(await steerMemberStillCurrent(stateRoot, teamId, snapshot))) throw new WakeMemberRemovedError();
 }
 
-/** Re-read the exact signed object after both locks have been released. */
+/** Process termination additionally requires the exact signed session process record. */
 async function steerTargetStillCurrent(
   stateRoot: string, teamId: string, target: SteerTargetSnapshot, alive: WakeRequest['pidAliveProbe'],
 ): Promise<boolean> {
   let record: SessionRecord | undefined;
   try {
-    record = await readSession(stateRoot, target.sid);
+    record = await readSession(stateRoot, target.sessionId);
   } catch {
     return false;
   }
-  if (record === undefined && existsSync(sessionFile(stateRoot, target.sid))) return false;
-  let member: TeamMember | undefined;
-  try {
-    member = (await readTeam(stateRoot, teamId))?.members.find((row) => row.key === target.key);
-  } catch {
-    return false;
-  }
-  return member !== undefined && memberState(member) === "ready" && member.sessionId === target.sid
-    && member.joinedAt === target.joinedAt && member.provisionedAt === target.provisionedAt
-    && member.provisionAttemptId === target.provisionAttemptId
-    && memberIdentity(member) === target.identity
-    && record !== undefined && record.sessionId === target.sid
+  if (record === undefined && existsSync(sessionFile(stateRoot, target.sessionId))) return false;
+  if (!(await steerMemberStillCurrent(stateRoot, teamId, target))) return false;
+  return record !== undefined && record.sessionId === target.sessionId
     && record.pid === target.pid && record.startedAt === target.startedAt
     && record.liveness === target.liveness && record.livenessTs === target.livenessTs
     && record.boundName === target.boundName && (alive ?? pidAlive)(target.pid);
@@ -4794,9 +4760,10 @@ async function steerTargetStillCurrent(
 
 /** Read the current session independently of whether any unused ticket exists. */
 async function currentSteerClassification(
-  stateRoot: string, sid: string, member: TeamMember | undefined, now: number, alive: WakeRequest["pidAliveProbe"],
+  stateRoot: string, teamId: string, member: TeamMember | undefined, now: number, alive: WakeRequest["pidAliveProbe"],
   onTarget?: (target: SteerTargetSnapshot) => void,
 ): Promise<SteerClassification | undefined> {
+  const sid = member?.sessionId ?? '';
   let record: SessionRecord | undefined;
   try {
     record = await readSession(stateRoot, sid);
@@ -4807,9 +4774,7 @@ async function currentSteerClassification(
   const classification = classifySteerTarget({ member, record, now, alive });
   if (classification.result === "preempted" && classification.pid !== undefined && record !== undefined && member !== undefined) {
     onTarget?.({
-      sid, key: member.key, joinedAt: member.joinedAt,
-      provisionedAt: member.provisionedAt, provisionAttemptId: member.provisionAttemptId,
-      identity: memberIdentity(member),
+      ...memberSnapshotOf(teamId, member),
       pid: classification.pid, startedAt: record.startedAt, liveness: record.liveness,
       livenessTs: record.livenessTs, boundName: record.boundName,
     });
@@ -4817,10 +4782,13 @@ async function currentSteerClassification(
   return classification;
 }
 
-function compactWakeTargetMatches(row: TeamMember | undefined, target: CompactWakeTarget): boolean {
-  return row !== undefined && memberState(row) === "ready" && row.key === target.key && row.sessionId === target.sessionId
-    && row.joinedAt === target.joinedAt && row.provisionedAt === target.provisionedAt
-    && row.provisionAttemptId === target.provisionAttemptId;
+function compactWakeTargetMatches(teamId: string, row: TeamMember | undefined, target: CompactWakeTarget): boolean {
+  return row !== undefined && target.joinedAt !== undefined && memberAllowsWake(row)
+    && sameMemberSupply(teamId, row, {
+      teamId, key: target.key, sessionId: target.sessionId, joinedAt: target.joinedAt,
+      provisionedAt: target.provisionedAt, provisionAttemptId: target.provisionAttemptId,
+      identity: target.identity ?? memberIdentity(row),
+    });
 }
 
 async function readWakeTargetMember(stateRoot: string, teamId: string, agentKey: string): Promise<TeamMember | undefined> {
@@ -4991,7 +4959,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   //    注：旧版「不碰磁盘先判」的优化随分层取消——file 层与成员身份都在盘上，
   //    这是 G-6「配置跟工作区走」决策的固有代价（小文件、投递频率级读取）。
   const target = await readWakeTargetMember(stateRoot, req.teamId, toKey);
-  if (req.compactTarget !== undefined && !compactWakeTargetMatches(target, req.compactTarget)) {
+  if (req.compactTarget !== undefined && !compactWakeTargetMatches(req.teamId, target, req.compactTarget)) {
     const reason = "compact-target-changed";
     await logEngineEvent(stateRoot, {
       event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
@@ -5399,11 +5367,12 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // 落进票据本体，钩子面/MCP 面的「非目标 sid 拒」判据才有真值可判（旧实现两字段
   // 恒缺，规格宣称不实且 V094-04 的两面判据分裂不可观测）。
   type NonceIssue =
-    | { kind: "issued"; token: string; inflight?: StoredWakeNonce; steerTarget?: SteerClassification; steerSnapshot?: SteerTargetSnapshot }
+    | { kind: "issued"; token: string; inflight?: StoredWakeNonce; steerTarget?: SteerClassification; steerSnapshot?: SteerTargetSnapshot; memberSnapshot: MemberSnapshot }
     | { kind: "blocked"; inflight: StoredWakeNonce }
     | { kind: "abandoned"; reason: string };
   let nonceIssue: NonceIssue;
   let primaryHolder: TeamMember | undefined;
+  let primaryMemberSnapshot: MemberSnapshot | undefined;
   let primarySteerSnapshot: SteerTargetSnapshot | undefined;
   const signWithLease = async (at: number, ids: readonly string[], sid: string, event: "wake-skipped" | "wake-retry-skipped", preempting = false): Promise<
     { kind: "issued"; token: string } | { kind: "abandoned"; reason: string }> => {
@@ -5453,10 +5422,19 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     return { kind: "issued", token: created.token };
   };
   const primaryTargetIssue = async (): Promise<string | undefined> => {
-    const currentTeam = await readTeam(stateRoot, req.teamId);
+    let currentTeam: TeamState | undefined;
+    try {
+      const observed = await readTeamObservation(stateRoot, req.teamId);
+      if (observed.recovery !== undefined) throw new Error('team recovered from backup');
+      currentTeam = observed.state;
+    } catch {
+      const reason = "team-state-unconfirmed: 无法确认现行团队主板，只入箱不唤醒";
+      await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey });
+      return reason;
+    }
     const holder = currentTeam?.members.find((member) => member.key === toKey);
     primaryHolder = holder;
-    if (req.compactTarget !== undefined && !compactWakeTargetMatches(holder, req.compactTarget)) {
+    if (req.compactTarget !== undefined && !compactWakeTargetMatches(req.teamId, holder, req.compactTarget)) {
       await logEngineEvent(stateRoot, {
         event: "wake-skipped", reason: "compact-target-changed",
         scene: req.reason, teamId: req.teamId, to: toKey,
@@ -5472,11 +5450,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       return reason;
     }
-    if (holder !== undefined && holder.sessionId !== "" && holder.sessionId !== req.toSessionId) {
-      await logEngineEvent(stateRoot, { event: "wake-abandoned-rebound", teamId: req.teamId, to: toKey });
-      return "target-member-changed";
+    if (holder === undefined || holder.sessionId === "" || holder.sessionId !== req.toSessionId || !memberAllowsWake(holder)) {
+      const reason = holder === undefined || holder.sessionId === "" || holder.sessionId !== req.toSessionId
+        ? "target-member-changed"
+        : `member-state:${memberState(holder)}: 签票前成员未就绪，只入箱不唤醒`;
+      await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey });
+      return reason;
     }
-    const signingCompactAt = holder?.compactInProgressAt;
+    const signingCompactAt = holder.compactInProgressAt;
     if (signingCompactAt !== undefined) {
       const compactAgeMs = Date.now() - signingCompactAt;
       if (compactAgeMs > -60_000 && compactAgeMs <= COMPACT_IN_PROGRESS_STALE_MS) {
@@ -5500,6 +5481,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       return reason;
     }
+    primaryMemberSnapshot = memberSnapshotOf(req.teamId, holder);
     return undefined;
   };
   try {
@@ -5530,7 +5512,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       // 首次与重试都保存可抢占对象，终止仍在两把锁释放后执行。
       let steerSnapshot: SteerTargetSnapshot | undefined;
       const finalSteer = req.steer !== undefined
-        ? await currentSteerClassification(stateRoot, req.toSessionId, primaryHolder, Date.now(), req.pidAliveProbe,
+        ? await currentSteerClassification(stateRoot, req.teamId, primaryHolder, Date.now(), req.pidAliveProbe,
           (target) => { steerSnapshot = target; })
         : undefined;
       if (req.steer !== undefined && finalSteer === undefined) {
@@ -5550,7 +5532,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       if (finalSteer !== undefined) steerClass = finalSteer;
       const signed = await signWithLease(now, req.receiptIds, req.toSessionId, "wake-skipped", finalSteer?.result === "preempted");
       if (signed.kind === "abandoned") return signed;
-      return { ...signed,
+      if (primaryMemberSnapshot === undefined) return { kind: "abandoned", reason: "target-member-changed" };
+      return { ...signed, memberSnapshot: primaryMemberSnapshot,
         ...(lockedInflight !== undefined ? { inflight: lockedInflight } : {}),
         ...(finalSteer?.result === "preempted" ? { steerTarget: finalSteer } : {}),
         ...(steerSnapshot !== undefined ? { steerSnapshot } : {}) };
@@ -5583,6 +5566,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(d.reason) }, { skipReason: d.reason });
   }
   const token = nonceIssue.token;
+  const memberSnapshot = nonceIssue.memberSnapshot;
   if (nonceIssue.steerTarget !== undefined) steerClass = nonceIssue.steerTarget;
   if (nonceIssue.steerSnapshot !== undefined) primarySteerSnapshot = nonceIssue.steerSnapshot;
   if (req.steer !== undefined && nonceIssue.inflight !== undefined) inflight = nonceIssue.inflight;
@@ -5863,7 +5847,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   try {
     // 所有慢准备已在锁外完成；停员提交与最终资格读取 + spawn 发起按同一锁序排序。
     const spawned = await withTeamLock(stateRoot, req.teamId, async () => {
-      await assertSpawnMemberCurrent(stateRoot, req.teamId, toKey, req.toSessionId, nonceIssue.steerSnapshot);
+      await assertSpawnMemberCurrent(stateRoot, req.teamId, memberSnapshot);
       if (nonceIssue.steerTarget !== undefined) {
         if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey))) {
           throw new Error('steer-target-unconfirmed: 启动前抢占资格已过期或被替代');
@@ -6110,25 +6094,35 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // 表现为唤醒子进程 --resume 失败落进 wake 日志的 `Error: Session not found: sess-…`
   // （FI-7 侦听的证据形态，adjudication.md #15 实测）。重试=复用同一 spawn 机械：
   // 1) 先按既有失败语义释放租约/消费 nonce（wake-failed 留痕）；
-  // 2) **重绑**：从 team.json 现读目标成员当前 sessionId（xc_identify 重绑后
-  //    joinTeam 已把花名册行刷新到新 sid——重试打向新会话；读不到则沿用原 sid）；
+  // 2) **复验原供给对象**：重试必须仍匹配首次签票的成员快照；同名同 SID 的新供给或
+  //    换会话都不是原请求的授权目标，签票前即降级，不把重试变成换供给的后门；
   // 3) 新 nonce + 重盖租约 + 同一 receiptIds 重新组装 prompt（**不重投邮箱**——
   //    消息仍在邮箱一次，唤醒 prompt 只是「去收箱」的携带段，天然幂等）；
   // 4) 恰一次：重试自身只由原始尝试的失败侦听触发一次；重试的失败侦听命中任何
   //    失败证据 → wake-retry-failed{recovery}（附恢复动作），不再二次重试。
   const retryOnceAfterSessionNotFound = async (evidence: string): Promise<void> => {
     const retryNow = Date.now();
-    const rebound = await readWakeTargetMember(stateRoot, req.teamId, toKey);
-    if (req.compactTarget !== undefined && !compactWakeTargetMatches(rebound, req.compactTarget)) {
+    const currentMember = await readMemberSnapshot(stateRoot, req.teamId, toKey);
+    if (currentMember.kind === 'ready' && req.compactTarget !== undefined
+      && !compactWakeTargetMatches(req.teamId, currentMember.member, req.compactTarget)) {
       await logEngineEvent(stateRoot, {
         event: "wake-retry-skipped", reason: "compact-target-changed", scene: req.reason,
         teamId: req.teamId, to: toKey, attempt: 1,
       });
       return;
     }
-    const sid = rebound?.sessionId !== undefined && rebound.sessionId.trim() !== ""
-      ? rebound.sessionId
-      : req.toSessionId;
+    if (currentMember.kind !== 'ready' || !sameMemberSupply(req.teamId, currentMember.member, memberSnapshot)) {
+      await logEngineEvent(stateRoot, {
+        event: "wake-retry-skipped",
+        reason: currentMember.kind === 'unavailable' && currentMember.reason === 'unconfirmed'
+          ? "team-state-unconfirmed: 无法确认现行团队主板"
+          : "target-member-changed: 重试前成员或供给代次已变化",
+        scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
+      });
+      return;
+    }
+    const rebound = currentMember.member;
+    const sid = memberSnapshot.sessionId;
     // v0.9.1 r3（V090-06）：重试前**复检**成员状态门 + 分层闸 + 在途 nonce——原始
     // 投递路径的三道门（§6.3/§7.3.3 状态门、G-4 分层闸、§2.5-3 在途去重）对重试
     // 同等有效：唤醒在途/失败窗内成员可能被 member-stop（removed）、被交互式会话
@@ -6151,7 +6145,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       onTarget?: (target: SteerTargetSnapshot) => void,
     ): Promise<SteerClassification | undefined> => {
       if (req.steer === undefined) return undefined;
-      const classification = await currentSteerClassification(stateRoot, sid, member, at, req.pidAliveProbe, onTarget);
+      const classification = await currentSteerClassification(stateRoot, req.teamId, member, at, req.pidAliveProbe, onTarget);
       if (classification === undefined) {
         await logEngineEvent(stateRoot, {
           event: "wake-retry-skipped", reason: "steer-target-unconfirmed", scene: req.reason,
@@ -6376,14 +6370,32 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     type RetrySigning = {
       token: string;
       steerTarget?: RetrySteerTarget;
-      memberSnapshot: Omit<SteerTargetSnapshot, 'pid' | 'startedAt'>;
+      memberSnapshot: MemberSnapshot;
     };
     let signedRetry: RetrySigning | undefined;
     try {
       signedRetry = await withRegistryThenTeamLocks(stateRoot, req.teamId, async (): Promise<RetrySigning | undefined> => {
-        const finalTeam = await readTeam(stateRoot, req.teamId);
+        let finalTeam: TeamState | undefined;
+        try {
+          const observed = await readTeamObservation(stateRoot, req.teamId);
+          if (observed.recovery !== undefined) throw new Error('team recovered from backup');
+          finalTeam = observed.state;
+        } catch {
+          await logEngineEvent(stateRoot, {
+            event: "wake-retry-skipped", reason: "team-state-unconfirmed: 无法确认现行团队主板",
+            scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
+          });
+          return;
+        }
         const holder = finalTeam?.members.find((member) => member.key === toKey);
-        if (req.compactTarget !== undefined && !compactWakeTargetMatches(holder, req.compactTarget)) {
+        if (holder === undefined || !sameMemberSupply(req.teamId, holder, memberSnapshot)) {
+          await logEngineEvent(stateRoot, {
+            event: "wake-retry-skipped", reason: "target-member-changed: 签票前成员或供给代次已变化",
+            scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
+          });
+          return;
+        }
+        if (req.compactTarget !== undefined && !compactWakeTargetMatches(req.teamId, holder, req.compactTarget)) {
           await logEngineEvent(stateRoot, {
             event: "wake-retry-skipped", reason: "compact-target-changed", scene: req.reason,
             teamId: req.teamId, to: toKey, attempt: 1,
@@ -6405,6 +6417,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
             scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
             fromSessionId: req.toSessionId, sid, memberState: finalMemberState,
             nonce: wakeNonceDigest(token), trigger: "session-not-found",
+          });
+          return;
+        }
+        if (!memberAllowsWake(holder)) {
+          await logEngineEvent(stateRoot, {
+            event: "wake-retry-skipped", reason: "target-member-changed", scene: req.reason,
+            teamId: req.teamId, to: toKey, attempt: 1,
           });
           return;
         }
@@ -6465,7 +6484,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         } else if (req.steer !== undefined) {
           // 最终扫描可能第一次看见已消费票对应的活回合。未消费票缺失不再是
           // 空闲证明；独立读当前 SID 的运行记录并保存可抢占对象。
-          const currentSteer = await currentSteerClassification(stateRoot, sid, holder, retryNow, req.pidAliveProbe, captureSteerTarget);
+          const currentSteer = await currentSteerClassification(stateRoot, req.teamId, holder, retryNow, req.pidAliveProbe, captureSteerTarget);
           if (currentSteer === undefined) {
             await logEngineEvent(stateRoot, {
               event: "wake-retry-skipped", reason: "steer-target-unconfirmed", scene: req.reason,
@@ -6477,7 +6496,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         }
         const signed = await signWithLease(retryNow, retryIds, sid, "wake-retry-skipped", steerTarget !== undefined);
         if (signed.kind === "abandoned") return;
-        return { ...signed, memberSnapshot: steerSnapshotOf(holder), ...(steerTarget !== undefined ? { steerTarget } : {}) };
+        return { ...signed, memberSnapshot, ...(steerTarget !== undefined ? { steerTarget } : {}) };
       }, { waitMs: 2_000 });
     } catch (error) {
       if (!(error instanceof LockBusyError)) throw error;
@@ -6554,7 +6573,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     try {
       // 与首次启动相同：最终成员资格和 spawn 提交在 member-stop 之后串行化。
       const spawned = await withTeamLock(stateRoot, req.teamId, async () => {
-        await assertSpawnMemberCurrent(stateRoot, req.teamId, toKey, sid, signedRetry.memberSnapshot);
+        await assertSpawnMemberCurrent(stateRoot, req.teamId, signedRetry.memberSnapshot);
         if (signedRetry.steerTarget !== undefined) {
           if (!(await ownsSteerPreemption(stateRoot, retryToken, req.teamId, toKey))) {
             throw new Error('steer-target-unconfirmed: 重试启动前抢占资格已过期或被替代');
