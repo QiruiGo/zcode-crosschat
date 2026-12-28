@@ -453,6 +453,48 @@ describe('wake attempt cross-stage matrix', () => {
     releaseRetryLog();
   });
 
+  it('attributes an actual background retry termination to its independently discovered PID', async () => {
+    const fixture = useWakeFixture();
+    const { id } = await preparePath('retry');
+    await fixture.enableSteer();
+    const kills: number[] = [];
+    const realSpawn = fixture.requestFor(id).spawn!;
+    let spawnCalls = 0;
+    let inserted = false;
+    const insertLiveTarget = (): void => {
+      if (inserted) return;
+      inserted = true;
+      const created = registry.newWakeNonce({
+        teamId: 'default', agentKey: 'b', sid: 'sid-b', now: Date.now(),
+        voiceOwner: 'sid-b', issuedToSid: 'sid-b', name: 'b',
+      });
+      mkdirSync(wakeDir(fixture.root), { recursive: true });
+      writeFileSync(wakeFile(fixture.root, created.token), JSON.stringify(created.nonce));
+      fixture.writeLiveSession(6262);
+    };
+    const result = await fixture.run(fixture.requestFor(id, {
+      reason: 'steer',
+      failureSettledProbe: insertLiveTarget,
+      spawn: (options) => {
+        const spawned = realSpawn(options);
+        spawnCalls += 1;
+        if (spawnCalls === 1) fixture.setSpawnLine('host accepted');
+        return spawned;
+      },
+      steer: { by: 'lead', kill: fixture.steerKill(kills), sleep: async () => {
+        fixture.stopTarget(kills[kills.length - 1]!);
+      } },
+    }));
+    await fixture.waitFor(() => fixture.events().some((event) => event['event'] === 'wake-retry')
+      && fixture.events().filter((event) => event['event'] === 'steer-stopped').length === 2);
+    expect(inserted).toBe(true);
+    expect(kills).toEqual([5252, 6262]);
+    expect(result.steer).toMatchObject({ stopped: { pid: 5252 } });
+    expect(fixture.events().find((event) => event['event'] === 'steer-turn-started')).toMatchObject({ stoppedPid: 5252 });
+    expect(fixture.events().filter((event) => event['event'] === 'steer-stopped').map((event) => event['pid'])).toEqual([5252, 6262]);
+    expect((await fixture.evidence()).spawns).toBe(2);
+  });
+
   it('an expired old operation cannot spawn after takeover by a different PID', async () => {
     const fixture = useWakeFixture();
     const firstId = await fixture.seedMessage();
