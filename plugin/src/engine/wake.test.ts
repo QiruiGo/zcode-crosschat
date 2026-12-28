@@ -561,7 +561,8 @@ describe("attemptWake", () => {
     const events = readEngineEvents();
     const failed = events.find((e) => e["event"] === "wake-failed");
     expect(failed).toBeDefined();
-    expect(String(failed!["error"])).toContain("ENOENT");
+    expect(String(failed!["error"])).toContain("operation-error");
+    expect(String(failed!["error"])).not.toContain("ENOENT: no such ZCode.exe");
 
     // 立即重试 → 成功 wake（判据 4 的"租约到期后可重试"在 v1 即刻成立，因为失败路径清了 nonce）
     const retry: CapturedSpawn[] = [];

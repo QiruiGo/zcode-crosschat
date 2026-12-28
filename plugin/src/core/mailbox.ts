@@ -40,6 +40,7 @@ import { logEngineEvent } from './log.js';
 import { withFileLock, withProcessLock, withTeamLock } from './lock.js';
 import { engineLogFile, inboxDir, inboxFile, teamLockNames } from './paths.js';
 import { readTeam } from './teamstate.js';
+import { sameMemberSupply } from './member-snapshot.js';
 
 // ---------------------------------------------------------------------------
 // Frame-type whitelist (v0.2 §7.4-I3; CC "permission rules are never accepted
@@ -265,10 +266,20 @@ export function isCurrentCompactTarget(team: TeamState | undefined, message: Tea
   if (team === undefined) return false;
   const target = message.compactTarget;
   const holder = team.members.find((member) => member.key === target.key);
-  return holder !== undefined && holder.key === target.key && holder.sessionId === target.sessionId
-    && holder.joinedAt === target.joinedAt && holder.provisionedAt === target.provisionedAt
-    && holder.provisionAttemptId === target.provisionAttemptId
-    && (holder.state === undefined || holder.state === 'ready');
+  if (holder === undefined || holder.key !== target.key || holder.sessionId !== target.sessionId
+    || holder.joinedAt !== target.joinedAt || holder.provisionedAt !== target.provisionedAt
+    || holder.provisionAttemptId !== target.provisionAttemptId
+    || (holder.state !== undefined && holder.state !== 'ready')) return false;
+  if (target.teamId !== undefined && target.teamId !== team.teamId) return false;
+  return sameMemberSupply(team.teamId, holder, {
+    teamId: target.teamId ?? team.teamId,
+    key: target.key,
+    sessionId: target.sessionId,
+    joinedAt: target.joinedAt ?? holder.joinedAt,
+    provisionedAt: target.provisionedAt,
+    provisionAttemptId: target.provisionAttemptId,
+    identity: target.identity ?? holder.identity ?? 'self',
+  });
 }
 
 /**

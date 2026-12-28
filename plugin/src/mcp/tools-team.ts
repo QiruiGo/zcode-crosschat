@@ -47,7 +47,7 @@ import { toolRequestObservationMask } from "../core/mail-summary.js";
 import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, isCurrentMail, mutateMailbox, readMailbox, readMailboxStrict, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
 import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
-import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, prepareUnclaimedRepoolLocked, readTeam, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
+import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, prepareUnclaimedRepoolLocked, readTeam, readTeamObservation, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
 import { sameMemberSupply, type MemberSnapshot } from "../core/member-snapshot.js";
 import { taskJournalPath, writeArchive } from "../core/archive.js";
 // v0.8.0（A1，DESIGN-V0.8.md §3）：checkpoint 服务端落盘 + 容量水位推导（与 handoff/status 共用同一助手）。
@@ -3160,7 +3160,7 @@ async function catchUpWakeAfterCompact(
   if (residualMark && compactTarget !== undefined && finishedOperation !== undefined) {
     try {
       clearWarning = await withTeamLock(stateRoot, teamId, async () => {
-        const team = await readTeam(stateRoot, teamId);
+        const team = await readCompactTeam(stateRoot, teamId);
         const row = team?.members.find((entry) => entry.key === compactTarget.key);
         if (row === undefined || !compactObjectMatches(row, compactTarget)
           || row.compactInProgressAt !== finishedOperation.markedAt
@@ -3270,6 +3270,18 @@ async function catchUpWakeAfterCompact(
  */
 interface CompactObject extends MemberSnapshot {}
 
+/** Compact authorization and commits require this read's healthy primary board. */
+async function readCompactTeam(stateRoot: string, teamId: string): Promise<TeamState | undefined> {
+  const observed = await readTeamObservation(stateRoot, teamId);
+  if (observed.recovery !== undefined) {
+    throw new ToolError({
+      error: 'team-state-unconfirmed', teamId,
+      message: 'team state was recovered from backup; compact requires a healthy primary board',
+    });
+  }
+  return observed.state;
+}
+
 function compactObjectMatches(row: TeamMember, target: CompactObject): boolean {
   return sameMemberSupply(target.teamId, row, target);
 }
@@ -3331,7 +3343,7 @@ async function compactObjectStatus(
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       return await withTeamLock(stateRoot, teamId, async () => {
-        const team = await readTeam(stateRoot, teamId);
+        const team = await readCompactTeam(stateRoot, teamId);
         if (team === undefined) return "unknown";
         const row = team.members.find((entry) => entry.key === target.key);
         if (row === undefined) return "changed";
@@ -3360,7 +3372,7 @@ export async function handleTeamCompact(
     const now = Date.now();
 
     // ---- 闸 1：lead-only（member-add 同款判定与信封）----
-    const team = await readTeam(stateRoot, me.teamId);
+    const team = await readCompactTeam(stateRoot, me.teamId);
     requireCurrentMemberRead(team, me, "team-axis");
     if (team === undefined) {
       throw new ToolError({
@@ -3522,7 +3534,7 @@ export async function handleTeamCompact(
       // No checkpoint instruction may outlive the exact preflight supply.
       const message = createMessage(me.agentKey, key, wakeText, { deliveryClaimedAt: now, compactTarget: target });
       await withTeamLock(stateRoot, me.teamId, async () => {
-        const lockedTeam = await readTeam(stateRoot, me.teamId);
+        const lockedTeam = await readCompactTeam(stateRoot, me.teamId);
         if (lockedTeam === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
         await requireCompactObjectLocked(stateRoot, lockedTeam, me, connectionKey, target);
         await appendMailboxLocked(stateRoot, me.teamId, key, message);
@@ -3653,7 +3665,7 @@ export async function handleTeamCompact(
         // （PROTOCOL §17 已写明：普通/urgent 唤醒仍可能与随后的 resume+compact 交错，
         // 概率极低且消息不丢）。
         await withTeamLock(stateRoot, me.teamId, async () => {
-          const marked = await readTeam(stateRoot, me.teamId);
+          const marked = await readCompactTeam(stateRoot, me.teamId);
           if (marked === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
           const row = await requireCompactObjectLocked(stateRoot, marked, me, connectionKey, target);
           // 锁内清扫：只清陈旧标记；新供给/另一操作的标记绝不代清。
@@ -3692,7 +3704,7 @@ export async function handleTeamCompact(
           // 不再放大故障）。
           try {
             await withTeamLock(stateRoot, me.teamId, async () => {
-              const marked = await readTeam(stateRoot, me.teamId);
+              const marked = await readCompactTeam(stateRoot, me.teamId);
               if (marked === undefined) {
                 clearObjectCheck = "unknown";
                 return;
@@ -3756,7 +3768,7 @@ export async function handleTeamCompact(
         if (submission === "unknown") {
           try {
             markCheck = await withTeamLock(stateRoot, me.teamId, async () => {
-              const board = await readTeam(stateRoot, me.teamId);
+              const board = await readCompactTeam(stateRoot, me.teamId);
               if (board === undefined) return "unknown";
               const row = board.members.find((entry) => entry.key === target.key);
               if (row === undefined || !compactObjectMatches(row, target)) return "changed";

@@ -419,11 +419,13 @@ export interface MessageRef {
 
 /** Exact member identity captured by a compact checkpoint request. */
 export interface CompactTargetIdentity {
+  teamId?: string;
   key: string;
   sessionId: string;
   joinedAt?: number;
   provisionedAt?: number;
   provisionAttemptId?: string;
+  identity?: MemberIdentity;
 }
 
 /**
@@ -776,11 +778,13 @@ export function isTeamMessage(value: unknown): value is TeamMessage {
     && absentOrFinite(value['guardAt'])
     && (refs === undefined || isMessageRefList(refs))
     && (compactTarget === undefined || (isRecord(compactTarget)
+      && absentOrString(compactTarget['teamId'])
       && isNonBlankString(compactTarget['key'])
       && isNonBlankString(compactTarget['sessionId'])
       && absentOrFinite(compactTarget['joinedAt'])
       && absentOrFinite(compactTarget['provisionedAt'])
-      && absentOrString(compactTarget['provisionAttemptId'])))
+      && absentOrString(compactTarget['provisionAttemptId'])
+      && (compactTarget['identity'] === undefined || MEMBER_IDENTITIES.includes(compactTarget['identity'] as MemberIdentity))))
   );
 }
 
@@ -846,11 +850,14 @@ export function normalizeMessage(value: TeamMessage): TeamMessage {
   if (value.wakeDeferred === 'recipient-turn-running') out.wakeDeferred = value.wakeDeferred;
   if (isRecord(value.compactTarget)) {
     out.compactTarget = {
+      ...(typeof value.compactTarget.teamId === 'string' ? { teamId: value.compactTarget.teamId } : {}),
       key: value.compactTarget.key,
       sessionId: value.compactTarget.sessionId,
       ...(typeof value.compactTarget.joinedAt === 'number' ? { joinedAt: value.compactTarget.joinedAt } : {}),
       ...(typeof value.compactTarget.provisionedAt === 'number' ? { provisionedAt: value.compactTarget.provisionedAt } : {}),
       ...(typeof value.compactTarget.provisionAttemptId === 'string' ? { provisionAttemptId: value.compactTarget.provisionAttemptId } : {}),
+      ...(MEMBER_IDENTITIES.includes(value.compactTarget.identity as MemberIdentity)
+        ? { identity: value.compactTarget.identity as MemberIdentity } : {}),
     };
   }
   if (typeof value.guardAt === 'number' && Number.isFinite(value.guardAt)) out.guardAt = value.guardAt;

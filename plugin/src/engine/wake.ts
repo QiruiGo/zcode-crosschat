@@ -192,6 +192,7 @@ import { memberAllowsWake, memberSnapshotOf, readMemberSnapshot, sameMemberSuppl
 import {
   adoptByPpidEnabledFromEnv,
   consumeWakeNonce,
+  consumePreparedWakeNonce,
   createWakeNonce,
   isWakeNonceFresh,
   isWakeTicketEntry,
@@ -3279,9 +3280,10 @@ export interface WakeLifecycleWatchConfig {
  *
  * v0.9.8（S1/S3）：`steer` 入列——纠偏信封（正文 + 指针）整体作为新回合首条指令，
  * 成员回合开跑即「已消费」（纠偏已被处理/至少已被看见），不因未另调 xc_read 误判 limbo。
+ * `compact-checkpoint` 同样内联完整检查点指令，签票后必须复验其正文与消息状态。
  */
 export function wakePromptEmbedsMessageBody(scene: string): boolean {
-  return scene === "message" || scene === "withdrawal" || scene === "steer";
+  return scene === "message" || scene === "withdrawal" || scene === "steer" || scene === "compact-checkpoint";
 }
 
 // ─────────────────── steer：终止→续跑（v0.9.8 组 S，方案 49-v098 §二） ───────────────────
@@ -4398,6 +4400,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
 
 /** M3 工具面 → M2 引擎的唤醒请求（tools.ts 头部 ASSUMED M1/M2 CONTRACT 的落地形状）。 */
 export interface CompactWakeTarget {
+  teamId?: string;
   key: string;
   sessionId: string;
   joinedAt?: number;
@@ -4879,7 +4882,7 @@ async function currentSteerClassification(
 }
 
 function compactWakeTargetMatches(teamId: string, row: TeamMember | undefined, target: CompactWakeTarget): boolean {
-  return row !== undefined && target.joinedAt !== undefined && memberAllowsWake(row)
+  return row !== undefined && target.joinedAt !== undefined && (target.teamId === undefined || target.teamId === teamId) && memberAllowsWake(row)
     && sameMemberSupply(teamId, row, {
       teamId, key: target.key, sessionId: target.sessionId, joinedAt: target.joinedAt,
       provisionedAt: target.provisionedAt, provisionAttemptId: target.provisionAttemptId,
@@ -5862,14 +5865,20 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     });
   } catch (error) {
     await releaseAttemptLease(attempt);
-    await consumeWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
+    await consumePreparedWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
     await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
     await logEngineEvent(stateRoot, {
       event: "wake-failed", where: "prompt", scene: req.reason, teamId: req.teamId, to: toKey,
       nonce: wakeNonceDigest(token), error: projectErrorText(error, 'operation', { stage: 'prompt' }),
     });
     const reason = `wake-prompt-preparation-failed: ${projectErrorText(error, 'operation', { stage: 'prompt' })}`;
-    return attachSteer({ delivered: 'mailbox', note: mailboxOnlyNote(reason), receiptIds: ids }, { skipReason: reason });
+    const steerReason = steerStopped !== undefined
+      ? `已终止旧回合（pid ${steerStopped.pid}，${steerStopped.graceful ? "graceful" : "forced"}，等待 ${steerStopped.waitedMs}ms${steerTreeClause(steerStopped)}），但新回合 prompt 准备失败（${reason}）——纠偏留在邮箱（pull 兜底）；旧回合未落盘进度可能丢失`
+      : reason;
+    return attachSteer({ delivered: 'mailbox', note: mailboxOnlyNote(reason), receiptIds: ids }, {
+      skipReason: reason,
+      ...(steerStopped !== undefined ? { result: 'deferred-next-turn' as const, reason: steerReason, stopped: steerStopped } : {}),
+    });
   }
   const logFile = wakeLogFile(stateRoot, toKey, now);
   // v0.9.1（G-12v3）：wake-child 生命周期日志文件（start 头行/exit 尾行/limbo 行）。

@@ -826,7 +826,79 @@ function writeLiveSession(): void {
   }));
 }
 
+async function steerPromptFailure(): Promise<{ result: Awaited<ReturnType<typeof attemptWake>>; captured: SpawnResumeOptions[]; token: string }> {
+  const id = await seed();
+  const team = (await readTeam(root, 'default'))!;
+  team.members[1]!.identity = 'engine';
+  await writeTeam(root, team);
+  writeLiveSession();
+  const captured: SpawnResumeOptions[] = [];
+  const livePids = new Set([5252]);
+  const request = req(id, spawnLog(captured, 'host accepted'));
+  request.reason = 'steer';
+  let stopped = false;
+  let token = '';
+  Object.defineProperty(request, 'ticket', { get: () => {
+    if (stopped) throw new Error('prompt preparation failed');
+    return 'retry body';
+  } });
+  request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {
+    token = readdirSync(wakeDir(root)).find((entry) => entry.endsWith('.steer-preempting.json'))!.slice(0, -'.steer-preempting.json'.length);
+    stopped = true;
+    livePids.delete(5252);
+  } };
+  request.pidAliveProbe = (pid) => livePids.has(pid);
+  const result = await attemptWake(request);
+  return { result, captured, token };
+}
+
 describe('final signing revalidation', () => {
+  it('reports the completed stop when steer prompt preparation fails', async () => {
+    const { result, captured } = await steerPromptFailure();
+    expect(result.delivered).toBe('mailbox');
+    expect(result.steer).toMatchObject({ result: 'deferred-next-turn', stopped: { pid: 5252 } });
+    expect(result.steer?.turn).toBeUndefined();
+    expect(captured).toHaveLength(0);
+  });
+
+  it('voids the prepared preemption ticket after prompt failure so takeover is not blocked', async () => {
+    const { token } = await steerPromptFailure();
+    expect(await readWakeNonce(root, token)).toMatchObject({ used: true, steerPreemptionStage: 'prepared' });
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+    expect(await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' })).toBeUndefined();
+  });
+
+  it.each(['message', 'steer', 'compact-checkpoint'] as const)('%s rejects a body changed after ticket signing', async (scene) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    if (scene === 'steer') writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = scene;
+    if (scene === 'steer') {
+      request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => { livePids.delete(5252); } };
+      request.pidAliveProbe = (pid) => livePids.has(pid);
+    }
+    const registry = await import('../core/registry.js');
+    const realCreate = (await vi.importActual<typeof registry>('../core/registry.js')).createWakeNonce;
+    let mutated = false;
+    vi.spyOn(registry, 'createWakeNonce').mockImplementation(async (...args) => {
+      const created = await realCreate(...args);
+      if (!mutated) {
+        mutated = true;
+        mutateSeededMessage(id, (message) => ({ ...message, content: 'replacement body' }));
+      }
+      return created;
+    });
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    expect(events().some((event) => String(event['reason']).includes('message-not-deliverable'))).toBe(true);
+  });
+
   it.each(['primary', 'retry'] as const)('a %s steer stops a consumed-ticket live turn first seen at final signing', async (path) => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;

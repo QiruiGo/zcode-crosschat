@@ -49,7 +49,7 @@ import { handleTeamCompact, TeamShape, createMemberToolCore, compactCheckpointMa
 import { identityStore } from "./identity.js";
 import { writeSession } from "../core/registry.js";
 import { readTeam, writeTeam } from "../core/teamstate.js";
-import { checkpointFile, engineLogFile, lockFile, teamLockNames } from "../core/paths.js";
+import { checkpointFile, engineLogFile, lockFile, teamFile, teamLockNames } from "../core/paths.js";
 import { checkpointStamp } from "../core/checkpoint.js";
 import { LockBusyError, sessionTurnLockName } from "../core/lock.js";
 import { appendMailbox, createMessage, readCurrentMailbox, readMailbox } from "../core/mailbox.js";
@@ -357,6 +357,13 @@ beforeEach(async () => {
 });
 
 describe("v0.10.1 G-26：xc_team compact 闸门（顺序逐个判，命中即返回）", () => {
+  it("refuses compact authorization from a ready backup when the primary board is corrupt", async () => {
+    await writeFile(teamFile(stateRoot, "default"), "{broken");
+    const { payload } = await compact("m1", { force: true });
+    expect(payload).toMatchObject({ error: "team-state-unconfirmed" });
+    await expectNoCompactSideEffects("m1");
+  });
+
   it("1. 非主控 → not_lead；零副作用（不调协议、不写审计、不投消息、不唤醒）", async () => {
     const { result } = await compact("m1", {}, "conn-m1");
     expect(result.isError).toBe(true);

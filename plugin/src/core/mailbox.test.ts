@@ -14,6 +14,7 @@ import {
   FRAME_TYPES,
   formatReceipt,
   isCurrentMail,
+  isCurrentCompactTarget,
   mailboxBody,
   mailboxPrompt,
   markMailboxDelivered,
@@ -29,6 +30,7 @@ import {
 } from './mailbox.js';
 import { makeTask, newTeamState, beginTaskAttempt, readTeam, writeTeam } from './teamstate.js';
 import type { TeamMessage, TeamState } from './types.js';
+import { normalizeMessage } from './types.js';
 
 let dir: string;
 
@@ -152,6 +154,26 @@ describe('mailbox JSONL lifecycle', () => {
 });
 
 describe('isCurrentMail (1:1 port of dsh mailbox.js:6-17)', () => {
+  it('keeps compact supply identity through normalization and rejects identity or team changes', () => {
+    const team = newTeamState({ teamId: 'default', founderKey: 'lead', now: 1 });
+    team.members.push({ key: 'worker', sessionId: 'sid', role: 'worker', joinedAt: 2,
+      provisionedAt: 3, provisionAttemptId: 'supply-a', identity: 'engine', state: 'ready', lastSeen: 1 });
+    const message: TeamMessage = {
+      ...createMessage('lead', 'worker', 'checkpoint'),
+      compactTarget: { teamId: 'default', key: 'worker', sessionId: 'sid', joinedAt: 2,
+        provisionedAt: 3, provisionAttemptId: 'supply-a', identity: 'engine' },
+    };
+    const normalized = normalizeMessage(message);
+    expect(normalized.compactTarget).toMatchObject({ teamId: 'default', identity: 'engine' });
+    expect(isCurrentCompactTarget(team, normalized)).toBe(true);
+    expect(isCurrentCompactTarget({ ...team, teamId: 'other' }, normalized)).toBe(false);
+    team.members[0]!.identity = 'self';
+    expect(isCurrentCompactTarget(team, normalized)).toBe(false);
+    const legacy: TeamMessage = { ...message, compactTarget: { key: 'worker', sessionId: 'sid',
+      joinedAt: 2, provisionedAt: 3, provisionAttemptId: 'supply-a' } };
+    expect(isCurrentCompactTarget(team, normalizeMessage(legacy))).toBe(true);
+  });
+
   it('a plain message with no attempt bindings is current', () => {
     const team = teamWithTask();
     expect(isCurrentMail(team, createMessage('a', 'b', 'hi'))).toBe(true);

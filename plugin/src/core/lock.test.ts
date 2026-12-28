@@ -365,6 +365,27 @@ describe('withTeamLock / withRegistryThenTeamLocks (fixed registry -> team order
     expect(busyRan).toBe(false);
   });
 
+  it('applies one absolute budget to each repeated wake signing', async () => {
+    for (let signing = 0; signing < 2; signing++) {
+      mkdirSync(join(dir, 'locks'), { recursive: true });
+      const registry = registryLockNames(dir);
+      const team = teamLockNames(dir, 'default');
+      await spawnChildHolder(lockFile(dir, registry.file), 200);
+      await spawnChildHolder(lockFile(dir, team.file), 2_000);
+      await until(() => existsSync(lockFile(dir, registry.file)) && existsSync(lockFile(dir, team.file)));
+      let ran = false;
+      const started = Date.now();
+      const outcome = await withRegistryThenTeamLocks(dir, 'default', async () => { ran = true; }, { waitMs: 400 })
+        .then(() => undefined, (error: unknown) => error);
+      const elapsed = Date.now() - started;
+      expect(outcome).toBeInstanceOf(LockBusyError);
+      expect(elapsed).toBeGreaterThanOrEqual(300);
+      expect(elapsed).toBeLessThan(800);
+      expect(ran).toBe(false);
+      await until(() => !existsSync(lockFile(dir, registry.file)) && !existsSync(lockFile(dir, team.file)), 3_000);
+    }
+  }, 15_000);
+
   it('withRegistryThenTeamLocks shares one budget across both cross-process file locks', async () => {
     mkdirSync(join(dir, 'locks'), { recursive: true });
     const registry = registryLockNames(dir);
