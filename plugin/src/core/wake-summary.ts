@@ -13,6 +13,7 @@ export const WAKE_REASON_CLASS = {
   "compact-target-changed": "unknown", "target-member-changed": "unknown", "session-not-found": "unknown",
   "steer-target-unconfirmed": "unknown", "steer-preemption-ownership-unknown": "unknown", "message-delivery-claim-failed": "unknown",
   "team-state-unconfirmed": "unknown", "wake-prompt-preparation-failed": "unknown", "wake-ticket-issue-failed": "unknown",
+  "wake-scan-failed": "unknown",
 } as const satisfies Readonly<Record<string, WakeReasonClass>>;
 const SUMMARY_EVENTS = new Set([
   "wake-degraded", "wake-deferred", "wake-skipped", "wake-retry-skipped",
