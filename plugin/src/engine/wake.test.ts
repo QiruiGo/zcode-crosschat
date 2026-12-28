@@ -74,7 +74,7 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
     toSessionId: "sess_b",
     workspace: "D:\\ws",
     reason: "dispatch",
-    receiptIds: ["m1"],
+    receiptIds: [],
     ticket: "计算 17*23，把结果只写数字到 result-a2b.txt",
     // XC_MEM_WAKE_GATE=off 显式声明闸状态：本文件不注入容量样本，闸开时 attemptWake
     // 会真采宿主内存，可用内存跌破预警线的机器上唤醒静默降级 mailbox（与被测行为无关）。

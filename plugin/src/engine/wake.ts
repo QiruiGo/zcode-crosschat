@@ -204,6 +204,7 @@ import {
   memberState,
   memberIdentity,
   isTeamMessage,
+  coerceWakeNonce,
   type SessionRecord,
   type TeamMember,
   type TeamMessage,
@@ -4436,6 +4437,8 @@ export interface WakeRequest {
   lifecycleWindowMs?: number;
   /** v0.9.1（G-12v3）：pid 存活判定注入（测试用；缺省 core/lock 的 pidAlive）。 */
   pidAliveProbe?: (pid: number) => boolean;
+  /** Test-only steer clock override for long graceful-termination windows. */
+  steerNow?: () => number;
   /** Test-only turn-lock wait override; production uses WAKE_TURN_LOCK_WAIT_MS. */
   turnLockWaitMs?: number;
   /**
@@ -4554,9 +4557,9 @@ async function retryMessageBodiesDeliverable(
   }
   return req.receiptIds.every((id) => {
     const message = history.find((entry) => entry.id === id);
-    const bodyMatches = message !== undefined && (message.content === req.ticket
-      || (req.reason === "message" && messageBodyDigest(message.content) === req.messageBodyHash
-        && renderMailSummary({ messages: [message] }).text === req.ticket));
+    const summaryMatches = message !== undefined && req.reason === "message" && messageBodyDigest(message.content) === req.messageBodyHash
+      && renderMailSummary({ messages: [message] }).text === req.ticket;
+    const bodyMatches = message !== undefined && (req.messageBodyHash !== undefined ? summaryMatches : message.content === req.ticket);
     return message !== undefined
       && message.to === req.toAgentKey
       && bodyMatches
@@ -4565,6 +4568,96 @@ async function retryMessageBodiesDeliverable(
       && (lease === "primary" || message.deliveryClaimedAt === undefined || now - message.deliveryClaimedAt >= MAILBOX_DELIVERY_LEASE_MS)
       && isCurrentMail(team, message);
   });
+}
+
+const STEER_PREEMPTION_SUFFIX = '.steer-preempting';
+
+/** A signed steer ticket owns preemption until its replacement has started or failed. */
+function steerPreemptionFile(stateRoot: string, token: string): string {
+  return wakeFile(stateRoot, `${token}${STEER_PREEMPTION_SUFFIX}`);
+}
+
+type SteerPreemptionNonceRead =
+  | { kind: 'nonce'; nonce: WakeNonce }
+  | { kind: 'missing' | 'invalid' | 'error' };
+
+/** Unlike the tolerant ticket scanner, preserve the distinction between absent and unreadable. */
+async function readSteerPreemptionNonce(stateRoot: string, token: string): Promise<SteerPreemptionNonceRead> {
+  let raw: string;
+  try {
+    raw = await readFile(wakeFile(stateRoot, token), 'utf8');
+  } catch (error) {
+    return { kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'error' };
+  }
+  try {
+    const parsed = coerceWakeNonce(JSON.parse(raw));
+    return parsed.ok ? { kind: 'nonce', nonce: parsed.nonce } : { kind: 'invalid' };
+  } catch {
+    return { kind: 'invalid' };
+  }
+}
+
+/** Scan the sidecars directly: a long graceful stop can outlive the ticket grace window. */
+async function findPendingSteerPreemption(stateRoot: string, teamId: string, toKey: string): Promise<string | undefined> {
+  let entries: string[];
+  try {
+    entries = await readdir(wakeDir(stateRoot));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  for (const entry of entries) {
+    const fileSuffix = `${STEER_PREEMPTION_SUFFIX}.json`;
+    if (!entry.endsWith(fileSuffix)) continue;
+    const token = entry.slice(0, -fileSuffix.length);
+    const file = steerPreemptionFile(stateRoot, token);
+    let marker: Record<string, unknown>;
+    try {
+      marker = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      if (error instanceof SyntaxError) {
+        await rmAsync(file, { force: true }).catch(() => undefined);
+        continue;
+      }
+      // 身份尚不可读：不删除标记，但也不能把未知目标扩散成全队互斥。
+      // 后续读取恢复且未过期时仍会按真实 teamId/to 生效。
+      continue;
+    }
+    if (marker['teamId'] !== teamId || marker['to'] !== toKey) continue;
+    // 显式过期先于 nonce 读取：持续读错也不能让已过期标记永久阻塞目标。
+    // 墙钟过期是有意取舍：崩溃或主机休眠不能留下永久互斥，但极端挂起超过
+    // grace + 120s 时可能提前放行。单调心跳无法跨进程恢复，故保留可审计的有界兜底。
+    const markerExpiresAt = marker['expiresAt'];
+    if (typeof markerExpiresAt === 'number' && markerExpiresAt <= Date.now()) {
+      await rmAsync(file, { force: true }).catch(() => undefined);
+      continue;
+    }
+    const nonceRead = await readSteerPreemptionNonce(stateRoot, token);
+    if (nonceRead.kind === 'error') return token; // 瞬时读错保守互斥，标记留待恢复后重新核对
+    if (nonceRead.kind !== 'nonce') {
+      await rmAsync(file, { force: true }).catch(() => undefined);
+      continue;
+    }
+    const nonce = nonceRead.nonce;
+    if (nonce === undefined || nonce.used === true
+      || nonce.teamId !== teamId || nonce.agentKey !== toKey) {
+      await rmAsync(file, { force: true }).catch(() => undefined);
+      continue;
+    }
+    const expiresAt = typeof markerExpiresAt === 'number' ? markerExpiresAt : nonce.ts + 24 * 60 * 60 * 1000;
+    if (expiresAt <= Date.now()) {
+      await rmAsync(file, { force: true }).catch(() => undefined);
+      continue;
+    }
+    const lines = await readTicketLifecycleLines(stateRoot, nonce.agentKey, nonce.ts);
+    if (lines.some((line) => line['event'] === 'wake-child-start' && line['nonce'] === wakeNonceDigest(token))) {
+      await rmAsync(file, { force: true }).catch(() => undefined);
+      continue;
+    }
+    return token;
+  }
+  return undefined;
 }
 
 function messageBodyDigest(content: string): string {
@@ -4602,7 +4695,7 @@ async function steerTargetStillCurrent(
   } catch {
     return false;
   }
-  return member !== undefined && member.sessionId === target.sid
+  return member !== undefined && memberState(member) === "ready" && member.sessionId === target.sid
     && member.joinedAt === target.joinedAt && member.provisionedAt === target.provisionedAt
     && member.provisionAttemptId === target.provisionAttemptId
     && memberIdentity(member) === target.identity
@@ -5079,14 +5172,23 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   }
 
   // v0.10.4 B2: the interactive-lead default filters this delivery, not the whole inbox.
-  if (await interactiveLeadChatOnly({
-    stateRoot,
-    teamId: req.teamId,
-    to: toKey,
-    receiptIds: req.receiptIds,
-    scene: req.reason,
-    gateSource: gate.source,
-  })) {
+  let interactiveLeadChat: boolean;
+  try {
+    interactiveLeadChat = await interactiveLeadChatOnly({
+      stateRoot,
+      teamId: req.teamId,
+      to: toKey,
+      receiptIds: req.receiptIds,
+      scene: req.reason,
+      gateSource: gate.source,
+    });
+  } catch (error) {
+    const reason = `message-not-deliverable: message-reverification-failed: ${safeErrorText(error, 160)}`;
+    await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+      receiptIds: [...req.receiptIds] });
+    return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: [...req.receiptIds] }, { skipReason: reason });
+  }
+  if (interactiveLeadChat) {
     const reason = "interactive-lead-chat-only: 主控默认只唤醒须处理消息；普通聊天留待下一回合边界摘要";
     await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey });
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
@@ -5215,11 +5317,17 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   let nonceIssue: NonceIssue;
   let primaryHolder: TeamMember | undefined;
   let primarySteerSnapshot: SteerTargetSnapshot | undefined;
-  const signWithLease = async (at: number, ids: readonly string[], sid: string, event: "wake-skipped" | "wake-retry-skipped"): Promise<
+  const signWithLease = async (at: number, ids: readonly string[], sid: string, event: "wake-skipped" | "wake-retry-skipped", preempting = false): Promise<
     { kind: "issued"; token: string } | { kind: "abandoned"; reason: string }> => {
     try {
       // Claim first: a failed lease must never leave a signed nonce behind.
-      await claimMailboxDelivery(stateRoot, req.teamId, toKey, ids, at);
+      const claimed = await claimMailboxDelivery(stateRoot, req.teamId, toKey, ids, at);
+      if (ids.some((id) => !claimed.has(id))) {
+        await releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...claimed]);
+        const reason = `message-not-deliverable: 签票前部分或全部消息未命中租约（${[...claimed].join(",")}/${ids.join(",")}）`;
+        await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
+        return { kind: "abandoned", reason };
+      }
     } catch (error) {
       const reason = `message-delivery-claim-failed: ${safeErrorText(error, 160)}`;
       await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
@@ -5234,6 +5342,18 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     } catch (error) {
       await releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]).catch(() => undefined);
       throw error;
+    }
+    if (preempting) {
+      try {
+        await writeFileAtomic(steerPreemptionFile(stateRoot, created.token), JSON.stringify({
+          teamId: req.teamId, to: toKey, sid, pid: steerClass?.pid, at,
+          expiresAt: Date.now() + steerGraceMsFromEnv(req.env) + 120_000,
+        }));
+      } catch (error) {
+        await releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]).catch(() => undefined);
+        await consumeWakeNonce(stateRoot, created.token, { teamId: req.teamId, agentKey: toKey, sid }, at).catch(() => undefined);
+        throw error;
+      }
     }
     return { kind: "issued", token: created.token };
   };
@@ -5293,6 +5413,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       const lockedInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
         teamId: req.teamId, now, auditCorrupt: false,
       });
+      if (req.steer !== undefined && await findPendingSteerPreemption(stateRoot, req.teamId, toKey) !== undefined) {
+        const reason = "steer-target-unconfirmed: 上一张纠偏票正在抢占，本次保留邮箱、不重复终止或启动";
+        await logEngineEvent(stateRoot, {
+          event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+        });
+        return { kind: "abandoned", reason };
+      }
       // steer 的抢占对象正是在途回合，保持既有「不受在途去重阻挡」语义；普通唤醒
       // 则在锁内复验命中后直接 mailbox 降级。
       if (lockedInflight !== undefined && req.steer === undefined) {
@@ -5322,7 +5449,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         return { kind: "abandoned", reason };
       }
       if (finalSteer !== undefined) steerClass = finalSteer;
-      const signed = await signWithLease(now, req.receiptIds, req.toSessionId, "wake-skipped");
+      const signed = await signWithLease(now, req.receiptIds, req.toSessionId, "wake-skipped", finalSteer?.result === "preempted");
       if (signed.kind === "abandoned") return signed;
       return { ...signed,
         ...(lockedInflight !== undefined ? { inflight: lockedInflight } : {}),
@@ -5351,6 +5478,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           const lockedInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
             teamId: req.teamId, now, auditCorrupt: false,
           });
+          if (req.steer !== undefined && await findPendingSteerPreemption(stateRoot, req.teamId, toKey) !== undefined) {
+            const reason = "steer-target-unconfirmed: 上一张纠偏票正在抢占，本次保留邮箱、不重复终止或启动";
+            await logEngineEvent(stateRoot, {
+              event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+            });
+            return { kind: "abandoned", reason };
+          }
           let steerSnapshot: SteerTargetSnapshot | undefined;
           const finalSteer = await currentSteerClassification(stateRoot, req.toSessionId, primaryHolder, Date.now(), req.pidAliveProbe,
             (target) => { steerSnapshot = target; });
@@ -5369,7 +5503,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
             return { kind: "abandoned", reason };
           }
           steerClass = finalSteer;
-          const signed = await signWithLease(now, req.receiptIds, req.toSessionId, "wake-skipped");
+          const signed = await signWithLease(now, req.receiptIds, req.toSessionId, "wake-skipped", finalSteer?.result === "preempted");
           if (signed.kind === "abandoned") return signed;
           return { ...signed,
             ...(lockedInflight !== undefined ? { inflight: lockedInflight } : {}),
@@ -5430,12 +5564,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       await withLockBestEffort(stateRoot, req.teamId, () =>
         releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]));
       await consumeWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
+      await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
       return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: ids }, { skipReason: reason });
     }
     const stop = await stopTurnForSteer(steerClass.pid, steerGraceMsFromEnv(req.env), {
       ...(steer.kill !== undefined ? { kill: steer.kill } : {}),
       ...(steer.sleep !== undefined ? { sleep: steer.sleep } : {}),
       ...(req.pidAliveProbe !== undefined ? { alive: req.pidAliveProbe } : {}),
+      ...(req.steerNow !== undefined ? { now: req.steerNow } : {}),
     });
     if (!stop.stopped) {
       const reason = `steer 终止失败（pid ${stop.pid} 仍在存活：${stop.error ?? "unknown"}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
@@ -5459,6 +5595,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       } catch {
         /* 尽力而为 */
       }
+      await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
       return attachSteer(
         { delivered: "mailbox", note: mailboxOnlyNote(reason), wakeLog: wakeLogFile(stateRoot, toKey, now), receiptIds: ids },
         { skipReason: reason },
@@ -5510,51 +5647,64 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // v0.9.8（S1）：steer 请求 → 正文 = steer 信封（首行中止/未中止措辞 + 归因 + ≤2KB
   // 正文 + taskId/journal 指针；C2 短指令）；R1 → 队友名单行进 identity 段后。
   const adoptByPpid = adoptByPpidEnabledFromEnv(req.env);
-  const receiptTaskId = await resolveReceiptTaskId(stateRoot, req.teamId, toKey, ids);
-  // v0.10.10：拿到唯一任务号后按任务现状分流行动行（wakeTeam = attemptWake 入口读的
-  // 任务板；读失败时 wakeTeam undefined → 只带任务号不分流）。
-  const receiptTaskAction = wakeTaskActionOf(wakeTeam, receiptTaskId, toKey);
   let wakeSummary: string | undefined;
-  if (['report', 'watchdog-alert', 'lead-notice'].includes(req.reason)) {
-    const history = await readMailbox(stateRoot, req.teamId, toKey).catch(() => []);
-    const related = history.filter((message) => ids.includes(message.id));
-    wakeSummary = renderMailSummary({
-      messages: related,
-      history,
-      ...(wakeTeam !== undefined ? { team: wakeTeam } : {}),
-    }).text;
+  let prompt: string;
+  try {
+    const receiptTaskId = await resolveReceiptTaskId(stateRoot, req.teamId, toKey, ids);
+    // v0.10.10：拿到唯一任务号后按任务现状分流行动行（wakeTeam = attemptWake 入口读的
+    // 任务板；读失败时 wakeTeam undefined → 只带任务号不分流）。
+    const receiptTaskAction = wakeTaskActionOf(wakeTeam, receiptTaskId, toKey);
+    if (['report', 'watchdog-alert', 'lead-notice'].includes(req.reason)) {
+      const history = await readMailbox(stateRoot, req.teamId, toKey).catch(() => []);
+      const related = history.filter((message) => ids.includes(message.id));
+      wakeSummary = renderMailSummary({
+        messages: related,
+        history,
+        ...(wakeTeam !== undefined ? { team: wakeTeam } : {}),
+      }).text;
+    }
+    const steerEnvelope = req.steer !== undefined
+      ? buildSteerEnvelope({
+          body: req.ticket,
+          by: req.steer.by,
+          ...(req.steer.viaUser !== undefined ? { viaUser: req.steer.viaUser } : {}),
+          // 抢占成功（旧回合已终止）→ 中止措辞；降级路径 → 未发生中止措辞（不谎称）。
+          aborted: steerStopped !== undefined,
+          ...(receiptTaskId !== undefined
+            ? { taskId: receiptTaskId, journalPath: taskJournalPath(stateRoot, receiptTaskId) }
+            : {}),
+        })
+      : undefined;
+    prompt = buildWakePrompt({
+      teamId: req.teamId,
+      recipientKey: toKey,
+      recipientSessionId: req.toSessionId,
+      wakeToken: token,
+      receiptIds: ids,
+      bodyText: steerEnvelope ?? req.ticket,
+      ...(wakeSummary !== undefined ? { summaryText: wakeSummary } : {}),
+      includeMemberRules: includeRulesForScene(req.reason),
+      scene: req.reason,
+      adoptByPpidEnabled: adoptByPpid,
+      ...(receiptTaskAction !== undefined
+        ? { taskId: receiptTaskAction.taskId, ...(receiptTaskAction.taskAction !== undefined ? { taskAction: receiptTaskAction.taskAction } : {}), ...(receiptTaskAction.resumeBehind !== undefined ? { resumeBehind: receiptTaskAction.resumeBehind } : {}) }
+        : {}),
+      ...(req.urgent === true ? { urgent: true } : {}),
+      ...(req.source !== undefined ? { source: req.source } : {}),
+      // v0.9.8（R1）：队友名单（除自己外的队内成员键）——首次/重唤醒都带。
+      ...(wakeRoster.length > 0 ? { roster: wakeRoster } : {}),
+    });
+  } catch (error) {
+    await withLockBestEffort(stateRoot, req.teamId, () =>
+      releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]));
+    await consumeWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
+    await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
+    await logEngineEvent(stateRoot, {
+      event: "wake-failed", where: "prompt", scene: req.reason, teamId: req.teamId, to: toKey,
+      nonce: wakeNonceDigest(token), error: safeErrorText(error),
+    });
+    throw error;
   }
-  const steerEnvelope = req.steer !== undefined
-    ? buildSteerEnvelope({
-        body: req.ticket,
-        by: req.steer.by,
-        ...(req.steer.viaUser !== undefined ? { viaUser: req.steer.viaUser } : {}),
-        // 抢占成功（旧回合已终止）→ 中止措辞；降级路径 → 未发生中止措辞（不谎称）。
-        aborted: steerStopped !== undefined,
-        ...(receiptTaskId !== undefined
-          ? { taskId: receiptTaskId, journalPath: taskJournalPath(stateRoot, receiptTaskId) }
-          : {}),
-      })
-    : undefined;
-  const prompt = buildWakePrompt({
-    teamId: req.teamId,
-    recipientKey: toKey,
-    recipientSessionId: req.toSessionId,
-    wakeToken: token,
-    receiptIds: ids,
-    bodyText: steerEnvelope ?? req.ticket,
-    ...(wakeSummary !== undefined ? { summaryText: wakeSummary } : {}),
-    includeMemberRules: includeRulesForScene(req.reason),
-    scene: req.reason,
-    adoptByPpidEnabled: adoptByPpid,
-    ...(receiptTaskAction !== undefined
-      ? { taskId: receiptTaskAction.taskId, ...(receiptTaskAction.taskAction !== undefined ? { taskAction: receiptTaskAction.taskAction } : {}), ...(receiptTaskAction.resumeBehind !== undefined ? { resumeBehind: receiptTaskAction.resumeBehind } : {}) }
-      : {}),
-    ...(req.urgent === true ? { urgent: true } : {}),
-    ...(req.source !== undefined ? { source: req.source } : {}),
-    // v0.9.8（R1）：队友名单（除自己外的队内成员键）——首次/重唤醒都带。
-    ...(wakeRoster.length > 0 ? { roster: wakeRoster } : {}),
-  });
   const logFile = wakeLogFile(stateRoot, toKey, now);
   // v0.9.1（G-12v3）：wake-child 生命周期日志文件（start 头行/exit 尾行/limbo 行）。
   const lifecycleFile = wakeLifecycleFile(stateRoot, toKey, now);
@@ -5588,6 +5738,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     } catch {
       /* 尽力而为 */
     }
+    await rmAsync(steerPreemptionFile(stateRoot, lease.nonce), { force: true }).catch(() => undefined);
     await logEngineEvent(stateRoot, {
       event, where, scene: req.reason, teamId: req.teamId,
       // 供应商失败只记稳定原因；原始日志可能带路径或凭据，不进入审计。
@@ -5727,6 +5878,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       },
     );
   }
+
+  await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
 
   // 6. 成功：markDelivered（已启动投递传输；消费与否由 readAt 说话，§2.1）+ 审计。
   await withLockBestEffort(stateRoot, req.teamId, () =>
@@ -5966,6 +6119,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         ...(steer.kill !== undefined ? { kill: steer.kill } : {}),
         ...(steer.sleep !== undefined ? { sleep: steer.sleep } : {}),
         ...(req.pidAliveProbe !== undefined ? { alive: req.pidAliveProbe } : {}),
+        ...(req.steerNow !== undefined ? { now: req.steerNow } : {}),
       });
       if (!stop.stopped) {
         const reason = `inflight-nonce: steer 终止失败（pid ${stop.pid} 仍在存活：${stop.error ?? "unknown"}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
@@ -6040,14 +6194,25 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       return;
     }
-    if (await interactiveLeadChatOnly({
-      stateRoot,
-      teamId: req.teamId,
-      to: toKey,
-      receiptIds: req.receiptIds,
-      scene: req.reason,
-      gateSource: retryGate.source,
-    })) {
+    let retryInteractiveLeadChat: boolean;
+    try {
+      retryInteractiveLeadChat = await interactiveLeadChatOnly({
+        stateRoot,
+        teamId: req.teamId,
+        to: toKey,
+        receiptIds: req.receiptIds,
+        scene: req.reason,
+        gateSource: retryGate.source,
+      });
+    } catch (error) {
+      const reason = `message-not-deliverable: message-reverification-failed: ${safeErrorText(error, 160)}`;
+      await logEngineEvent(stateRoot, {
+        event: "wake-retry-skipped", reason, teamId: req.teamId, to: toKey,
+        receiptIds: req.receiptIds, trigger: "session-not-found",
+      });
+      return;
+    }
+    if (retryInteractiveLeadChat) {
       await logEngineEvent(stateRoot, {
         event: "wake-retry-skipped", reason: "interactive-lead-chat-only", teamId: req.teamId, to: toKey,
       });
@@ -6180,6 +6345,17 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         let steerTarget: RetrySteerTarget | undefined;
         let steerSnapshot: SteerTargetSnapshot | undefined;
         const captureSteerTarget = (target: SteerTargetSnapshot): void => { steerSnapshot = target; };
+        if (req.steer !== undefined) {
+          const pendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey);
+          if (pendingPreemption !== undefined) {
+            await logEngineEvent(stateRoot, {
+              event: "wake-retry-skipped", reason: "steer-target-unconfirmed: 上一张纠偏票正在抢占，本次保留邮箱",
+              scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
+              inflightNonce: wakeNonceDigest(pendingPreemption), trigger: "session-not-found",
+            });
+            return;
+          }
+        }
         if (finalInflight !== undefined) {
           if (req.steer === undefined) {
             await logEngineEvent(stateRoot, {
@@ -6205,7 +6381,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           }
           if (currentSteer.result === "preempted" && steerSnapshot !== undefined) steerTarget = { member: holder, snapshot: steerSnapshot };
         }
-        const signed = await signWithLease(retryNow, retryIds, sid, "wake-retry-skipped");
+        const signed = await signWithLease(retryNow, retryIds, sid, "wake-retry-skipped", steerTarget !== undefined);
         if (signed.kind === "abandoned") return;
         return { ...signed, ...(steerTarget !== undefined ? { steerTarget } : {}) };
       }, { waitMs: 2_000 });
@@ -6236,6 +6412,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         } catch {
           /* 尽力而为 */
         }
+        await rmAsync(steerPreemptionFile(stateRoot, signedRetry.token), { force: true }).catch(() => undefined);
         return;
       }
     }
@@ -6344,6 +6521,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         "wake-retry-failed", SESSION_NOT_FOUND_RECOVERY);
       return;
     }
+    await rmAsync(steerPreemptionFile(stateRoot, retryToken), { force: true }).catch(() => undefined);
     await withLockBestEffort(stateRoot, req.teamId, () =>
       markMailboxDelivered(stateRoot, req.teamId, toKey, retryIds, retryNow));
     await logEngineEvent(stateRoot, {

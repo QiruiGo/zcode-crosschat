@@ -102,7 +102,7 @@ const keepAlive = setInterval(() => {}, 50);
 try {
   const res = await attemptWake({
     stateRoot, teamId: 'default', toAgentKey: 'b', toSessionId: 'sess_b',
-    workspace, reason: 'dispatch', receiptIds: ['m1'], ticket: 'r1-01b 两进程竞态的单',
+    workspace, reason: 'dispatch', receiptIds: [], ticket: 'r1-01b 两进程竞态的单',
     env,
   });
   clearInterval(keepAlive);

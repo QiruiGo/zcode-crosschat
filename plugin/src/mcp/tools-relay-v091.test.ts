@@ -910,6 +910,38 @@ describe('v0.9.1 契约：PROTOCOL §15.3 consumedAt 冻结块 ↔ 组 A 实现�
 });
 
 describe('post-append verification receipt', () => {
+  it('keeps the landed message id when the default interactive-lead precheck fails', async () => {
+    await seedTeam();
+    identityStore.bind('conn-b', {
+      sessionKey: 'xc:default:b', teamId: 'default', name: 'b', agentKey: 'b',
+      sessionId: 'sess_b', role: 'worker', boundAt: Date.now(),
+    });
+    const mailbox = await import('../core/mailbox.js');
+    const realAppend = mailbox.appendMailboxLocked;
+    const realRead = mailbox.readMailbox;
+    let landed = false;
+    const append = vi.spyOn(mailbox, 'appendMailboxLocked').mockImplementation(async (...args) => {
+      await realAppend(...args);
+      landed = true;
+    });
+    const read = vi.spyOn(mailbox, 'readMailbox').mockImplementation(async (...args) => {
+      if (landed) throw Object.assign(new Error('inbox EIO'), { code: 'EIO' });
+      return realRead(...args);
+    });
+    const relay = createTeamRelayCore({ stateRoot, workspace: workDir,
+      env: { XC_MESSAGING_DIR: peerRoot, XC_MEM_WAKE_GATE: 'off' } });
+    const result = await relay.xc_message({ to: 'a', msg: 'interactive lead precheck', urgent: true }, 'conn-b');
+    append.mockRestore();
+    read.mockRestore();
+    const payload = payloadOf_(result);
+    expect(payload['delivered']).toBe('mailbox');
+    expect(payload['messageId']).toEqual(expect.any(String));
+    expect(payload['note']).toContain('message-reverification-failed');
+    expect(payload['note']).toContain('EIO');
+    expect((await realRead(stateRoot, 'default', 'a')).some((row) => row.id === payload['messageId'])).toBe(true);
+    expect(engineEvents().some((event) => event['event'] === 'wake')).toBe(false);
+  });
+
   it('keeps the landed message id and mailbox delivery fact when signing reread fails', async () => {
     await seedTeam();
     bindIdentity();

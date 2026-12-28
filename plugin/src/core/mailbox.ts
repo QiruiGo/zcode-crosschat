@@ -660,20 +660,23 @@ export async function mutateMailbox(
   agentKey: string,
   messageIds: readonly string[],
   mutate: (message: TeamMessage) => TeamMessage,
-): Promise<void> {
-  if (messageIds.length === 0) return;
+): Promise<Set<string>> {
+  if (messageIds.length === 0) return new Set();
   const selected = new Set(messageIds);
+  const matched = new Set<string>();
   await rewriteJsonl(mailboxPath(stateRoot, teamId, agentKey), (value) => {
     if (!isTeamMessage(value) || !selected.has(value.id)) return undefined;
+    matched.add(value.id);
     return JSON.stringify(mutate(normalizeMessage(value)));
   });
+  return matched;
 }
 
 /** Lease selected messages to one delivery path (state.js:481-487). */
 export async function claimMailboxDelivery(
   stateRoot: string, teamId: string, agentKey: string, ids: readonly string[], now: number = Date.now(),
-): Promise<void> {
-  await mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => ({ ...message, deliveryClaimedAt: now }));
+): Promise<Set<string>> {
+  return mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => ({ ...message, deliveryClaimedAt: now }));
 }
 
 /** Release a failed delivery lease so delivery can retry later (state.js:489-494). */

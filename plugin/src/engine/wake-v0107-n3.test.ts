@@ -82,7 +82,7 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
     toSessionId: "sess_b",
     workspace: root,
     reason: "dispatch",
-    receiptIds: ["m1"],
+    receiptIds: [],
     ticket: "计算 17*23，把结果只写数字到 result-a2b.txt",
     env: { XC_WAKE_ENABLED: "true", XC_MEM_WAKE_GATE: "off" },
     cfg: { zcodeExe: "Z.exe", zcodeCjs: "z.cjs" },
