@@ -4821,6 +4821,33 @@ async function ownsSteerPreemption(
   return await readOwnedPreparedPreemption(stateRoot, token, teamId, toKey, sid) !== undefined;
 }
 
+async function readStoppedTurnCancellationOwnership(
+  stateRoot: string, token: string, teamId: string, toKey: string, sid: string,
+): Promise<'owned' | 'transferred' | 'evidence-error'> {
+  const now = Date.now();
+  const marker = await readSteerPreemptionMarker(stateRoot, token);
+  if (marker.kind === 'error' || marker.kind === 'invalid') return 'evidence-error';
+  if (marker.kind === 'missing' || marker.marker.teamId !== teamId || marker.marker.to !== toKey
+    || marker.marker.sid !== sid || marker.marker.expiresAt <= now) return 'transferred';
+  const read = await readSteerPreemptionNonce(stateRoot, token);
+  if (read.kind === 'error' || read.kind === 'invalid' || read.kind === 'missing') return 'evidence-error';
+  const nonce = read.nonce;
+  if (nonce.teamId !== teamId || nonce.agentKey !== toKey || nonce.sid !== sid
+    || (nonce.issuedToSid ?? nonce.sid) !== sid || nonce.used === true
+    || nonce.cancelledAt !== undefined || nonce.steerPreemptionStage !== 'prepared'
+    || nonce.steerPreemptionExpiresAt === undefined || nonce.steerPreemptionExpiresAt <= now) return 'transferred';
+  return 'owned';
+}
+
+/** One transient evidence read may be retried; persistent uncertainty is not success. */
+async function authorizeStoppedTurnCancellation(
+  stateRoot: string, token: string, teamId: string, toKey: string, sid: string,
+): Promise<'owned' | 'transferred' | 'evidence-error'> {
+  const first = await readStoppedTurnCancellationOwnership(stateRoot, token, teamId, toKey, sid);
+  if (first !== 'evidence-error') return first;
+  return readStoppedTurnCancellationOwnership(stateRoot, token, teamId, toKey, sid);
+}
+
 /** This operation alone records its final spawn commit after re-proving ownership. */
 async function commitSteerPreemption(
   stateRoot: string, token: string, teamId: string, toKey: string, sid: string,
@@ -5845,9 +5872,22 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     });
     // The old turn has been stopped: cancel its ticket before any membership
     // revalidation can take an early return.
-    await cancelStoppedTurnWakeTickets(stateRoot, {
+    const cancellation = await cancelStoppedTurnWakeTickets(stateRoot, {
       teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, excludeToken: token,
-    }, now, () => ownsSteerPreemption(stateRoot, token, req.teamId, toKey, req.toSessionId)).catch(() => undefined);
+    }, now, () => authorizeStoppedTurnCancellation(stateRoot, token, req.teamId, toKey, req.toSessionId))
+      .catch(() => ({ kind: 'evidence-error' as const, cancelled: 0 as const }));
+    if (cancellation.kind === 'evidence-error') {
+      const reason = "steer-preemption-ownership-unknown: 终止后旧票取消证据无法确认，未发起替代回合";
+      await logEngineEvent(stateRoot, {
+        event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+      });
+      await releaseAttemptLease(attempt);
+      await failSteerPreemption(stateRoot, token).catch(() => undefined);
+      return attachSteer(
+        { delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: ids },
+        { result: "deferred-next-turn", reason, stopped: steerStopped },
+      );
+    }
     if (nonceIssue.steerSnapshot === undefined || !(await steerMemberStillCurrent(
       stateRoot, req.teamId, nonceIssue.steerSnapshot,
     ))) {
@@ -6419,9 +6459,18 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       // Termination is already committed; cancel the matching old ticket before
       // membership revalidation can return early.
-      await cancelStoppedTurnWakeTickets(stateRoot, {
+      const cancellation = await cancelStoppedTurnWakeTickets(stateRoot, {
         teamId: req.teamId, agentKey: toKey, sid, excludeToken: token,
-      }, at, () => ownsSteerPreemption(stateRoot, token, req.teamId, toKey, sid)).catch(() => undefined);
+      }, at, () => authorizeStoppedTurnCancellation(stateRoot, token, req.teamId, toKey, sid))
+        .catch(() => ({ kind: 'evidence-error' as const, cancelled: 0 as const }));
+      if (cancellation.kind === 'evidence-error') {
+        const reason = "steer-preemption-ownership-unknown: 终止后旧票取消证据无法确认，未发起替代回合";
+        await logEngineEvent(stateRoot, {
+          event: 'wake-retry-skipped', reason, scene: req.reason, teamId: req.teamId,
+          to: toKey, attempt: 1, trigger: 'session-not-found',
+        });
+        return false;
+      }
       if (!(await steerMemberStillCurrent(stateRoot, req.teamId, snapshot))) {
         const reason = "steer-target-unconfirmed: 终止后成员已停员、换人或供给代次变化，未发起替代回合";
         await logEngineEvent(stateRoot, {

@@ -284,8 +284,9 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     });
     const old = await createWakeNonce(root, { ...match, now: now - 1, issuedToSid: 'sess_b' });
     const late = await createWakeNonce(root, { ...match, now: now + 1, issuedToSid: 'sess_b' });
-    const cancelled = await cancelStoppedTurnWakeTickets(root, { ...match, excludeToken: owner.token }, now, async () => authorized);
-    expect(cancelled).toBe(authorized ? 2 : 0);
+    const cancellation = await cancelStoppedTurnWakeTickets(root, { ...match, excludeToken: owner.token }, now,
+      async () => authorized ? 'owned' : 'evidence-error');
+    expect(cancellation).toMatchObject({ kind: authorized ? 'cancelled' : 'evidence-error', cancelled: authorized ? 2 : 0 });
     expect((await readWakeNonce(root, old.token))?.cancelledAt).toBe(authorized ? now : undefined);
     expect((await readWakeNonce(root, late.token))?.cancelledAt).toBe(authorized ? now : undefined);
   });

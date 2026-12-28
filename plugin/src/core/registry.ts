@@ -831,25 +831,32 @@ export async function voidWakeNonceUnderLock(
   return cancelled;
 }
 
-/** Cancel old stopped-turn tickets only while the caller still owns this preemption. */
+export type StoppedTurnCancellation =
+  | { kind: 'cancelled' | 'no-match'; cancelled: number; ownership: 'owned' | 'transferred' }
+  | { kind: 'evidence-error'; cancelled: 0 };
+
+/** Cancel old stopped-turn tickets only with ownership or independent age proof. */
 export async function cancelStoppedTurnWakeTickets(
   stateRoot: string,
   target: { teamId: string; agentKey: string; sid: string; excludeToken: string },
   now: number = Date.now(),
-  authorize: () => Promise<boolean>,
-): Promise<number> {
+  authorize: () => Promise<'owned' | 'transferred' | 'evidence-error'>,
+): Promise<StoppedTurnCancellation> {
   return withRegistryLock(stateRoot, async () => {
+    const ownership = await authorize();
+    if (ownership === 'evidence-error') return { kind: 'evidence-error', cancelled: 0 };
     const owner = await readWakeNonce(stateRoot, target.excludeToken);
-    if (owner === undefined || owner.used === true || owner.cancelledAt !== undefined
-      || owner.steerPreemptionStage !== 'prepared' || !(await authorize())) return 0;
-    // Tickets issued within this operation's ownership window can belong to the
-    // stopped turn even when claimed later. A takeover cannot issue inside it.
-    const issuedThrough = Math.max(owner.ts, owner.steerPreemptionExpiresAt ?? owner.ts);
+    if (owner === undefined || owner.cancelledAt !== undefined) return { kind: 'evidence-error', cancelled: 0 };
+    // An unowned operation may only cancel tickets issued no later than its own
+    // ticket. A takeover ticket is necessarily newer and remains untouched.
+    const issuedThrough = ownership === 'owned'
+      ? Math.max(owner.ts, owner.steerPreemptionExpiresAt ?? owner.ts)
+      : owner.ts;
     let entries: string[];
     try {
       entries = await readdir(wakeDir(stateRoot));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'no-match', cancelled: 0, ownership };
       throw error;
     }
     let cancelled = 0;
@@ -868,7 +875,7 @@ export async function cancelStoppedTurnWakeTickets(
       }, null, 2));
       cancelled++;
     }
-    return cancelled;
+    return { kind: cancelled > 0 ? 'cancelled' : 'no-match', cancelled, ownership };
   });
 }
 
