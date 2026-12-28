@@ -12,6 +12,7 @@ import * as approval from '../core/toolapproval.js';
 import * as mailbox from '../core/mailbox.js';
 import * as ledgerModule from '../core/toolledger.js';
 import * as toolgate from '../core/toolgate.js';
+import * as approvalDecision from '../core/approval-decision.js';
 
 const ledgerIo = vi.hoisted(() => ({ fail: false, reads: 0, failAtRead: 0, onRead: undefined as (() => void) | undefined }));
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -366,6 +367,64 @@ describe('approval operation recovery', () => {
     });
     expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
     expect(await successAudits()).toHaveLength(1);
+  });
+
+  it.each(['first-read', 'plan-read', 'final-verify', 'commit-read'] as const)('reports ledger migration pending when historical denial replay closes at %s', async (stage) => {
+    await seed();
+    const deniedArgs = { action: 'deny' as const, axis: 'approval' as const, id: REQUEST, note: 'historical denial' };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', deniedArgs);
+    expect(first.result.isError, JSON.stringify(toolPayload(first.result))).not.toBe(true);
+    const deniedFile = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const operationId = (await readToolRequest(stateRoot, REQUEST))?.reviewOperation?.operationId;
+
+    vi.mocked(Date.now).mockReturnValue(NOW + 100);
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'c', decidedAt: NOW + 100,
+      expiresAt: NOW + 5_000, tool: TOOL,
+    });
+    const gated = await callToolWithWire(clients[1]!, 'xc_read', { scope: 'inbox' });
+    expect(toolPayload(gated.result)['toolRequests']).toMatchObject({ gatedPassed: 1 });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
+      state: 'approved', reviewOperation: { operationId, decision: 'denied', receiptConfirmed: true },
+    });
+    await writeFile(approvalsFile(stateRoot, REQUEST), deniedFile);
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const receiptsBefore = (await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result').length;
+    const auditsBefore = (await successAudits()).length;
+
+    if (stage === 'final-verify') {
+      const originalPlan = approvalDecision.planApprovalDecision;
+      vi.spyOn(approvalDecision, 'planApprovalDecision').mockImplementation((input) => {
+        const result = originalPlan(input);
+        vi.mocked(Date.now).mockReturnValue(NOW + 10_001);
+        return result;
+      });
+    } else {
+      const originalRead = approval.readApprovalFile;
+      let approvalReads = 0;
+      vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...readArgs) => {
+        approvalReads += 1;
+        const result = await originalRead(...readArgs);
+        if (stage === 'first-read' && approvalReads === 1) vi.mocked(Date.now).mockReturnValue(NOW + 10_001);
+        if (stage === 'plan-read' && approvalReads === 2) vi.mocked(Date.now).mockReturnValue(NOW + 10_001);
+        if (stage === 'commit-read' && approvalReads === 2) {
+          ledgerIo.reads = 0;
+          ledgerIo.onRead = () => vi.mocked(Date.now).mockReturnValue(NOW + 10_001);
+        }
+        return result;
+      });
+    }
+    vi.mocked(Date.now).mockReturnValue(NOW + 9_999);
+
+    const replay = await callToolWithWire(clients[2]!, 'xc_review', deniedArgs);
+    expect(replay.result.isError).toBe(true);
+    expect(toolPayload(replay.result)).toMatchObject({ error: 'approval_window_closed', ledgerPendingRecovery: true });
+    expect(toolPayload(replay.result)).not.toHaveProperty('decisionCommitted');
+    expect(toolPayload(replay.result)).not.toHaveProperty('notificationPending');
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(deniedFile);
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(receiptsBefore);
+    expect(await successAudits()).toHaveLength(auditsBefore);
   });
 
   it('keeps legacy approvals without operation identities recoverable', async () => {

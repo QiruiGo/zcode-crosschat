@@ -324,7 +324,7 @@ describe('planApprovalDecision', () => {
     expect(plan({ status: 'missing' }, { state: 'expired' })).toMatchObject({ kind: 'closed', reason: 'request_already_finalized' });
   });
 
-  it('discloses a committed pending notification when an expired ledger is replanned', () => {
+  it('reports ledger migration pending when an expired ledger no longer matches the historical operation', () => {
     const existing = approval({ expiresAt: NOW });
     const operation = {
       operationId: '11111111-1111-4111-8111-111111111111',
@@ -333,7 +333,7 @@ describe('planApprovalDecision', () => {
       decidedAt: existing.decidedAt, expiresAt: existing.expiresAt, receiptConfirmed: false,
     };
     expect(plan({ status: 'ok', approval: existing }, { state: 'expired', reviewOperation: operation })).toMatchObject({
-      kind: 'closed', reason: 'request_already_finalized', decisionCommitted: true, notificationPending: true,
+      kind: 'closed', reason: 'request_already_finalized', ledgerPendingRecovery: true,
     });
   });
 

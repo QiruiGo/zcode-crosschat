@@ -37,7 +37,7 @@ export type PlannedApprovalDecision =
   | { kind: 'recover'; approval: ApprovalFile }
   | { kind: 'replay'; approval: ApprovalFile }
   | { kind: 'conflict'; reason: ApprovalDecisionFailure }
-  | { kind: 'closed'; reason: ApprovalDecisionFailure; decisionCommitted?: boolean; notificationPending?: boolean };
+  | { kind: 'closed'; reason: ApprovalDecisionFailure; decisionCommitted?: boolean; notificationPending?: boolean; ledgerPendingRecovery?: boolean };
 
 export interface ApprovalDecisionInput {
   request: ApprovalRequestView;
@@ -58,12 +58,11 @@ function sameDecision(approval: ApprovalFile, input: ApprovalDecisionInput): boo
     && approval.note === input.note;
 }
 
-export interface ApprovalOperationDisclosure {
-  decisionCommitted: true;
-  notificationPending?: true;
-}
+export type ApprovalOperationDisclosure =
+  | { decisionCommitted: true; notificationPending?: true }
+  | { ledgerPendingRecovery: true };
 
-/** Classify a historical operation only when its complete decision semantics still match. */
+/** Classify a historical operation only when both its semantics and the current ledger match. */
 export function approvalOperationDisclosure(
   approval: ApprovalFile,
   ledger: ApprovalDecisionLedger,
@@ -75,6 +74,11 @@ export function approvalOperationDisclosure(
     || operation.decidedAt !== approval.decidedAt
     || operation.expiresAt !== approval.expiresAt
     || operation.note !== approval.note) return undefined;
+  if (ledger.state !== approval.decision
+    || ledger.decidedAt !== approval.decidedAt
+    || ledger.decidedBy !== approval.approvedBy
+    || ledger.decisionSource !== 'review'
+    || operation.operationId !== (approval.reviewOperationId ?? operation.operationId)) return { ledgerPendingRecovery: true };
   return operation.receiptConfirmed
     ? { decisionCommitted: true }
     : { decisionCommitted: true, notificationPending: true };

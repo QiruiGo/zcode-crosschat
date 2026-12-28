@@ -188,7 +188,15 @@ async function assertApprovalFileUnchanged(
 }
 
 
-function approvalPlanError(requestId: string, reason: 'approval_window_closed' | 'approval_decision_conflict' | 'approval_window_exceeds_request' | 'request_already_finalized', notificationPending = false, decisionCommitted = false): ToolError {
+function approvalPlanError(requestId: string, reason: 'approval_window_closed' | 'approval_decision_conflict' | 'approval_window_exceeds_request' | 'request_already_finalized', notificationPending = false, decisionCommitted = false, ledgerPendingRecovery = false): ToolError {
+  if (ledgerPendingRecovery) {
+    return new ToolError({
+      error: reason,
+      requestId,
+      ledgerPendingRecovery: true,
+      message: `the historical decision for tool-transfer request "${requestId}" matches the approval file, but the current ledger still needs migration; the window is closed, so no retry will complete it — ask the requester to send a fresh request`,
+    });
+  }
   if (decisionCommitted) {
     return new ToolError({
       error: notificationPending ? 'approval_notification_pending' : reason,
@@ -678,7 +686,7 @@ async function handleApprovalDecision(
         ttlMs: requestedTtl,
         now: checkedAt,
       });
-      if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true, plan.kind === 'closed' && plan.decisionCommitted === true);
+      if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true, plan.kind === 'closed' && plan.decisionCommitted === true, plan.kind === 'closed' && plan.ledgerPendingRecovery === true);
       let ttlMs: number;
       let expiresAt: number;
       let clamped: boolean;
@@ -771,7 +779,10 @@ async function handleApprovalDecision(
         && approvalRead.approval.note === args.note) {
         const disclosure = approvalOperationDisclosure(approvalRead.approval, ledger);
         if (disclosure !== undefined) {
-          throw approvalPlanError(requestId, 'approval_window_closed', disclosure.notificationPending === true, true);
+          const notificationPending = 'notificationPending' in disclosure && disclosure.notificationPending === true;
+          const decisionCommitted = 'decisionCommitted' in disclosure && disclosure.decisionCommitted === true;
+          const ledgerPendingRecovery = 'ledgerPendingRecovery' in disclosure && disclosure.ledgerPendingRecovery === true;
+          throw approvalPlanError(requestId, 'approval_window_closed', notificationPending, decisionCommitted, ledgerPendingRecovery);
         }
       }
       throw new ToolError({
@@ -805,7 +816,7 @@ async function handleApprovalDecision(
       note: args.note,
       now: decidedAt,
     });
-    if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true, plan.kind === 'closed' && plan.decisionCommitted === true);
+    if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true, plan.kind === 'closed' && plan.decisionCommitted === true, plan.kind === 'closed' && plan.ledgerPendingRecovery === true);
     const existing = plan.kind === 'recover' || plan.kind === 'replay' ? plan.approval : undefined;
     if (existing !== undefined) decidedAt = existing.decidedAt;
     const initialApproval = existing ?? buildApprovalFile({
