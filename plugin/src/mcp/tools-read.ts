@@ -1360,6 +1360,12 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
   const worktree = worktreeWorkspacePath === undefined
     ? { kind: 'workspace-unrelated' as const }
     : await readWorktreeFacts(worktreeWorkspacePath);
+  // Recovery and requeue appendices share the final handoff text budget.
+  const requeueAll = await deadMemberRequeueTasks(deps, team, now, staleThresholdMsFromEnv(deps.env));
+  const requeueShown = requeueAll.slice(0, HANDOFF_REQUEUE_MAX);
+  const requeueNote = requeueShown.length === 0
+    ? undefined
+    : renderRequeuePendingNote(requeueShown, requeueAll.length);
   const assembled = assembleHandoff({
     now,
     filter,
@@ -1380,20 +1386,12 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     ...(roster !== undefined ? { roster } : {}),
     ...(continuityHint !== undefined ? { continuityHint } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
+    ...(requeueNote !== undefined || warnings.length > 0
+      ? { appendices: [...(warnings.length > 0 ? [`Warnings: ${warnings.join("; ")}`] : []), ...(requeueNote !== undefined ? [requeueNote] : [])] }
+      : {}),
     worktree,
   });
-  // v0.9.6（A8/V095-21）：待回池面——死亡成员名下的冻结任务在七章之后如实列出
-  // 「待回池 + 预计回池时刻」（文本块 + payload.requeuePending），与 xc_overview 板面
-  // 任务行 / Offline 行 / 死亡告警文案四面同口径；接手会话按旧文案去待领池找不到任务
-  // 的矛盾由此收口。空清单 = 无死亡成员持有清扫域任务（面缺席，七章形状不变）。
-  // 文本面与 payload 同一裁切（HANDOFF_REQUEUE_MAX；C2-B5 同纪律——shown 一致不分裂）。
-  const requeueAll = await deadMemberRequeueTasks(deps, team, now, staleThresholdMsFromEnv(deps.env));
-  const requeueShown = requeueAll.slice(0, HANDOFF_REQUEUE_MAX);
-  const requeueNote = requeueShown.length === 0
-    ? undefined
-    : renderRequeuePendingNote(requeueShown, requeueAll.length);
-  const text = `${requeueNote === undefined ? assembled.text : `${assembled.text}\n${requeueNote}`}`
-    + (warnings.length > 0 ? `\nWarnings: ${warnings.join("; ")}` : "");
+  const text = assembled.text;
   const payload = {
     ...(requeueNote === undefined
       ? assembled.payload

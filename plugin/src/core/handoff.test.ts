@@ -385,6 +385,20 @@ describe("handoff: 4000 字符预算降级序列", () => {
     expect(text).toContain("（另有 4 条任务略去）"); // tasks 降级到首条
   });
 
+  it("includes recovery and requeue appendices in the final budget with whole-line disclosure", () => {
+    const warning = `WARNING recovered: ${Array.from({ length: 170 }, (_, i) => `T${String(i + 1).padStart(4, "0")}`).join(", ")}; 999 more rolled-back task id(s) omitted`;
+    const requeue = `[待回池]\n${Array.from({ length: 10 }, (_, i) => `- T${String(i + 1).padStart(4, "0")}（gone，claimed）待回池`).join("\n")}`;
+    const { text, payload } = assembleHandoff(baseInput({
+      tasks: [task({ taskId: "t-a1", title: fat(5000, "任务") })],
+      appendices: [warning, requeue],
+    }));
+    expect(text.length).toBeLessThanOrEqual(HANDOFF_BUDGET_CHARS);
+    expect(payload.truncated!.shownChars).toBe(text.length);
+    expect(payload.truncated!.droppedSections).toContain("附加提示");
+    expect(text).toContain("999 more rolled-back task id(s) omitted");
+    for (const line of text.split("\n")) expect(line).not.toMatch(/T\d{1,3}[^\d]|T\d{4,}$/);
+  });
+
   it("巨大 → 整体硬截（含「正文」留名）且不超预算", () => {
     const tasks = Array.from({ length: 5 }, (_, i) => task({ taskId: `t-${i}`, title: fat(5000, "任务") }));
     const pool = Array.from({ length: 10 }, (_, i) => poolItem({ taskId: `p-${i}`, title: fat(3000, "池") }));

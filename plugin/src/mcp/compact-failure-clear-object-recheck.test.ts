@@ -30,7 +30,7 @@ vi.mock('../core/jsonl.js', async (importOriginal) => {
   };
 });
 const fault = vi.hoisted(() => ({
-  mode: 'none' as 'none' | 'write' | 'lock' | 'uncheckable', remaining: 0, armed: false, failClearRead: false,
+  mode: 'none' as 'none' | 'write' | 'lock' | 'uncheckable', remaining: 0, armed: false, failClearRead: 0,
   replaceBeforeRetry: false, retryReadCount: 0, observePreClear: false, pendingAtClear: [] as Array<Record<string, unknown>>,
 }));
 
@@ -47,8 +47,7 @@ vi.mock('../core/teamstate.js', async (importOriginal) => {
   return {
     ...actual,
     readTeam: async (...args: Parameters<typeof actual.readTeam>) => {
-      if (fault.armed && fault.failClearRead) {
-        fault.failClearRead = false;
+      if (fault.armed && fault.failClearRead > 0 && --fault.failClearRead === 0) {
         throw new LockBusyError('injected-clear-lock');
       }
       if (fault.armed && fault.mode === 'uncheckable' && fault.remaining === 0) {
@@ -104,7 +103,7 @@ beforeEach(async () => {
   fault.mode = 'none';
   fault.remaining = 0;
   fault.armed = false;
-  fault.failClearRead = false;
+  fault.failClearRead = 0;
   fault.replaceBeforeRetry = false;
   fault.retryReadCount = 0;
   fault.observePreClear = false;
@@ -290,7 +289,8 @@ describe('compact failure clear object recheck', () => {
       const current = (await readTeam(stateRoot, 'default'))!;
       current.members.find((row) => row.key === 'member')!.sessionId = 'sid-replacement';
       await writeTeam(stateRoot, current);
-      fault.failClearRead = true;
+      // The pending audit reads the board once; fail the following clear read.
+      fault.failClearRead = 2;
       throw new Error('protocol failed');
     });
     const { result, payload } = await runCompact();

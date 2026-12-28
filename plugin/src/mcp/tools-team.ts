@@ -3082,6 +3082,22 @@ type CompactCatchUpResult = {
   residualMarkClear?: "cleared" | "not-cleared" | "failed" | "not-needed";
 };
 
+function compactCatchUpMessageIds(
+  team: TeamState,
+  messages: readonly TeamMessage[],
+  baselineUnreadIds: ReadonlySet<string>,
+  excludeIds: ReadonlySet<string>,
+): string[] {
+  return messages
+    .filter((message) => {
+      if (baselineUnreadIds.has(message.id) || excludeIds.has(message.id) || !isCurrentMail(team, message)) return false;
+      const frame = classifyFrame(message.content);
+      // Notifications, approvals and transfer receipts stay pull-only.
+      return frame.kind === "chat" || !["tool_request", "tool_result", "approval_request", "approval_result"].includes(frame.frameType ?? "");
+    })
+    .map((message) => message.id);
+}
+
 async function compactWindowMessages(
   stateRoot: string,
   teamId: string,
@@ -3093,14 +3109,9 @@ async function compactWindowMessages(
   try {
     const team = await readTeam(stateRoot, teamId);
     if (team === undefined) return { ids: [], unknown: true, error: "团队板缺失，无法确认窗口消息" };
-    const ids = (await readUnreadMailbox(stateRoot, teamId, toAgentKey))
-      .filter((message) => {
-        if (baselineUnreadIds.has(message.id) || excludeIds.has(message.id) || !isCurrentMail(team, message)) return false;
-        const frame = classifyFrame(message.content);
-        // Transfer requests/results are pull-only and must never trigger a wake.
-        return frame.kind === "chat" || (frame.frameType !== "tool_request" && frame.frameType !== "tool_result");
-      })
-      .map((message) => message.id);
+    const ids = compactCatchUpMessageIds(
+      team, await readUnreadMailbox(stateRoot, teamId, toAgentKey), baselineUnreadIds, excludeIds,
+    );
     return { ids, unknown: false };
   } catch (error) {
     return { ids: [], unknown: true, error: String(error instanceof Error ? error.message : error) };
@@ -3580,12 +3591,10 @@ export async function handleTeamCompact(
       if (baselineUnreadIds === undefined) {
         messageIds = [];
       } else {
-        try {
-          messageIds = (await readUnreadMailbox(stateRoot, me.teamId, key))
-            .map((message) => message.id)
-            .filter((id) => !baselineUnreadIds.has(id));
-        } catch (error) {
-          resumePendingAuditWarning = `补醒前未能读取窗口消息：${String(error instanceof Error ? error.message : error)}；仍记录待补醒操作，需拉取邮箱核对。`;
+        const window = await compactWindowMessages(stateRoot, me.teamId, key, baselineUnreadIds, new Set<string>());
+        messageIds = window.unknown ? null : window.ids;
+        if (window.unknown) {
+          resumePendingAuditWarning = `补醒前未能读取窗口消息：${window.error ?? "未知原因"}；仍记录待补醒操作，需拉取邮箱核对。`;
         }
       }
       const written = await logEngineEventChecked(stateRoot, {
@@ -3614,6 +3623,7 @@ export async function handleTeamCompact(
     };
     let markedAt = 0;
     let objectChanged = false;
+    let clearObjectCheck: "current" | "changed" | "unknown" = "current";
     let operationSnapshot: { operationId: string; markedAt: number } | undefined;
     let clearFailed = false;
     let outcome: CompactOutcome | undefined;
@@ -3664,14 +3674,23 @@ export async function handleTeamCompact(
           try {
             await withTeamLock(stateRoot, me.teamId, async () => {
               const marked = await readTeam(stateRoot, me.teamId);
-              const row = marked?.members.find((m) => m.key === target.key);
-              if (marked !== undefined && row !== undefined && row.sessionId === target.sessionId
+              if (marked === undefined) {
+                clearObjectCheck = "unknown";
+                return;
+              }
+              const row = marked.members.find((m) => m.key === target.key);
+              if (row === undefined) {
+                clearObjectCheck = "changed";
+                return;
+              }
+              if (row.sessionId === target.sessionId
                 && row.compactInProgressAt === markedAt && row.compactOperationId === operationId) {
                 operationSnapshot = { operationId, markedAt };
                 delete row.compactInProgressAt;
                 delete row.compactOperationId;
                 await writeTeam(stateRoot, marked);
-              } else if (row !== undefined) {
+              } else {
+                clearObjectCheck = "changed";
                 objectChanged = true;
               }
             });
@@ -3712,7 +3731,7 @@ export async function handleTeamCompact(
       const objectCheck = clearFailed
         ? await compactObjectStatus(stateRoot, me.teamId, target, operationId, markedAt, false)
         : operation === undefined
-          ? "changed"
+          ? clearObjectCheck
           : await compactObjectStatus(stateRoot, me.teamId, target, operation.operationId, operation.markedAt, true);
       objectChanged = objectCheck === "changed";
       let catchUpResult: Awaited<ReturnType<typeof catchUpWakeAfterCompact>>;
@@ -3762,7 +3781,8 @@ export async function handleTeamCompact(
     // Completion is pull-only: the compact result, token counts and operation
     // identity are returned below; no mailbox write can lose that committed fact.
     const warnings: string[] = resumePendingAuditWarning !== undefined ? [resumePendingAuditWarning] : [];
-    let objectCheck: "current" | "changed" | "unknown" = objectChanged ? "changed" : "current";
+    let objectCheck = clearObjectCheck as "current" | "changed" | "unknown";
+    objectChanged = objectCheck === "changed";
     const operation = operationSnapshot;
     if (clearFailed) {
       objectCheck = await compactObjectStatus(stateRoot, me.teamId, target, operationId, markedAt, false);

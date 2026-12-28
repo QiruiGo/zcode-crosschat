@@ -201,6 +201,8 @@ export interface HandoffInput {
   continuityHint?: string;
   /** 工具层披露（容量采样失败 / 花名漂移等）；原样进 payload。 */
   warnings?: string[];
+  /** 七章之外的提示（恢复告警 / 待回池）；与正文共用最终预算。 */
+  appendices?: readonly string[];
   /** 工作树只读事实；absent = 旧调用方，不新增文本行或 payload 键。 */
   worktree?: WorktreeFacts;
 }
@@ -697,20 +699,45 @@ function truncationMarker(level: DegradeLevel, dropped: readonly string[]): stri
   return `[已按 ${HANDOFF_BUDGET_CHARS} 字符预算截断：略去/缩减 ${names.join('、')}；`
     + '全文用 xc_read(scope:"inbox") / xc_overview / xc_read(scope:"task") 取]';
 }
-function compose(body: string, level: DegradeLevel, dropped: readonly string[]): string {
+function compose(body: string, level: DegradeLevel, dropped: readonly string[], appendices: readonly string[] = []): string {
+  const suffix = appendices.length === 0 ? "" : `\n${appendices.join("\n")}`;
+  const full = `${body}${suffix}`;
   if (level === 0) {
-    return dropped.includes('worktree')
-      ? `${body}\n（工作树行按 ${HANDOFF_BUDGET_CHARS} 字符预算略去，见 payload.worktree）`
-      : body;
+    if (!dropped.includes('worktree')) return full;
+    const worktreeNote = `\n（工作树行按 ${HANDOFF_BUDGET_CHARS} 字符预算略去，见 payload.worktree）`;
+    return `${full}${worktreeNote}`;
   }
   const marker = truncationMarker(level, dropped);
-  if (level < 5) return `${body}\n${marker}`;
-  const keep = Math.max(0, HANDOFF_BUDGET_CHARS - marker.length - 1);
-  return `${body.slice(0, keep)}\n${marker}`;
+  if (level < 5) return `${full}\n${marker}`;
+  // Reserve appendix lines before body lines so recovery evidence is not hidden
+  // by an oversized task row. Both sets are kept whole, never mid-task-id.
+  const markerNames = appendices.length > 0 && full.length > HANDOFF_BUDGET_CHARS - marker.length - 1
+    ? truncationMarker(level, [...dropped, '附加提示'])
+    : marker;
+  const keep = Math.max(0, HANDOFF_BUDGET_CHARS - markerNames.length - 1);
+  const keptAppendices: string[] = [];
+  let appendixUsed = 0;
+  for (const line of appendices.join("\n").split("\n")) {
+    const added = line.length + (keptAppendices.length === 0 ? 0 : 1);
+    if (appendixUsed + added > keep) break;
+    keptAppendices.push(line);
+    appendixUsed += added;
+  }
+  const keptBody: string[] = [];
+  let used = 0;
+  const bodyBudget = keep - appendixUsed - (keptAppendices.length > 0 ? 1 : 0);
+  for (const line of body.split('\n')) {
+    const added = line.length + (keptBody.length === 0 ? 0 : 1);
+    if (used + added > bodyBudget) break;
+    keptBody.push(line);
+    used += added;
+  }
+  const kept = [...keptBody, ...keptAppendices];
+  return `${kept.join('\n')}\n${markerNames}`;
 }
 
 /** Fit the optional worktree section before chapter 7; degrade to counts before dropping it. */
-function fitWorktreeLine(rendered: RenderedBody, facts: WorktreeFacts | undefined, level: DegradeLevel): RenderedBody {
+function fitWorktreeLine(rendered: RenderedBody, facts: WorktreeFacts | undefined, level: DegradeLevel, inputAppendices: readonly string[] = []): RenderedBody {
   if (facts === undefined) return rendered;
   const full = `- ${formatWorktreeLine(facts)}`;
   const compact = facts.kind === 'git' ? `- ${formatWorktreeLine(facts, false)}` : full;
@@ -722,7 +749,7 @@ function fitWorktreeLine(rendered: RenderedBody, facts: WorktreeFacts | undefine
     if (level === 5) {
       const keep = Math.max(0, HANDOFF_BUDGET_CHARS - truncationMarker(level, rendered.dropped).length - 1);
       if (at + 2 + line.length + 1 <= keep) return { ...rendered, body };
-    } else if (compose(body, level, rendered.dropped).length <= HANDOFF_BUDGET_CHARS) {
+    } else if (compose(body, level, rendered.dropped, inputAppendices).length <= HANDOFF_BUDGET_CHARS) {
       return { ...rendered, body };
     }
   }
@@ -744,11 +771,12 @@ function fitWorktreeLine(rendered: RenderedBody, facts: WorktreeFacts | undefine
  */
 export function assembleHandoff(input: HandoffInput): HandoffAssembly {
   const suggestions = buildHandoffSuggestions(input);
+  const inputAppendices = (input.appendices ?? []).filter((text) => text.trim() !== '');
   const levels: DegradeLevel[] = [0, 1, 2, 3, 4, 5];
   let chosen: { level: DegradeLevel; text: string; rendered: RenderedBody } | undefined;
   for (const level of levels) {
-    const rendered = fitWorktreeLine(renderBody(input, level, suggestions), input.worktree, level);
-    const text = compose(rendered.body, level, rendered.dropped);
+    const rendered = fitWorktreeLine(renderBody(input, level, suggestions), input.worktree, level, inputAppendices);
+    const text = compose(rendered.body, level, rendered.dropped, inputAppendices);
     if (text.length <= HANDOFF_BUDGET_CHARS || level === 5) {
       chosen = { level, text, rendered };
       break;
@@ -782,6 +810,8 @@ export function assembleHandoff(input: HandoffInput): HandoffAssembly {
     cappedItems.roster = { shown: roster.shown.length, total: roster.all.length };
   }
   const anyCapped = Object.keys(cappedItems).length > 0;
+  const droppedSections = level === 5 ? [...rendered.dropped, '正文'] : [...rendered.dropped];
+  if (text.includes('附加提示') && !droppedSections.includes('附加提示')) droppedSections.push('附加提示');
 
   const unreadTop = input.unread.top
     .slice(0, unreadShown)
@@ -827,7 +857,7 @@ export function assembleHandoff(input: HandoffInput): HandoffAssembly {
           truncated: {
             budgetChars: HANDOFF_BUDGET_CHARS,
             shownChars: text.length,
-            droppedSections: level === 5 ? [...rendered.dropped, '正文'] : [...rendered.dropped],
+            droppedSections,
             cappedItems,
           },
         }

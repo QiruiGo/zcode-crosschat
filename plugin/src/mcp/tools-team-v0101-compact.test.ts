@@ -60,15 +60,25 @@ import { provisionMember } from "../engine/provision.js";
 import type { TeamMember, TeamState } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
 
-const mailFault = vi.hoisted(() => ({ failBaseline: false }));
+const mailFault = vi.hoisted(() => ({ failBaseline: false, failWindowOnce: false, resetReads: false }));
 vi.mock("../core/mailbox.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../core/mailbox.js")>();
+  let unreadReads = 0;
   return {
     ...actual,
     readUnreadMailbox: async (...args: Parameters<typeof actual.readUnreadMailbox>) => {
+      if (mailFault.resetReads) {
+        unreadReads = 0;
+        mailFault.resetReads = false;
+      }
+      unreadReads += 1;
       if (mailFault.failBaseline) {
         mailFault.failBaseline = false;
         throw new Error("injected baseline read failure");
+      }
+      if (mailFault.failWindowOnce && unreadReads === 2) {
+        mailFault.failWindowOnce = false;
+        throw new Error("injected window read failure");
       }
       return actual.readUnreadMailbox(...args);
     },
@@ -124,6 +134,8 @@ beforeEach(async () => {
   deps = { stateRoot, workspace: workDir, env: {} };
   vi.mocked(compactMemberSession).mockReset();
   mailFault.failBaseline = false;
+  mailFault.failWindowOnce = false;
+  mailFault.resetReads = true;
   vi.mocked(compactMemberSession).mockImplementation(async () => {
     throw new Error("compactMemberSession mock not configured");
   });
@@ -792,6 +804,12 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     expect(Array.from(wakeCall.receiptIds)).toEqual([arrivedMessageId.id]);
     expect(wakeCall.ticket).toContain("压缩");
     expect(payload["catchUpWake"]).toMatchObject({ messageIds: [arrivedMessageId.id], delivered: "wake" });
+    const pending = auditOf(await auditEvents(), "member-compact-resume-pending");
+    const finished = auditOf(await auditEvents(), "member-compact-resume-finished");
+    expect(pending).toHaveLength(1);
+    expect(finished).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ messageIds: [arrivedMessageId.id] });
+    expect(finished[0]).toMatchObject({ messageIds: [arrivedMessageId.id], wakeAttempted: true });
   });
 
   it("an unreadable baseline disables automatic catch-up and discloses pull recovery", async () => {
@@ -803,6 +821,41 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     expect(payload["catchUpWake"]).toMatchObject({ messageIds: [], delivered: "mailbox" });
     expect((payload["warnings"] as string[]).join(" ")).toContain("查收未读");
     expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
+    expect(auditOf(await auditEvents(), "member-compact-resume-pending")[0]).toMatchObject({
+      baselineUnreadIds: null, messageIds: [],
+    });
+    expect(auditOf(await auditEvents(), "member-compact-resume-finished")[0]).toMatchObject({
+      messageIds: [], wakeAttempted: false,
+    });
+  });
+
+  it("a window read failure records null pending messageIds without waking", async () => {
+    await seedCheckpoint("m1");
+    mailFault.failWindowOnce = true;
+    vi.mocked(compactMemberSession).mockResolvedValue({ preCompactTokenCount: 1, postCompactTokenCount: 1, durationMs: 1 });
+    const { payload } = await compact("m1");
+    expect(payload["catchUpWake"]).toMatchObject({ messageIds: [], delivered: "mailbox" });
+    expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
+    expect(auditOf(await auditEvents(), "member-compact-resume-pending")[0]).toMatchObject({
+      baselineUnreadIds: [], messageIds: null,
+    });
+  });
+
+  it.each(["approval_request", "approval_result"])("a %s-only window stays pull-only and pending audit agrees", async (type) => {
+    await seedCheckpoint("m1");
+    vi.mocked(compactMemberSession).mockImplementation(async () => {
+      await appendMailbox(stateRoot, "default", "m1", createMessage("ldr1", "m1", JSON.stringify({
+        type, requestId: "req-window", from: "ldr1", approvedBy: "ldr1",
+      })));
+      return { preCompactTokenCount: 1, postCompactTokenCount: 1, durationMs: 1 };
+    });
+    const { payload } = await compact("m1");
+    expect(payload["catchUpWake"]).toMatchObject({ messageIds: [], delivered: "mailbox" });
+    expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
+    expect(auditOf(await auditEvents(), "member-compact-resume-pending")[0]).toMatchObject({ messageIds: [] });
+    expect(auditOf(await auditEvents(), "member-compact-resume-finished")[0]).toMatchObject({
+      messageIds: [], wakeAttempted: false,
+    });
   });
 
   it("a tool_request-only window does not trigger compact-resume wake", async () => {

@@ -106,6 +106,26 @@ async function compact(): Promise<{ result: ToolResult; payload: Record<string, 
 }
 
 describe("compact object binding after completion notice", () => {
+  it("reports a missing target row as changed and skips catch-up", async () => {
+    vi.mocked(compactMemberSession).mockImplementationOnce(async () => {
+      const current = (await readTeam(stateRoot, "default"))!;
+      current.members = current.members.filter((row) => row.key !== "worker");
+      await writeTeam(stateRoot, current);
+      return { preCompactTokenCount: 7, postCompactTokenCount: 3, durationMs: 1 };
+    });
+    const { result, payload, text } = await compact();
+    expect(result.isError).toBeFalsy();
+    expect(payload["objectChanged"]).toBe(true);
+    expect(payload["warnings"]).toEqual([expect.stringContaining("已换人")]);
+    expect(text).toContain("已换人");
+    expect(attemptWake).not.toHaveBeenCalled();
+    const events = await readJsonl<Record<string, unknown>>(engineLogFile(stateRoot), (value): value is Record<string, unknown> =>
+      typeof value === "object" && value !== null && !Array.isArray(value));
+    const operationEvents = events.filter((event) => event["compactOperationId"] === payload["compactOperationId"]);
+    expect(operationEvents.find((event) => event["event"] === "member-compact-resume-finished")?.["objectCheck"]).toBe("changed");
+    expect(operationEvents.find((event) => event["event"] === "member-compacted")?.["objectChanged"]).toBe(true);
+  });
+
   it("keeps finished objectCheck changed when the clear step already observed a replacement", async () => {
     vi.mocked(compactMemberSession).mockImplementationOnce(async () => {
       const current = (await readTeam(stateRoot, "default"))!;

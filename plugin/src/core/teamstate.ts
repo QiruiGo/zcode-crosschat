@@ -108,6 +108,25 @@ export function lastTeamRecoveryNotice(stateRoot: string, teamId: string): TeamR
   return recoveryNotices.get(recoveryNoticeKey(stateRoot, teamId));
 }
 
+/** Bound the displayed rollback ids by whole items; the notice retains every id. */
+const TEAM_RECOVERY_TASK_IDS_MAX_CHARS = 1200;
+
+function displayedRolledBackTaskIds(ids: readonly string[]): { text: string; omitted: number } {
+  const shown: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  for (const id of ids) {
+    const added = id.length + (shown.length === 0 ? 0 : 2);
+    if (used + added > TEAM_RECOVERY_TASK_IDS_MAX_CHARS) {
+      omitted = ids.length - shown.length;
+      break;
+    }
+    shown.push(id);
+    used += added;
+  }
+  return { text: shown.join(", "), omitted };
+}
+
 /**
  * v0.5.2（故障注-1 修复）：备份恢复的工具面告警行（undefined = 无）。
  * 有回滚矛盾时明示「已完成工作被退回」，无矛盾时仅提示验证任务板。
@@ -115,10 +134,14 @@ export function lastTeamRecoveryNotice(stateRoot: string, teamId: string): TeamR
 export function teamRecoveryWarningForNotice(notice: TeamRecoveryNotice | undefined): string | undefined {
   if (notice === undefined) return undefined;
   if (notice.rolledBackTaskIds.length > 0) {
+    const displayed = displayedRolledBackTaskIds(notice.rolledBackTaskIds);
     return (
       `WARNING team state was recovered from backup (${notice.defect}) and that backup appears STALE: `
-      + `task(s) ${notice.rolledBackTaskIds.join(", ")} have completed receipt(s) on file (already delivered to `
+      + `task(s) ${displayed.text} have completed receipt(s) on file (already delivered to `
       + `the dispatcher) but came back as unfinished — completed work was rolled back. `
+      + (displayed.omitted > 0
+        ? `${displayed.omitted} more rolled-back task id(s) omitted from this text; see stateRecovery.rolledBackTaskIds. `
+        : "")
       + `xc_claim on those tasks is refused until the state is re-persisted (any dispatch/claim write heals team.json).`
     );
   }

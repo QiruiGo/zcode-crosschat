@@ -169,6 +169,31 @@ describe("xc_read scope=handoff：路由与前置闸", () => {
     await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("keeps recovery warnings and requeue notes inside the final text budget", async () => {
+    const tasks = Array.from({ length: 1000 }, (_, i) => task({ id: `T${String(i + 1).padStart(4, "0")}` }));
+    await seedTeam(tasks, [member("gone", { lastSeen: T0 - 10 * 24 * 60 * MIN })]);
+    bind("alice", "conn-alice");
+    for (const item of tasks) {
+      await appendMailbox(stateRoot, "default", "bob", createMessage("bob", "lead", "completed", {
+        sourceTaskId: item.id, sourceTaskStatus: "completed",
+      }));
+    }
+    await writeFile(teamFile(stateRoot, "default"), "{broken", "utf8");
+    const res = await handoff({}, "conn-alice");
+    expect(res.isError).toBeUndefined();
+    const text = renderLineOf(res);
+    const payload = payloadOf(res) as {
+      truncated: { budgetChars: number; shownChars: number };
+      stateRecovery: { rolledBackTaskIds: string[] };
+    };
+    expect(text.length).toBeLessThanOrEqual(4000);
+    expect(payload.truncated).toMatchObject({ budgetChars: 4000, shownChars: text.length });
+    expect(text).toContain("WARNING team state was recovered from backup");
+    expect(text).toMatch(/\d+ more rolled-back task/);
+    expect(text).not.toContain(`${tasks[999]!.id} have completed`);
+    expect(payload.stateRecovery.rolledBackTaskIds).toEqual(tasks.map((item) => item.id));
+  });
+
   it("shape 接受 handoff（含 id 收窄）；路由到接手包", async () => {
     expect(z.object(ReadShape).safeParse({ scope: "handoff" }).success).toBe(true);
     expect(z.object(ReadShape).safeParse({ scope: "handoff", id: "t-1" }).success).toBe(true);
