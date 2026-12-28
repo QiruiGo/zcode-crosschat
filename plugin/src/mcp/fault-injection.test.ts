@@ -109,7 +109,13 @@ describe("FI-1 team.json 损坏自愈（故障注-1）", () => {
     expect(message).toContain("team.json");
     expect(message).toContain("restore it manually or delete the team directory to reset");
     const events = await engineEvents();
-    expect(events.find((e) => e["event"] === "team-state-corrupt")).toBeDefined();
+    expect(events.find((e) => e["event"] === "team-state-corrupt")).toBeUndefined();
+
+    // 无备份时变更工具同样 fail-closed，但走修复读取后必须写损坏审计。
+    const dispatch = await core.xc_dispatch({ to: "b", title: "after corrupt", prompt: "p" }, "conn-a");
+    expect(dispatch.isError).toBe(true);
+    expect(String(payloadOf(dispatch)["message"] ?? "")).toContain("restore it manually or delete the team directory to reset");
+    expect((await engineEvents()).find((e) => e["event"] === "team-state-corrupt")).toMatchObject({ teamId: "default" });
   });
 });
 

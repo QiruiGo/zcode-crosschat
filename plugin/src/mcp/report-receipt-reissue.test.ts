@@ -276,21 +276,24 @@ describe("v0.10.10-05 完成回报回执重发", () => {
     expect(receiptRows("a", flow.taskId)).toHaveLength(1);
   });
 
-  it("E10 主控通知追加失败：成功带 warnings，创建者回执仍在，重报不补", async () => {
+  it("E10 非创建者主控不追加通知：创建者回执仍在，重报不补", async () => {
     const taskId = await dispatch("b", "c", "urgent-notice");
     const attemptId = await start(taskId, "c");
     const args = { taskId, attemptId, status: "completed", result: "done", evidence: [{ path: evidencePath }], urgent: true };
     const leadBox = inboxFile(stateRoot, "default", "a");
-    mkdirSync(leadBox);
     as("c");
     const report = await callTool(client, "xc_report", args);
-    rmSync(leadBox, { recursive: true });
     expect(report.isError, JSON.stringify(toolPayload(report))).toBeFalsy();
-    expect(toolPayload(report)["warnings"]).toEqual([expect.stringContaining("lead notice not delivered:")]);
+    expect(toolPayload(report)["warnings"] ?? []).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("lead notice not delivered:")]),
+    );
     expect(receiptRows("b", taskId)).toHaveLength(1);
+    expect(existsSync(leadBox)).toBe(false);
     const again = await callTool(client, "xc_report", args);
     expect(again.isError).toBeFalsy();
     expect(toolPayload(again)["receiptReissued"]).toBe(false);
+    expect(receiptRows("b", taskId)).toHaveLength(1);
+    expect(existsSync(leadBox)).toBe(false);
   });
 
   it("P2-1 重报补发再失败：已读下游通知不增、不唤醒", async () => {

@@ -73,7 +73,7 @@ function heldMessageForResponse(message: TeamMessage): TeamMessage {
 export const ReviewShape = {
   action: z.enum(["list", "accept", "discard", "approve", "deny"]).optional().describe("缺省 list；approve/deny 仅对 axis:\"approval\"（或缺省 all）的转办请求生效，显式其他轴拒绝"),
   axis: z.enum(["team", "peer", "approval", "all"]).optional().describe("缺省 all：两轴隔离件一起列出；approval=转办待批清单"),
-  ids: z.array(z.string()).optional().describe("accept/discard 的消息 id；缺省=所选轴全部，显式 []=零操作零审计"),
+  ids: z.array(z.string().describe("要接受或丢弃的 held 消息 id")).optional().describe("accept/discard 的消息 id；缺省=所选轴全部，显式 []=零操作零审计"),
   id: z.string().optional().describe("approve/deny：tool_request 的 requestId"),
   ttlMs: z.number().int().positive().optional().describe("仅 action=approve：批准窗（缺省=请求剩余 ttl；钳制 ≤ 请求窗）"),
   note: z.string().max(512).optional().describe("approve/deny 的批注（写入审批文件与台账理由，不进入审计）"),

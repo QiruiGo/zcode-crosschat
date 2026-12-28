@@ -75,6 +75,18 @@ describe("timeline read-only observation", () => {
     await expect(readFile(teamCorruptFile(stateRoot, "default"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("a healthy primary clears an earlier observation recovery notice", async () => {
+    await mkdir(dirname(teamFile(stateRoot, "default")), { recursive: true });
+    const healthy = JSON.stringify(newTeamState({ teamId: "default", founderKey: "lead", now: 1 }));
+    await writeFile(teamFile(stateRoot, "default"), "{bad\n");
+    await writeFile(teamBackupFile(stateRoot, "default"), healthy);
+    expect(payloadOf(await view({ view: "team" }))["stateRecovery"]).toBeDefined();
+    await writeFile(teamFile(stateRoot, "default"), healthy);
+    const observed = await view({ view: "team" });
+    expect(observed.isError).toBeUndefined();
+    expect(payloadOf(observed)["stateRecovery"]).toBeUndefined();
+  });
+
   it.each(["team", "status", "panel"] as const)("%s observes a valid backup without repairing or auditing", async (viewName) => {
     await mkdir(dirname(teamFile(stateRoot, "default")), { recursive: true });
     await writeFile(teamFile(stateRoot, "default"), "{bad\n");

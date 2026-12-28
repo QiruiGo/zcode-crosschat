@@ -104,8 +104,8 @@ export const DispatchShape = {
   title: z.string().min(1).describe("任务标题"),
   prompt: z.string().min(1).describe("任务内容（要做什么）"),
   acceptance: z.string().optional().describe("验收标准（可检验）"),
-  dependsOn: z.array(z.string()).optional().describe("依赖的任务 id 列表"),
-  writeKeys: z.array(z.string()).optional().describe("可选写入资源声明键（最多 32 项）。非字符串元素由入口 schema 拒绝；项数超限、空串、控制字符、根键由业务校验拒绝，两者都是整单拒绝、任务板零写入。每项 trim 后 1–160 字符并精确去重；按声明键做路径段比较，不代表文件系统真值，不构成排他或所有权保证；例如 src/App.ts 与 src/app.ts 在大小写敏感的文件系统上是两个文件。键团队可见，禁止填写凭据或私密正文。仅提示交叠，不拦、不锁、不授权。"),
+  dependsOn: z.array(z.string().describe("依赖的任务 id")).optional().describe("依赖的任务 id 列表"),
+  writeKeys: z.array(z.string().describe("写入资源声明键")).optional().describe("可选写入资源声明键（最多 32 项）。非字符串元素由入口 schema 拒绝；项数超限、空串、控制字符、根键由业务校验拒绝，两者都是整单拒绝、任务板零写入。每项 trim 后 1–160 字符并精确去重；按声明键做路径段比较，不代表文件系统真值，不构成排他或所有权保证；例如 src/App.ts 与 src/app.ts 在大小写敏感的文件系统上是两个文件。键团队可见，禁止填写凭据或私密正文。仅提示交叠，不拦、不锁、不授权。"),
   priority: z.enum(["high", "normal", "low"]).optional().describe("任务优先级；缺省 normal（影响展示/取单顺序，不做抢占）"),
   // v0.9.1（G-13）：查重硬闸的显式越权开关——同一受领人已有同票活任务时默认拒绝
   // （duplicate_active_task），传 true 才放行并落审计。**只**越过任务板查重这一层，
@@ -129,13 +129,13 @@ export const ReportShape = {
         sha256: z.string().nullable().optional().describe("可选：调用方自算的 sha256（hex，大小写不敏感）；缺省/null=由工具现算，提供时必须与现算值一致否则 evidence_checksum_mismatch"),
         // v0.7.1（边界-8）：note 可选性显式——省略按空串入库；控制字符清洗为空格、超长截断。
         note: z.string().optional().describe("可选的一句话摘要；省略按空串入库，控制字符会被清洗为空格"),
-      }),
+      }).describe("一条完成回报证据及其校验声明"),
     )
     .optional()
     .describe("completed 必须至少 1 条；每条必须是工作区内真实存在的普通文件（evidence_not_a_file / evidence_file_missing / evidence_path_outside_workspace），sha256 由工具现算复核"),
   // v0.10.0（R8，用户点名）：插队回单（"半截回单"）——true 时本条按插队语义投递：
   // 回执消息带 urgent（排到收件人未读最前）、对任务创建者发起一次 urgent 唤醒尝试
-  // （创建者不是 lead 时 lead 邮箱也落一份不唤醒的通知）、人可读行以【插队回单】开头。
+  // （创建者不是 lead 时 lead 仅通过现有任务观察面拉取，不额外写邮箱或唤醒）、人可读行以【插队回单】开头。
   // 终态（completed/failed）与中间态（in_progress/blocked）都可带——中间态原本无回执，
   // urgent 时才建（成员半截把重要发现送出去、然后继续干）。防风暴：同一成员 10 分钟内
   // 最多 5 次 urgent（XC_URGENT_REPORT_MAX 可调），超出的自动降级为普通回单并在回执写明。
@@ -239,7 +239,7 @@ export function assertToolIdWithinLimit(id: string, field: string): void {
 //
 // 动机（用户令（R8））：半截回单是一等公民能力，
 // 但「插队」语义（置顶 + 唤醒）被滥用时会反过来轰炸收件人——每次 urgent 回单都可能
-// 唤醒创建者（甚至惊动 lead 邮箱），一个成员狂点 urgent 等于把普通进度升级成噪音。
+// 唤醒创建者（甚至打扰 lead），一个成员狂点 urgent 等于把普通进度升级成噪音。
 // 上限用**环境变量** XC_URGENT_REPORT_MAX 覆盖（可选、带默认值，0 新增必填配置）。
 //
 // 计数真源 = engine.jsonl 的 `report-urgent` 审计事件（回单发生时落的那条），

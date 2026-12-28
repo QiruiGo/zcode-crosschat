@@ -291,11 +291,11 @@ describe('v0.10.4 L4：真实子进程串起投递/唤醒链', () => {
     const { stateRoot, markerDir, harness, env } = await setupCase('b5');
     const result = await runScenario(harness, ['b5', stateRoot, join(stateRoot, '..'), join(markerDir, 'peers')], env);
     expect(result.code, result.stderr).toBe(0);
-    // 创建者 c（非主控，XC_WAKE_ENABLED=true 开闸）与主控 a 各收到一次唤醒。
+    // 创建者 c（非主控，XC_WAKE_ENABLED=true 开闸）收到一次唤醒；主控 a 不收到额外通知或唤醒。
     const markers = await waitForMarker(markerDir, 'sess_c', 15_000);
-    const leadMarkers = await waitForMarker(markerDir, 'sess_a', 15_000);
     expect(markers).toHaveLength(1);
-    expect(leadMarkers).toHaveLength(1);
+    expect(listMarkers(markerDir, 'sess_a')).toEqual([]);
+    expect(await readMailbox(stateRoot, 'default', 'a')).toEqual([]);
     // report 场景 prompt：URGENT 横幅之后正文首位是摘要要点（未读计数 + status=blocked
     // 行 + 阻塞原因），摘要里的行动提示带 xc_read；回执指针正文在其后；总长 ≤ 4000。
     const reportPrompt = String(markers[0]?.['prompt']);
@@ -308,15 +308,6 @@ describe('v0.10.4 L4：真实子进程串起投递/唤醒链', () => {
     expect(reportPrompt).toContain('缺主控裁令：先例在哪');
     expect(reportPrompt.indexOf('status=blocked')).toBeLessThan(reportPrompt.indexOf('收到 CrossChat 回执'));
     expect(reportPrompt).toContain('xc_read');
-    // lead-notice 场景 prompt：同样正文首位带摘要要点（含 blocked 阻塞原因摘录）与
-    // 行动提示，总长 ≤ 4000。
-    const noticePrompt = String(leadMarkers[0]?.['prompt']);
-    expect(noticePrompt.length).toBeLessThanOrEqual(4000);
-    const noticeBody = noticePrompt.slice(noticePrompt.indexOf('[URGENT]') + noticePrompt.slice(noticePrompt.indexOf('[URGENT]')).indexOf('\n') + 1);
-    expect(noticeBody.startsWith('[zcode-crosschat] 未读')).toBe(true);
-    expect(noticePrompt).toContain('阻塞原因：缺主控裁令：先例在哪');
-    expect(noticePrompt).toContain('xc_read');
-    expect(noticePrompt).toContain('主控须处理回单通知');
   }, 60_000);
 
   it('b6-process-busy-target-zero-spawn-and-steer-busy-exception-spawns', async () => {

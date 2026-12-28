@@ -663,19 +663,19 @@ describe("v0.10.10-05-D 改板后通知收口", () => {
     expect(events("lead-transfer")[0]).toMatchObject({ from: "ldr", to: "t", messageId: toolPayload(transferred)["messageId"] });
   });
 
-  it("P2-3 边沿 warnings 与主控通知 warnings 合并且去重", async () => {
+  it("P2-3 边沿 warnings 保留，主控通知不再额外告警", async () => {
     const upstream = await dispatch("b", "merge-warnings");
     const downstream = await dispatchFrom("c", "d", "merge-warnings-down", [upstream]);
     const attemptId = await start(upstream);
-    failOn("c", "ldr");
+    failOn("c");
     as("b");
     const result = await callTool(client, "xc_report", { taskId: upstream, attemptId, status: "failed", error: "boom", urgent: true });
     appendFailure.enabled = false;
     const payload = toolPayload(result);
     const warnings = payload["warnings"] as string[];
-    expect(warnings).toHaveLength(2);
-    expect(warnings.some((line) => line.includes("lead notice not delivered:"))).toBe(true);
-    expect(warnings.some((line) => line.includes(downstream))).toBe(true);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(downstream);
+    expect(warnings.some((line) => line.includes("lead notice not delivered:"))).toBe(false);
     for (const warning of warnings) expect(result.content[0]!.text).toContain(warning);
   });
 

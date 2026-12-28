@@ -7,7 +7,8 @@
  * - ① 拆指标：`wake-spawn-ok` / `wake-child-alive` / `wake-consumed` 三个**新汇总事件**
  *   （既有 wake/wake-child 事件不删），回执 `WakeResult.wakeTiers` 与 overview 计数改用三级；
  * - ② 回读 `logs/wake-*.json` 识别 provider 限流类死亡（RateLimitError/quota/额度）→
- *   `wake-degraded{reason:"provider-rate-limit"}` + lead 告知；**正常 wake 不误报**；
+ *   `wake-degraded{reason:"provider-rate-limit"}`（不携带原始日志、不主动通知 lead）；
+ *   **正常 wake 不误报**；
  * - ③ 三级计数在 overview 可见（readWakeTierCounts 从 engine.jsonl 尾部窗口聚合）。
  * A3：
  * - delivered/wake 盖章后 `XC_FAKE_SUCCESS_MS`（缺省 5min）目标 sid 无
@@ -301,7 +302,7 @@ describe("v0.9.3 A2：唤醒三级指标（spawn-ok / child-alive / consumed）"
 // ─────────────────────── A2：致死原因回读 ───────────────────────
 
 describe("v0.9.3 A2：provider 限流致死回读（wake-degraded）", () => {
-  it("【锚点】wake 日志含 RateLimitError → wake-degraded{reason:provider-rate-limit} + lead 告知恰一条（wake-failed 不叠加 urgent）", async () => {
+  it("【锚点】wake 日志含 RateLimitError → wake-degraded{reason:provider-rate-limit}（无原始证据、无主动通知，wake-failed 不叠加 urgent）", async () => {
     await seedTeam();
     await seedSessionRecord("sess_b");
     const messageId = await seedMailbox();
@@ -314,26 +315,27 @@ describe("v0.9.3 A2：provider 限流致死回读（wake-degraded）", () => {
       wakeSlowMs: 3_600_000,
       fakeSuccessMs: 3_600_000,
       lifecycleWindowMs: 1_000,
-      spawn: fakeSpawnWritingLog("Error: RateLimitError: 429 Too Many Requests\n"),
+      spawn: fakeSpawnWritingLog("Error: RateLimitError: 429 Too Many Requests\nprovider-fixture-marker\n"),
     }));
 
-    //  degraded 事件（根因 + 证据 + where）
+    // degraded 事件（稳定根因 + 来源，不含原始日志证据）
     const sawDegraded = await waitUntil(() => eventsOf("wake-degraded").length === 1);
     expect(sawDegraded).toBe(true);
     const degraded = eventsOf("wake-degraded")[0]!;
     expect(degraded["reason"]).toBe("provider-rate-limit");
     expect(degraded["to"]).toBe("b");
-    expect(String(degraded["evidence"])).toContain("RateLimitError");
+    expect(degraded).not.toHaveProperty("evidence");
     expect(degraded["where"]).toBe("wake-child");
+    // note 可含通用分类关键词，但不得回显本次原始日志行或其中独有的路径标记。
+    expect(JSON.stringify(degraded)).not.toContain("Error: RateLimitError: 429 Too Many Requests");
+    expect(JSON.stringify(degraded)).not.toContain("provider-fixture-marker");
     // 失败语义不变：wake-failed 事件仍落、租约仍释放（消息回 pending）
     expect(await waitUntil(() => eventsOf("wake-failed").length === 1)).toBe(true);
     const rows = await readMailbox(root, "default", "b");
     expect(rows[0]!.deliveryClaimedAt).toBeUndefined();
-    // 告警不叠加：lead 只收到**一条** urgent（wake-degraded 的，wake-failed 的被抑制）
+    // 故障披露不叠加主动通知：lead 邮箱保持为零。
     const leadBox = await readMailbox(root, "default", "a");
-    expect(leadBox).toHaveLength(1);
-    expect(leadBox[0]!.urgent).toBe(true);
-    expect(leadBox[0]!.content).toContain("wake-degraded");
+    expect(leadBox).toHaveLength(0);
   });
 
   it("正常 wake 不误报：日志是成功 JSON → 零 wake-degraded、零额外 urgent", async () => {
@@ -483,9 +485,10 @@ describe("v0.9.3 A3：假成功检测（delivery-unconfirmed）", () => {
     // A3 不叠加：限流根因已知，通用「疑似假成功」不再发声
     expect(eventsOf("delivery-unconfirmed")).toHaveLength(0);
     expect(eventsOf("wake-slow")).toHaveLength(0);
-    // lead 仍只收到一条告警（wake-degraded 的）
+    expect(eventsOf("wake-degraded")).toHaveLength(1);
+    expect(eventsOf("wake-degraded")[0]!["reason"]).toBe("provider-rate-limit");
+    // 稳定故障事件保留，但不主动给 lead 发通知。
     const leadBox = await readMailbox(root, "default", "a");
-    expect(leadBox).toHaveLength(1);
-    expect(leadBox[0]!.content).toContain("wake-degraded");
+    expect(leadBox).toHaveLength(0);
   });
 });

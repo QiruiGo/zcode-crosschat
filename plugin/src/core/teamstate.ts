@@ -223,7 +223,7 @@ async function readTeamInternal(stateRoot: string, teamId: string, repair: boole
   if (primary.state !== undefined) {
     // v0.10.3：本次读的是健康主文件（不是 .bak 回退）。清掉本进程可能残留的旧
     // 恢复告警，避免其它进程修好真源后看门狗仍永久 fail-closed。
-    if (repair) recoveryNotices.delete(recoveryNoticeKey(stateRoot, teamId));
+    recoveryNotices.delete(recoveryNoticeKey(stateRoot, teamId));
     return primary.state;
   }
 
@@ -238,25 +238,26 @@ async function readTeamInternal(stateRoot: string, teamId: string, repair: boole
   if (backupRaw !== undefined) {
     const backup = parseTeamText(backupRaw, teamId);
     if (backup.state !== undefined) {
+      // v0.5.2（故障注-1 二番战修复）：恢复态与邮箱回执链对账——已完成任务的
+      // completed 回执已在派发方邮箱落盘，而恢复态把任务退回未完成 = 静默状态
+      // 回归。记录进进程内披露台账（工具面经 teamRecoveryWarning 披露），审计附
+      // 回滚明细；台账由下一次 writeTeam（任意变更工具落盘治好真源）清除。
+      // 观察上下文同样计算并披露，但只有修复读取才保全残损文件与写审计。
+      const rolledBackTaskIds = await completedReceiptTaskIds(
+        stateRoot,
+        teamId,
+        backup.state.members.map((member) => member.key),
+        backup.state.tasks,
+      );
+      recoveryNotices.set(recoveryNoticeKey(stateRoot, teamId), {
+        teamId,
+        defect: primary.defect ?? 'unparseable',
+        backup: backupPath,
+        at: Date.now(),
+        rolledBackTaskIds,
+      });
       if (repair) {
         await preserveCorruptTeamFile(stateRoot, teamId, raw);
-        // v0.5.2（故障注-1 二番战修复）：恢复态与邮箱回执链对账——已完成任务的
-        // completed 回执已在派发方邮箱落盘，而恢复态把任务退回未完成 = 静默状态
-        // 回归。记录进披露台账（工具面经 teamRecoveryWarning 披露），审计附回滚
-        // 明细；台账由下一次 writeTeam（任意变更工具落盘治好真源）清除。
-        const rolledBackTaskIds = await completedReceiptTaskIds(
-          stateRoot,
-          teamId,
-          backup.state.members.map((member) => member.key),
-          backup.state.tasks,
-        );
-        recoveryNotices.set(recoveryNoticeKey(stateRoot, teamId), {
-          teamId,
-          defect: primary.defect ?? 'unparseable',
-          backup: backupPath,
-          at: Date.now(),
-          rolledBackTaskIds,
-        });
         await logEngineEvent(stateRoot, {
           event: 'team-state-recovered',
           teamId,
@@ -270,23 +271,21 @@ async function readTeamInternal(stateRoot: string, teamId: string, repair: boole
       return backup.state;
     }
   }
-  if (!repair) {
-    throw new Error(
-      `team state file "${file}" is corrupt (${primary.defect}); no usable backup — observation did not repair or audit state`,
-    );
+  if (repair) {
+    await logEngineEvent(stateRoot, {
+      event: 'team-state-corrupt',
+      teamId,
+      defect: primary.defect,
+      backupUsable: false,
+    });
   }
-  await logEngineEvent(stateRoot, {
-    event: 'team-state-corrupt',
-    teamId,
-    defect: primary.defect,
-    backupUsable: false,
-  });
   throw new Error(
     `team state file "${file}" is corrupt (${primary.defect}); ` +
     `no usable backup at "${backupPath}" — restore it manually or delete the team directory to reset` +
     (primary.defect === 'duplicate member keys'
       ? `, or run xc_doctor({action:"repair-team"}) to dedupe the member keys in place`
-      : ''),
+      : '') +
+    (repair ? '' : ' (read-only observation did not repair or audit state)'),
   );
 }
 

@@ -192,12 +192,12 @@ export const RelayShape = {
         sha256: z.string().optional().describe("可选：调用方自算的 sha256（hex，大小写不敏感）；缺省=由工具现算后随消息落库"),
         mime: z.string().optional().describe("可选：MIME 提示（如 image/png）；仅提示，不参与任何判定"),
         note: z.string().optional().describe("可选：一句话说明；省略按空串入库，控制字符清洗为空格、长度钳 500 字符"),
-      }),
+      }).describe("一条随消息传递的文件引用"),
     )
     .optional()
     .describe("v0.9.1（G-10）文件引用（队内轴与 peer 轴均可）：每条 = 工作区内一个真实普通文件 + sha256（缺省现算）+ 可选 mime/note；三道硬闸复用 evidence 口径（evidence_path_outside_workspace / evidence_not_a_file / evidence_file_missing），sha256 声明值与现算值不符整单拒绝（evidence_checksum_mismatch）。接收面在信封内渲染「用 Read 打开该路径」提示，内容不内联、不做 base64"),
   delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒；回执为投递时刻的状态；不能与 urgent、steer、interrupt 同用；仅队内轴适用（peer 轴不适用：仍按管道/文件退化投递，无唤醒）"),
-  withdrawMessageIds: z.array(z.string().min(1)).min(1).optional().describe("撤回（v0.9 G-3，仅队内轴）：要撤回的 messageId 数组——只允许撤回**自己发给该目标且仍未读**的消息（整行删除 + 给收方投一条 withdrawal-notice 通知帧 + engine 事件）；含已读/非本人/不存在/已作废/通知帧（withdrawal-notice 自身不可撤——链式撤回会架空对账契约）件时整单拒绝并逐条报状态。撤回模式下 msg/urgent/interrupt/summary/source*/refs 一律不接受"),
+  withdrawMessageIds: z.array(z.string().min(1).describe("要撤回的消息 id")).min(1).optional().describe("撤回（v0.9 G-3，仅队内轴）：要撤回的 messageId 数组——只允许撤回**自己发给该目标且仍未读**的消息（整行删除 + 给收方投一条 withdrawal-notice 通知帧 + engine 事件）；含已读/非本人/不存在/已作废/通知帧（withdrawal-notice 自身不可撤——链式撤回会架空对账契约）件时整单拒绝并逐条报状态。撤回模式下 msg/urgent/interrupt/summary/source*/refs 一律不接受"),
 };
 
 export type RelayArgs = z.infer<z.ZodObject<typeof RelayShape>>;

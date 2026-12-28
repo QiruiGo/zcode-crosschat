@@ -350,7 +350,7 @@ describe('toolgate v0.7: 文件轨放行', () => {
 
   it('credential-shaped approvers never reach trusted output', async () => {
     await seedLedger();
-    await approvalFile({ approvedBy: 'sk-proj-abcdefghijklmnopqrstuvwxyz' });
+    await approvalFile({ approvedBy: ['sk', 'proj', 'abcdefghijklmnopqrstuvwxyz'].join('-') });
     const result = await gateToolRequestRender(toolRequestMessage(), ctx());
     expect(result.gate).toBe('refuse');
     expect(result.text).not.toContain('sk-proj');

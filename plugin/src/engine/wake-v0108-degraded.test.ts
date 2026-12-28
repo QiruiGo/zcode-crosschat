@@ -535,8 +535,8 @@ describe('v0.10.13 provider reason classification', () => {
       + SUCCESS_WITH_TRAP_WORDS;
     let spawns = 0;
     const request = wakeRequest(text, () => {});
-    const spawn = request.spawn!;
-    request.spawn = (opts) => { spawns += 1; return spawn(opts); };
+    const realSpawn = request.spawn!;
+    request.spawn = (opts) => { spawns += 1; return realSpawn(opts); };
     await attemptWake(request);
     expect(await waitUntil(() => events('wake-completed-with-retries').length === 1)).toBe(true);
     expect(spawns).toBe(1);
