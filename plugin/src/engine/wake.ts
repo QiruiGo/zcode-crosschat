@@ -5116,8 +5116,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   }
 
   // 4. 写一次性 nonce（兼在途标记）+ 盖投递租约（尽力而为）。
-  // v0.10.7（-01）：在途预检与票据签发收进同一把注册表锁。锁内只做 nonce 目录读取、
-  // 生命周期证据读取与单文件原子写；容量闸、团队锁、spawn 全部留在锁外。
+  // v0.10.13：目标复验、签票与租约盖章共用 registry→team 临界区，停员写板不能
+  // 穿过最终读板与签票之间。容量闸与 spawn 仍留在锁外。
   // **必须在注册表锁外调用**：同 key 的进程锁重入会排队死锁。
   // v0.9.1（G-11）：nonce 显式记录 voiceOwner=原会话（= 目标 sid）——无头 --resume
   // 回合与桌面原会话共享 sid，xc_identify 消费本 nonce 时把 voiceOwner 转记到连接
@@ -5129,10 +5129,37 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   type NonceIssue =
     | { kind: "issued"; token: string; inflight?: StoredWakeNonce }
     | { kind: "blocked"; inflight: StoredWakeNonce }
-    | { kind: "abandoned" };
+    | { kind: "abandoned"; reason: string };
   let nonceIssue: NonceIssue;
+  let nonceClaimedInLock = false;
+  const primaryTargetIssue = async (): Promise<string | undefined> => {
+    const currentTeam = await readTeam(stateRoot, req.teamId);
+    const holder = currentTeam?.members.find((member) => member.key === toKey);
+    if (req.compactTarget !== undefined && !compactWakeTargetMatches(holder, req.compactTarget)) {
+      await logEngineEvent(stateRoot, {
+        event: "wake-skipped", reason: "compact-target-changed",
+        scene: req.reason, teamId: req.teamId, to: toKey,
+      });
+      return "compact-target-changed";
+    }
+    const currentState = holder === undefined ? undefined : memberState(holder);
+    if (currentState === "provisioning" || currentState === "failed" || currentState === "removed") {
+      const reason = `member-state:${currentState}: 签票前复检命中成员状态门，只入箱不唤醒`;
+      await logEngineEvent(stateRoot, {
+        event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+        memberState: currentState,
+      });
+      return reason;
+    }
+    if (holder !== undefined && holder.sessionId !== "" && holder.sessionId !== req.toSessionId) {
+      await logEngineEvent(stateRoot, { event: "wake-abandoned-rebound", teamId: req.teamId, to: toKey });
+      return "target-member-changed";
+    }
+    return undefined;
+  };
   try {
-    nonceIssue = await withRegistryLock(stateRoot, async (): Promise<NonceIssue> => {
+    nonceIssue = await withRegistryLock(stateRoot, () =>
+      withTeamLock(stateRoot, req.teamId, async (): Promise<NonceIssue> => {
       const lockedInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
         teamId: req.teamId, now, auditCorrupt: false,
       });
@@ -5141,40 +5168,55 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       if (lockedInflight !== undefined && req.steer === undefined) {
         return { kind: "blocked", inflight: lockedInflight };
       }
-      const currentTeam = await readTeam(stateRoot, req.teamId);
-      const holder = currentTeam?.members.find((member) => member.key === toKey);
-      if (req.compactTarget !== undefined && !compactWakeTargetMatches(holder, req.compactTarget)) {
-        await logEngineEvent(stateRoot, {
-          event: "wake-skipped", reason: "compact-target-changed",
-          scene: req.reason, teamId: req.teamId, to: toKey,
-        });
-        return { kind: "abandoned" };
-      }
-      if (holder !== undefined && holder.sessionId !== "" && holder.sessionId !== req.toSessionId) {
-        await logEngineEvent(stateRoot, { event: "wake-abandoned-rebound", teamId: req.teamId, to: toKey });
-        return { kind: "abandoned" };
-      }
+      const targetIssue = await primaryTargetIssue();
+      if (targetIssue !== undefined) return { kind: "abandoned", reason: targetIssue };
       const created = await createWakeNonce(stateRoot, {
         teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, now,
         voiceOwner: req.toSessionId,
         issuedToSid: req.toSessionId,
         name: toKey,
       });
+      nonceClaimedInLock = true;
+      await claimMailboxDelivery(stateRoot, req.teamId, toKey, [...req.receiptIds], now).catch(() => undefined);
       return { kind: "issued", token: created.token,
         ...(lockedInflight !== undefined ? { inflight: lockedInflight } : {}) };
-    }, { waitMs: 2_000 });
+    }, { waitMs: 2_000 }), { waitMs: 2_000 });
   } catch (error) {
     if (!(error instanceof LockBusyError)) throw error;
-    if (req.steer !== undefined) {
-      // steer 的抢占对象就是在途回合，保留既有例外：锁超时也允许签票继续抢占，
-      // 不把它误降级成普通 mailbox（普通唤醒仍保守降级）。
-      const created = await createWakeNonce(stateRoot, {
-        teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, now,
-        voiceOwner: req.toSessionId, issuedToSid: req.toSessionId, name: toKey,
+    const teamLockBusy = error.lock.startsWith("team:") || error.lock.startsWith("team-");
+    const reason = teamLockBusy
+      ? "inflight-nonce: 团队锁竞争，本次不唤醒（消息留邮箱）"
+      : "inflight-nonce: 注册表锁竞争，疑似已有在途唤醒，不重复 --resume（消息留邮箱）";
+    if (teamLockBusy) {
+      await logEngineEvent(stateRoot, {
+        event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
       });
-      nonceIssue = { kind: "issued", token: created.token };
+      return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason) }, { skipReason: reason });
+    }
+    if (req.steer !== undefined) {
+      // registry 锁超时仍保留 steer 的既有抢占例外，但不能直接签票：先在团队锁内
+      // 重新复验目标并完成 claim，再签发；team 锁也竞争则保守降级邮箱。
+      try {
+        nonceIssue = await withTeamLock(stateRoot, req.teamId, async (): Promise<NonceIssue> => {
+          const targetIssue = await primaryTargetIssue();
+          if (targetIssue !== undefined) return { kind: "abandoned", reason: targetIssue };
+          const created = await createWakeNonce(stateRoot, {
+            teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, now,
+            voiceOwner: req.toSessionId, issuedToSid: req.toSessionId, name: toKey,
+          });
+          nonceClaimedInLock = true;
+          await claimMailboxDelivery(stateRoot, req.teamId, toKey, [...req.receiptIds], now).catch(() => undefined);
+          return { kind: "issued", token: created.token };
+        }, { waitMs: 2_000 });
+      } catch (fallbackError) {
+        if (!(fallbackError instanceof LockBusyError)) throw fallbackError;
+        const fallbackReason = "inflight-nonce: 团队锁竞争，本次不唤醒（消息留邮箱）";
+        await logEngineEvent(stateRoot, {
+          event: "wake-skipped", reason: fallbackReason, scene: req.reason, teamId: req.teamId, to: toKey,
+        });
+        return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(fallbackReason) }, { skipReason: fallbackReason });
+      }
     } else {
-      const reason = "inflight-nonce: 注册表锁竞争，疑似已有在途唤醒，不重复 --resume（消息留邮箱）";
       await logEngineEvent(stateRoot, {
         event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
       });
@@ -5182,7 +5224,12 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     }
   }
   if (nonceIssue.kind === "abandoned") {
-    return attachSteer({ delivered: "mailbox", note: "target member was rebound before ticket issuance; wake abandoned" }, { skipReason: "目标花名已换人" });
+    const rebound = nonceIssue.reason === "target-member-changed";
+    const skipReason = rebound ? "目标花名已换人" : nonceIssue.reason;
+    const note = rebound
+      ? "target member was rebound before ticket issuance; wake abandoned"
+      : mailboxOnlyNote(nonceIssue.reason);
+    return attachSteer({ delivered: "mailbox", note }, { skipReason });
   }
   if (nonceIssue.kind === "blocked") {
     const d = decideDelivery({ wakeGate: gate, ownerAbsent: req.ownerAbsent, inflight: true });
@@ -5195,8 +5242,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   const token = nonceIssue.token;
   if (req.steer !== undefined && nonceIssue.inflight !== undefined) inflight = nonceIssue.inflight;
   const ids = [...req.receiptIds];
-  await withLockBestEffort(stateRoot, req.teamId, () =>
-    claimMailboxDelivery(stateRoot, req.teamId, toKey, ids, now));
+  if (!nonceClaimedInLock) {
+    await withLockBestEffort(stateRoot, req.teamId, () =>
+      claimMailboxDelivery(stateRoot, req.teamId, toKey, ids, now));
+  }
 
   // 4.5 v0.9.8（S2）：**steer 终止**——位置在全部闸门 + nonce/租约之后、spawn 之前：
   // 只有「这一轮真的要发起新回合」时才终止旧回合。闸挡下就终止会让成员既丢进度
@@ -5684,7 +5733,99 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     const retryTeam = await readTeam(stateRoot, req.teamId).catch(() => undefined);
     const retryLeadKey = retryTeam !== undefined ? leadKeyOf(retryTeam) : undefined;
     const retryGate = resolveWakeGate(stateRoot, req.env, rebound, retryLeadKey);
-    if (steerClass?.result !== 'preempted' && await recipientTurnBusy({
+    // 首次复检与最终签票复检共用同一在途资格判据；实际终止只在全部跳过闸与
+    // 最终签票复验都通过、锁已释放后执行，避免先杀旧回合再被后续闸挡下。
+    const classifyRetryInflight = async (
+      candidate: StoredWakeNonce,
+      member: TeamMember | undefined,
+      at: number,
+    ): Promise<SteerClassification | undefined> => {
+      if (req.steer === undefined) return undefined;
+      let record: SessionRecord | undefined;
+      try {
+        record = await readSession(stateRoot, sid);
+      } catch {
+        record = undefined;
+      }
+      const classification = classifySteerTarget({ member, record, now: at, alive: req.pidAliveProbe });
+      if (classification.result !== "preempted" || classification.pid === undefined) {
+        const reason = `inflight-nonce: ${classification.reason}`;
+        await logEngineEvent(stateRoot, {
+          event: "wake-retry-skipped", reason, scene: req.reason,
+          teamId: req.teamId, to: toKey, attempt: 1,
+          inflightNonce: wakeNonceDigest(candidate.token), trigger: "session-not-found",
+        });
+        return undefined;
+      }
+      return classification;
+    };
+    const preemptRetryInflight = async (
+      candidate: StoredWakeNonce,
+      member: TeamMember | undefined,
+      at: number,
+    ): Promise<boolean> => {
+      if (req.steer === undefined) return true;
+      const classification = await classifyRetryInflight(candidate, member, at);
+      if (classification === undefined) return false;
+      const steer = req.steer;
+      const stop = await stopTurnForSteer(classification.pid!, steerGraceMsFromEnv(req.env), {
+        ...(steer.kill !== undefined ? { kill: steer.kill } : {}),
+        ...(steer.sleep !== undefined ? { sleep: steer.sleep } : {}),
+        ...(req.pidAliveProbe !== undefined ? { alive: req.pidAliveProbe } : {}),
+      });
+      if (!stop.stopped) {
+        const reason = `inflight-nonce: steer 终止失败（pid ${stop.pid} 仍在存活：${stop.error ?? "unknown"}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
+        await logEngineEvent(stateRoot, {
+          event: "steer-stop-failed", pid: stop.pid, waitedMs: stop.waitedMs,
+          error: safeErrorText(stop.error ?? "still alive", 300),
+          gracefulRefusal: stop.gracefulRefusal ?? null,
+          scene: req.reason, teamId: req.teamId, to: toKey, by: steer.by,
+          ...(steer.viaUser === true ? { viaUser: true } : {}),
+        });
+        await logEngineEvent(stateRoot, {
+          event: "wake-retry-skipped", reason, scene: req.reason,
+          teamId: req.teamId, to: toKey, attempt: 1,
+          inflightNonce: wakeNonceDigest(candidate.token), trigger: "session-not-found",
+        });
+        return false;
+      }
+      steerClass = classification;
+      steerStopped = {
+        pid: stop.pid,
+        graceful: stop.graceful,
+        waitedMs: stop.waitedMs,
+        ...(stop.tree !== undefined ? { tree: stop.tree } : {}),
+        ...(stop.treeSurvivors !== undefined ? { treeSurvivors: stop.treeSurvivors } : {}),
+      };
+      await logEngineEvent(stateRoot, {
+        event: "steer-stopped", pid: stop.pid, graceful: stop.graceful, waitedMs: stop.waitedMs,
+        scene: req.reason, teamId: req.teamId, to: toKey, by: steer.by,
+        ...(steer.viaUser === true ? { viaUser: true } : {}),
+        ...(stop.gracefulRefusal !== undefined ? { gracefulRefusal: stop.gracefulRefusal } : {}),
+        ...(stop.tree !== undefined ? { treePids: stop.tree, treeCount: stop.tree.length } : {}),
+        ...(stop.treeSurvivors !== undefined ? { treeSurvivors: stop.treeSurvivors } : {}),
+      });
+      try {
+        await consumeWakeNonce(stateRoot, candidate.token, {
+          teamId: req.teamId, agentKey: toKey, sid: candidate.nonce.sid,
+        }, at);
+      } catch {
+        /* 尽力而为 */
+      }
+      return true;
+    };
+    type RetrySteerTarget = { candidate: StoredWakeNonce; member: TeamMember | undefined };
+    let retainedSteerTarget: RetrySteerTarget | undefined;
+    let retrySteerQualified = false;
+    const steerInflight = req.steer !== undefined
+      ? await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now: retryNow })
+      : undefined;
+    if (steerInflight !== undefined) {
+      if (await classifyRetryInflight(steerInflight, rebound, retryNow) === undefined) return;
+      retainedSteerTarget = { candidate: steerInflight, member: rebound };
+      retrySteerQualified = true;
+    }
+    if (!retrySteerQualified && steerClass?.result !== 'preempted' && await recipientTurnBusy({
       stateRoot,
       sid,
       now: retryNow,
@@ -5725,6 +5866,11 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     }
     // v0.9.6（R1①）：重试前复检的在途闸同用活体证据版——孤儿票不触发 wake-retry-skipped。
     const retryInflight = await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now: retryNow });
+    if (retryInflight !== undefined && req.steer !== undefined) {
+      const currentRetryMember = await readWakeTargetMember(stateRoot, req.teamId, toKey);
+      if (await classifyRetryInflight(retryInflight, currentRetryMember, retryNow) === undefined) return;
+      retainedSteerTarget = { candidate: retryInflight, member: currentRetryMember };
+    }
     // v0.9.1（G-12-b）：容量闸对重试同等有效——重试也是一次 spawn，内存红线期重试
     // 只会放大 OOM（事故当日「重试波 = 主控重发消息的新 spawn，本身是内存放大器」）。
     // 复检不过 → 不 spawn、不重开租约，落 wake-retry-skipped（冷却原因写进 reason）。
@@ -5737,10 +5883,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       req.capacitySample,
       req.spawn,
     );
-    if (retryGateState !== undefined || !retryGate.enabled || retryInflight !== undefined || retryCapacity !== undefined) {
+    if (retryGateState !== undefined || !retryGate.enabled || (retryInflight !== undefined && req.steer === undefined) || retryCapacity !== undefined) {
       const reason = retryGateState !== undefined
         ? `member-state:${retryGateState}: 重试前复检命中成员状态门，不再唤醒（V090-06：removed 成员不被重试唤醒）`
-        : retryInflight !== undefined
+        : retryInflight !== undefined && req.steer === undefined
           ? `inflight-nonce: 重试前复检发现已有在途唤醒，不重复 --resume（§2.5-3）`
           : retryCapacity !== undefined
             ? `capacity-red: 重试前复检命中容量闸（${retryCapacity.detail.join("；")}），不再 spawn（G-12-b；${Math.round(retryCapacity.retryAfterMs / 1000)}s 后重新判定）`
@@ -5753,7 +5899,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         ...(retryGateState !== undefined ? { memberState: retryGateState } : {}),
         wakeGateSource: retryGate.source,
         ...(retryGate.takenOver === true ? { takenOver: true } : {}),
-        ...(retryInflight !== undefined ? { inflightNonce: wakeNonceDigest(retryInflight.token) } : {}),
+        ...(retryInflight !== undefined && req.steer === undefined ? { inflightNonce: wakeNonceDigest(retryInflight.token) } : {}),
         ...(retryCapacity !== undefined
           ? { capacityRed: true, retryAfterMs: retryCapacity.retryAfterMs, detail: retryCapacity.detail }
           : {}),
@@ -5771,9 +5917,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     }
     // 最终目标、实际正文复验与租约盖章、票据签发共用注册表锁 → 团队锁。
     const retryIds = [...ids];
-    let signedRetryToken: string | undefined;
+    type RetrySigning = {
+      token: string;
+      steerTarget?: RetrySteerTarget;
+    };
+    let signedRetry: RetrySigning | undefined;
     try {
-      signedRetryToken = await withRegistryThenTeamLocks(stateRoot, req.teamId, async (): Promise<string | undefined> => {
+      signedRetry = await withRegistryThenTeamLocks(stateRoot, req.teamId, async (): Promise<RetrySigning | undefined> => {
         const finalTeam = await readTeam(stateRoot, req.teamId);
         const holder = finalTeam?.members.find((member) => member.key === toKey);
         if (req.compactTarget !== undefined && !compactWakeTargetMatches(holder, req.compactTarget)) {
@@ -5790,17 +5940,30 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           });
           return;
         }
-        // steer 仍可抢占在途回合；普通重试必须在签票点复验在途票据。
-        const finalInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
-          teamId: req.teamId, now: retryNow, auditCorrupt: false,
-        });
-        if (finalInflight !== undefined && req.steer === undefined) {
+        const finalMemberState = memberState(holder);
+        if (finalMemberState === "provisioning" || finalMemberState === "failed" || finalMemberState === "removed") {
           await logEngineEvent(stateRoot, {
-            event: "wake-retry-skipped", reason: "inflight-nonce: 签票前复检发现已有在途唤醒，不重复 --resume",
+            event: "wake-retry-skipped",
+            reason: `member-state:${finalMemberState}: 重试前复检命中成员状态门，不再唤醒（V090-06：removed 成员不被重试唤醒）`,
             scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
-            inflightNonce: wakeNonceDigest(finalInflight.token),
+            fromSessionId: req.toSessionId, sid, memberState: finalMemberState,
+            nonce: wakeNonceDigest(token), trigger: "session-not-found",
           });
           return;
+        }
+        const finalCompactAt = holder.compactInProgressAt;
+        if (finalCompactAt !== undefined) {
+          const compactAgeMs = retryNow - finalCompactAt;
+          if (compactAgeMs > -60_000 && compactAgeMs <= COMPACT_IN_PROGRESS_STALE_MS) {
+            await logEngineEvent(stateRoot, {
+              event: "wake-retry-skipped",
+              reason: "member-compacting: lead 正在对该成员执行上下文压缩（xc_team compact，app-server 代写中），只入箱不唤醒",
+              scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
+              fromSessionId: req.toSessionId, sid,
+              nonce: wakeNonceDigest(token), trigger: "session-not-found",
+            });
+            return;
+          }
         }
         if (!(await retryMessageBodiesDeliverable(req, finalTeam, Date.now()))) {
           await logEngineEvent(stateRoot, {
@@ -5809,16 +5972,38 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           });
           return;
         }
+        // steer 仍可抢占在途回合；普通重试必须在签票点复验在途票据。锁内只确认
+        // 资格并记录目标，实际终止移到锁外，避免持两把锁等待优雅终止宽限。
+        const finalInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
+          teamId: req.teamId, now: retryNow, auditCorrupt: false,
+        });
+        let steerTarget: RetrySteerTarget | undefined;
+        if (finalInflight !== undefined) {
+          if (req.steer === undefined) {
+            await logEngineEvent(stateRoot, {
+              event: "wake-retry-skipped", reason: "inflight-nonce: 签票前复检发现已有在途唤醒，不重复 --resume",
+              scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
+              inflightNonce: wakeNonceDigest(finalInflight.token),
+            });
+            return;
+          }
+          if (await classifyRetryInflight(finalInflight, holder, retryNow) === undefined) return;
+          steerTarget = { candidate: finalInflight, member: holder };
+        } else if (retainedSteerTarget !== undefined) {
+          // 票据可能在闸间被消费，但旧回合仍可能活着；保留早期确认的目标身份，
+          // 锁外重新确认后再决定终止或降级，不能因 finalInflight 为空而并发启动。
+          steerTarget = { candidate: retainedSteerTarget.candidate, member: holder };
+        }
         const created = await createWakeNonce(stateRoot, {
           teamId: req.teamId, agentKey: toKey, sid, now: retryNow,
           // v0.9.1（G-11）：重试同样记录 voiceOwner=重绑后的原会话（sid）。
-          // v0.9.5（A6）：签发点同补 issuedToSid/name（与主路径同口径）。
+          // v0.9.5（A5/V094-08）：签发点同补 issuedToSid/name（与主路径同口径）。
           voiceOwner: sid,
           issuedToSid: sid,
           name: toKey,
         });
         await claimMailboxDelivery(stateRoot, req.teamId, toKey, retryIds, retryNow).catch(() => undefined);
-        return created.token;
+        return { token: created.token, ...(steerTarget !== undefined ? { steerTarget } : {}) };
       }, { waitMs: 2_000 });
     } catch (error) {
       if (!(error instanceof LockBusyError)) throw error;
@@ -5828,8 +6013,27 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       return;
     }
-    if (signedRetryToken === undefined) return;
-    const retryToken = signedRetryToken;
+    if (signedRetry === undefined) return;
+    if (signedRetry.steerTarget !== undefined) {
+      const stopped = await preemptRetryInflight(
+        signedRetry.steerTarget.candidate,
+        signedRetry.steerTarget.member,
+        retryNow,
+      );
+      if (!stopped) {
+        await withLockBestEffort(stateRoot, req.teamId, () =>
+          releaseMailboxDelivery(stateRoot, req.teamId, toKey, retryIds));
+        try {
+          await consumeWakeNonce(stateRoot, signedRetry.token, {
+            teamId: req.teamId, agentKey: toKey, sid,
+          }, retryNow);
+        } catch {
+          /* 尽力而为 */
+        }
+        return;
+      }
+    }
+    const retryToken = signedRetry.token;
     // v0.9.4（A6）：重试轮次同样解析 taskId（幂等：同一批消息，taskId 不变）。
     // v0.9.5（A1）：重试 prompt 的身份行同样按 ppid 采纳档分流。
     // v0.9.8（S1/R1）：steer 重试轮同样带 steer 信封（aborted 沿用首轮终止实况）与队友名单。

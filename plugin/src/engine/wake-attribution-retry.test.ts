@@ -10,9 +10,9 @@ import { acknowledgeMailbox, appendMailbox, createMessage, readMailbox } from '.
 import type { TeamMessage, TeamState } from '../core/types.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { deleteMailboxMessagesLocked } from '../core/mailbox.js';
-import { withTeamLock } from '../core/lock.js';
+import { withRegistryLock, withTeamLock } from '../core/lock.js';
 import { newWakeNonce, findInflightWakeNonce } from '../core/registry.js';
-import { engineLogFile, teamFile, wakeDir, wakeFile } from '../core/paths.js';
+import { engineLogFile, lockFile, registryLockNames, sessionFile, teamFile, teamLockNames, wakeDir, wakeFile } from '../core/paths.js';
 import { attemptWake, buildWakePrompt, URGENT_WAKE_BANNER, wakeNonceDigest, type WakeRequest } from './wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 
@@ -315,6 +315,46 @@ describe('retry eligibility', () => {
     expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toBe('compact-target-changed');
     expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
   });
+  it.each(['removed', 'failed', 'provisioning'] as const)('an ordinary retry rejects a member changed to %s during capacity sampling without a ticket', async (state) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const captured: SpawnResumeOptions[] = [];
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === 2) team.members[1]!.state = state;
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    expect(samples).toBeGreaterThanOrEqual(2);
+    expect(captured).toHaveLength(1);
+    expect(events().filter((event) => event['event'] === 'wake-retry')).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain(`member-state:${state}`);
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+  it('an ordinary retry rejects a fresh compact marker created during capacity sampling without a ticket', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const captured: SpawnResumeOptions[] = [];
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === 2) team.members[1]!.compactInProgressAt = Date.now();
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    expect(samples).toBeGreaterThanOrEqual(2);
+    expect(captured).toHaveLength(1);
+    expect(events().filter((event) => event['event'] === 'wake-retry')).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('member-compacting');
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
   it('rechecks a steer body after retry capacity sampling before signing a ticket', async () => {
     const id = await seed();
     const captured: SpawnResumeOptions[] = [];
@@ -333,6 +373,193 @@ describe('retry eligibility', () => {
     expect(samples).toBeGreaterThanOrEqual(2);
     expect(captured).toHaveLength(1);
     expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('message-not-deliverable');
+  });
+  it.each(['before-first-recheck', 'before-final-recheck'] as const)('a steer retry preempts another live ticket appearing %s', async (when) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set<number>();
+    let otherToken = '';
+    let inserted = false;
+    const insertOtherTicket = (): void => {
+      if (inserted) return;
+      inserted = true;
+      otherToken = createOtherTicket();
+      livePids.add(5252);
+      const file = sessionFile(root, 'sid-b');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({
+        sessionId: 'sid-b', cwd: root, startedAt: Date.now() - 1000, lastSeen: Date.now(),
+        boundName: 'b', liveness: 'running', livenessTs: Date.now(), pid: 5252,
+      }));
+    };
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.reason = 'steer';
+    request.steer = {
+      by: 'lead',
+      kill: (pid) => { livePids.delete(pid); return { ok: true }; },
+      sleep: async () => {},
+    };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    if (when === 'before-first-recheck') {
+      request.failureSettledProbe = insertOtherTicket;
+    } else {
+      let samples = 0;
+      Object.defineProperty(request, 'capacitySample', { get: () => {
+        samples++;
+        if (samples === 2) insertOtherTicket();
+        return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+      } });
+    }
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    if (!events().some((event) => event['event'] === 'wake-retry-skipped')) {
+      await waitFor(() => events().some((event) => event['event'] === 'wake-retry'));
+    }
+    expect(otherToken).not.toBe('');
+    expect(captured).toHaveLength(2);
+    expect(events().filter((event) => event['event'] === 'wake-retry-skipped')).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'steer-stopped')?.['pid']).toBe(5252);
+    expect(events().filter((event) => event['event'] === 'wake-retry')).toHaveLength(1);
+  });
+  it('preempts a retained live turn even when its ticket becomes used before final signing', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set<number>();
+    let otherToken = '';
+    let killCalls = 0;
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.reason = 'steer';
+    request.steer = {
+      by: 'lead',
+      kill: (pid) => { killCalls++; livePids.delete(pid); return { ok: true }; },
+      sleep: async () => {},
+    };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    request.failureSettledProbe = () => {
+      otherToken = createOtherTicket();
+      livePids.add(5252);
+      const file = sessionFile(root, 'sid-b');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({
+        sessionId: 'sid-b', cwd: root, startedAt: Date.now() - 1000, lastSeen: Date.now(),
+        boundName: 'b', liveness: 'running', livenessTs: Date.now(), pid: 5252,
+      }));
+    };
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === 2) {
+        const file = wakeFile(root, otherToken);
+        const nonce = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+        writeFileSync(file, JSON.stringify({ ...nonce, used: true }));
+      }
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    if (!events().some((event) => event['event'] === 'wake-retry-skipped')) {
+      await waitFor(() => events().some((event) => event['event'] === 'wake-retry'));
+    }
+    expect(otherToken).not.toBe('');
+    expect(killCalls).toBe(1);
+    expect(livePids.has(5252)).toBe(false);
+    expect(captured).toHaveLength(2);
+    expect(events().find((event) => event['event'] === 'steer-stopped')?.['pid']).toBe(5252);
+    expect(events().filter((event) => event['event'] === 'wake-retry')).toHaveLength(1);
+  });
+  it('does not stop another live turn when retry capacity turns red after the first inflight check', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set<number>([5252]);
+    let killCalls = 0;
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.reason = 'steer';
+    request.steer = {
+      by: 'lead',
+      kill: () => { killCalls++; livePids.delete(5252); return { ok: true }; },
+      sleep: async () => {},
+    };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    request.env = { ...request.env, XC_MEM_WAKE_GATE: 'on' };
+    request.failureSettledProbe = () => {
+      createOtherTicket();
+      const file = sessionFile(root, 'sid-b');
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({
+        sessionId: 'sid-b', cwd: root, startedAt: Date.now() - 1000, lastSeen: Date.now(),
+        boundName: 'b', liveness: 'running', livenessTs: Date.now(), pid: 5252,
+      }));
+    };
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      return samples === 2
+        ? { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 1, watermark: 0.999, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const
+        : { sampledAt: Date.now(), totalBytes: 16 * 1024 ** 3, freeBytes: 8 * 1024 ** 3, watermark: 0.5, steadyTreeBytes: 1024 ** 3, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    expect(samples).toBeGreaterThanOrEqual(2);
+    expect(killCalls).toBe(0);
+    expect(captured).toHaveLength(1);
+    expect(events().some((event) => event['event'] === 'steer-stopped')).toBe(false);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('capacity-red');
+  });
+  it('stops a retry steer target only after both final signing locks are released', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set<number>();
+    const lockObservations: Array<{ registry: boolean; team: boolean }> = [];
+    const observeLocks = (): void => {
+      lockObservations.push({
+        registry: existsSync(lockFile(root, registryLockNames(root).file)),
+        team: existsSync(lockFile(root, teamLockNames(root, 'default').file)),
+      });
+    };
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.reason = 'steer';
+    request.steer = {
+      by: 'lead',
+      kill: (pid) => { observeLocks(); livePids.delete(pid); return { ok: true }; },
+      sleep: async () => { observeLocks(); await new Promise((resolve) => setTimeout(resolve, 20)); },
+    };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === 2) {
+        createOtherTicket();
+        livePids.add(5252);
+        const file = sessionFile(root, 'sid-b');
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, JSON.stringify({
+          sessionId: 'sid-b', cwd: root, startedAt: Date.now() - 1000, lastSeen: Date.now(),
+          boundName: 'b', liveness: 'running', livenessTs: Date.now(), pid: 5252,
+        }));
+      }
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    if (!events().some((event) => event['event'] === 'wake-retry-skipped')) {
+      await waitFor(() => events().some((event) => event['event'] === 'wake-retry'));
+    }
+    expect(lockObservations.length).toBeGreaterThan(0);
+    expect(lockObservations.every((observed) => !observed.registry && !observed.team)).toBe(true);
+    expect(captured).toHaveLength(2);
+    expect(events().find((event) => event['event'] === 'steer-stopped')?.['pid']).toBe(5252);
   });
   it.each([
     ['missing row', (row: TeamState['members'][number]): TeamState['members'][number] | undefined => undefined],
@@ -365,6 +592,132 @@ describe('retry eligibility', () => {
     expect(result.nonce).toBeUndefined();
     expect(captured).toHaveLength(0);
     expect(events().some((event) => event['event'] === 'wake-skipped' && event['reason'] === 'compact-target-changed')).toBe(true);
+  });
+  it('the first compact ticket cannot sign across a queued member-stop team-lock commit', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const target = { key: 'b', sessionId: 'sid-b', joinedAt: team.members[1]!.joinedAt };
+    const captured: SpawnResumeOptions[] = [];
+    let releaseHold!: () => void;
+    let holding!: () => void;
+    const holdEntered = new Promise<void>((resolve) => { holding = resolve; });
+    const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+    const holder = withTeamLock(root, 'default', async () => {
+      holding();
+      await hold;
+    });
+    await holdEntered;
+    let stopped = false;
+    const stopping = withTeamLock(root, 'default', async () => {
+      const current = (await readTeam(root, 'default'))!;
+      current.members[1]!.state = 'removed';
+      await writeTeam(root, current);
+      stopped = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'compact-checkpoint';
+    request.compactTarget = target;
+    const waking = attemptWake(request);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    releaseHold();
+    const [result] = await Promise.all([waking, holder, stopping]);
+    expect(stopped).toBe(true);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+    expect(events().some((event) => event['event'] === 'wake-skipped' && event['reason'] === 'compact-target-changed')).toBe(true);
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+  it.each(['removed', 'failed', 'provisioning'] as const)('the first ordinary wake rejects a member changed to %s during capacity sampling without a ticket', async (state) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const captured: SpawnResumeOptions[] = [];
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === 1) team.members[1]!.state = state;
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    const result = await attemptWake(request);
+    expect(samples).toBe(1);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain(`member-state:${state}`);
+    expect(result.note).toContain(`member-state:${state}`);
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+  it('attributes a non-steer team-lock timeout to the team lock', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    let releaseHold!: () => void;
+    let holding!: () => void;
+    const holdEntered = new Promise<void>((resolve) => { holding = resolve; });
+    const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+    const holder = withTeamLock(root, 'default', async () => { holding(); await hold; });
+    await holdEntered;
+    const result = await attemptWake(req(id, spawnLog(captured, 'host accepted')));
+    releaseHold();
+    await holder;
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('团队锁竞争');
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).not.toContain('注册表锁竞争');
+  });
+  it('does not sign a steer wake after a team-lock timeout', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    let releaseHold!: () => void;
+    let holding!: () => void;
+    const holdEntered = new Promise<void>((resolve) => { holding = resolve; });
+    const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+    const holder = withTeamLock(root, 'default', async () => { holding(); await hold; });
+    await holdEntered;
+    const timer = setTimeout(releaseHold, 2300);
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {} };
+    const result = await attemptWake(request);
+    clearTimeout(timer);
+    releaseHold();
+    await holder;
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('团队锁竞争');
+  });
+  it('revalidates a steer target after a registry-lock timeout instead of signing directly', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const captured: SpawnResumeOptions[] = [];
+    let releaseHold!: () => void;
+    let holding!: () => void;
+    const holdEntered = new Promise<void>((resolve) => { holding = resolve; });
+    const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+    const holder = withRegistryLock(root, async () => { holding(); await hold; });
+    await holdEntered;
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {} };
+    const timer = setTimeout(() => {
+      team.members[1]!.state = 'removed';
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+    }, 100);
+    const releaseTimer = setTimeout(releaseHold, 2300);
+    const result = await attemptWake(request);
+    clearTimeout(timer);
+    clearTimeout(releaseTimer);
+    releaseHold();
+    await holder;
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('member-state:removed');
+    expect(result.note).toContain('member-state:removed');
+    expect(result.steer?.reason).toContain('member-state:removed');
   });
   it('the primary wake also rejects a same-session replacement supply generation', async () => {
     const id = await seed();
