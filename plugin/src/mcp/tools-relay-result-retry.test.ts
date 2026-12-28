@@ -292,6 +292,37 @@ describe('tool result retry after stopped requester', () => {
     expect(await readMailbox(stateRoot, 'default', 'b')).toEqual(before);
   });
 
+  it('rejects an identical request resend after cleanup instead of returning its stale unread delivery', async () => {
+    await approve();
+    const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    await callToolWithWire(clients[1]!, 'xc_read', { scope: 'mail', id: requestMessage.id });
+    const first = await relay(clients[1]!, result());
+    expect(first.result.isError).not.toBe(true);
+    expect((await cleanupToolArtifacts(stateRoot, Date.now(), 0)).ledgers).toContain(REQUEST);
+    const before = await readMailbox(stateRoot, 'default', 'b');
+    const reused = await callToolWithWire(clients[0]!, 'xc_relay', {
+      to: 'b', msg: request(), delivery: 'mailbox',
+    });
+    expect(reused.result.isError).toBe(true);
+    expect(toolPayload(reused.result)).toMatchObject({ error: 'request_result_conflict', requestId: REQUEST });
+    expect(await readToolRequest(stateRoot, REQUEST)).toBeUndefined();
+    expect(await readMailbox(stateRoot, 'default', 'b')).toEqual(before);
+  });
+
+  it('rejects an identical unread request resend after cleanup when no historical result exists', async () => {
+    const sent = await callToolWithWire(clients[0]!, 'xc_relay', { to: 'b', msg: request(), delivery: 'mailbox' });
+    expect(sent.result.isError).not.toBe(true);
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, state: 'expired', decidedAt: Date.now() - 1 }));
+    expect((await cleanupToolArtifacts(stateRoot, Date.now(), 0)).ledgers).toContain(REQUEST);
+    const before = await readMailbox(stateRoot, 'default', 'b');
+    expect(before).toHaveLength(1);
+    const reused = await callToolWithWire(clients[0]!, 'xc_relay', { to: 'b', msg: request(), delivery: 'mailbox' });
+    expect(reused.result.isError).toBe(true);
+    expect(toolPayload(reused.result)).toMatchObject({ error: 'request_result_conflict', requestId: REQUEST });
+    expect(await readToolRequest(stateRoot, REQUEST)).toBeUndefined();
+    expect(await readMailbox(stateRoot, 'default', 'b')).toEqual(before);
+  });
+
   it('keeps duplicate semantics for a registered requester', async () => {
     await approve();
     const first = await relay(clients[1]!, result());

@@ -1425,6 +1425,19 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             rec.attemptId = owned.attemptId;
           }
 
+          // A cleaned-up request ledger does not make an identical tool_request a
+          // safe duplicate: the old message has no ledger and its stale delivery
+          // receipt must not be reported as a successful new request.
+          if (toolFrameType === "tool_request" && toolRequestCheck !== undefined) {
+            if (await hasToolResultHistory(stateRoot, me.teamId, me.agentKey, toolRequestCheck.frame.requestId)) {
+              throw new ToolError({
+                error: "request_result_conflict",
+                requestId: toolRequestCheck.frame.requestId,
+                message: `requestId "${toolRequestCheck.frame.requestId}" still has a historical tool_result; use a fresh requestId`,
+              });
+            }
+          }
+
           // duplicate 去重（findDuplicateMail；urgent 不豁免 dedup——§4.2-M4 判定注记）。
           // v0.9.2（V090-12 C 域）：去重键**纳入优先级差异**——同文后发 interrupt/urgent
           // 不得判 duplicate：软中断信封必须真达收方（否则 interrupt 语义被 dedup 吞掉、
@@ -1449,6 +1462,13 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           // v0.9.1（G-10，V090-12 同族）：引用集有差异也不判重——「同一句正文 + 一张
           // 新截图」必须真达收方（否则 payload 报着新 refs、收方看到的旧件无引用）。
           if (dup !== undefined && samePriority && !refsDiffer(dup, refs)) {
+            if (toolFrameType === "tool_request") {
+              throw new ToolError({
+                error: "request_result_conflict",
+                requestId: toolRequestCheck?.frame.requestId,
+                message: "an identical tool_request is already in the recipient mailbox without its ledger; use a fresh requestId",
+              });
+            }
             return { delivered: "duplicate" as const, messageId: dup.id, toSessionId: recipient.sessionId };
           }
 
@@ -1457,13 +1477,6 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           // 会被门 fail-closed 遮蔽，「有台账无消息」只会被 sweeper 安静过期，后者更安全。
           // createToolRequest 用 OS 独占创建（wx）做查建原子化；发送前已预检 requestId。
           if (toolFrameType === "tool_request" && toolRequestCheck !== undefined) {
-            if (await hasToolResultHistory(stateRoot, me.teamId, me.agentKey, toolRequestCheck.frame.requestId)) {
-              throw new ToolError({
-                error: "request_result_conflict",
-                requestId: toolRequestCheck.frame.requestId,
-                message: `requestId "${toolRequestCheck.frame.requestId}" still has a historical tool_result; use a fresh requestId`,
-              });
-            }
             const msg: TeamMessage = {
               ...createMessage(me.agentKey, toKey, content, {
                 ...src,
