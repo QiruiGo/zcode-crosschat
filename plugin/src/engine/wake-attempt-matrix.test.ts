@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as atomic from '../core/atomic.js';
@@ -6,6 +6,7 @@ import * as jsonl from '../core/jsonl.js';
 import * as lock from '../core/lock.js';
 import * as log from '../core/log.js';
 import * as registry from '../core/registry.js';
+import * as mailbox from '../core/mailbox.js';
 import { appendMailbox, appendMailboxLocked, claimMailboxDelivery, createMessage, readMailbox, restoreMailboxDelivery } from '../core/mailbox.js';
 import { sessionFile, teamFile, wakeDir, wakeFile } from '../core/paths.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
@@ -333,11 +334,19 @@ describe('wake attempt cross-stage matrix', () => {
     await fixture.waitForRetry();
     await fixture.waitFor(async () => (await fixture.evidence()).receipts === 1);
     const before = await fixture.evidence();
+    expect(before.tickets).toBe(2);
+    expect(before.spawns).toBe(2);
+    expect(before.receipts).toBe(1);
+    expect(before.lifecycle.some((entry) => entry.events.includes('wake-child-start'))).toBe(true);
     const consumed = await registry.consumeWakeTicketForSession(fixture.root, { sid: 'sid-b', teamId: 'default' });
     expect(consumed).toBeDefined();
     const consumedToken = consumed!.token;
     expect(before.consumedTokens).not.toContain(consumedToken);
     const after = await fixture.evidence();
+    expect(after.tickets).toBe(2);
+    expect(after.spawns).toBe(2);
+    expect(after.receipts).toBe(1);
+    expect(after.lifecycle.some((entry) => entry.events.includes('wake-child-start'))).toBe(true);
     expect(after.consumedTokens).toContain(consumedToken);
     expect(after.cancelledTokens.filter((token) => after.consumedTokens.includes(token))).toEqual([]);
     expect(after.ticketStates.find((ticket) => ticket['token'] === consumedToken)).toMatchObject({ used: true });
@@ -384,39 +393,64 @@ describe('wake attempt cross-stage matrix', () => {
     expect(evidence.lifecycle.every((entry) => !entry.events.includes('wake-child-exit'))).toBe(true);
   });
 
-  it('a late primary failure cannot clear the successful retry lease', async () => {
+  it('a late primary failure cannot clear the active retry lease before delivery', async () => {
     const fixture = useWakeFixture();
     const { id } = await preparePath('retry');
     const realSpawn = fixture.requestFor(id).spawn!;
+    const captured: Array<Parameters<NonNullable<typeof realSpawn>>[0]> = [];
     let primaryOptions: Parameters<NonNullable<typeof realSpawn>>[0] | undefined;
-    let retryLeaseOwner: string | undefined;
-    let spawnCalls = 0;
-    await fixture.run(fixture.requestFor(id, { spawn: (options) => {
-      const result = realSpawn(options);
-      spawnCalls += 1;
-      if (spawnCalls === 2) void readMailbox(fixture.root, 'default', 'b')
-        .then((messages) => { retryLeaseOwner = messages[0]?.deliveryClaimOwner; });
+    let releaseRetryLog!: () => void;
+    const retryLogHeld = new Promise<void>((resolve) => { releaseRetryLog = resolve; });
+    let retrySpawned = false;
+    let signalMarkEntered!: () => void;
+    const markEntered = new Promise<void>((resolve) => { signalMarkEntered = resolve; });
+    let pendingMark: Parameters<typeof realMark> | undefined;
+    const realMark = mailbox.markMailboxDelivered;
+    vi.spyOn(mailbox, 'markMailboxDelivered').mockImplementation(async (...args) => {
+      if (retrySpawned) {
+        pendingMark = args;
+        signalMarkEntered();
+        return;
+      }
+      return realMark(...args);
+    });
+    const spawn: NonNullable<typeof realSpawn> = (options) => {
+      captured.push(options);
       if (primaryOptions === undefined) primaryOptions = options;
-      fixture.setSpawnLine('host accepted');
-      fixture.clock.advance(10);
-      return result;
-    } }));
-    await fixture.waitFor(() => fixture.events().some((event) => event['event'] === 'wake-retry'));
-    await fixture.waitFor(() => retryLeaseOwner !== undefined);
-    expect(retryLeaseOwner).toEqual(expect.any(String));
-    await fixture.waitFor(async () => (await fixture.evidence()).receipts === 1);
-    const mailbox = () => readMailbox(fixture.root, 'default', 'b');
-    const beforeMessages = await mailbox();
+      mkdirSync(dirname(options.logFile), { recursive: true });
+      writeFileSync(options.logFile, '');
+      if (captured.length === 1) {
+        setTimeout(() => appendFileSync(options.logFile, 'Error: Session not found: sid-b\n'), 25);
+      } else {
+        retrySpawned = true;
+        void retryLogHeld.then(() => appendFileSync(options.logFile, 'host accepted\n'));
+      }
+      return { pid: captured.length === 1 ? 5253 : 6253, logFile: options.logFile };
+    };
+    const waking = fixture.run(fixture.requestFor(id, { spawn }));
+    await markEntered;
+    const beforeMessages = await readMailbox(fixture.root, 'default', 'b');
     const beforeTickets = (await fixture.evidence()).ticketStates;
+    expect(captured).toHaveLength(2);
+    expect(beforeMessages[0]?.deliveryClaimOwner).toEqual(expect.any(String));
+    expect(beforeMessages[0]?.deliveryClaimedAt).toEqual(expect.any(Number));
+    const deliveredBeforeCallback = beforeMessages[0]?.deliveredAt;
+    const receiptsBeforeCallback = (await fixture.evidence()).receipts;
     primaryOptions?.onAsyncError?.(new Error('late primary failure'));
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(await mailbox()).toEqual(beforeMessages);
+    await fixture.waitFor(() => fixture.events().some((event) => event['event'] === 'wake-failed' && event['where'] === 'async'));
+    expect(await readMailbox(fixture.root, 'default', 'b')).toEqual(beforeMessages);
     expect((await fixture.evidence()).ticketStates).toEqual(beforeTickets);
-    const retryToken = beforeTickets.find((ticket) => ticket['cancelledAt'] === undefined)?.['token'];
-    expect(retryToken).toBeDefined();
-    expect(beforeMessages[0]?.deliveredAt).toEqual(expect.any(Number));
-    expect(beforeTickets.find((ticket) => ticket['token'] === retryToken)).toMatchObject({ teamId: 'default', agentKey: 'b', sid: 'sid-b' });
-    expect(beforeTickets.find((ticket) => ticket['token'] === retryToken)?.used).toBeUndefined();
+    expect((await fixture.evidence()).receipts).toBe(receiptsBeforeCallback);
+    expect(pendingMark).toBeDefined();
+    await realMark(...pendingMark!);
+    await fixture.waitFor(async () => (await fixture.evidence()).receipts === 1);
+    const delivered = (await readMailbox(fixture.root, 'default', 'b'))[0];
+    expect(delivered?.deliveredAt).toBe(deliveredBeforeCallback);
+    expect(delivered?.deliveryClaimOwner).toBeUndefined();
+    expect(delivered?.deliveryClaimedAt).toBeUndefined();
+    expect((await fixture.evidence()).ticketStates).toEqual(beforeTickets);
+    expect((await waking).delivered).toBe('wake');
+    releaseRetryLog();
   });
 
   it('an expired old operation cannot spawn after takeover by a different PID', async () => {

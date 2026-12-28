@@ -1878,6 +1878,11 @@ describe('signing regressions', () => {
     expect(captured).toHaveLength(path === 'primary' ? 0 : 1);
     expect((await readTeam(root, 'default'))!.members[1]!.state).toBe('removed');
     expect(events().filter((event) => event['event'] === 'steer-stopped'), JSON.stringify(events())).toHaveLength(path === 'primary' ? 1 : 2);
+    const stoppedEvents = events().filter((event) => event['event'] === 'steer-stopped');
+    expect(stoppedEvents.map((event) => event['pid'])).toEqual(path === 'primary' ? [5252] : [5252, 5252]);
+    if (path === 'retry') expect(events().filter((event) => event['event'] === 'steer-turn-started')).toEqual([
+      expect.objectContaining({ stoppedPid: 5252 }),
+    ]);
     expect(events().some((event) => event['reason'] === 'steer-target-unconfirmed: 终止后成员已停员、换人或供给代次变化，未发起替代回合')).toBe(true);
     expect(result.delivered).toBe(path === 'primary' ? 'mailbox' : 'wake');
     expect(result.receiptIds).toEqual([id]);
@@ -1895,6 +1900,41 @@ describe('signing regressions', () => {
       const stored = JSON.parse(readFileSync(join(wakeDir(root), entry), 'utf8')) as Record<string, unknown>;
       expect(stored['used']).toBe(true);
     }
+  });
+
+  it('retry refuses to terminate a replacement PID from the same request', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252, 6262]);
+    const killed: number[] = [];
+    const request = req(id, (opts) => {
+      const spawned = spawnLog(captured, 'Error: Session not found: sid-b')(opts);
+      if (captured.length === 1) {
+        livePids.add(6262);
+        const file = sessionFile(root, 'sid-b');
+        const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+        writeFileSync(file, JSON.stringify({ ...record, pid: 6262 }));
+      }
+      return spawned;
+    });
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: (pid) => { killed.push(pid); return { ok: true }; }, sleep: async () => { livePids.delete(killed[killed.length - 1]!); } };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    const result = await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    expect(killed).toEqual([5252]);
+    expect(captured).toHaveLength(1);
+    expect(result.delivered).toBe('wake');
+    expect(result.steer).toMatchObject({ stopped: { pid: 5252 } });
+    expect(events().filter((event) => event['event'] === 'steer-stopped').map((event) => event['pid'])).toEqual([5252]);
+    expect(events().some((event) => event['event'] === 'wake-retry-skipped'
+      && String(event['reason']).includes('重试签票后运行对象已变化或无法确认'))).toBe(true);
+    expect(events().some((event) => event['pid'] === 6262)).toBe(false);
+    expect(JSON.parse(readFileSync(sessionFile(root, 'sid-b'), 'utf8'))).toMatchObject({ pid: 6262 });
   });
 
   it('expired orphan preemption markers are reclaimed before steering', async () => {
