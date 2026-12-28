@@ -221,6 +221,40 @@ describe('approval operation recovery', () => {
     expect(await successAudits()).toHaveLength(1);
   });
 
+  it('restores a confirmed historical denial after the gate migrated the ledger to approved', async () => {
+    await seed();
+    const deniedArgs = { action: 'deny' as const, axis: 'approval' as const, id: REQUEST, note: 'historical denial' };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', deniedArgs);
+    expect(first.result.isError, JSON.stringify(toolPayload(first.result))).not.toBe(true);
+    const deniedFile = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const operationId = (await readToolRequest(stateRoot, REQUEST))?.reviewOperation?.operationId;
+    expect(operationId).toEqual(expect.any(String));
+
+    vi.mocked(Date.now).mockReturnValue(NOW + 100);
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'c', decidedAt: NOW + 100,
+      expiresAt: NOW + 5_000, tool: TOOL,
+    });
+    const gated = await callToolWithWire(clients[1]!, 'xc_read', { scope: 'inbox' });
+    expect(gated.result.isError).not.toBe(true);
+    expect(toolPayload(gated.result)['toolRequests']).toMatchObject({ gatedPassed: 1, gatedRefused: 0 });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
+      state: 'approved', decidedAt: NOW + 100, reviewOperation: { operationId, decision: 'denied', receiptConfirmed: true },
+    });
+
+    await writeFile(approvalsFile(stateRoot, REQUEST), deniedFile);
+    vi.mocked(Date.now).mockReturnValue(NOW + 200);
+    const restored = await callToolWithWire(clients[2]!, 'xc_review', deniedArgs);
+    expect(restored.result.isError, JSON.stringify(toolPayload(restored.result))).not.toBe(true);
+    expect(toolPayload(restored.result)).toMatchObject({ decision: 'denied', ledgerState: 'denied' });
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(deniedFile);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
+      state: 'denied', decidedAt: NOW, decidedBy: 'c', reviewOperation: { operationId, decision: 'denied', receiptConfirmed: true },
+    });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
   it('keeps legacy approvals without operation identities recoverable', async () => {
     await seed();
     await approval.writeApprovalFile(stateRoot, {

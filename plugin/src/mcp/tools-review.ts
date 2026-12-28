@@ -283,7 +283,25 @@ async function commitApprovalDecision(
   landedGateReceiptId: string | undefined,
   operation: ToolReviewOperation,
 ): Promise<{ ledger: ToolRequestLedger; committed: boolean }> {
-  const result = await commitToolRequest(stateRoot, requestId, {
+  const matchesExpectedDecision = (ledger: ToolRequestLedger): boolean => ledger.state === expectedState
+    && ledger.decidedAt === operation.decidedAt
+    && ledger.decidedBy === operation.approvedBy
+    && ledger.decisionSource === 'review'
+    && ledger.reviewOperation?.operationId === operation.operationId;
+  const patch = (ledger: ToolRequestLedger): ToolRequestLedger => ({
+    ...ledger,
+    state: expectedState,
+    decidedAt: operation.decidedAt,
+    decidedBy: operation.approvedBy,
+    decisionSource: 'review',
+    decisionReason: operation.note ?? `${expectedState === 'approved' ? 'approved' : 'denied'} via xc_review`,
+    reviewOperation: operation,
+    ...(landedGateReceiptId !== undefined ? {
+      gateReceiptPendingMessageId: undefined,
+      gateReceiptMessageIds: appendGateReceiptMessageId(ledger, landedGateReceiptId),
+    } : {}),
+  });
+  let result = await commitToolRequest(stateRoot, requestId, {
     requestBinding: {
       requestMessageId: previous.requestMessageId,
       requestFingerprint: previous.requestFingerprint,
@@ -297,28 +315,31 @@ async function commitApprovalDecision(
       gateReceiptPendingMessageId: previous.gateReceiptPendingMessageId,
       reviewOperation: previous.reviewOperation,
     },
-  }, (l) => {
-    if (l.reviewOperation?.operationId === operation.operationId && l.reviewOperation.receiptConfirmed) return undefined;
-    return {
-      ...l,
-      state: expectedState,
-      decidedAt: operation.decidedAt,
-      decidedBy: operation.approvedBy,
-      decisionSource: 'review',
-      decisionReason: operation.note ?? `${expectedState === 'approved' ? 'approved' : 'denied'} via xc_review`,
-      reviewOperation: operation,
-      ...(landedGateReceiptId !== undefined ? {
-        gateReceiptPendingMessageId: undefined,
-        gateReceiptMessageIds: appendGateReceiptMessageId(l, landedGateReceiptId),
-      } : {}),
-    };
+  }, (ledger) => {
+    if (ledger.reviewOperation?.operationId === operation.operationId
+      && ledger.reviewOperation.receiptConfirmed && matchesExpectedDecision(ledger)) return undefined;
+    return patch(ledger);
   }).catch(() => ({ status: 'unreadable' as const, reason: 'read-failed' as const }));
+  // A confirmed historical receipt does not prove the current ledger still carries that
+  // decision. If an unchanged result is stale, force the state migration explicitly.
+  if (result.status === 'unchanged' && !matchesExpectedDecision(result.ledger)) {
+    const stale = result.ledger;
+    result = await commitToolRequest(stateRoot, requestId, {
+      expected: {
+        state: stale.state,
+        decidedAt: stale.decidedAt,
+        decidedBy: stale.decidedBy,
+        decisionSource: stale.decisionSource,
+        reviewOperation: stale.reviewOperation,
+      },
+    }, patch).catch(() => ({ status: 'unreadable' as const, reason: 'read-failed' as const }));
+  }
   if (result.status === 'unreadable' || result.status === 'missing' || result.status === 'conflict') {
     throw approvalHalfCommit(requestId, approvalFile, result.status === 'conflict' ? result.ledger : previous);
   }
   const receiptMigrated = landedGateReceiptId === undefined
     || (result.ledger.gateReceiptPendingMessageId === undefined && result.ledger.gateReceiptMessageIds?.includes(landedGateReceiptId) === true);
-  if (!receiptMigrated) throw approvalHalfCommit(requestId, approvalFile, result.ledger);
+  if (!matchesExpectedDecision(result.ledger) || !receiptMigrated) throw approvalHalfCommit(requestId, approvalFile, result.ledger);
   return { ledger: result.ledger, committed: result.status === 'committed' };
 }
 
