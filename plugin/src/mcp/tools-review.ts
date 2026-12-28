@@ -36,6 +36,7 @@ import { approvalsFile } from "../core/paths.js";
 import { appendGateReceiptMessageId, commitToolRequest, isToolRequestState, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, ToolRequestUpdateUnavailableError, updateToolRequest, type ToolRequestLedger, type ToolRequestState, type ToolReviewOperation } from "../core/toolledger.js";
 import {
   approvalFilePresence,
+  approvalOperationBinding,
   buildApprovalFile,
   checkApproval,
   isCanonicalApprovalPath,
@@ -158,6 +159,7 @@ function approvalDecisionSemantics(approval: ApprovalFile): string {
     approval.note,
     approval.reviewOperationId,
     approval.reviewReceiptMessageId,
+    approval.reviewOperationBinding,
   ]);
 }
 
@@ -255,13 +257,14 @@ function operationMatchesApproval(operation: ToolReviewOperation, approval: Appr
 }
 
 function operationForApproval(approval: ApprovalFile, ledger: ToolRequestLedger): ToolReviewOperation {
+  const bindingMismatch = approval.reviewOperationBinding !== undefined && approval.reviewOperationBinding !== approvalOperationBinding(approval);
   const existing = ledger.reviewOperation;
   const matchesLedger = existing !== undefined && operationMatchesApproval(existing, approval);
   const operationIdConflict = !matchesLedger && existing !== undefined && approval.reviewOperationId === existing.operationId;
   const receiptIdConflict = !matchesLedger && existing !== undefined && approval.reviewReceiptMessageId === existing.receiptMessageId;
   return {
-    operationId: matchesLedger ? existing.operationId : operationIdConflict ? randomUUID() : approval.reviewOperationId ?? randomUUID(),
-    receiptMessageId: matchesLedger ? existing.receiptMessageId : receiptIdConflict ? randomUUID() : approval.reviewReceiptMessageId ?? randomUUID(),
+    operationId: matchesLedger ? existing.operationId : bindingMismatch || operationIdConflict ? randomUUID() : approval.reviewOperationId ?? randomUUID(),
+    receiptMessageId: matchesLedger ? existing.receiptMessageId : bindingMismatch || receiptIdConflict ? randomUUID() : approval.reviewReceiptMessageId ?? randomUUID(),
     decision: approval.decision,
     approvedBy: approval.approvedBy,
     decidedAt: approval.decidedAt,
@@ -323,12 +326,14 @@ function receiptMatchesOperation(entry: TeamMessage, requestId: string, requeste
   if (entry.id !== operation.receiptMessageId || entry.from !== 'engine' || entry.to !== requester) return false;
   try {
     const frame = JSON.parse(entry.content) as Record<string, unknown>;
+    const expiresMatches = frame['expiresAt'] === (operation.decision === 'approved' ? operation.expiresAt : undefined)
+      || (operation.decision === 'approved' && frame['expiresAt'] === undefined);
     return frame['type'] === 'approval_result'
       && frame['requestId'] === requestId
       && frame['decision'] === operation.decision
       && frame['decidedBy'] === operation.approvedBy
       && frame['decidedAt'] === operation.decidedAt
-      && frame['expiresAt'] === (operation.decision === 'approved' ? operation.expiresAt : undefined);
+      && expiresMatches;
   } catch {
     return false;
   }
@@ -638,12 +643,14 @@ async function handleApprovalDecision(
       const operation = operationForApproval(initialApproval, ledger);
       const identityChanged = existing !== undefined
         && ((existing.reviewOperationId !== undefined && existing.reviewOperationId !== operation.operationId)
-          || (existing.reviewReceiptMessageId !== undefined && existing.reviewReceiptMessageId !== operation.receiptMessageId));
+          || (existing.reviewReceiptMessageId !== undefined && existing.reviewReceiptMessageId !== operation.receiptMessageId)
+          || (existing.reviewOperationBinding !== undefined && existing.reviewOperationBinding !== approvalOperationBinding(existing)));
       const shouldWrite = existing === undefined || identityChanged;
       const approval = shouldWrite ? {
         ...initialApproval,
         reviewOperationId: operation.operationId,
         reviewReceiptMessageId: operation.receiptMessageId,
+        reviewOperationBinding: approvalOperationBinding(initialApproval),
       } : initialApproval;
       const file = shouldWrite
         ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
@@ -731,12 +738,14 @@ async function handleApprovalDecision(
     const operation = operationForApproval(initialApproval, ledger);
     const identityChanged = existing !== undefined
       && ((existing.reviewOperationId !== undefined && existing.reviewOperationId !== operation.operationId)
-        || (existing.reviewReceiptMessageId !== undefined && existing.reviewReceiptMessageId !== operation.receiptMessageId));
+        || (existing.reviewReceiptMessageId !== undefined && existing.reviewReceiptMessageId !== operation.receiptMessageId)
+        || (existing.reviewOperationBinding !== undefined && existing.reviewOperationBinding !== approvalOperationBinding(existing)));
     const shouldWrite = existing === undefined || identityChanged;
     const approval = shouldWrite ? {
       ...initialApproval,
       reviewOperationId: operation.operationId,
       reviewReceiptMessageId: operation.receiptMessageId,
+      reviewOperationBinding: approvalOperationBinding(initialApproval),
     } : initialApproval;
     const file = shouldWrite
       ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)

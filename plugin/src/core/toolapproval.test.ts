@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   approvalFileExists,
   approvalFilePresence,
+  approvalOperationBinding,
   buildApprovalFile,
   checkApproval,
   isToolRequestAnswered,
@@ -155,6 +156,13 @@ describe('toolapproval v0.7: 读取三态', () => {
     await writeRaw(JSON.stringify({ ...approval(), reviewOperationId: 'not-a-uuid' }));
     expect(await readApprovalFile(stateRoot, request.requestId)).toMatchObject({
       status: 'malformed', reason: 'approval file malformed (invalid fields: reviewOperationId must be a UUID)',
+    });
+    const bound = approval({ reviewOperationBinding: approvalOperationBinding(approval()) });
+    await writeRaw(JSON.stringify(bound));
+    expect(await readApprovalFile(stateRoot, 'r-001')).toMatchObject({ status: 'ok', approval: bound });
+    await writeRaw(JSON.stringify({ ...bound, reviewOperationBinding: 'not-a-digest' }));
+    expect(await readApprovalFile(stateRoot, request.requestId)).toMatchObject({
+      status: 'malformed', reason: 'approval file malformed (invalid fields: reviewOperationBinding must be a SHA-256 hex digest)',
     });
   });
 

@@ -11,6 +11,7 @@
  *
  * @module core/toolapproval
  */
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
@@ -89,6 +90,21 @@ export interface ApprovalFile {
   /** Stable tool-track operation and preallocated receipt identities for crash recovery. */
   reviewOperationId?: string;
   reviewReceiptMessageId?: string;
+  /** Digest binding the operation identities to the complete decision semantics. */
+  reviewOperationBinding?: string;
+}
+
+/** Hash the stable decision semantics so persisted IDs cannot be reused for another decision. */
+export function approvalOperationBinding(approval: ApprovalFile): string {
+  return createHash('sha256').update(JSON.stringify([
+    approval.requestId,
+    approval.decision,
+    approval.approvedBy,
+    approval.decidedAt,
+    approval.expiresAt,
+    approval.tool,
+    approval.note,
+  ])).digest('hex');
 }
 
 /** 审批文件读取结果（missing/malformed/ok/unreadable；malformed 含不可解析与形状不符）。 */
@@ -148,6 +164,7 @@ const APPROVAL_FIELDS: ReadonlyArray<{ key: string; ok: (v: unknown) => boolean;
   { key: 'reviewOperation', ok: (v) => v === undefined || v === 'xc_review-v1', want: '"xc_review-v1" when present' },
   { key: 'reviewOperationId', ok: (v) => typeof v === 'string' && UUID_RE.test(v), want: 'a UUID' },
   { key: 'reviewReceiptMessageId', ok: (v) => typeof v === 'string' && UUID_RE.test(v), want: 'a UUID' },
+  { key: 'reviewOperationBinding', ok: (v) => typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v), want: 'a SHA-256 hex digest' },
 ];
 
 function invalidApprovalFields(value: Record<string, unknown>): string[] {
@@ -155,7 +172,7 @@ function invalidApprovalFields(value: Record<string, unknown>): string[] {
   for (const f of APPROVAL_FIELDS) {
     const v = value[f.key];
     if (f.key === 'reviewOperation' && v === undefined) continue;
-    if ((f.key === 'reviewOperationId' || f.key === 'reviewReceiptMessageId') && v === undefined) continue;
+    if ((f.key === 'reviewOperationId' || f.key === 'reviewReceiptMessageId' || f.key === 'reviewOperationBinding') && v === undefined) continue;
     if (v === undefined) bad.push(`${f.key} missing`);
     else if (!f.ok(v)) bad.push(`${f.key} must be ${f.want}`);
   }
@@ -342,6 +359,7 @@ export function buildApprovalFile(params: {
   reviewOperation?: 'xc_review-v1';
   reviewOperationId?: string;
   reviewReceiptMessageId?: string;
+  reviewOperationBinding?: string;
 }): ApprovalFile {
   return {
     requestId: params.requestId,
@@ -354,5 +372,6 @@ export function buildApprovalFile(params: {
     ...(params.reviewOperation !== undefined ? { reviewOperation: params.reviewOperation } : {}),
     ...(params.reviewOperationId !== undefined ? { reviewOperationId: params.reviewOperationId } : {}),
     ...(params.reviewReceiptMessageId !== undefined ? { reviewReceiptMessageId: params.reviewReceiptMessageId } : {}),
+    ...(params.reviewOperationBinding !== undefined ? { reviewOperationBinding: params.reviewOperationBinding } : {}),
   };
 }

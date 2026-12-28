@@ -180,15 +180,72 @@ describe('approval operation recovery', () => {
     expect(await successAudits()).toHaveLength(1);
   });
 
-  it('assigns a new operation when a file-track denial reuses the prior approval identifiers', async () => {
+  it('rekeys an uncommitted approval when the file track changes its decision but keeps old IDs', async () => {
+    await seed();
+    const originalWrite = approval.writeApprovalFile;
+    vi.spyOn(approval, 'writeApprovalFile').mockImplementationOnce(async (...args) => {
+      const file = await originalWrite(...args);
+      ledgerIo.fail = true;
+      return file;
+    });
+    const approveArgs = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 5_000, note: 'same note' };
+    let half: Awaited<ReturnType<typeof callToolWithWire>>;
+    try {
+      half = await callToolWithWire(clients[2]!, 'xc_review', approveArgs);
+    } finally {
+      ledgerIo.fail = false;
+    }
+    expect(toolPayload(half.result)).toMatchObject({ error: 'approval_half_committed' });
+    const file = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
+    expect(file['reviewOperationId']).toEqual(expect.any(String));
+    expect(file['reviewOperationBinding']).toEqual(expect.any(String));
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+    await writeFile(approvalsFile(stateRoot, REQUEST), JSON.stringify({
+      ...file, decision: 'denied', decidedAt: NOW + 500, expiresAt: NOW + 500,
+    }));
+
+    const denied = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'deny', axis: 'approval', id: REQUEST, note: 'same note',
+    });
+    expect(denied.result.isError, JSON.stringify(toolPayload(denied.result))).not.toBe(true);
+    expect(toolPayload(denied.result)['receiptMessageId']).not.toBe(file['reviewReceiptMessageId']);
+    const current = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
+    expect(current).toMatchObject({ decision: 'denied', decidedAt: NOW + 500, expiresAt: NOW + 500 });
+    expect(current['reviewOperationId']).not.toBe(file['reviewOperationId']);
+    expect(current['reviewReceiptMessageId']).not.toBe(file['reviewReceiptMessageId']);
+    expect(current['reviewOperationBinding']).not.toBe(file['reviewOperationBinding']);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
+      state: 'denied', decidedAt: NOW + 500, reviewOperation: { receiptConfirmed: true, decision: 'denied' },
+    });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('keeps legacy approvals without operation identities recoverable', async () => {
+    await seed();
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW + 5_000, tool: TOOL, note: 'legacy',
+    });
+    const before = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, note: 'legacy',
+    });
+    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(before);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', decidedAt: NOW });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('rekeys a committed approval when the file track changes its decision but keeps old IDs', async () => {
     await seed();
     const approved = await callToolWithWire(clients[2]!, 'xc_review', {
       action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 5_000, note: 'approve',
     });
     expect(approved.result.isError).not.toBe(true);
-    const oldOperationId = toolPayload(approved.result)['receiptMessageId'];
+    const oldReceiptId = toolPayload(approved.result)['receiptMessageId'];
     const file = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
-    const oldFileOperationId = file['reviewOperationId'];
     vi.mocked(Date.now).mockReturnValue(NOW + 500);
     await writeFile(approvalsFile(stateRoot, REQUEST), JSON.stringify({
       ...file, decision: 'denied', decidedAt: NOW + 500, expiresAt: NOW + 500, note: 'deny',
@@ -198,11 +255,12 @@ describe('approval operation recovery', () => {
       action: 'deny', axis: 'approval', id: REQUEST, note: 'deny',
     });
     expect(denied.result.isError, JSON.stringify(toolPayload(denied.result))).not.toBe(true);
-    expect(toolPayload(denied.result)['receiptMessageId']).not.toBe(oldOperationId);
-    const currentFile = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
-    expect(currentFile).toMatchObject({ decision: 'denied', decidedAt: NOW + 500, note: 'deny' });
-    expect(currentFile['reviewOperationId']).not.toBe(oldFileOperationId);
-    expect(currentFile['reviewReceiptMessageId']).not.toBe(oldOperationId);
+    expect(toolPayload(denied.result)['receiptMessageId']).not.toBe(oldReceiptId);
+    const current = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
+    expect(current).toMatchObject({ decision: 'denied', decidedAt: NOW + 500, note: 'deny' });
+    expect(current['reviewOperationId']).not.toBe(file['reviewOperationId']);
+    expect(current['reviewReceiptMessageId']).not.toBe(oldReceiptId);
+    expect(current['reviewOperationBinding']).not.toBe(file['reviewOperationBinding']);
     expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
       state: 'denied', decidedAt: NOW + 500, reviewOperation: { receiptConfirmed: true, decision: 'denied' },
     });
@@ -283,6 +341,28 @@ describe('approval operation recovery', () => {
     const recovered = await callToolWithWire(clients[2]!, 'xc_review', args);
     expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
     expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', reviewOperation: { receiptConfirmed: true } });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('confirms an already landed legacy approval receipt without expiresAt without duplicating it', async () => {
+    await seed();
+    const originalAppend = mailbox.appendMailboxLocked;
+    vi.spyOn(mailbox, 'appendMailboxLocked').mockImplementationOnce(async (...args) => {
+      const receipt = args[3];
+      const frame = JSON.parse(receipt.content) as Record<string, unknown>;
+      delete frame['expiresAt'];
+      await originalAppend(args[0], args[1], args[2], { ...receipt, content: JSON.stringify(frame) });
+      throw new Error('confirmation interrupted');
+    });
+    const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 5_000 };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(toolPayload(first.result)).toMatchObject({ error: 'approval_notification_pending', decisionCommitted: true });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ reviewOperation: { receiptConfirmed: true } });
     expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
     expect(await successAudits()).toHaveLength(1);
   });
