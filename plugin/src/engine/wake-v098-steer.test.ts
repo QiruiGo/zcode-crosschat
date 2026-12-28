@@ -37,7 +37,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createWakeNonce, readWakeNonce, writeSession } from "../core/registry.js";
-import { newTeamState, writeTeam } from "../core/teamstate.js";
+import { readTeam, newTeamState, writeTeam } from "../core/teamstate.js";
 import { appendMailbox, createMessage } from "../core/mailbox.js";
 import type { TeamMember } from "../core/types.js";
 import type { SpawnResumeOptions, SpawnResumeResult } from "./resume-cli.js";
@@ -534,14 +534,18 @@ describe("v0.9.8 S3：steer 信封（新回合首条指令）", () => {
   it("【S3 锚点】信封 = 首行中止措辞 + 归因 + 正文 + taskId/journal 指针（≤2KB 正文截断）", async () => {
     await seedTeam();
     await seedRunningSession(4242);
-    const message = createMessage("a", "b", "别删生产库，先跑 dry-run", { taskId: "t-42", deliveryClaimedAt: Date.now() });
+    const team = (await readTeam(root, "default"))!;
+    team.tasks.push({ id: "t-42", title: "fixture", prompt: "fixture", dependsOn: [], status: "pending", assignee: "b", attempt: 0, attemptId: null, result: null, error: null, evidence: [], history: [], createdBy: "a", createdAt: Date.now(), updatedAt: Date.now() });
+    await writeTeam(root, team);
+    const longBody = "x".repeat(5000);
+    const message = createMessage("a", "b", longBody, { taskId: "t-42", deliveryClaimedAt: Date.now() });
     await appendMailbox(root, "default", "b", message);
     const killer = gracefulWorkingKill();
     const captured: SpawnResumeOptions[] = [];
     await attemptWake(baseReq({
       spawn: spawnOk(captured),
       receiptIds: [message.id],
-      ticket: "x".repeat(5000), // 超 2KB → 信封内截断（C2 短指令）
+      ticket: longBody, // 超 2KB → 信封内截断（C2 短指令）
       pidAliveProbe: killer.aliveProbe,
       steer: steerDirective({ by: "a", viaUser: true, kill: killer.kill }),
     }));
@@ -627,6 +631,7 @@ describe("v0.9.8 V097-09（D3）：回执有界二次回读", () => {
     await appendMailbox(root, "default", "b", message);
     const res = await attemptWake(baseReq({
       receiptIds: [message.id],
+      ticket: "正文",
       watchWindowMs: 0, // 关异步侦听：只测回执时刻的补读
       env: { XC_WAKE_ENABLED: "true", XC_WAKE_RECEIPT_RECHECK_MS: "50", XC_WAKE_RECEIPT_RECHECK_ROUNDS: "8" },
       spawn: (opts: SpawnResumeOptions): SpawnResumeResult => {

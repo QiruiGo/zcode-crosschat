@@ -18,13 +18,19 @@ import {
   URGENT_WAKE_BANNER,
   type WakeRequest,
 } from './wake.js';
+import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
+import { newTeamState, writeTeam } from '../core/teamstate.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 
 let root: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'xc-wake-urgent-'));
   mkdirSync(join(root, 'logs'), { recursive: true });
+  const now = Date.now();
+  const team = newTeamState({ teamId: 'default', founderKey: 'lead', now });
+  team.members.push({ key: 'b', sessionId: 'sess_b', role: 'worker', joinedAt: now, lastSeen: now });
+  await writeTeam(root, team);
 });
 
 afterEach(() => {
@@ -50,7 +56,7 @@ function fakeSpawn(pid: number | undefined, captured: CapturedSpawn[]): (opts: S
 }
 
 function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
-  return {
+  const request: WakeRequest = {
     stateRoot: root,
     teamId: 'default',
     toAgentKey: 'b',
@@ -65,6 +71,18 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
     cfg: { zcodeExe: 'Z.exe', zcodeCjs: 'z.cjs' },
     ...overrides,
   };
+  request.beforeNonceCreate = async () => {
+    await overrides.beforeNonceCreate?.();
+    if (request.receiptIds.length === 0) return;
+    const history = await readMailbox(root, request.teamId, request.toAgentKey);
+    for (const id of request.receiptIds) {
+      if (history.some((message) => message.id === id)) continue;
+      const message = createMessage('a', request.toAgentKey, request.ticket);
+      message.id = id;
+      await appendMailbox(root, request.teamId, request.toAgentKey, message);
+    }
+  };
+  return request;
 }
 
 // ─────────────────────────── buildWakePrompt ───────────────────────────

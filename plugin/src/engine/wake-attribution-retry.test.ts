@@ -5,12 +5,14 @@
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as mailboxModule from '../core/mailbox.js';
 import { acknowledgeMailbox, appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
 import type { TeamMessage, TeamState } from '../core/types.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
+import { renderMailSummary } from '../core/mail-summary.js';
 import { deleteMailboxMessagesLocked } from '../core/mailbox.js';
-import { withRegistryLock, withTeamLock } from '../core/lock.js';
+import { LockBusyError, withRegistryLock, withTeamLock } from '../core/lock.js';
 import { newWakeNonce, findInflightWakeNonce } from '../core/registry.js';
 import { engineLogFile, lockFile, registryLockNames, sessionFile, teamFile, teamLockNames, wakeDir, wakeFile } from '../core/paths.js';
 import { attemptWake, buildWakePrompt, URGENT_WAKE_BANNER, wakeNonceDigest, type WakeRequest } from './wake.js';
@@ -21,6 +23,7 @@ const fixtureTimers: NodeJS.Timeout[] = [];
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'xc-wake-attribution-')); mkdirSync(join(root, 'logs'), { recursive: true }); });
 afterEach(() => {
   for (const timer of fixtureTimers.splice(0)) clearTimeout(timer);
+  vi.restoreAllMocks();
   rmSync(root, { recursive: true, force: true });
 });
 function events(): Array<Record<string, unknown>> {
@@ -210,6 +213,7 @@ describe('retry eligibility', () => {
   function createOtherTicket(): string {
     const now = Date.now();
     const { token, nonce } = newWakeNonce({ teamId: 'default', agentKey: 'b', sid: 'sid-b', now });
+    mkdirSync(wakeDir(root), { recursive: true });
     writeFileSync(wakeFile(root, token), JSON.stringify(nonce));
     return token;
   }
@@ -719,6 +723,241 @@ describe('retry eligibility', () => {
     expect(result.note).toContain('member-state:removed');
     expect(result.steer?.reason).toContain('member-state:removed');
   });
+function writeLiveSession(): void {
+  const file = sessionFile(root, 'sid-b');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({
+    sessionId: 'sid-b', cwd: root, startedAt: Date.now() - 1000, lastSeen: Date.now(),
+    boundName: 'b', liveness: 'running', livenessTs: Date.now(), pid: 5252,
+  }));
+}
+
+describe('final signing revalidation', () => {
+  it.each(['primary', 'retry'] as const)('a %s steer stops a consumed-ticket live turn first seen at final signing', async (path) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set<number>();
+    let inserted = false;
+    let samples = 0;
+    const insertConsumedLiveTurn = (): void => {
+      if (inserted) return;
+      inserted = true;
+      const otherToken = createOtherTicket();
+      const file = wakeFile(root, otherToken);
+      const nonce = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      writeFileSync(file, JSON.stringify({ ...nonce, used: true }));
+      livePids.add(5252);
+      writeLiveSession();
+    };
+    const request = req(id, spawnLog(captured, path === 'retry' ? 'Error: Session not found: sid-b' : 'host accepted'));
+    request.reason = 'steer';
+    request.steer = {
+      by: 'lead',
+      kill: (pid) => { livePids.delete(pid); return { ok: true }; },
+      sleep: async () => {},
+    };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === (path === 'retry' ? 2 : 1)) insertConsumedLiveTurn();
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    await attemptWake(request);
+    if (path === 'retry') {
+      await waitForRetryOutcome(captured);
+      if (!events().some((event) => event['event'] === 'wake-retry-skipped')) {
+        await waitFor(() => events().some((event) => event['event'] === 'wake-retry'));
+      }
+    }
+    expect(inserted).toBe(true);
+    expect(captured).toHaveLength(path === 'retry' ? 2 : 1);
+    expect(events().find((event) => event['event'] === 'steer-stopped')?.['pid']).toBe(5252);
+    expect(livePids.has(5252)).toBe(false);
+  });
+
+  it.each(['primary', 'retry'] as const)('a %s steer preserves mail when the final session record cannot be confirmed', async (path) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const captured: SpawnResumeOptions[] = [];
+    let samples = 0;
+    const request = req(id, spawnLog(captured, path === 'retry' ? 'Error: Session not found: sid-b' : 'host accepted'));
+    request.reason = 'steer';
+    if (path === 'retry') request.failureSettledProbe = () => { createOtherTicket(); writeLiveSession(); };
+    request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {} };
+    request.pidAliveProbe = () => true;
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === (path === 'retry' ? 2 : 1)) {
+        const file = sessionFile(root, 'sid-b');
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, '{bad');
+      }
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    await attemptWake(request);
+    if (path === 'retry') await waitForRetryOutcome(captured);
+    expect(captured).toHaveLength(path === 'retry' ? 1 : 0);
+    const skipped = events().find((event) => event['event'] === (path === 'retry' ? 'wake-retry-skipped' : 'wake-skipped'));
+    expect(skipped?.['reason']).toContain('steer-target-unconfirmed');
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.readAt).toBeUndefined();
+  });
+
+  it.each(['read', 'withdrawn', 'changed'] as const)('a first wake rejects an embedded message that is %s before signing', async (change) => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.beforeNonceCreate = () => {
+      mutateSeededMessage(id, (message) => change === 'read'
+        ? { ...message, readAt: Date.now() }
+        : change === 'withdrawn'
+          ? { ...message, discardedAt: Date.now(), discardReason: 'withdrawn' }
+          : { ...message, content: 'replacement body' });
+    };
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('message-not-deliverable');
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+
+  it.each(['unchanged', 'read', 'withdrawn', 'changed'] as const)('a first summary-ticket wake handles a %s mailbox message at signing', async (change) => {
+    const id = await seed();
+    const message = (await readMailbox(root, 'default', 'b')).find((entry) => entry.id === id)!;
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.ticket = renderMailSummary({ messages: [message] }).text;
+    request.beforeNonceCreate = () => {
+      if (change === 'unchanged') return;
+      mutateSeededMessage(id, (entry) => change === 'read'
+        ? { ...entry, readAt: Date.now() }
+        : change === 'withdrawn'
+          ? { ...entry, discardedAt: Date.now() }
+          : { ...entry, content: 'replacement body' });
+    };
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe(change === 'unchanged' ? 'wake' : 'mailbox');
+    expect(captured).toHaveLength(change === 'unchanged' ? 1 : 0);
+    if (change !== 'unchanged') {
+      expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('message-not-deliverable');
+    }
+  });
+
+  it('a first ordinary wake rejects a fresh compact marker created during capacity sampling', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const captured: SpawnResumeOptions[] = [];
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === 1) {
+        team.members[1]!.compactInProgressAt = Date.now();
+        team.members[1]!.compactOperationId = 'compact-op';
+        writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+      }
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    const result = await attemptWake(request);
+    expect(samples).toBe(1);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toContain('member-compacting');
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+
+  it('a registry-timeout steer signing failure rolls back the claimed lease without kill or spawn', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    let killCalls = 0;
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: () => { killCalls++; return { ok: true }; }, sleep: async () => {} };
+    request.pidAliveProbe = () => true;
+    vi.spyOn(await import('../core/lock.js'), 'withRegistryLock')
+      .mockRejectedValueOnce(new LockBusyError('registry'));
+    const registryModule = await import('../core/registry.js');
+    const create = vi.spyOn(registryModule, 'createWakeNonce').mockRejectedValueOnce(new Error('signing failed'));
+    await expect(attemptWake(request)).rejects.toThrow('signing failed');
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(captured).toHaveLength(0);
+    expect(killCalls).toBe(0);
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+
+  it('a registry-timeout steer uses the final idle classification instead of an earlier live pid', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    let killCalls = 0;
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: () => { killCalls++; return { ok: true }; }, sleep: async () => {} };
+    request.pidAliveProbe = () => true;
+    vi.spyOn(await import('../core/lock.js'), 'withRegistryLock')
+      .mockRejectedValueOnce(new LockBusyError('registry'));
+    const registryModule = await import('../core/registry.js');
+    const live = JSON.parse(readFileSync(sessionFile(root, 'sid-b'), 'utf8')) as Record<string, unknown>;
+    vi.spyOn(registryModule, 'readSession')
+      .mockResolvedValueOnce(live as never)
+      .mockResolvedValueOnce(live as never)
+      .mockResolvedValueOnce({ sessionId: 'sid-b', cwd: root, startedAt: 1, lastSeen: Date.now(), liveness: 'idle', livenessTs: Date.now() });
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('wake');
+    expect(result.steer?.result).toBe('deferred-next-turn');
+    expect(captured).toHaveLength(1);
+    expect(killCalls).toBe(0);
+    expect(events().some((event) => event['event'] === 'steer-stopped')).toBe(false);
+  });
+
+  it('a registry-timeout steer claim failure leaves no nonce, kill, spawn or claimed mailbox lease', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const livePids = new Set([5252]);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    let killCalls = 0;
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'steer';
+    request.steer = {
+      by: 'lead',
+      kill: () => { killCalls++; livePids.delete(5252); return { ok: true }; },
+      sleep: async () => {},
+    };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    const registry = vi.spyOn(await import('../core/lock.js'), 'withRegistryLock')
+      .mockRejectedValueOnce(new LockBusyError('registry'));
+    const claim = vi.spyOn(mailboxModule, 'claimMailboxDelivery').mockRejectedValueOnce(new Error('claim failed'));
+    const result = await attemptWake(request);
+    expect(registry).toHaveBeenCalled();
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+    expect(killCalls).toBe(0);
+    expect(livePids.has(5252)).toBe(true);
+    expect(events().some((event) => event['event'] === 'steer-stopped')).toBe(false);
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+});
+
   it('the primary wake also rejects a same-session replacement supply generation', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;

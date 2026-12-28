@@ -28,12 +28,28 @@ async function mail(content: string, urgent = false): Promise<string> {
   await appendMailbox(root, 'default', 'lead', message);
   return message.id;
 }
+async function mailToWorker(content: string): Promise<string> {
+  const message = createMessage('lead', 'worker', content);
+  await appendMailbox(root, 'default', 'worker', message);
+  return message.id;
+}
 function req(overrides: Partial<WakeRequest> = {}): WakeRequest {
-  return { stateRoot: root, teamId: 'default', toAgentKey: 'lead', toSessionId: 'sid-lead', workspace: root,
+  const request: WakeRequest = { stateRoot: root, teamId: 'default', toAgentKey: 'lead', toSessionId: 'sid-lead', workspace: root,
     reason: 'message', receiptIds: [], ticket: 'ticket', env: {}, cfg: { zcodeExe: 'x', zcodeCjs: 'y' },
     capacitySample: { sampledAt: Date.now(), totalBytes: 16 * 1024 ** 3, freeBytes: 8 * 1024 ** 3,
       watermark: 0.5, steadyTreeBytes: 1024 ** 3, headlessTurnCount: 0,
       headlessTurnMaxRssBytes: null, degraded: null }, ...overrides };
+  // Fixture requests mirror real relay calls: the embedded ticket is the actual message body.
+  if (overrides.ticket === undefined && request.receiptIds.length > 0) {
+    const file = join(root, 'teams', request.teamId, 'inbox', `${request.toAgentKey}.jsonl`);
+    if (existsSync(file)) {
+      const message = readFileSync(file, 'utf8').split('\n').filter(Boolean)
+        .map((line) => JSON.parse(line) as { id?: string; content?: string })
+        .find((entry) => entry.id === request.receiptIds[0]);
+      if (message?.content !== undefined) request.ticket = message.content;
+    }
+  }
+  return request;
 }
 function fake(captured: SpawnResumeOptions[]): (opts: SpawnResumeOptions) => SpawnResumeResult {
   return (opts) => { captured.push(opts); return { pid: 123, logFile: opts.logFile }; };
@@ -217,7 +233,7 @@ describe('v0.10.4 wake delivery', () => {
 
   it('lead-notice-busy-and-recursion-guard', async () => {
     await team();
-    const id = await mail('worker failed');
+    const id = await mailToWorker('worker failed');
     let calls = 0;
     const result = await attemptWake(req({ toAgentKey: 'worker', toSessionId: 'sid-worker', reason: 'message', receiptIds: [id], env: { XC_WAKE_ENABLED: 'true' },
       spawn: (() => { calls += 1; throw new Error(calls <= 2 ? 'spawn failed' : 'recursive'); }) as NonNullable<WakeRequest['spawn']> }));
@@ -229,7 +245,7 @@ describe('v0.10.4 wake delivery', () => {
 
   it('F1 recursive async lead-wake failure is suppressed after the alert call returns', async () => {
     await team();
-    const id = await mail('worker failed');
+    const id = await mailToWorker('worker failed');
     let leadCalls = 0;
     const result = await attemptWake(req({ toAgentKey: 'worker', toSessionId: 'sid-worker', reason: 'message', receiptIds: [id], env: { XC_WAKE_ENABLED: 'true' },
       spawn: ((opts: SpawnResumeOptions) => {
@@ -249,7 +265,7 @@ describe('v0.10.4 wake delivery', () => {
 
   it('F1 lifecycle limbo alert cannot recursively alert after notifyLeadUrgent returns', async () => {
     await team();
-    const id = await mail('worker failed');
+    const id = await mailToWorker('worker failed');
     let leadCalls = 0;
     await attemptWake(req({ toAgentKey: 'worker', toSessionId: 'sid-worker', reason: 'message', receiptIds: [id], env: { XC_WAKE_ENABLED: 'true', XC_MEM_WAKE_GATE: 'off', XC_LIMBO_TIMEOUT_MS: '50' },
       spawn: ((opts: SpawnResumeOptions) => {

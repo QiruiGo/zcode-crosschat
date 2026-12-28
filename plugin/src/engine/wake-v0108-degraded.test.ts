@@ -4,7 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { markMailboxDelivered, readMailbox, appendMailbox, createMessage } from '../core/mailbox.js';
+import { markMailboxDelivered, readMailbox, appendMailbox, createMessage, mutateMailbox } from '../core/mailbox.js';
 import { engineLogFile } from '../core/paths.js';
 import { findInflightWakeNonce, writeSession } from '../core/registry.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
@@ -138,7 +138,7 @@ function greenSample(): CapacitySample {
 }
 
 function wakeRequest(logText: string, ticks: () => void): WakeRequest {
-  return {
+  const request: WakeRequest = {
     stateRoot: root, teamId: 'default', toAgentKey: 'bob', toSessionId: 'sess-bob',
     workspace: '/workspace', reason: 'message', receiptIds: ['m1'], ticket: 'transport test',
     env: { XC_WAKE_ENABLED: 'true', XC_MESSAGING_DIR: join(root, 'peers'), ZCODE_PLUGIN_DATA: join(root, 'peers') },
@@ -154,6 +154,23 @@ function wakeRequest(logText: string, ticks: () => void): WakeRequest {
       return { pid: process.pid, logFile: opts.logFile };
     },
   };
+  request.beforeNonceCreate = async () => {
+    const history = await readMailbox(root, 'default', 'bob');
+    for (const [index, id] of request.receiptIds.entries()) {
+      let message = history.find((entry) => entry.id === id);
+      if (message === undefined && history.length === request.receiptIds.length) message = history[index];
+      if (message === undefined) {
+        const created = createMessage('lead', 'bob', request.ticket);
+        created.id = id;
+        await appendMailbox(root, 'default', 'bob', created);
+      } else {
+        await mutateMailbox(root, 'default', 'bob', [message.id], (entry) => entry.readAt === undefined && entry.discardedAt === undefined
+          ? { ...entry, id, content: request.ticket }
+          : entry);
+      }
+    }
+  };
+  return request;
 }
 
 function allStateFiles(dir: string): string[] {
@@ -832,11 +849,13 @@ describe('v0.10.13 provider reason classification', () => {
     await appendMailbox(root, 'default', 'bob', message);
     const request = wakeRequest(text + '\n', () => {});
     request.watchWindowMs = 150;
-    await attemptWake(request);
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('wake');
     await new Promise((resolve) => setTimeout(resolve, 220));
     expect(events('wake-failed')).toEqual([]);
     expect(events('wake-degraded')).toEqual([]);
-    expect((await readMailbox(root, 'default', 'bob'))[0]!.deliveryClaimedAt).toBeDefined();
+    expect((await readMailbox(root, 'default', 'bob'))[0]!.deliveredAt).toBeDefined();
+    expect((await readMailbox(root, 'default', 'bob'))[0]!.deliveryClaimedAt).toBeUndefined();
     expect(await findInflightWakeNonce(root, 'bob', { teamId: 'default' })).toBeDefined();
   });
 

@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
-import { RECEIPT_PREFIX } from '../core/mailbox.js';
+import { appendMailbox, createMessage, readMailbox, RECEIPT_PREFIX } from '../core/mailbox.js';
 import { classifyProcess, judgeCapacity, type ProcRow } from '../core/capacity.js';
 import { WAKE_CHILD_ENV_KEY, WAKE_CHILD_ENV_VALUE, spawnResume } from './resume-cli.js';
 import {
@@ -57,6 +57,22 @@ beforeEach(() => {
   stateRoot = join(workDir, '.crosschat');
   dirs.push(workDir);
 });
+
+function withFixtureMessage(request: WakeRequest): WakeRequest {
+  const before = request.beforeNonceCreate;
+  request.beforeNonceCreate = async () => {
+    await before?.();
+    if (request.receiptIds.length === 0) return;
+    const history = await readMailbox(stateRoot, request.teamId, request.toAgentKey);
+    const missing = request.receiptIds.filter((id) => !history.some((message) => message.id === id));
+    for (const id of missing) {
+      const message = createMessage('lead', request.toAgentKey, request.ticket);
+      message.id = id;
+      await appendMailbox(stateRoot, request.teamId, request.toAgentKey, message);
+    }
+  };
+  return request;
+}
 
 async function seedTeam(): Promise<void> {
   const now = Date.now();
@@ -151,7 +167,7 @@ describe('v0.9.2 C1：命令行标记（CIM 可见）与用户 CLI 不再误判�
   };
 
   function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
-    return {
+    return withFixtureMessage({
       stateRoot,
       teamId: 'default',
       toAgentKey: 'b',
@@ -165,7 +181,7 @@ describe('v0.9.2 C1：命令行标记（CIM 可见）与用户 CLI 不再误判�
       spawn: fakeSpawn,
       watchWindowMs: 0,
       ...overrides,
-    };
+    });
   }
 
   function greenSample(): CapacitySample {
@@ -228,7 +244,7 @@ describe('v0.9.2 C2：degraded 样本放行也披露（V091-14）', () => {
   };
 
   function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
-    return {
+    return withFixtureMessage({
       stateRoot,
       teamId: 'default',
       toAgentKey: 'b',
@@ -242,7 +258,7 @@ describe('v0.9.2 C2：degraded 样本放行也披露（V091-14）', () => {
       spawn: fakeSpawn,
       watchWindowMs: 0,
       ...overrides,
-    };
+    });
   }
 
   /** CIM 不可用样本：只有 os 水位可信，进程类字段全空。 */
@@ -318,7 +334,7 @@ describe('v0.9.2 C3：冷却键分域 + 上钳 + 沿用明示（V091-15 / V091-1
   };
 
   function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
-    return {
+    return withFixtureMessage({
       stateRoot,
       teamId: 'default',
       toAgentKey: 'b',
@@ -332,7 +348,7 @@ describe('v0.9.2 C3：冷却键分域 + 上钳 + 沿用明示（V091-15 / V091-1
       spawn: fakeSpawn,
       watchWindowMs: 0,
       ...overrides,
-    };
+    });
   }
 
   function redSample(): CapacitySample {
@@ -499,7 +515,7 @@ describe('v0.9.2 C5：wake-deferred 事件 gateEnv 原值（V091-18）', () => {
   };
 
   function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
-    return {
+    return withFixtureMessage({
       stateRoot,
       teamId: 'default',
       toAgentKey: 'b',
@@ -513,7 +529,7 @@ describe('v0.9.2 C5：wake-deferred 事件 gateEnv 原值（V091-18）', () => {
       spawn: fakeSpawn,
       watchWindowMs: 0,
       ...overrides,
-    };
+    });
   }
 
   const redSample = (): CapacitySample => ({

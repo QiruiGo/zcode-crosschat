@@ -11,6 +11,7 @@ export const WAKE_REASON_CLASS = {
   "member-state": "unknown", "interactive-lead-chat-only": "unknown", "spawn-config-invalid": "unknown", "message-not-deliverable": "unknown",
   "stale-sweep": "unknown", "member-dead": "unknown", "lead-dead-no-other-live-members": "unknown", "no-live-recipients": "unknown",
   "compact-target-changed": "unknown", "target-member-changed": "unknown", "session-not-found": "unknown",
+  "steer-target-unconfirmed": "unknown", "message-delivery-claim-failed": "unknown",
 } as const satisfies Readonly<Record<string, WakeReasonClass>>;
 const SUMMARY_EVENTS = new Set([
   "wake-degraded", "wake-deferred", "wake-skipped", "wake-retry-skipped",

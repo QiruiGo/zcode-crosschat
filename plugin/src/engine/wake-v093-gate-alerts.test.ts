@@ -125,8 +125,24 @@ const fakeSpawn = (opts: SpawnResumeOptions): SpawnResumeResult => {
   return { pid: 4242, logFile: opts.logFile };
 };
 
+function withFixtureMessage(request: WakeRequest): WakeRequest {
+  const before = request.beforeNonceCreate;
+  request.beforeNonceCreate = async () => {
+    await before?.();
+    if (request.receiptIds.length === 0) return;
+    const history = await readMailbox(stateRoot, request.teamId, request.toAgentKey);
+    const missing = request.receiptIds.filter((id) => !history.some((message) => message.id === id));
+    for (const id of missing) {
+      const message = createMessage('lead', request.toAgentKey, request.ticket);
+      message.id = id;
+      await appendMailbox(stateRoot, request.teamId, request.toAgentKey, message);
+    }
+  };
+  return request;
+}
+
 function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
-  return {
+  return withFixtureMessage({
     stateRoot,
     teamId: 'default',
     toAgentKey: 'b',
@@ -140,7 +156,7 @@ function baseReq(overrides: Partial<WakeRequest> = {}): WakeRequest {
     spawn: fakeSpawn,
     watchWindowMs: 0,
     ...overrides,
-  };
+  });
 }
 
 beforeEach(() => {

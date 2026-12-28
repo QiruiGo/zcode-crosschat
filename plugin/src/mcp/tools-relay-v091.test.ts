@@ -670,8 +670,12 @@ describe('v0.9.1 G-12-b：spawn 前容量闸（不 spawn + wake-deferred + 冷�
     };
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     spawnCalls.length = 0;
+    await seedTeam();
+    const message = createMessage('a', 'b', '正文');
+    message.id = 'm1';
+    await appendMailbox(stateRoot, 'default', 'b', message);
   });
 
   it('RED：不 spawn、delivered=mailbox、wakeDeferred{reason:"capacity-red"}、wake-deferred 事件落盘', async () => {
