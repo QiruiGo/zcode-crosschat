@@ -385,7 +385,7 @@ total = clamp(16000 × scale, 4000, 64000)，且 total ≥ item  # 批次基准�
 | `XC_INJECT_TOTAL_CHARS` | `inject_total_chars` | 空 | 批次预算覆盖（0/非法=自动） |
 | `XC_USERVOICE_TTL_MS` | `uservoice_ttl_ms` | `600000`（10min） | 盖章链匹配窗口；每条原话 ≤3 次 |
 
-仅代码读取、无用户设置项的演练 env：`XC_STALL_MINUTES`（停滞阈值，缺省 120；小于 `XC_STALE_TASK_MINUTES` 时按 stale 钳制并附 WARNING + payload `stalledThresholdClamped`；v0.8.1 起 0/负数/非数字同样**不静默**——回落内置缺省 120min 并附 WARNING + payload `stalledThresholdFallback:true`，见 §5）、`XC_MEM_WARN_WATERMARK`（缺省 0.15；合法域 (0,1)，v0.8.1 起越界值（0/负数/≥1/非数字）不再静默——回落内置缺省并附 WARNING + capacity payload `memWarnWatermarkFallback:true`，见 §5）、`XC_MEM_SESSION_LIMIT_BYTES`（缺省 800MB）、`XC_TURN_ESTIMATE_BYTES`（并发 headless 回合单回合瞬时占用预估，缺省 1.5GB=1610612736 字节；>0 合法，非法/未设回落缺省——见 §5 预警规则 3；v0.9.1 起同时是 spawn 前容量闸的**边际预估**判据，见 §15.2）、`XC_MEM_SAMPLE_MIN_MS`（缺省 60000）、`XC_MEM_WAKE_COOLDOWN_MS`（v0.9.1 G-12-b 容量闸冷却窗，缺省 120000=120s；>=0 合法，0=每次投递都重新判定，非法/未设回落缺省——见 §15.2）、`XC_MEM_WAKE_GATE`（v0.9.1 G-12-b 容量闸开关；`off`=关闸回到「只警不拦」，其余值/未设=开启——见 §15.2）、`XC_LIMBO_TIMEOUT_MS`（v0.9.1 G-12v3 消费确认超时，缺省 600000=10min；盖章后无 `consumedAt` 回写即自动降级回 unread，见 §15.3）、`XC_WAKE_SLOW_MS`（v0.9.1 G-12v3 wake-slow 阈值，缺省 300000=5min；spawn 后无 session-start 即告知 lead，见 §15.3）、`XC_TOOL_REQUEST_TTL_MS`（v0.7 C6 转办请求缺省有效期，缺省 3600000=1h，硬上限 86400000=24h）、`XC_OFFLINE_MINUTES`（v0.7 C8 离线判定空闲阈值，缺省 240min；低于 `XC_STALE_TASK_MINUTES` 时按 stale 钳制并附 WARNING；v0.7.2 起 0/负数/非数字同样**不静默**——回落内置缺省 240min 并附 WARNING + payload `offlineThresholdFallback:true`，见 §12）、`XC_CHECKPOINT_NUDGE`（v0.8 检查点提醒开关；**`0` = 关闭 UserPromptSubmit 的检查点提醒**，其余值/未设 = 默认开启。判据五态与 30min 阈值/节流见 §14.2；阈值本身不做 env 化）、`XC_START_CONFIRM_MS`（v0.9.2 A1 同步启动确认窗口，缺省 5000ms；正整数，0/负/非整数/不可解析 → 回落缺省，回落不静默（回执仍按「已发起但未见启动证据」如实措辞）——见 §15.5）、`XC_WATCHDOG_MS`（v0.9.2 A2 成员看门狗轮询间隔，缺省 60000=60s；0=关（不启动定时器），非数字/负数 → 回落缺省——见 §15.5）、`XC_DEFERRED_ALERT_N`（v0.9.3 B3 wake-deferred 累积告警阈值，缺省 5；正整数，0=关该告警，非正整数/不可解析 → 回落缺省——见 §15.7）、`XC_DEFERRED_ALERT_WINDOW_MS`（v0.9.3 B3 累积窗，缺省 600000=10min；正整数，0=关该告警，非正整数/不可解析 → 回落缺省——见 §15.7）、`XC_WAKE_OFF_ALERT_MS`（v0.9.3 B3 唤醒开关持续关闭告警阈值，缺省 1800000=30min；正整数，0=关该告警，非正整数/不可解析 → 回落缺省——见 §15.7）、`XC_WATCHDOG_WAKE_LEAD`（兼容保留，**不再控制 lead 是否唤醒**；v0.10.4 起三类通知统一空闲即尝试唤醒、忙时只落邮箱，见 §16.4）、`XC_DISPATCH_RESUME_COOLDOWN_MS`（v0.10.0 A4：看门狗补醒冷却窗，缺省 120000=120s；`0`=不冷却，负/非数字回落缺省——两类未读（未读派单 / 未读紧急回执）共用一窗，见 §16.3）、`XC_URGENT_REPORT_MAX`（v0.10.0 R8：插队回单限速，同一成员 10 分钟窗内最多 N 次 urgent 回单；正整数，未设/空串/非正/不可解析 → 缺省 5，见 §16.2）、`XC_RESUME_WAKE_MAX`（v0.10.0 第 5 轮、v0.10.7 N1 起按尝试计数：补醒防风暴闸，同一成员 10 分钟窗内最多 N 次尝试，mailbox 降级也占额度；正整数，未设/空串/非正/不可解析 → 缺省 5，**不接受「`0` = 关闭」**，达标只落 `resume-wake-deferred` 审计、不调 attemptWake，见 §16.3）、`XC_COMPACT_CHECKPOINT_MAX_AGE_MIN`（v0.10.1 G-26：compact 闸 6 的检查点新鲜窗（分钟）——成员最新检查点写入时刻距今不超过 N 分钟才算「新检查点」；正数，未设/空串/非正/不可解析 → 缺省 30，见 §17）。均为高级 env，不进插件设置面。
+仅代码读取、无用户设置项的演练 env：`XC_STALL_MINUTES`（停滞阈值，缺省 120；小于 `XC_STALE_TASK_MINUTES` 时按 stale 钳制并附 WARNING + payload `stalledThresholdClamped`；v0.8.1 起 0/负数/非数字同样**不静默**——回落内置缺省 120min 并附 WARNING + payload `stalledThresholdFallback:true`，见 §5）、`XC_MEM_WARN_WATERMARK`（缺省 0.15；合法域 (0,1)，v0.8.1 起越界值（0/负数/≥1/非数字）不再静默——回落内置缺省并附 WARNING + capacity payload `memWarnWatermarkFallback:true`，见 §5）、`XC_MEM_SESSION_LIMIT_BYTES`（缺省 800MB）、`XC_TURN_ESTIMATE_BYTES`（并发 headless 回合单回合瞬时占用预估，缺省 1.5GB=1610612736 字节；>0 合法，非法/未设回落缺省——见 §5 预警规则 3；v0.9.1 起同时是 spawn 前容量闸的**边际预估**判据，见 §15.2）、`XC_MEM_SAMPLE_MIN_MS`（缺省 60000）、`XC_MEM_WAKE_COOLDOWN_MS`（v0.9.1 G-12-b 容量闸冷却窗，缺省 120000=120s；>=0 合法，0=每次投递都重新判定，非法/未设回落缺省——见 §15.2）、`XC_MEM_WAKE_GATE`（v0.9.1 G-12-b 容量闸开关；`off`=关闸回到「只警不拦」，其余值/未设=开启——见 §15.2）、`XC_LIMBO_TIMEOUT_MS`（v0.9.1 G-12v3 消费确认超时，缺省 600000=10min；盖章后无 `consumedAt` 回写即自动降级回 unread，见 §15.3）、`XC_WAKE_SLOW_MS`（v0.9.1 G-12v3 wake-slow 阈值，缺省 300000=5min；spawn 后无 session-start 即告知 lead，见 §15.3）、`XC_TOOL_REQUEST_TTL_MS`（v0.7 C6 转办请求缺省有效期，缺省 3600000=1h，硬上限 86400000=24h）、`XC_OFFLINE_MINUTES`（v0.7 C8 离线判定空闲阈值，缺省 240min；低于 `XC_STALE_TASK_MINUTES` 时按 stale 钳制并附 WARNING；v0.7.2 起 0/负数/非数字同样**不静默**——回落内置缺省 240min 并附 WARNING + payload `offlineThresholdFallback:true`，见 §12）、`XC_CHECKPOINT_NUDGE`（v0.8 检查点提醒开关；**`0` = 关闭 UserPromptSubmit 的检查点提醒**，其余值/未设 = 默认开启。判据五态与 30min 阈值/节流见 §14.2；阈值本身不做 env 化）、`XC_START_CONFIRM_MS`（v0.9.2 A1 同步启动确认窗口，缺省 5000ms；正整数，0/负/非整数/不可解析 → 回落缺省，回落不静默（回执仍按「已发起但未见启动证据」如实措辞）——见 §15.5）、`XC_WATCHDOG_MS`（v0.9.2 A2 成员看门狗轮询间隔，缺省 60000=60s；0=关（不启动定时器），非数字/负数 → 回落缺省——见 §15.5）、`XC_DEFERRED_ALERT_N`（v0.9.3 B3 wake-deferred 累积告警阈值，缺省 5；正整数，0=关该告警，非正整数/不可解析 → 回落缺省——见 §15.7）、`XC_DEFERRED_ALERT_WINDOW_MS`（v0.9.3 B3 累积窗，缺省 600000=10min；正整数，0=关该告警，非正整数/不可解析 → 回落缺省——见 §15.7）、`XC_WAKE_OFF_ALERT_MS`（v0.9.3 B3 唤醒开关持续关闭告警阈值，缺省 1800000=30min；正整数，0=关该告警，非正整数/不可解析 → 回落缺省——见 §15.7）、`XC_WATCHDOG_WAKE_LEAD`（兼容保留，**不再控制 lead 是否唤醒**；v0.10.4 起看门狗告警与唤醒失败/容量告警统一空闲即尝试唤醒、忙时只落邮箱，见 §16.4）、`XC_DISPATCH_RESUME_COOLDOWN_MS`（v0.10.0 A4：看门狗补醒冷却窗，缺省 120000=120s；`0`=不冷却，负/非数字回落缺省——两类未读（未读派单 / 未读紧急回执）共用一窗，见 §16.3）、`XC_URGENT_REPORT_MAX`（v0.10.0 R8：插队回单限速，同一成员 10 分钟窗内最多 N 次 urgent 回单；正整数，未设/空串/非正/不可解析 → 缺省 5，见 §16.2）、`XC_RESUME_WAKE_MAX`（v0.10.0 第 5 轮、v0.10.7 N1 起按尝试计数：补醒防风暴闸，同一成员 10 分钟窗内最多 N 次尝试，mailbox 降级也占额度；正整数，未设/空串/非正/不可解析 → 缺省 5，**不接受「`0` = 关闭」**，达标只落 `resume-wake-deferred` 审计、不调 attemptWake，见 §16.3）、`XC_COMPACT_CHECKPOINT_MAX_AGE_MIN`（v0.10.1 G-26：compact 闸 6 的检查点新鲜窗（分钟）——成员最新检查点写入时刻距今不超过 N 分钟才算「新检查点」；正数，未设/空串/非正/不可解析 → 缺省 30，见 §17）。均为高级 env，不进插件设置面。
 
 ### 9.1 仅代码读取的高级 env（含 v0.10.8 补齐登记）
 
@@ -1694,11 +1694,11 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 
 ### 16.2 插队回单（R8）：`xc_report` 的 `urgent`、`report-urgent` 与限速
 
-`xc_report` 新增**可选参数** `urgent`（布尔；工具面仍恰 10，0 新增必填配置）。`urgent:true` = 插队回单：回执消息 `urgent` 置顶 + 对任务创建者一次 `urgent:true` 唤醒尝试；创建者非 lead 时 lead 邮箱落一份**不唤醒**的通知（含要点摘录）；人可读行以【插队回单】开头。半截（`in_progress`/`blocked`）回单同样可用——不必等任务 `completed`。
+`xc_report` 提供**可选参数** `urgent`（布尔；工具面仍恰 10，0 新增必填配置）。`urgent:true` = 插队回单：回执消息 `urgent` 置顶 + 对任务创建者一次 `urgent:true` 唤醒尝试；创建者非 lead 时，lead 不额外收通知或唤醒，仅通过现有任务观察面（`xc_overview`/`xc_read`）拉取；人可读行以【插队回单】开头。半截（`in_progress`/`blocked`）回单同样可用——不必等任务 `completed`。
 
 **防风暴**：同一成员 10 分钟内最多 5 次 urgent 回单（常量 `URGENT_REPORT_WINDOW_MS = 600000`、`URGENT_REPORT_MAX_DEFAULT = 5`，env `XC_URGENT_REPORT_MAX` 覆盖；未设/空串/非正/不可解析 → 缺省 5）。计数真源 = engine.jsonl 的 `report-urgent` 审计事件（有界尾读）。超出的**自动降级**为普通回单并在回执写明原因；降级 Attempt 不落 `report-urgent`（不占额度），只在常规 `report` 事件留 `urgentDowngraded` 与 `urgentDowngradedReason`。
 
-**engine 事件 `report-urgent`**（键集冻结，行级 `ts` 除外；`reason`/`leadNotified`/`leadDeferred`/`startConfirmed` 为可选键，仅命中时在场）：
+**engine 事件 `report-urgent`**（键集冻结，行级 `ts` 除外；`urgentSource`/`reason`/`startConfirmed` 为可选键，仅命中时在场）：
 
 ```json
 {"event":"report-urgent","teamId":"default","taskId":"t-121","from":"b","to":"lead","woke":true,"status":"in_progress"}
@@ -1708,13 +1708,13 @@ env 口径（不在本版文件域），未设 capacity 段时各面行为与 v0
 
 **收件人回合进行中时不唤醒**（用户追加裁决）：判据 = 注册表 `liveness=running` ∧ `livenessTs` 可信 ∨ 有 15min 窗内新鲜未消费的在途 wake nonce（与 §15.2 的在途判据同源）。命中即**不调用 attemptWake**：回执消息照常 urgent 落邮箱排未读最前，content 的 task-receipt 帧打待补醒标记 `wakeDeferred:"recipient-turn-running"`，人可读行明说「已落邮箱、本次未唤醒：收方回合进行中（投递时刻的状态）」。
 
-**engine 事件 `report-urgent-deferred`**（键集冻结，行级 `ts` 除外；`target` 仅 lead 通知被挡下时在场）：
+**engine 事件 `report-urgent-deferred`**（键集冻结，行级 `ts` 除外；无 `target` 可选键）：
 
 ```json
-{"event":"report-urgent-deferred","teamId":"default","taskId":"t-121","from":"b","to":"lead","reason":"recipient-turn-running","status":"in_progress"}
+{"event":"report-urgent-deferred","teamId":"default","taskId":"t-121","from":"b","to":"alice","reason":"recipient-turn-running","status":"in_progress"}
 ```
 
-创建者≠lead 且 lead 回合进行中时，lead 通知目标同样落一条（`to=lead`、`target:"lead-notice"`）。该事件是「谁欠一次补醒」的耐久真源（看门狗按邮箱标记补醒，见 §16.3）。
+创建者回合进行中时，创建者这个唤醒目标落一条（`to` 为创建者，事件不含 `target` 键）；创建者不是 lead 时也不会因此给 lead 额外记一条。该事件是「谁欠一次补醒」的耐久真源（看门狗按邮箱标记补醒，见 §16.3）。
 
 ### 16.3 看门狗补醒：`dispatch-resume` 与 `report-resume`
 
@@ -1769,7 +1769,7 @@ v0.10.10 起，`xc_team({action:"unblock"})` 在 `unblock-notice` 入箱后直�
 {"event":"session-dead","sessionId":"sess-b","prev":"running","state":"dead","name":"b"}
 ```
 
-**lead 空闲即被死亡告警唤醒**（v0.10.4）：member-dead 及其它看门狗 urgent 告警对 lead 类收件人先写 urgent 邮箱，空闲时尝试 `attemptWake`，进行中只落邮箱并交给 Stop 或看门狗补醒。`XC_WATCHDOG_WAKE_LEAD` 已不控制是否唤醒（保留 env 解析兼容），三类主控通知统一走 B6 忙闸与既有容量/nonce/冷却闸。「是否尝试过唤醒」由 `watchdog-wake` 事件如实记录（`delivered=mailbox` + note 注明未尝试唤醒）。队友收件人（lead 已死时的转移通知）与派单/回执/普通唤醒路径不受影响。
+**lead 空闲即被死亡告警唤醒**（v0.10.4）：member-dead 及其它看门狗 urgent 告警对 lead 类收件人先写 urgent 邮箱，空闲时尝试 `attemptWake`，进行中只落邮箱并交给 Stop 或看门狗补醒。`XC_WATCHDOG_WAKE_LEAD` 已不控制是否唤醒（保留 env 解析兼容），看门狗告警、唤醒失败/容量告警统一走 B6 忙闸与既有容量/nonce/冷却闸。「是否尝试过唤醒」由 `watchdog-wake` 事件如实记录（`delivered=mailbox` + note 注明未尝试唤醒）。队友收件人（lead 已死时的转移通知）与派单/回执/普通唤醒路径不受影响。
 
 **memberLiveness 的「注册表活 pid 一票否决」（第 5 轮，真实复测 mustFix #1）**：`core/offline.ts` 的 dead 分区分支新增一票否决——peer 扫描落在 dead 分区、但注册表会话记录的 pid 活着（`sessionPid.alive === true`，SessionStart 钩子写的宿主进程 pid）时，判 `heartbeat-stale` 而非 `pid-dead`：dead 分区记录可能是**旧化身残留**（会话重启换 pid 不换 sid；曾 `xc_identify` 的会话当前回合不刷新 peer 端点时，扫描只剩过期端点记录、其 pid 已亡），peer 证据与注册表 pid 证据冲突时**活证据优先**。判 `heartbeat-stale` 而非 `live`：没有心跳证据证明它在协作面上活着，只证明进程没死（宁可不判进程死，也不错判）。无 `sessionPid` 证据或 `alive=false` 时维持 `pid-dead`（不放松既有判死）。该判据同时进 `memberLivenessView`（`core/liveness.ts`）的展示面：成员行不再因陈旧 peer 记录翻 `dead`，`livenessSources` 按其余判据如实列（全静默时仍是空列表 + 保守 idle，不冒充活跃）；`member-dead` 判据同源（看门狗 phase 1 与三视图注入同一 pid 证据，`engine/watchdog.ts` 与 `mcp/tools-overview.ts` 的 `sessionPidFor`），不会一个报 dead 一个报 running。
 
