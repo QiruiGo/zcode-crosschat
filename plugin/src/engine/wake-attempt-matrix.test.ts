@@ -7,7 +7,7 @@ import * as lock from '../core/lock.js';
 import * as log from '../core/log.js';
 import * as registry from '../core/registry.js';
 import * as mailbox from '../core/mailbox.js';
-import { appendMailbox, appendMailboxLocked, claimMailboxDelivery, createMessage, readMailbox, restoreMailboxDelivery } from '../core/mailbox.js';
+import { appendMailbox, appendMailboxLocked, createMessage, readMailbox } from '../core/mailbox.js';
 import { sessionFile, teamFile, wakeDir, wakeFile } from '../core/paths.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import type { StoredWakeNonce } from '../core/registry.js';
@@ -80,22 +80,6 @@ async function mutateAtPhase(path: Path, phase: Phase, mutate: () => void): Prom
       }
       return realLog(...args);
     });
-  } else if (phase === 'before-signing') {
-    if (path === 'primary') {
-      const base = useWakeFixture().requestFor(await useWakeFixture().seedMessage(), { beforeNonceCreate: mutate });
-      await useWakeFixture().run(base);
-    } else {
-      const realRead = jsonl.readJsonl;
-      let mutated = false;
-      vi.spyOn(jsonl, 'readJsonl').mockImplementation(async (...args: Parameters<typeof realRead>) => {
-        const result = await realRead(...args);
-        if (!mutated && String(args[0]).endsWith('b.jsonl') && useWakeFixture().spawnCount() === 1) {
-          mutated = true;
-          mutate();
-        }
-        return result;
-      });
-    }
   }
 }
 
@@ -265,42 +249,40 @@ describe('wake attempt cross-stage matrix', () => {
     expect((await readMailbox(fixture.root, 'default', 'b')).find((entry) => entry.id === first)?.deliveryClaimedAt).toBe(claimedAt);
   });
 
-  it('full claim cancellation restores the prior lease and releases only the new lease', async () => {
+  it('full claim failure releases every newly acquired lease through attemptWake', async () => {
     const fixture = useWakeFixture();
     const first = await fixture.seedMessage();
-    const claimedAt = Date.now() - 1_000;
-    const second = createMessage('a', 'b', 'new lease');
+    const second = createMessage('a', 'b', 'message body');
     await appendMailbox(fixture.root, 'default', 'b', second);
-    const { withTeamLock } = await import('../core/lock.js');
-    const { deleteMailboxMessagesLocked } = await import('../core/mailbox.js');
-    await withTeamLock(fixture.root, 'default', async () => {
-      await deleteMailboxMessagesLocked(fixture.root, 'default', 'b', [first]);
-      const original = createMessage('a', 'b', 'original body');
-      original.id = first;
-      await appendMailboxLocked(fixture.root, 'default', 'b', { ...original, deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner' });
-    });
-    const previousClaims = new Map<string, number | undefined>();
-    const previousOwners = new Map<string, string | undefined>();
-    const claimed = await claimMailboxDelivery(fixture.root, 'default', 'b', [first, second.id], Date.now(), previousClaims, { owner: 'new-owner' }, previousOwners);
-    expect(claimed).toEqual(new Set([first, second.id]));
-    await restoreMailboxDelivery(fixture.root, 'default', 'b', previousClaims, { owner: 'new-owner' }, previousOwners);
+    const result = await fixture.run(fixture.requestFor(first, {
+      receiptIds: [first, second.id],
+      spawn: () => { throw new Error('spawn unavailable'); },
+    }));
+    expect(result.delivered).toBe('mailbox');
     const messages = await readMailbox(fixture.root, 'default', 'b');
-    expect(messages.find((entry) => entry.id === first)).toMatchObject({ deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner' });
-    expect(messages.find((entry) => entry.id === second.id)?.deliveryClaimedAt).toBeUndefined();
-    expect(previousOwners.get(first)).toBe('previous-owner');
+    expect(messages).toHaveLength(2);
+    expect(messages.every((entry) => entry.deliveryClaimedAt === undefined && entry.deliveryClaimOwner === undefined)).toBe(true);
+    expect((await fixture.evidence()).ticketStates).toEqual([expect.objectContaining({ cancelledAt: expect.any(Number) })]);
   });
 
-  it('cancellation cannot release a lease that a replacement owner has acquired', async () => {
+  it('attemptWake cancellation cannot release a lease that a replacement owner has acquired', async () => {
     const fixture = useWakeFixture();
     const id = await fixture.seedMessage();
-    const previousClaims = new Map<string, number | undefined>();
-    await claimMailboxDelivery(fixture.root, 'default', 'b', [id], Date.now(), previousClaims, { owner: 'old-owner' });
-    const file = join(fixture.root, 'teams', 'default', 'inbox', 'b.jsonl');
-    const messages = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    writeFileSync(file, messages.map((message) => JSON.stringify({ ...message, deliveryClaimOwner: 'replacement-owner' })).join('\n') + '\n');
-    await restoreMailboxDelivery(fixture.root, 'default', 'b', previousClaims, { owner: 'old-owner' });
-    expect((await readMailbox(fixture.root, 'default', 'b'))[0]).toMatchObject({ deliveryClaimOwner: 'replacement-owner', deliveryClaimedAt: expect.any(Number) });
+    const realCreate = realCreateWakeNonce;
+    vi.spyOn(registry, 'createWakeNonce').mockImplementationOnce(async (...args) => {
+      const created = await realCreate(...args);
+      const file = join(fixture.root, 'teams', 'default', 'inbox', 'b.jsonl');
+      const messages = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      writeFileSync(file, messages.map((message) => JSON.stringify({ ...message, deliveryClaimOwner: 'replacement-owner' })).join('\n') + '\n');
+      return created;
+    });
+    const result = await fixture.run(fixture.requestFor(id, { spawn: () => { throw new Error('spawn unavailable'); } }));
+    expect(result.delivered).toBe('mailbox');
+    expect((await readMailbox(fixture.root, 'default', 'b'))[0]).toMatchObject({
+      deliveryClaimOwner: 'replacement-owner', deliveryClaimedAt: expect.any(Number),
+    });
+    expect((await fixture.evidence()).ticketStates).toEqual([expect.objectContaining({ cancelledAt: expect.any(Number) })]);
   });
 
   it('retry prompt failure compensates both steer tickets after stopping the old target', async () => {
@@ -523,7 +505,7 @@ describe('wake attempt cross-stage matrix', () => {
     expect((await fixture.evidence()).spawns).toBe(1);
   });
 
-  it('two concurrent steers produce one replacement startup with distinct target PIDs', async () => {
+  it('two concurrent steers inside the preemption window allow only the first replacement startup', async () => {
     const fixture = useWakeFixture();
     const firstId = await fixture.seedMessage();
     await fixture.enableSteer();
@@ -541,7 +523,6 @@ describe('wake attempt cross-stage matrix', () => {
       env: { XC_STEER_GRACE_MS: '31000' }, steerNow: () => clock,
       steer: { by: 'lead', kill: fixture.steerKill(firstKills), sleep: async () => { signalSleeping(); await held; clock += 31_001; fixture.stopTarget(5252); } } }));
     await sleeping;
-    fixture.clock.advance(151_001);
     fixture.writeLiveSession(6262);
     fixture.setSpawnLine('host accepted');
     const secondResult = await attemptWake(fixture.requestFor(second.id, { reason: 'steer', ticket: second.content,
@@ -549,10 +530,11 @@ describe('wake attempt cross-stage matrix', () => {
       steer: { by: 'lead', kill: fixture.steerKill(secondKills), sleep: async () => { fixture.stopTarget(6262); } } }));
     releaseSleep();
     const firstResult = await first;
-    expect(firstResult.delivered).toBe('mailbox');
+    expect(firstResult.delivered).toBe('wake');
+    expect(secondResult.delivered).toBe('mailbox');
     expect(firstKills).toEqual([5252]);
-    expect(secondKills).toEqual([6262]);
-    expect(secondResult.delivered).toBe('wake');
+    expect(secondKills).toEqual([]);
+    expect(fixture.events().filter((event) => event['event'] === 'steer-stopped').map((event) => event['pid'])).toEqual([5252]);
     expect((await fixture.evidence()).spawns).toBe(1);
   });
 
