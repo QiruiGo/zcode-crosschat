@@ -91,7 +91,8 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
     const actual: CallerRule[] = [];
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');
-      if (rel === 'core/mailbox.ts') continue;
+      // Test support fixtures are not production mailbox call sites.
+      if (rel.startsWith('test-setup/') || rel === 'core/mailbox.ts') continue;
       const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true);
       const visit = (node: ts.Node): void => {
         if (ts.isCallExpression(node)) {
@@ -124,7 +125,8 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
     const malformedReferences: string[] = [];
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');
-      if (rel === 'core/mailbox.ts') continue;
+      // Test support fixtures are not production mailbox call sites.
+      if (rel.startsWith('test-setup/') || rel === 'core/mailbox.ts') continue;
       const text = readFileSync(path, 'utf8');
       const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
       const visit = (node: ts.Node): void => {

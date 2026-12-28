@@ -5664,6 +5664,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   }
   if (nonceIssue.kind === "abandoned") {
     const rebound = nonceIssue.reason === "target-member-changed";
+    if (rebound) await logEngineEvent(stateRoot, { event: "wake-abandoned-rebound", teamId: req.teamId, to: toKey });
     const skipReason = rebound ? "目标花名已换人" : nonceIssue.reason;
     const note = rebound
       ? "target member was rebound before ticket issuance; wake abandoned"

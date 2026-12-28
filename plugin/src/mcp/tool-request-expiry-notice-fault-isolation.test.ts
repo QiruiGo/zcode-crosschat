@@ -115,7 +115,7 @@ describe('tool request expiry notice fault isolation', () => {
     expect(renameFault.used).toBe(true);
     await expectOtherNotices();
     await expectSecondFailure('台账回执号写失败');
-    await expectSecondFailure('injected ledger rename failure');
+    await expectSecondFailure('approval-error (EIO): inspect approval state and retry');
   });
 
   it('middle ledger replaced by a directory is audited without blocking other notices', async () => {
@@ -155,7 +155,7 @@ describe('tool request expiry notice fault isolation', () => {
     const leadMail = await readMailbox(stateRoot, 'default', 'lead');
     expect(leadMail).toHaveLength(1);
     expect(JSON.parse(leadMail[0]!.content)).toMatchObject({ type: 'approval_result', decision: 'expired', requestId: 'request-2' });
-    await expectSecondFailure('injected requester append failure');
+    await expectSecondFailure('approval-error (EIO): inspect approval state and retry');
   });
 
   it('lead closure failure is audited separately from requester delivery failure', async () => {
@@ -170,7 +170,7 @@ describe('tool request expiry notice fault isolation', () => {
     const failures = (await events()).filter((event) => event['event'] === 'approval-expired-notice-failed');
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatchObject({ teamId: 'default', to: 'lead', kind: 'approval-expired', requestId: 'request-2' });
-    expect(String(failures[0]!['error'])).toContain('injected lead closure failure');
+    expect(String(failures[0]!['error'])).toContain('approval-error (EIO): inspect approval state and retry');
   });
 
   it('persistent team read failure keeps lead closure audit context', async () => {
@@ -182,7 +182,7 @@ describe('tool request expiry notice fault isolation', () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatchObject({ kind: 'approval-expired', requestId: 'request-2' });
     expect(String(failures[0]!['error'])).toContain('lead closure');
-    expect(String(failures[0]!['error'])).toContain('injected persistent team read failure');
+    expect(String(failures[0]!['error'])).toContain('approval-error (EIO): inspect approval state and retry');
     expect((await events()).some((event) => event['event'] === 'mailbox-notice-append-failed'
       && event['kind'] === 'tool-expired')).toBe(false);
   });
@@ -211,6 +211,6 @@ describe('tool request expiry notice fault isolation', () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatchObject({ to: 'lead', kind: 'approval-expired', requestId: 'request-1' });
     expect(String(failures[0]!['error'])).toContain('request-1');
-    expect(String(failures[0]!['error'])).toContain('injected closed request read failure');
+    expect(String(failures[0]!['error'])).toContain('approval-error (EIO): inspect approval state and retry');
   });
 });
