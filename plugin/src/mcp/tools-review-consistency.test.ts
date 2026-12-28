@@ -792,6 +792,55 @@ describe('approval operation recovery', () => {
     expect(await successAudits()).toEqual([]);
   });
 
+  it.each([
+    { confirmed: true, stage: 'file' as const },
+    { confirmed: true, stage: 'commit' as const },
+    { confirmed: false, stage: 'file' as const },
+    { confirmed: false, stage: 'commit' as const },
+  ])('reports replay closure accurately when confirmed=$confirmed and crossing occurs at $stage', async ({ confirmed, stage }) => {
+    await seed();
+    const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 1_000, note: 'replay' };
+    if (confirmed) {
+      const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+      expect(first.result.isError, JSON.stringify(toolPayload(first.result))).not.toBe(true);
+    } else {
+      vi.spyOn(mailbox, 'appendMailboxLocked').mockRejectedValueOnce(new Error('receipt storage unavailable'));
+      const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+      expect(toolPayload(first.result)).toMatchObject({ error: 'approval_notification_pending', decisionCommitted: true });
+    }
+    const beforeFile = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const receiptsBefore = (await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result').length;
+    const auditsBefore = (await successAudits()).length;
+    const originalRead = approval.readApprovalFile;
+    let approvalReads = 0;
+    vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...readArgs) => {
+      approvalReads += 1;
+      const result = await originalRead(...readArgs);
+      if (approvalReads === 3) {
+        if (stage === 'file') vi.mocked(Date.now).mockReturnValue(NOW + 1_001);
+        else {
+          ledgerIo.reads = 0;
+          ledgerIo.onRead = () => vi.mocked(Date.now).mockReturnValue(NOW + 1_001);
+        }
+      }
+      return result;
+    });
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+
+    const replay = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(replay.result.isError).toBe(true);
+    expect(toolPayload(replay.result)).toMatchObject({ error: 'approval_window_closed', decisionCommitted: true });
+    expect(toolPayload(replay.result)).not.toHaveProperty('ledgerPendingRecovery');
+    if (confirmed) expect(toolPayload(replay.result)).not.toHaveProperty('notificationPending');
+    else expect(toolPayload(replay.result)).toHaveProperty('notificationPending', true);
+    expect(String(toolPayload(replay.result)['message'])).not.toContain('retry the same decision');
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(beforeFile);
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(receiptsBefore);
+    expect(await successAudits()).toHaveLength(auditsBefore);
+  });
+
   it('keeps the ledger unchanged when its commit read crosses the approval deadline', async () => {
     await seed();
     const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
