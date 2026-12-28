@@ -268,19 +268,34 @@ export async function hasToolResultHistory(
   });
 }
 
+/** 变更提交遇到不可读台账时显式失败，不能与文件缺失或 mutate 放弃混同。 */
+export class ToolRequestUpdateUnavailableError extends Error {
+  constructor(readonly reason: ToolRequestUnreadable) {
+    super(`tool request ledger update unavailable: ${reason}`);
+    this.name = 'ToolRequestUpdateUnavailableError';
+  }
+}
+
 /**
  * 读改写一条台账（mutate 返回 undefined = 放弃本次写入）。
- * 返回写入后的台账；文件缺失 → undefined。
+ * 返回写入后的台账；文件缺失 → undefined。审批文件已落盘的调用方使用
+ * failOnUnreadable，使读取故障显式失败，以便披露半提交而不是宣布成功。
  */
 export async function updateToolRequest(
   stateRoot: string,
   requestId: string,
   mutate: (ledger: ToolRequestLedger) => ToolRequestLedger | undefined,
+  options: { failOnUnreadable?: boolean } = {},
 ): Promise<ToolRequestLedger | undefined> {
-  const current = await readToolRequest(stateRoot, requestId);
-  if (current === undefined) return undefined;
-  const next = mutate(current);
-  if (next === undefined) return current;
+  const current = await readToolRequestStatus(stateRoot, requestId);
+  if (current.unreadable !== undefined) {
+    await logEngineEvent(stateRoot, { event: 'tool-ledger-unreadable', requestId, reason: current.unreadable });
+    if (options.failOnUnreadable === true) throw new ToolRequestUpdateUnavailableError(current.unreadable);
+    return undefined;
+  }
+  if (current.ledger === undefined) return undefined;
+  const next = mutate(current.ledger);
+  if (next === undefined) return current.ledger;
   await writeFileAtomic(toolRequestFile(stateRoot, requestId), JSON.stringify(next, null, 2));
   return next;
 }

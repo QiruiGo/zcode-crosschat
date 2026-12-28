@@ -1,0 +1,209 @@
+import { readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, toolPayload, type ToolClientConnection } from '../test-setup/mcp-client.js';
+import { identityStore } from './identity.js';
+import { newTeamState, writeTeam } from '../core/teamstate.js';
+import { appendMailboxLocked, createMessage, readMailbox } from '../core/mailbox.js';
+import { createToolRequest, readToolRequest, toolRequestFingerprint, updateToolRequest } from '../core/toolledger.js';
+import { approvalsFile, engineLogFile, toolRequestFile } from '../core/paths.js';
+import { readJsonl } from '../core/jsonl.js';
+import * as approval from '../core/toolapproval.js';
+
+const ledgerIo = vi.hoisted(() => ({ fail: false }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...original,
+    readFile: vi.fn(async (file: unknown, options: unknown) => {
+      if (ledgerIo.fail && String(file).replaceAll('\\', '/').endsWith('/toolrequests/req-consistency.json')) {
+        throw Object.assign(new Error('ledger io failure'), { code: 'EIO' });
+      }
+      return await (original.readFile as (path: unknown, opts: unknown) => Promise<unknown>)(file, options);
+    }),
+  };
+});
+
+const NOW = 1_800_000_000_000;
+const TOOL = 'mcp__fixture__consistency';
+const REQUEST = 'req-consistency';
+let root: string;
+let stateRoot: string;
+let clients: ToolClientConnection[];
+let deps: { stateRoot: string; workspace: string; env: Record<string, string> };
+
+beforeEach(async () => {
+  root = createTemporaryFixtureRoot('xc-review-consistency-');
+  stateRoot = join(root, 'state');
+  deps = { stateRoot, workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers'), XC_WAKE_ENABLED: 'false', XC_MEM_WAKE_GATE: 'off' } };
+  const team = newTeamState({ teamId: 'default', founderKey: 'a', now: NOW });
+  team.leadKey = 'c';
+  team.members.push(
+    { key: 'a', sessionId: 'sid-a', role: 'worker', joinedAt: NOW, lastSeen: NOW },
+    { key: 'b', sessionId: 'sid-b', role: 'worker', joinedAt: NOW, lastSeen: NOW },
+    { key: 'c', sessionId: 'sid-c', role: 'peer', joinedAt: NOW, lastSeen: NOW },
+  );
+  await writeTeam(stateRoot, team);
+  clients = await Promise.all(['a', 'b', 'c'].map((key) => connectToolClient(deps, { transportSessionId: `conn-${key}` })));
+  for (const key of ['a', 'b', 'c']) identityStore.bind(`conn-${key}`, {
+    sessionKey: `xc:default:${key}`, teamId: 'default', name: key, agentKey: key,
+    sessionId: `sid-${key}`, role: 'worker', boundAt: NOW,
+  });
+  vi.spyOn(Date, 'now').mockReturnValue(NOW);
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  ledgerIo.fail = false;
+  await Promise.all(clients.map((client) => client.close()));
+  await rm(root, { recursive: true, force: true });
+});
+
+async function seed(withPendingReceipt = false): Promise<string | undefined> {
+  const content = JSON.stringify({
+    type: 'tool_request', requestId: REQUEST, from: 'a', to: 'b', tool: TOOL,
+    args: {}, reason: 'consistency probe', approval: { required: true, ttlMs: 10_000 },
+  });
+  const message = createMessage('a', 'b', content, { deliveryClaimedAt: NOW });
+  await appendMailboxLocked(stateRoot, 'default', 'b', message);
+  let receiptId: string | undefined;
+  if (withPendingReceipt) {
+    const receipt = createMessage('engine', 'a', JSON.stringify({
+      type: 'tool_result', requestId: REQUEST, from: 'b', tool: TOOL, status: 'refused', reason: 'approval missing', ts: NOW,
+    }), { deliveryClaimedAt: NOW });
+    await appendMailboxLocked(stateRoot, 'default', 'a', receipt);
+    receiptId = receipt.id;
+  }
+  await createToolRequest(stateRoot, {
+    requestId: REQUEST, from: 'a', to: 'b', tool: TOOL, reason: 'consistency probe',
+    requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(content),
+    ttlMs: 10_000, maxResultChars: 1_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 10_000,
+    ...(receiptId !== undefined ? { gateReceiptPendingMessageId: receiptId } : {}),
+  });
+  return receiptId;
+}
+
+async function successAudits(): Promise<Array<Record<string, unknown>>> {
+  const events = await readJsonl<Record<string, unknown>>(engineLogFile(stateRoot), (value): value is Record<string, unknown> => !!value && typeof value === 'object');
+  return events.filter((event) => event['event'] === 'tool-approval');
+}
+
+describe('approval commit consistency', () => {
+  it.each(['approve', 'deny'] as const)('reports a half commit and recovers the pending receipt when %s hits ledger EIO', async (action) => {
+    const receiptId = await seed(true);
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const originalWrite = approval.writeApprovalFile;
+    vi.spyOn(approval, 'writeApprovalFile').mockImplementationOnce(async (...args) => {
+      const file = await originalWrite(...args);
+      ledgerIo.fail = true;
+      return file;
+    });
+    let response: Awaited<ReturnType<typeof callToolWithWire>>;
+    try {
+      response = await callToolWithWire(clients[2]!, 'xc_review', { action, axis: 'approval', id: REQUEST });
+    } finally {
+      ledgerIo.fail = false;
+    }
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'approval_half_committed', requestId: REQUEST, approvalFileWritten: true,
+      ledgerPendingRecovery: true, ledgerState: 'pending',
+    });
+    expect(JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8'))).toMatchObject({
+      requestId: REQUEST, decision: action === 'approve' ? 'approved' : 'denied',
+    });
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    expect((await readMailbox(stateRoot, 'default', 'a')).some((entry) => {
+      return JSON.parse(entry.content).type === 'approval_result';
+    })).toBe(false);
+    expect(await successAudits()).toEqual([]);
+    const unreadableAudits = (await readJsonl<Record<string, unknown>>(engineLogFile(stateRoot), (value): value is Record<string, unknown> => !!value && typeof value === 'object'))
+      .filter((event) => event['event'] === 'tool-ledger-unreadable');
+    expect(unreadableAudits).toHaveLength(1);
+    expect(unreadableAudits[0]).toMatchObject({ event: 'tool-ledger-unreadable', requestId: REQUEST, reason: 'read-failed' });
+
+    const retry = await callToolWithWire(clients[2]!, 'xc_review', { action, axis: 'approval', id: REQUEST });
+    expect(retry.result.isError, JSON.stringify(toolPayload(retry.result))).not.toBe(true);
+    const next = await readToolRequest(stateRoot, REQUEST);
+    expect(next).toMatchObject({ state: action === 'approve' ? 'approved' : 'denied' });
+    expect(next?.gateReceiptPendingMessageId).toBeUndefined();
+    expect(next?.gateReceiptMessageIds).toContain(receiptId);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => {
+      return JSON.parse(entry.content).type === 'approval_result';
+    })).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('lists a row as lapsed when approval reading crosses the request window', async () => {
+    await seed();
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, expiresAt: NOW + 1_000 }));
+    const original = approval.approvalFilePresence;
+    vi.spyOn(approval, 'approvalFilePresence').mockImplementationOnce(async (...args) => {
+      const result = await original(...args);
+      vi.mocked(Date.now).mockReturnValue(NOW + 1_001);
+      return result;
+    });
+    const response = await callToolWithWire(clients[0]!, 'xc_review', { action: 'list', axis: 'approval' });
+    expect(response.result.isError).not.toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ count: 0, lapsedWindowClosed: 1, rows: [] });
+  });
+
+  it('guides storage recovery for an unreadable canonical file without calling it legacy', async () => {
+    await seed();
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'c', decidedAt: NOW, expiresAt: NOW + 5_000, tool: TOOL,
+    });
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, state: 'pending' }));
+    const original = approval.approvalFilePresence;
+    vi.spyOn(approval, 'approvalFilePresence').mockImplementationOnce(async () => 'unreadable');
+    const response = await callToolWithWire(clients[0]!, 'xc_review', { action: 'list', axis: 'approval' });
+    expect(response.result.isError).not.toBe(true);
+    const payload = toolPayload(response.result);
+    expect((payload['rows'] as Array<Record<string, unknown>>)[0]).toMatchObject({
+      approvable: false, bindingReason: 'approval_file_unreadable',
+      approvalPathCanonical: true, approvalPathStatus: 'unreadable',
+    });
+    expect((payload['rows'] as Array<Record<string, unknown>>)[0]?.['approveHow']).toContain('storage');
+    expect(JSON.stringify(payload)).not.toContain('legacy');
+  });
+
+  it('keeps legacy file-track repair guidance when a custom path is unreadable', async () => {
+    await seed();
+    const legacy = join(stateRoot, 'approvals', 'legacy-custom.json');
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, approvalFile: legacy }));
+    vi.spyOn(approval, 'readApprovalFile').mockResolvedValueOnce({ status: 'unreadable', reason: 'approval file unreadable' });
+    const response = await callToolWithWire(clients[0]!, 'xc_review', { action: 'list', axis: 'approval' });
+    expect(response.result.isError).not.toBe(true);
+    const row = (toolPayload(response.result)['rows'] as Array<Record<string, unknown>>)[0];
+    expect(row).toMatchObject({
+      approvable: false, bindingReason: 'approval_file_unreadable',
+      approvalPathCanonical: false, approvalPathStatus: 'unreadable',
+    });
+    expect(row?.['approveHow']).toContain('legacy custom approval path');
+    expect(row?.['approveHow']).toContain('file-track repair');
+    expect(row?.['approveHow']).toContain('storage');
+  });
+
+  it('uses one legacy read result when a transient read failure recovers', async () => {
+    await seed();
+    const legacy = join(stateRoot, 'approvals', 'legacy-custom.json');
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'c', decidedAt: NOW, expiresAt: NOW + 5_000, tool: TOOL,
+    });
+    const { rename } = await import('node:fs/promises');
+    await rename(approvalsFile(stateRoot, REQUEST), legacy);
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, approvalFile: legacy }));
+    const originalRead = approval.readApprovalFile;
+    const originalPresence = approval.approvalFilePresence;
+    vi.spyOn(approval, 'approvalFilePresence').mockImplementationOnce(async (...args) => {
+      await originalPresence(...args);
+      return 'unreadable';
+    });
+    vi.spyOn(approval, 'readApprovalFile').mockImplementationOnce(async (...args) => await originalRead(...args));
+    const response = await callToolWithWire(clients[0]!, 'xc_review', { action: 'list', axis: 'approval' });
+    expect(response.result.isError).not.toBe(true);
+    const row = (toolPayload(response.result)['rows'] as Array<Record<string, unknown>>)[0];
+    expect(row).toMatchObject({ approvable: true, approvalPathStatus: 'ok', approvalDecision: 'approved' });
+    expect(row).not.toHaveProperty('bindingReason');
+  });
+});

@@ -32,7 +32,7 @@ import { acceptHeldMessages, discardHeldMessages, readHeldMessages } from "../co
 import { appendMailboxLocked, createMessage } from "../core/mailbox.js";
 import { leadKeyOf, readTeam } from "../core/teamstate.js";
 import { approvalsFile } from "../core/paths.js";
-import { appendGateReceiptMessageId, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, updateToolRequest } from "../core/toolledger.js";
+import { appendGateReceiptMessageId, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, updateToolRequest, type ToolRequestLedger, type ToolRequestState } from "../core/toolledger.js";
 import {
   approvalFilePresence,
   buildApprovalFile,
@@ -149,6 +149,45 @@ function assertSafeRequestTool(requestId: string, tool: string): void {
     requestId,
     message: `tool-transfer request "${requestId}" has an unsafe tool identifier; ask the requester to send a fresh request`,
   });
+}
+
+function approvalHalfCommit(
+  requestId: string,
+  approvalFile: string,
+  ledger: ToolRequestLedger,
+): ToolError {
+  return new ToolError({
+    error: "approval_half_committed",
+    requestId,
+    approvalFile,
+    approvalFileWritten: true,
+    ledgerPendingRecovery: true,
+    ledgerState: ledger.state,
+    message: `the approval file for tool-transfer request "${requestId}" was written, but the ledger commit was not confirmed; retry the same decision after storage is available to finish the ledger and receipt migration`,
+  });
+}
+
+async function commitApprovalDecision(
+  stateRoot: string,
+  requestId: string,
+  approvalFile: string,
+  previous: ToolRequestLedger,
+  expectedState: ToolRequestState,
+  landedGateReceiptId: string | undefined,
+  mutate: (ledger: ToolRequestLedger) => ToolRequestLedger | undefined,
+): Promise<ToolRequestLedger> {
+  let next: ToolRequestLedger | undefined;
+  try {
+    next = await updateToolRequest(stateRoot, requestId, mutate, { failOnUnreadable: true });
+  } catch {
+    throw approvalHalfCommit(requestId, approvalFile, previous);
+  }
+  const receiptMigrated = landedGateReceiptId === undefined
+    || (next !== undefined && next.gateReceiptPendingMessageId === undefined && next.gateReceiptMessageIds?.includes(landedGateReceiptId) === true);
+  if (next === undefined || next.state !== expectedState || !receiptMigrated) {
+    throw approvalHalfCommit(requestId, approvalFile, previous);
+  }
+  return next;
 }
 
 /**
@@ -314,7 +353,8 @@ async function handleApprovalDecision(
         ...(args.note !== undefined ? { note: args.note } : {}),
       });
       const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
-      const next = await updateToolRequest(stateRoot, requestId, (l) =>
+      const next = await commitApprovalDecision(
+        stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, (l) =>
         !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved")
           ? {
@@ -392,7 +432,8 @@ async function handleApprovalDecision(
       ...(args.note !== undefined ? { note: args.note } : {}),
     });
     const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
-    const next = await updateToolRequest(stateRoot, requestId, (l) =>
+    const next = await commitApprovalDecision(
+      stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, (l) =>
         !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "approved" || l.state === "refused")
           ? {
@@ -450,7 +491,6 @@ async function handleApprovalDecision(
  *  ——观测面误导，裁决日志 c7b7.jsonl）。这类请求单列为「等待 sweeper 标记 expired」
  *  的计数说明，不附任何批准指引。 */
 async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolResult> {
-  const now = Date.now();
   const rows: Array<Record<string, unknown>> = [];
   let lapsed = 0;
   let unreadableLedgers = 0;
@@ -476,27 +516,30 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
     throw error;
   }
   for (const l of pending) {
-    const approvalPresence = l.approvalFileInvalid === true
+    const canonicalPath = l.approvalFile === undefined
+      || isCanonicalApprovalPath(deps.stateRoot, l.requestId, l.approvalFile);
+    const approvalPresence = l.approvalFileInvalid === true || !canonicalPath
       ? undefined
       : await approvalFilePresence(deps.stateRoot, l.requestId, l.approvalFile);
-    const pathInvalid = l.approvalFileInvalid === true || approvalPresence === 'directory';
-    const canonicalPath = !pathInvalid && (l.approvalFile === undefined
-      || isCanonicalApprovalPath(deps.stateRoot, l.requestId, l.approvalFile));
-    // 路径形状、文件存在性与绑定均逐条裁决；坏路径不进入文件读取。
-    const legacyRead = !pathInvalid && !canonicalPath
+    // 旧自定义路径只读一次：存在性、状态与可批性必须来自同一份结果。
+    const legacyRead = l.approvalFileInvalid !== true && !canonicalPath
       ? await readApprovalFile(deps.stateRoot, l.requestId, l.approvalFile)
       : undefined;
+    const pathInvalid = l.approvalFileInvalid === true || approvalPresence === 'directory'
+      || (legacyRead?.status === 'malformed' && legacyRead.reason === 'approval file malformed (not a regular file)');
     const approvalUnreadable = approvalPresence === 'unreadable' || legacyRead?.status === 'unreadable';
     if (!pathInvalid && canonicalPath && approvalPresence === 'file') continue;
-    if (l.expiresAt <= now) {
-      lapsed += 1;
-      continue;
-    }
     let binding: Awaited<ReturnType<typeof checkToolRequestBinding>>;
     try {
       binding = await checkToolRequestBinding(deps.stateRoot, teamId, l, { quiet: true });
     } catch {
       binding = { ok: false, reason: 'request_binding_mismatch' };
+    }
+    // 全部异步检查完成后再取裁决时刻，清单不能展示已经关闭的批准窗。
+    const rowNow = Date.now();
+    if (l.expiresAt <= rowNow) {
+      lapsed += 1;
+      continue;
     }
     const bindingReason = pathInvalid
       ? 'invalid_approval_path'
@@ -514,10 +557,14 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
       reason: safeToolRequestReason(l.reason),
       createdAt: l.createdAt,
       expiresAt: l.expiresAt,
-      remainingTtlMs: Math.max(0, l.expiresAt - now),
+      remainingTtlMs: Math.max(0, l.expiresAt - rowNow),
       approvable,
       ...(bindingReason !== undefined ? { bindingReason } : {}),
-      approveHow: !approvable
+      approveHow: approvalUnreadable
+        ? canonicalPath
+          ? "approval file is temporarily unreadable: restore storage access and retry the same list or decision"
+          : "legacy custom approval path: file-track repair is required; the tool track neither writes nor migrates it; restore storage access and retry"
+        : !approvable
         ? "request cannot be approved in its current form: ask the requester to send a fresh request"
         : canonicalPath
         ? 'xc_review({action:"approve", axis:"approval", id:"' + l.requestId + '"}) (lead only), '
@@ -542,9 +589,11 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
   rows.sort((a, b) => (a["createdAt"] as number) - (b["createdAt"] as number));
   const lines = rows.map((r) =>
     `- ${r["requestId"]} from ${r["from"]} → ${r["to"]} tool=${r["tool"]} 剩余 ${Math.round((r["remainingTtlMs"] as number) / 1000)}s：${r["reason"]}`
-      + (r["bindingReason"] !== undefined ? `；不可批准（${r["bindingReason"]}），需请求方重发` : "")
+      + (r["bindingReason"] !== undefined
+        ? `；不可批准（${r["bindingReason"]}），${r["bindingReason"] === "approval_file_unreadable" ? "请恢复存储后重试" : "需请求方重发"}`
+        : "")
       + (r["approvalPathStatus"] !== undefined
-        ? `；legacy 审批路径=${r["approvalPathStatus"]}${r["approvalDecision"] !== undefined ? `（${r["approvalDecision"]}）` : ""}`
+        ? `；${r["approvalPathCanonical"] === false ? "legacy " : ""}审批路径=${r["approvalPathStatus"]}${r["approvalDecision"] !== undefined ? `（${r["approvalDecision"]}）` : ""}`
         : ""),
   );
   const lapsedNote = lapsed > 0
