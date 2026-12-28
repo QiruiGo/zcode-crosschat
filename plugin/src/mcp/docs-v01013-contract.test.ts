@@ -261,11 +261,51 @@ describe('public document contracts', () => {
 
   it('documents stopped-turn cancellation outcomes and persistent evidence failure', () => {
     for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
-      for (const term of ['cancelled', 'no-match', 'transferred', 'evidence-error', '单次证据读取错误最多重验一次', '重验仍失败', '阻断替代回合启动', '取消本次票据', '签发时间不晚于本操作票据', 'committed', '持续读取失败', '不会继续启动']) {
+      for (const term of ['cancelled', 'no-match', 'transferred', 'evidence-error', '候选读取失败或损坏最多重验一次', '重验仍不确定', '阻断替代启动', '取消本次票据', '签发时间不晚于本操作票据', 'committed', '持续读取失败', '不会继续启动']) {
         expect(text).toContain(term);
       }
       expect(text).not.toContain('单次读取失败可忽略');
       expect(text).not.toContain('取消结果不参与启动判定');
+    }
+  });
+
+  it('strictly retries uncertain cancelled-ticket candidates and preserves partial counts', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
+      for (const term of ['严格读取', '缺席', '读取失败', '格式损坏', '候选旧票', '最多重验一次', '部分取消数量', '不报成功', '接管方 committed 票']) {
+        expect(text).toContain(term);
+      }
+      expect(text).not.toContain('候选读取失败直接跳过');
+      expect(text).not.toContain('部分取消仍报成功');
+    }
+  });
+
+  it('applies deadline checks inside approval ledger commits for both decisions', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.skill]) {
+      expect(text).toContain('批准与拒绝共享');
+      expect(text).toContain('台账实际写入前');
+      expect(text).toContain('提交内部读取跨窗同样关窗');
+      expect(text).toContain('台账不变');
+      expect(text).toContain('不补发成功回执');
+    }
+  });
+
+  it('returns closed approval guidance for receipt-read errors after expiry', () => {
+    for (const text of [docs.protocol, docs.skill]) {
+      expect(text).toContain('读取跨期且抛错');
+      expect(text).toContain('approval_window_closed');
+      expect(text).toContain('decisionCommitted:true');
+      expect(text).toContain('notificationPending:true');
+      expect(text).toContain('不可补发');
+      expect(text).toContain('不要求重试');
+    }
+  });
+
+  it('reports approvalFileWritten only for an actual write in this invocation', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
+      expect(text).toContain('approvalFileWritten');
+      expect(text).toContain('本次实际写入');
+      expect(text).toContain('复用已有审批文件');
+      expect(text).toContain('不出现');
     }
   });
 
