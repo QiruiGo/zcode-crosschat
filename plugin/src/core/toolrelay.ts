@@ -62,6 +62,7 @@ export function isSafeToolIdentifier(value: unknown): value is string {
     && !/^[A-Za-z]:/.test(value)
     && /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/.test(value)
     && scanTextSecrets(value).length === 0
+    && value.split('__').every((segment) => scanTextSecrets(segment).length === 0)
     && !TOOL_IDENTIFIER_SECRET_RE.test(value);
 }
 

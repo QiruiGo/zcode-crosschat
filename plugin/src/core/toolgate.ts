@@ -77,6 +77,7 @@ export async function validateToolResultSubmission(
   now: number,
   options: { teamId?: string; requireRequestEnvelope?: boolean } = {},
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (ledger.approvalFileInvalid === true) return { ok: false, reason: 'request binding mismatch' };
   if (typeof ledger.requestMessageId !== 'string' || ledger.requestMessageId === ''
     || typeof ledger.requestFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ledger.requestFingerprint)) {
     return { ok: false, reason: 'request binding missing' };
@@ -105,6 +106,7 @@ export async function checkToolRequestBinding(
   ledger: ToolRequestLedger,
   options: { quiet?: boolean } = {},
 ): Promise<{ ok: true } | { ok: false; reason: 'request_binding_missing' | 'request_binding_mismatch' }> {
+  if (ledger.approvalFileInvalid === true) return { ok: false, reason: 'request_binding_mismatch' };
   if (typeof ledger.requestMessageId !== 'string' || ledger.requestMessageId === ''
     || typeof ledger.requestFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ledger.requestFingerprint)) {
     return { ok: false, reason: 'request_binding_missing' };
@@ -119,6 +121,7 @@ export async function checkToolRequestBinding(
   try {
     const frame = readRequestShape(envelope.content);
     if (frame === undefined || frame.requestId !== ledger.requestId || frame.from !== ledger.from
+      || frame.tool !== ledger.tool
       || toolRequestFingerprint(envelope.content) !== ledger.requestFingerprint) {
       return { ok: false, reason: 'request_binding_mismatch' };
     }
@@ -388,7 +391,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
   }
   try {
-    if (toolRequestFingerprint(message.content) !== ledger.requestFingerprint) {
+    if (toolRequestFingerprint(message.content) !== ledger.requestFingerprint || frame.tool !== ledger.tool) {
       const reason = 'request binding mismatch';
       return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
     }
@@ -429,9 +432,11 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
   }
 
   // ③ 请求过期（ttl 超期；sweeper 亦会标 expired——同一迁移，幂等）。
+  //    等锁与绑定复验可能耗时；每条请求在此重新取裁决时间。
   //    安全边界优先于审批文件：请求窗关闭后任何批准窗都不可能同时满足
   //    「> now」与「≤ 请求 expiresAt」（checkApproval 的两条判据），故此处
   //    拒绝即终局，不存在「过期请求被审批文件复活」的合法路径。
+  ctx = { ...ctx, now: Date.now() };
   if (ctx.now > ledger.expiresAt) {
     const reason = 'request expired';
     let transitioned = false;
@@ -501,7 +506,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
   const verdict = checkApproval(
     read,
     { requestId: ledger.requestId, tool: ledger.tool, from: ledger.from, to: ledger.to, expiresAt: ledger.expiresAt },
-    ctx.now,
+    Date.now(),
   );
   if (verdict.ok) {
     // 放行：pending → approved（门放行≥1 次，§2.5）；approved 保持；

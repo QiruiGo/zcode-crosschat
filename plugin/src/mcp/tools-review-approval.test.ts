@@ -273,6 +273,86 @@ describe('xc_review v0.10.13: request binding at approval entry', () => {
     expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
   });
 
+  it('rejects a ledger tool name that differs from the bound request in list and approve', async () => {
+    await seedRequest();
+    const { updateToolRequest } = await import('../core/toolledger.js');
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, tool: 'mcp__probe__other' }));
+    const before = await readToolRequest(stateRoot, REQUEST_ID);
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(payloadOf(listed)['rows']).toEqual([expect.objectContaining({
+      requestId: REQUEST_ID, approvable: false, bindingReason: 'request_binding_mismatch',
+    })]);
+    const approved = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(approved.isError).toBe(true);
+    expect(payloadOf(approved)).toMatchObject({ error: 'request_binding_mismatch', requestId: REQUEST_ID });
+    expect(await readToolRequest(stateRoot, REQUEST_ID)).toEqual(before);
+    expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+  });
+
+  it('isolates a malformed approval path and reports a fixed approval diagnostic', async () => {
+    await seedRequest();
+    const { createToolRequest } = await import('../core/toolledger.js');
+    const secondId = 'review-path-healthy';
+    const content = JSON.stringify({
+      type: 'tool_request', requestId: secondId, from: 'bee', to: 'aye', tool: 'mcp__probe__pong',
+      args: {}, reason: 'healthy request', approval: { required: true },
+    });
+    const message = createMessage('bee', 'aye', content, { deliveryClaimedAt: NOW });
+    await appendMailboxLocked(stateRoot, 'default', 'aye', message);
+    await createToolRequest(stateRoot, {
+      requestId: secondId, from: 'bee', to: 'aye', tool: 'mcp__probe__pong', reason: 'healthy request',
+      ttlMs: 3_600_000, maxResultChars: 64_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
+      requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(content),
+    });
+    const { toolRequestFile } = await import('../core/paths.js');
+    const damaged = JSON.parse(readFileSync(toolRequestFile(stateRoot, REQUEST_ID), 'utf8'));
+    damaged.approvalFile = 123;
+    writeFileSync(toolRequestFile(stateRoot, REQUEST_ID), JSON.stringify(damaged));
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(listed.isError).not.toBe(true);
+    expect(payloadOf(listed)['rows']).toEqual(expect.arrayContaining([
+      expect.objectContaining({ requestId: REQUEST_ID, approvable: false, bindingReason: 'invalid_approval_path' }),
+      expect.objectContaining({ requestId: secondId, approvable: true }),
+    ]));
+    const approved = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(approved.isError).toBe(true);
+    expect(payloadOf(approved)).toMatchObject({ error: 'invalid_approval_path', requestId: REQUEST_ID });
+    expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+  });
+
+  it('keeps approval-list ledger reads quiet while approval mutations still audit bad ledgers', async () => {
+    await seedRequest();
+    const { createToolRequest } = await import('../core/toolledger.js');
+    const healthyId = 'review-ledger-healthy';
+    const content = JSON.stringify({
+      type: 'tool_request', requestId: healthyId, from: 'bee', to: 'aye', tool: 'mcp__probe__pong',
+      args: {}, reason: 'healthy request', approval: { required: true },
+    });
+    const message = createMessage('bee', 'aye', content, { deliveryClaimedAt: NOW });
+    await appendMailboxLocked(stateRoot, 'default', 'aye', message);
+    await createToolRequest(stateRoot, {
+      requestId: healthyId, from: 'bee', to: 'aye', tool: 'mcp__probe__pong', reason: 'healthy request',
+      ttlMs: 3_600_000, maxResultChars: 64_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
+      requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(content),
+    });
+    const { toolRequestFile } = await import('../core/paths.js');
+    writeFileSync(toolRequestFile(stateRoot, 'review-ledger-bad'), '{truncated');
+
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(listed.isError).not.toBe(true);
+    expect(payloadOf(listed)).toMatchObject({ unreadableLedgers: 1 });
+    expect(payloadOf(listed)['rows']).toEqual(expect.arrayContaining([
+      expect.objectContaining({ requestId: REQUEST_ID, approvable: true }),
+      expect.objectContaining({ requestId: healthyId, approvable: true }),
+    ]));
+    expect(existsSync(engineLogFile(stateRoot))).toBe(false);
+
+    const approved = await review({ action: 'approve', axis: 'approval', id: 'review-ledger-bad' }, 'conn-lead');
+    expect(approved.isError).toBe(true);
+    expect(payloadOf(approved)).toMatchObject({ error: 'tool_request_not_found', requestId: 'review-ledger-bad' });
+    expect(readFileSync(engineLogFile(stateRoot), 'utf8')).toContain('"event":"tool-ledger-unreadable"');
+  });
+
   it('rejects unsafe legacy tool identifiers in list, approve, and deny without writes', async () => {
     await seedRequest();
     const { updateToolRequest } = await import('../core/toolledger.js');

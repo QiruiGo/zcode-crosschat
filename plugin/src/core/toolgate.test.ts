@@ -35,6 +35,7 @@ const REQUEST_ID = 'r-001';
 const SECRET_ARG = 'SUPER-SECRET-ARG-VALUE';
 
 beforeEach(async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(NOW);
   stateRoot = join(mkdtempSync(join(tmpdir(), 'xc-toolgate-')), '.crosschat');
   const team = newTeamState({ teamId: 'default', founderKey: 'bee', now: NOW });
   team.members.push(
@@ -342,6 +343,27 @@ describe('toolgate v0.7: 文件轨放行', () => {
     expect(result.gate).toBe('pass');
     expect(result.text.split('\n')[0]).toContain('tool=(unsafe tool identifier)');
     expect(result.text.split('\n')[0]).not.toContain(secret);
+  });
+
+  it('refuses rendering when only the ledger tool differs from the bound request', async () => {
+    await seedLedger({ state: 'approved', decidedBy: 'lead' });
+    await approvalFile();
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, tool: 'mcp__other__x' }));
+    const result = await gateToolRequestRender(toolRequestMessage(), ctx());
+    expect(result).toMatchObject({ gate: 'refuse', reason: 'request binding mismatch' });
+    expect(result.text).not.toContain('APPROVAL VERIFIED');
+    expect(result.text).not.toContain(SECRET_ARG);
+  });
+
+  it('keeps namespace-prefixed assignment shapes out of trusted headings', () => {
+    const tool = 'mcp__fixture__token:' + ['AbC', '987xy'].join('');
+    const message = toolRequestMessage({ tool });
+    return seedLedger({ tool, state: 'executed', decidedBy: 'aye', requestFingerprint: toolRequestFingerprint(message.content) }).then(async () => {
+      const result = await gateToolRequestRender(message, ctx());
+      expect(result.gate).toBe('pass');
+      expect(result.text.split('\n')[0]).toContain('tool=(unsafe tool identifier)');
+      expect(result.text.split('\n')[0]).not.toContain(tool);
+    });
   });
 
   it('result submission rejects a ledger without request binding evidence', async () => {

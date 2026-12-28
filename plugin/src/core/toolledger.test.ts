@@ -93,10 +93,30 @@ describe('toolledger v0.7: 建账与读取', () => {
     expect(events.some((e) => e.event === 'tool-ledger-unreadable')).toBe(true);
   });
 
+  it('quiet reads omit unreadable-ledger audits while normal reads retain them', async () => {
+    mkdirSync(join(stateRoot, 'toolrequests'), { recursive: true });
+    writeFileSync(toolRequestFile(stateRoot, 'r-bad'), '{truncated');
+    expect(await readToolRequest(stateRoot, 'r-bad', { quiet: true })).toBeUndefined();
+    expect(existsSync(join(stateRoot, 'logs', 'engine.jsonl'))).toBe(false);
+    expect(await readToolRequest(stateRoot, 'r-bad')).toBeUndefined();
+    const events = await readJsonl<{ event: string }>(join(stateRoot, 'logs', 'engine.jsonl'), (v): v is { event: string } => typeof v === 'object' && v !== null && typeof (v as { event?: unknown }).event === 'string');
+    expect(events.some((e) => e.event === 'tool-ledger-unreadable')).toBe(true);
+  });
+
   it('形状不符（requestId 与文件名不一致）→ undefined', async () => {
     mkdirSync(join(stateRoot, 'toolrequests'), { recursive: true });
     writeFileSync(toolRequestFile(stateRoot, 'r-x'), JSON.stringify(ledger({ requestId: 'r-y' })));
     expect(await readToolRequest(stateRoot, 'r-x')).toBeUndefined();
+  });
+
+  it('marks a malformed approvalFile without dropping the ledger from observation', async () => {
+    mkdirSync(join(stateRoot, 'toolrequests'), { recursive: true });
+    writeFileSync(toolRequestFile(stateRoot, 'r-001'), JSON.stringify({ ...ledger(), approvalFile: 123 }));
+    expect(await readToolRequest(stateRoot, 'r-001')).toMatchObject({
+      requestId: 'r-001', state: 'pending', approvalFileInvalid: true,
+    });
+    expect((await readToolRequest(stateRoot, 'r-001'))?.approvalFile).toBeUndefined();
+    expect(await listPendingToolRequests(stateRoot)).toEqual([expect.objectContaining({ requestId: 'r-001' })]);
   });
 
   it('listToolRequests / listPendingToolRequests 过滤', async () => {

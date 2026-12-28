@@ -124,7 +124,7 @@ export async function readApprovalFile(
   overridePath?: string,
 ): Promise<ApprovalRead> {
   const file = overridePath !== undefined ? overridePath : approvalsFile(stateRoot, requestId);
-  if (overridePath !== undefined && !isWithinStateRoot(stateRoot, overridePath)) {
+  if (overridePath !== undefined && (typeof overridePath !== 'string' || !isWithinStateRoot(stateRoot, overridePath))) {
     return { status: 'malformed', reason: 'approval file outside state root' };
   }
   let text: string;
@@ -161,8 +161,8 @@ export async function readApprovalFile(
 }
 
 /** 工具轨唯一可写目标：本请求专属的 approvals/<requestId>.json。 */
-export function isCanonicalApprovalPath(stateRoot: string, requestId: string, file: string): boolean {
-  if (requestId === '' || /[\\/]/.test(requestId) || requestId === '.' || requestId === '..' || !isAbsolute(file)) return false;
+export function isCanonicalApprovalPath(stateRoot: string, requestId: string, file: unknown): boolean {
+  if (typeof file !== 'string' || requestId === '' || /[\\/]/.test(requestId) || requestId === '.' || requestId === '..' || !isAbsolute(file)) return false;
   const expected = approvalsFile(stateRoot, requestId);
   return resolve(dirname(expected)) === resolve(approvalsDir(stateRoot))
     && resolve(file) === resolve(expected);
@@ -187,6 +187,7 @@ export async function writeApprovalFile(stateRoot: string, approval: ApprovalFil
 
 /** 审批文件是否存在（xc_review axis:"approval" 待批清单判据；不解析内容）。 */
 export async function approvalFileExists(stateRoot: string, requestId: string, overridePath?: string): Promise<boolean> {
+  if (overridePath !== undefined && typeof overridePath !== 'string') return false;
   const file = overridePath !== undefined ? overridePath : approvalsFile(stateRoot, requestId);
   try {
     await readFile(file, 'utf8');

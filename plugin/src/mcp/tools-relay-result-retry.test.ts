@@ -340,6 +340,55 @@ describe('tool result retry after stopped requester', () => {
     expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved' });
   });
 
+  it('rejects the first result after an undelivered retry when the request was withdrawn', async () => {
+    const { msg } = await prepareUndelivered('ok');
+    await setRequesterState('ready');
+    const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    const withdrawn = await callToolWithWire(clients[0]!, 'xc_relay', {
+      to: 'b', withdrawMessageIds: [requestMessage.id],
+    });
+    expect(withdrawn.result.isError).not.toBe(true);
+    const before = await snapshot();
+    const response = await relay(clients[1]!, msg);
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'tool_result_rejected', errorClass: 'request_binding_mismatch', submission: 'not_committed',
+    });
+    await expectNoWrites(before);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'executed' });
+  });
+
+  it('keeps same-text orphan compensation after an undelivered retry and withdrawal', async () => {
+    const { msg } = await prepareUndelivered('ok');
+    await setRequesterState('ready');
+    const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    const { createMessage } = await import('../core/mailbox.js');
+    const { appendMailboxLocked } = await import('../core/mailbox.js');
+    const orphan = createMessage('b', 'a', msg);
+    await appendMailboxLocked(stateRoot, 'default', 'a', orphan);
+    const withdrawn = await callToolWithWire(clients[0]!, 'xc_relay', {
+      to: 'b', withdrawMessageIds: [requestMessage.id],
+    });
+    expect(withdrawn.result.isError).not.toBe(true);
+    const response = await relay(clients[1]!, msg);
+    expect(response.result.isError).not.toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ delivered: 'duplicate', messageId: orphan.id });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'executed', resultMessageId: orphan.id });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'tool_result')).toHaveLength(1);
+  });
+
+  it('rejects a first result when only the ledger tool differs from the request', async () => {
+    await approve();
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, tool: 'mcp__fixture__other' }));
+    const before = await snapshot();
+    const response = await relay(clients[1]!, result());
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'tool_result_rejected', errorClass: 'request_binding_mismatch', submission: 'not_committed',
+    });
+    await expectNoWrites(before);
+  });
+
   it('keeps confirmed-result idempotency independent of a later request withdrawal', async () => {
     await approve();
     const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;

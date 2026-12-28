@@ -547,8 +547,8 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
               return {
                 gate: 'refuse' as const,
                 state: 'unknown' as const,
-                reason: 'request_binding_mismatch',
-                text: maskedToolRequestText(undefined, 'unknown', 'request_binding_mismatch'),
+                reason: 'request binding mismatch',
+                text: maskedToolRequestText(undefined, 'unknown', 'request binding mismatch'),
                 transitioned: false,
               };
             }

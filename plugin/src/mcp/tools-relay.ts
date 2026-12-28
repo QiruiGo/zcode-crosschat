@@ -102,7 +102,7 @@ import {
   safeToolRequestReason,
   type ToolRequestCheck,
 } from "../core/toolrelay.js";
-import { validateToolResultSubmission } from "../core/toolgate.js";
+import { checkToolRequestBinding, validateToolResultSubmission } from "../core/toolgate.js";
 import { createToolRequest, hasToolResultHistory, readToolRequest, toolRequestFingerprint, transitionToolRequest, type ToolRequestLedger } from "../core/toolledger.js";
 import { isCanonicalApprovalPath, isToolRequestAnswered } from "../core/toolapproval.js";
 import { sha256File, sanitizeEvidenceNote } from "./tools-tasks.js";
@@ -979,6 +979,12 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
           if (!answered || undelivered) {
             const check = checkToolResultFrame(content, me.agentKey, undelivered ? { ...ledger, state: 'approved' } : ledger);
             if (!check.ok) {
+              if (check.error === 'tool_mismatch') {
+                const binding = await checkToolRequestBinding(stateRoot, me.teamId, ledger);
+                if (!binding.ok) {
+                  throw resultSubmissionError(binding.reason, binding.reason, ledger.requestId, undefined, { reason: binding.reason });
+                }
+              }
               await logEngineEvent(stateRoot, {
                 event: "tool-result-rejected", teamId: me.teamId, from: me.agentKey,
                 requestId: ledger.requestId, reason: check.error,
@@ -1303,10 +1309,33 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             // Executor refusals without a result are not "answered" by the shared
             // predicate, but they use the same undelivered terminal receipt path.
             const undelivered = isUndeliveredToolResult(ledger);
+            // A surviving same-text orphan is already a landed result, not a first
+            // append. Keep its compensation path independent of a later withdrawal.
+            let undeliveredOrphan = false;
+            if (undelivered && recipient.state !== 'removed') {
+              const history = await readMailbox(stateRoot, me.teamId, ledger.from);
+              const gateReceiptIds = new Set(Array.isArray(ledger.gateReceiptMessageIds) ? ledger.gateReceiptMessageIds : []);
+              if (ledger.gateReceiptPendingMessageId !== undefined) gateReceiptIds.add(ledger.gateReceiptPendingMessageId);
+              const priorResults = history.filter((entry) => {
+                if (gateReceiptIds.has(entry.id)) return false;
+                try {
+                  const frame = JSON.parse(entry.content) as Record<string, unknown>;
+                  return frame["type"] === "tool_result" && frame["requestId"] === ledger.requestId;
+                } catch {
+                  return false;
+                }
+              });
+              undeliveredOrphan = priorResults.length === 1 && sameToolResult(content, priorResults[0]!);
+            }
             const approval = await validateToolResultSubmission(stateRoot,
               undelivered ? { ...ledger, state: 'approved' } : ledger, lockedNow, {
                 teamId: me.teamId,
-                requireRequestEnvelope: !answered && !undelivered,
+                // Confirmed results and stopped-recipient receipts are idempotent.
+                // A restored undelivered retry must prove its request before the
+                // first real append; an existing orphan only completes bookkeeping.
+                requireRequestEnvelope: undelivered
+                  ? recipient.state !== 'removed' && !undeliveredOrphan
+                  : !answered,
               });
             if (!approval.ok) {
               const errorClass = approval.reason.startsWith('approval file malformed')

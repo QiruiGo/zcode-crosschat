@@ -65,6 +65,8 @@ export interface ToolRequestLedger {
   maxResultChars: number;
   /** 生效审批文件路径（缺省 <stateRoot>/approvals/<requestId>.json）。 */
   approvalFile?: string;
+  /** 损坏的可选路径字段：保留条目供清单隔离，但绝不进入文件读取。 */
+  approvalFileInvalid?: boolean;
   /** 新请求帧的邮箱消息号；与摘要共同构成请求实例绑定。 */
   requestMessageId?: string;
   /** 规范化请求帧的 SHA-256；旧台账缺此证据时不得放行。 */
@@ -135,32 +137,59 @@ function isLedgerShape(value: unknown): value is ToolRequestLedger {
     && typeof v['expiresAt'] === 'number';
 }
 
-/**
- * 读一条台账。文件缺失 → undefined；不可解析/形状不符 → undefined + 审计
- * （门侧 fail-closed 遮蔽；「台账丢了」不等于「请求没了」——邮箱原文仍在）。
- */
-export async function readToolRequest(stateRoot: string, requestId: string): Promise<ToolRequestLedger | undefined> {
+export interface ToolRequestReadOptions {
+  /** 观察读取不写 tool-ledger-unreadable 审计；变更路径缺省保留审计。 */
+  quiet?: boolean;
+}
+
+export interface ToolRequestListOptions extends ToolRequestReadOptions {
+  /** 静默扫描时由调用方披露坏台账数量，不持久化审计。 */
+  onUnreadable?: (requestId: string, reason: 'shape-mismatch' | 'unparseable-json') => void;
+}
+
+async function readToolRequestStatus(
+  stateRoot: string,
+  requestId: string,
+): Promise<{ ledger?: ToolRequestLedger; unreadable?: 'shape-mismatch' | 'unparseable-json' }> {
   let text: string;
   try {
     text = await readFile(toolRequestFile(stateRoot, requestId), 'utf8');
   } catch {
-    return undefined;
+    return {};
   }
+  let value: unknown;
   try {
-    const value: unknown = JSON.parse(text);
-    if (!isLedgerShape(value) || value.requestId !== requestId) {
-      await logEngineEvent(stateRoot, { event: 'tool-ledger-unreadable', requestId, reason: 'shape-mismatch' });
-      return undefined;
-    }
-    return value;
+    value = JSON.parse(text);
   } catch {
-    await logEngineEvent(stateRoot, { event: 'tool-ledger-unreadable', requestId, reason: 'unparseable-json' });
-    return undefined;
+    return { unreadable: 'unparseable-json' };
   }
+  if (!isLedgerShape(value) || value.requestId !== requestId) return { unreadable: 'shape-mismatch' };
+  if (value.approvalFile !== undefined && typeof value.approvalFile !== 'string') {
+    const { approvalFile: _invalid, ...rest } = value;
+    return { ledger: { ...rest, approvalFileInvalid: true } };
+  }
+  return { ledger: value };
+}
+
+/**
+ * 读一条台账。文件缺失 → undefined；不可解析/形状不符 → undefined + 审计
+ * （门侧 fail-closed 遮蔽；「台账丢了」不等于「请求没了」——邮箱原文仍在）。
+ * quiet 用于审批清单等观察路径。
+ */
+export async function readToolRequest(
+  stateRoot: string,
+  requestId: string,
+  options: ToolRequestReadOptions = {},
+): Promise<ToolRequestLedger | undefined> {
+  const result = await readToolRequestStatus(stateRoot, requestId);
+  if (result.unreadable !== undefined && options.quiet !== true) {
+    await logEngineEvent(stateRoot, { event: 'tool-ledger-unreadable', requestId, reason: result.unreadable });
+  }
+  return result.ledger;
 }
 
 /** 列全部台账（xc_review axis:"approval" 与 sweeper 用；坏行跳过）。 */
-export async function listToolRequests(stateRoot: string): Promise<ToolRequestLedger[]> {
+export async function listToolRequests(stateRoot: string, options: ToolRequestListOptions = {}): Promise<ToolRequestLedger[]> {
   let names: string[];
   try {
     names = await readdir(toolRequestsDir(stateRoot));
@@ -171,8 +200,13 @@ export async function listToolRequests(stateRoot: string): Promise<ToolRequestLe
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const requestId = name.slice(0, -'.json'.length);
-    const ledger = await readToolRequest(stateRoot, requestId);
-    if (ledger !== undefined) out.push(ledger);
+    const result = await readToolRequestStatus(stateRoot, requestId);
+    if (result.ledger !== undefined) {
+      out.push(result.ledger);
+    } else if (result.unreadable !== undefined) {
+      if (options.quiet === true) options.onUnreadable?.(requestId, result.unreadable);
+      else await logEngineEvent(stateRoot, { event: 'tool-ledger-unreadable', requestId, reason: result.unreadable });
+    }
   }
   return out;
 }
@@ -253,8 +287,8 @@ export async function transitionToolRequest(
 }
 
 /** 待批清单（§3.2 list axis:"approval" 的数据源；审批文件存在性由调用面判）。 */
-export async function listPendingToolRequests(stateRoot: string): Promise<ToolRequestLedger[]> {
-  return (await listToolRequests(stateRoot)).filter((l) => l.state === 'pending');
+export async function listPendingToolRequests(stateRoot: string, options: ToolRequestListOptions = {}): Promise<ToolRequestLedger[]> {
+  return (await listToolRequests(stateRoot, options)).filter((l) => l.state === 'pending');
 }
 
 /**

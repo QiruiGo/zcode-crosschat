@@ -23,7 +23,9 @@ import {
   checkToolRequestFrame,
   checkToolResultFrame,
   isToolFrameType,
+  isSafeToolIdentifier,
   parseToolFrameType,
+  safeToolIdentifier,
   toolResultPayloadChars,
   toolRequestTtlMsFromEnv,
   type ToolRequestFrame,
@@ -141,6 +143,18 @@ describe('toolrelay v0.7: tool_request 发送侧校验', () => {
       const check = checkToolRequestFrame(requestFrame({ tool }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS);
       expect(check.ok, tool).toBe(false);
       if (!check.ok) expect(check.error).toBe('invalid_frame');
+    }
+  });
+
+  it('rejects assignment-shaped credentials after an MCP namespace', () => {
+    for (const tool of [
+      'token:' + ['AbC', '987xy'].join(''),
+      'mcp__fixture__token:' + ['AbC', '987xy'].join(''),
+      'mcp__fixture__nested__secret=' + ['AbC', '987xy'].join(''),
+    ]) {
+      expect(isSafeToolIdentifier(tool), tool).toBe(false);
+      expect(safeToolIdentifier(tool)).toBe('(unsafe tool identifier)');
+      expect(checkToolRequestFrame(requestFrame({ tool }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS).ok).toBe(false);
     }
   });
 

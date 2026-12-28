@@ -207,9 +207,45 @@ describe('xc_read v0.7: mail 路审批门（原文旁路修复）', () => {
     release();
     await holding;
     const result = await pending;
-    expect(payloadOf(result)['toolGate']).toMatchObject({ gate: 'refuse', reason: 'request_binding_mismatch' });
+    expect(payloadOf(result)['toolGate']).toMatchObject({ gate: 'refuse', reason: 'request binding mismatch' });
     expect(String(payloadOf(result)['text'])).not.toContain('APPROVAL VERIFIED');
     expect(String(payloadOf(result)['text'])).not.toContain(SECRET_ARG);
+  });
+
+  it('refuses inbox approval that expires while waiting for the team lock', async () => {
+    await seedRequest('pending');
+    await writeApprovalFile(stateRoot, {
+      requestId: REQUEST_ID, decision: 'approved', approvedBy: 'lead', decidedAt: NOW,
+      expiresAt: NOW + 1_000, tool: 'mcp__probe__ping',
+    });
+    const actual = lockHarness.actual!;
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const lockEntered = new Promise<void>((resolve) => { entered = resolve; });
+    const holding = actual(stateRoot, 'default', async () => { entered(); await held; });
+    await lockEntered;
+    let waiting!: () => void;
+    const lockWaiting = new Promise<void>((resolve) => { waiting = resolve; });
+    vi.mocked((await import('../core/lock.js')).withTeamLock).mockImplementationOnce(async (rootArg, teamArg, fn, options) => {
+      waiting();
+      return actual(rootArg, teamArg, fn, options);
+    });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    const pending = read.xc_check_inbox({}, 'conn-aye');
+    await lockWaiting;
+    clock.mockReturnValue(NOW + 1_001);
+    release();
+    await holding;
+    const result = await pending;
+    const payload = payloadOf(result);
+    expect(payload['toolRequests']).toMatchObject({ gatedRefused: 1, gatedPassed: 0 });
+    const entry = (payload['messages'] as Array<Record<string, unknown>>)[0]!;
+    expect(entry['toolGate']).toMatchObject({ gate: 'refuse', reason: 'approval expired' });
+    expect(String(entry['content'])).not.toContain('APPROVAL VERIFIED');
+    expect(String(entry['content'])).not.toContain(SECRET_ARG);
+    const mail = await read.xc_mail_read({ messageId: entry['id'] as string }, 'conn-aye');
+    expect(payloadOf(mail)['toolGate']).toMatchObject({ gate: 'refuse', reason: 'approval expired' });
   });
 
   it('普通消息零影响（回归：mail 路原文照旧）', async () => {
