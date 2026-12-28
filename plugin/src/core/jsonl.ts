@@ -87,7 +87,8 @@ export async function readJsonl<T>(
       continue;
     }
     if (isItem(entry.value)) items.push(entry.value as T);
-    else onMalformed?.({ lineNo: entry.lineNo, error: `invalid item shape: ${JSON.stringify(entry.value)}` });
+    // Shape errors may be audited downstream: never echo the rejected value.
+    else onMalformed?.({ lineNo: entry.lineNo, error: 'invalid item shape' });
   }
   return items;
 }
@@ -130,7 +131,7 @@ export async function scanJsonl<T>(
         return;
       }
       if (isItem(value)) await onEntry({ lineNo, value });
-      else await onEntry({ lineNo, error: `invalid item shape: ${JSON.stringify(value)}` });
+      else await onEntry({ lineNo, error: 'invalid item shape' });
     };
     for (;;) {
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);

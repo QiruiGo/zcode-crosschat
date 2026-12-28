@@ -345,6 +345,24 @@ describe("v0.9.8 J4：一行消息状态（发送方视角，与 mailbox 真值�
     },
   );
 
+  it.each(["deliveredAt", "consumedAt", "readAt", "discardedAt", "deliveryClaimedAt"] as const)(
+    "statusOnly accepts a legacy held null %s stamp without throwing",
+    async (stamp) => {
+      const legacy = { ...createMessage("alice", "bob", "legacy null optional stamp"), [stamp]: null };
+      await appendFile(
+        join(stateRoot, "teams", "default", "inbox", "bob.held.jsonl"),
+        `${JSON.stringify(legacy)}\n`,
+      );
+
+      const observed = await status("conn-alice", legacy.id);
+      expect(observed.isError).toBe(false);
+      expect(observed.payload).toMatchObject({ status: "held", location: "held:bob" });
+      expect(observed.payload['mailboxMalformedLines']).toBeUndefined();
+      expect(observed.text).not.toContain("Invalid time value");
+      await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
+
   it("statusOnly treats an out-of-range main mailbox stamp as malformed without throwing", async () => {
     const invalid = { ...createMessage("alice", "bob", "invalid mailbox stamp"), deliveredAt: 8640000000000001 };
     await appendMailbox(stateRoot, "default", "bob", invalid);
@@ -353,6 +371,30 @@ describe("v0.9.8 J4：一行消息状态（发送方视角，与 mailbox 真值�
     expect(observed.isError).toBe(false);
     expect(observed.payload).toMatchObject({ status: "unknown", mailboxMalformedLines: 1 });
     expect(observed.text).not.toContain("Invalid time value");
+  });
+
+  it("statusOnly normalizes legacy held null stamps without milestones or epoch rendering", async () => {
+    const legacy = {
+      ...createMessage("alice", "bob", "legacy held null stamps"),
+      deliveredAt: null,
+      readAt: null,
+    };
+    await appendFile(
+      join(stateRoot, "teams", "default", "inbox", "bob.held.jsonl"),
+      `${JSON.stringify(legacy)}\n`,
+    );
+
+    const observed = await status("conn-alice", legacy.id);
+    expect(observed.isError).toBe(false);
+    expect(observed.payload).toMatchObject({
+      status: "held",
+      location: "held:bob",
+      stamps: {},
+      milestones: { delivered: false, injected: false, read: false, consumed: false },
+    });
+    expect(observed.text).not.toContain("1970");
+    expect(observed.text).not.toContain("deliveredAt=");
+    expect(observed.text).not.toContain("readAt=");
   });
 
   it("statusOnly renders valid optional held stamps normally", async () => {

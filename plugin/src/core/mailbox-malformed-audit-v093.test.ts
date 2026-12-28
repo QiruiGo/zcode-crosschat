@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readCurrentMailboxLocked, type MailboxReadDiagnostics } from './mailbox.js';
+import { readCurrentMailboxLocked, readMailbox, type MailboxReadDiagnostics } from './mailbox.js';
 import { newTeamState, writeTeam } from './teamstate.js';
 import type { TeamState } from './types.js';
 
@@ -64,6 +64,26 @@ function malformedAuditEvents(): RawEvent[] {
 }
 
 describe('邮箱坏行审计限流（v0.9.3 P0）', () => {
+  it('shape-invalid mailbox rows keep diagnostics without copying body or credentials into the audit', async () => {
+    const state = team();
+    await writeTeam(dir, state);
+    const inbox = join(dir, 'teams', 'default', 'inbox');
+    mkdirSync(inbox, { recursive: true });
+    const file = join(inbox, 'b.jsonl');
+    const marker = 'fixture-private-mail-body';
+    const credential = 'sk-' + 'live-MAILBOX-0123456789';
+    const invalid = { id: 'invalid-mail-row', from: 'a', to: null, content: `${marker} ${credential}`, ts: 1 };
+    writeFileSync(file, `${JSON.stringify(invalid)}\n`, 'utf8');
+
+    expect(await readMailbox(dir, 'default', 'b')).toEqual([]);
+    const events = malformedAuditEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ file, count: 1, firstLineNo: 1, firstError: 'invalid item shape' });
+    const audit = readFileSync(join(dir, 'logs', 'engine.jsonl'), 'utf8');
+    expect(audit).not.toContain(marker);
+    expect(audit).not.toContain(credential);
+  });
+
   it('200 条坏行：一次 sweep 恰 1 条汇总审计（count=200/firstLineNo=1），同分钟再 sweep 不新增', async () => {
     const state = team();
     await writeTeam(dir, state);

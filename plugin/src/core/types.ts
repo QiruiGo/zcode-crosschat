@@ -707,7 +707,10 @@ export function isStatusRenderableTeamMessage(value: unknown): value is TeamMess
   if (!isTeamMessage(value)) return false;
   return isStatusTimeStamp(value.ts)
     && [value.deliveryClaimedAt, value.deliveredAt, value.consumedAt, value.readAt, value.discardedAt]
-      .every((stamp) => stamp === undefined || isStatusTimeStamp(stamp));
+      .every((stamp) => {
+        const optional = absent(stamp);
+        return optional === undefined || isStatusTimeStamp(optional);
+      });
 }
 
 /** Shape-check one parsed mailbox line so rendering cannot crash on `{}`/`null`. */

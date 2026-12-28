@@ -302,12 +302,24 @@ export async function readHeldMessagesQuiet(
 ): Promise<{ messages: TeamMessage[]; malformed: MalformedLine[] }> {
   const file = heldInboxFile(stateRoot, teamId, agentKey);
   const malformed: MalformedLine[] = [];
+  // Legacy held rows may spell unset optional stamps as null. Normalize only
+  // those stamps so metadata outside TeamMessage (notably steer) survives accept.
   const messages = await readJsonl<TeamMessage>(
     file,
     (value): value is TeamMessage => isStatusRenderableTeamMessage(value),
     (line) => malformed.push(line),
   );
-  return { messages, malformed };
+  return {
+    messages: messages.map((message) => ({
+      ...message,
+      deliveryClaimedAt: message.deliveryClaimedAt ?? undefined,
+      deliveredAt: message.deliveredAt ?? undefined,
+      consumedAt: message.consumedAt ?? undefined,
+      readAt: message.readAt ?? undefined,
+      discardedAt: message.discardedAt ?? undefined,
+    })),
+    malformed,
+  };
 }
 
 /**

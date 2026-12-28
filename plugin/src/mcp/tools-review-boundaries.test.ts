@@ -6,7 +6,7 @@ import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, toolPa
 import { identityStore } from './identity.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { readMailbox, appendMailboxLocked, createMessage } from '../core/mailbox.js';
-import { readHeldMessages } from '../core/policy.js';
+import { appendHeldMessage, heldInboxFile, readHeldMessages } from '../core/policy.js';
 import { createToolRequest, readToolRequest, toolRequestFingerprint, updateToolRequest } from '../core/toolledger.js';
 import { readApprovalFile, writeApprovalFile } from '../core/toolapproval.js';
 import { listHeldPeerMessages, writeHeldPeerMessage } from '../core/peermsg.js';
@@ -240,6 +240,53 @@ describe('real-link selected-axis gates', () => {
       expect(toolPayload(result.result)['peer']).toBeDefined();
       expect(await listHeldPeerMessages(peerRoot, sid('alice'))).toEqual([]);
     }
+  });
+
+  it('team list audits invalid held stamps without copying the message or original fields', async () => {
+    const marker = 'fixture-private-body';
+    const credential = 'sk-' + 'live-REVIEW-0123456789';
+    const excerpt = 'fixture-private-reply-excerpt';
+    const invalid = {
+      ...held('held-invalid-stamp', `${marker} ${credential} ${excerpt}`),
+      deliveredAt: 8640000000000001,
+      replyTo: 'fixture-original-reply-to',
+      replyToExcerpt: excerpt,
+    };
+    mkdirSync(join(stateRoot, 'teams', 'default', 'inbox'), { recursive: true });
+    writeFileSync(heldInboxFile(stateRoot, 'default', 'alice'), `${JSON.stringify(invalid)}\n`, 'utf8');
+
+    const result = await review('alice', { action: 'list', axis: 'team' });
+    expect(toolPayload(result.result)).toMatchObject({ count: 0, messages: [] });
+    const malformed = (await events()).filter((event) => event.event === 'malformed-line');
+    expect(malformed).toHaveLength(1);
+    expect(malformed[0]).toMatchObject({ file: heldInboxFile(stateRoot, 'default', 'alice'), lineNo: 1, error: 'invalid item shape' });
+    const audit = readFileSync(engineLogFile(stateRoot), 'utf8');
+    for (const sensitive of [marker, credential, excerpt, invalid.id, invalid.replyTo]) {
+      expect(audit).not.toContain(sensitive);
+    }
+    expect(await readHeldMessages(stateRoot, 'default', 'alice')).toEqual([]);
+  });
+
+  it('team review lists and accepts legacy held messages with null optional stamps', async () => {
+    const message = {
+      ...held('held-null-stamps', 'legacy held message'),
+      deliveredAt: null,
+      consumedAt: null,
+      readAt: null,
+      discardedAt: null,
+      deliveryClaimedAt: null,
+    };
+    mkdirSync(join(stateRoot, 'teams', 'default', 'inbox'), { recursive: true });
+    writeFileSync(heldInboxFile(stateRoot, 'default', 'alice'), `${JSON.stringify(message)}\n`, 'utf8');
+
+    const listed = await review('alice', { action: 'list', axis: 'team' });
+    expect(toolPayload(listed.result)).toMatchObject({ count: 1, messages: [{ msgId: message.id, from: message.from, ts: message.ts }] });
+    expect((toolPayload(listed.result)['messages'] as Array<Record<string, unknown>>)[0]).not.toHaveProperty('content');
+    expect(await readHeldMessages(stateRoot, 'default', 'alice')).toHaveLength(1);
+
+    const accepted = await review('alice', { action: 'accept', axis: 'team', ids: [message.id] });
+    expect(toolPayload(accepted.result)).toMatchObject({ count: 1, messages: [{ id: message.id }] });
+    expect((await readMailbox(stateRoot, 'default', 'alice')).map((entry) => entry.id)).toEqual([message.id]);
   });
 
   it('list distinguishes unselected and unavailable axes', async () => {
