@@ -335,6 +335,8 @@ v0.9.2 起结构性不可撤）。成功响应 `delivered` ∈ `wake|mailbox`（
   `stopped`/`turn`——v0.9.8 起抢占结果只住在 `interrupt.*` 下，按顶层解析的调用方取不到；
   别名只在 steer 请求时出现，普通 interrupt/非 interrupt 路径形状不变。
 
+**抢占互斥与对象复验**：普通票据扫描统一排除 `.steer-preempting.json` 抢占标记，覆盖在途判断、注册消费与投递证据采集；标记诊断只记 nonce 摘要，审计不记录完整票据。标记解析后必须是非空记录，且 `teamId`、`to`、`sid` 为非空字符串、`expiresAt` 为有限数值；`null`、数组或损坏标记不阻断目录。标记不可读或形状损坏时，若能从文件名关联到同目标、未消费且没有 `wake-child-start` 证据的 nonce，仍保守阻止再次抢占或普通唤醒；无关目标放行，孤立坏标记清理。有效标记按自身 `expiresAt` 有界过期，不依赖普通票据宽限窗；普通首次签票、重试前复检与重试最终签票都检查抢占标记，普通唤醒继续返回 `inflight-nonce` 原因。抢占标记写失败时先释放租约并消费新票，再以邮箱降级返回，保留 `messageId`/`receiptIds`，固定子原因 `steer-target-unconfirmed: preemption-marker-write-failed`，不带底层路径。优雅终止结束后、启动替代回合前，首次与重试均重新核对 ready、SID、加入时刻、供给时刻、供给代次与供给身份；目标已停员、换人或换代时不再启动，清理新租约与新票，回执保留已经发生的旧回合终止事实。
+
 **权限闸先于入站守卫**（v0.9.9 V098-02）：steer 权限闸在入站策略（hold/refuse）**之前**判定——
 入站策略为 hold 时，成员发给成员的 steer 被拒并审计、**一个字节不进隔离区**（此前 hold 会把它
 吞成 `delivered:"held"`、无拒绝无审计）；lead/用户的 steer 被 hold 挡下时回执
@@ -479,7 +481,9 @@ payload 标注 `wake:"suppressed (approval-gate bypass guard)"`）。理由：wa
 - 台账 `.crosschat/toolrequests/<requestId>.json`：状态机
   `pending → approved｜denied｜refused → executed｜error｜expired`（`refused`=门自动拒，
   `denied`=审批文件显式拒绝；`refused` 亦含执行方回投 `status:"refused"` 的辞谢——一请求一结果，
-  辞谢同样是终态；显式批准可从**无结果**的 refused/denied 转入——后者写者胜）。
+  辞谢同样是终态；显式批准可从**无结果**的 refused/denied 转入——后者写者胜）。读取台账时按
+  `ToolRequestState` 集合校验 `state`，非法状态按不可读台账处理；审批写文件前还须核对当前状态属于
+  本动作允许迁移的集合，读取门不能把迁移未确认的非法状态报告为已批准。
 - **写者胜（v0.7.2 修复 B-01 ≡ C7-B1）**：门在**任意台账状态**下都重读磁盘审批文件
   （`core/toolgate.ts`）。拒绝态（refused/denied）台账 + 合法批准文件 → 门放行并把台账迁回
   approved；文件轨与工具轨（`xc_review` 代写同格式）自此完全等价。两处不重读：请求窗已关闭
@@ -504,7 +508,7 @@ payload 标注 `wake:"suppressed (approval-gate bypass guard)"`）。理由：wa
   `self-approval refused`）；args 超限→`args_too_large`；result 超限→`result_too_large`；
   伪造回投→`tool-result-rejected`。
 
-**审批文件与台账的半提交（v0.10.13）**：审批前核对 pending 回执时，台账缺失与读取失败显式区分；读取失败写 `tool-ledger-unreadable` 审计并返回 `approval_ledger_unavailable`（带 `approvalFileWritten:false`），在写审批文件之前退出。审批文件写盘成功后，若最终台账读取、条件迁移或回执迁移未能确认，返回结构化 `approval_half_committed`，载荷带 `approvalFileWritten:true`、`ledgerPendingRecovery:true` 与原台账状态；不发送成功审批回执、不写成功审计。存储恢复后按磁盘事实重试同一 approve/deny 动作，补齐台账与回执迁移；后台账读取失败仍写 `tool-ledger-unreadable` 审计，不能把半提交报告成成功。deny 可从 denied 再次迁移到 denied，覆盖审批文件并更新台账裁决人、裁决时刻、批注与回执；最终提交要求本次迁移实际发生（`requireMutation`），幂等恢复核对磁盘上的实际裁决内容，不再以未迁移的旧状态报告成功。
+**审批文件与台账的半提交（v0.10.13）**：审批前核对 pending 回执时，台账缺失与读取失败显式区分；读取失败写 `tool-ledger-unreadable` 审计并返回 `approval_ledger_unavailable`（带 `approvalFileWritten:false`），在写审批文件之前退出。审批文件写盘成功后，若最终台账读取、条件迁移或回执迁移未能确认，返回结构化 `approval_half_committed`，载荷带 `approvalFileWritten:true`、`ledgerPendingRecovery:true` 与原台账状态；不发送成功审批回执、不写成功审计。存储恢复后按磁盘事实重试同一 approve/deny 动作；后台账读取失败仍写 `tool-ledger-unreadable` 审计，不能把半提交报告成成功：仅当请求号、动作、裁决人、工具与批注相符，且批准期限与原始参数一致时，复用磁盘裁决的 `decidedAt`/`expiresAt` 补齐台账与回执，不重写审批文件。复用前必须满足 `expiresAt <= ledger.expiresAt`，越窗返回 `approval_window_exceeds_request`；原批准已过期返回 `approval_window_closed`，存储恢复不续批。deny 可从 denied 再次迁移到 denied，覆盖审批文件并更新台账裁决人、裁决时刻、批注与回执；最终提交要求本次迁移实际发生（`requireMutation`），不以未迁移的旧状态报告成功。
 
 **回投提交一致性（v0.10.12）**：`tool_result` 在团队锁内先核对收件人必须是台账
 `from`；在册但非请求人得 `recipient_mismatch`（只带 `requestId`/`expectedFrom`），不存在
@@ -574,7 +578,8 @@ v0.7 修掉该原文旁路：
   pending 态持有效审批文件的，门放行时把台账记 approved（门放行≥1 次）。
 - **写者胜（v0.7.2）**：拒绝态（denied/refused/expired）复读前也重读磁盘审批文件——持有效
   批准文件即放行并把台账迁回 approved（审计 `tool-decision approved` 附 `revivedFrom`）；
-  无文件或文件非法则沿用历史理由继续遮蔽（fail-closed 不变）。自批守卫按成员键归一化
+  无文件或文件非法则沿用历史理由继续遮蔽（fail-closed 不变）。非法台账状态按不可读处理，
+  迁移未确认时不放行、不报告 approved。自批守卫按成员键归一化
   （`approvedBy:"REQB"` 与 `reqb` 同等拒绝，`core/sanitize.ts` 同一条清洗链）。
 - 门只对 `type:"tool_request"` 生效；其他帧/chat 早返回原路径（零影响）。
 - 审批前的请求观察面统一遮蔽：线程组标题、Stop/提交摘要、停员留档预览与两处回复摘录都在截断前识别请求帧并返回固定占位 `[tool_request 审批门控帧]（审批前正文不可见）`；`xc_read` 对所有持久 `replyToExcerpt` 一律替换为中性占位 `[回复摘录已省略]`，不把旧摘录当作已安全证据。获批全文仍只由门后正文读取，不生成动态标题；既有留档不重写。
@@ -601,7 +606,7 @@ v0.7 修掉该原文旁路：
   都能收到 `approval_result{decision:"expired"}`——①被 sweeper 扫为 expired（pending/approved
   超期，§3.3 原路径）；②停在 refused/denied（门拒后始终无人批准）且窗口已关闭时，由 sweeper
   补发收尾帧（只通知、不改台账，`approvalClosedAt` 记档防重复）。
-- 清理：终态台账与审批文件保留 `TOOL_APPROVAL_KEEP_MS`（7 天，常量）后删除；邮箱帧不预清理。
+- 清理：终态台账与审批文件保留 `TOOL_APPROVAL_KEEP_MS`（7 天，常量）后删除；邮箱帧不预清理。台账与审批目录共用平台扩展名识别，Windows 上 `.JSON` 与 `.json` 同样可枚举；删除审批使用目录中的实际文件名，并核对对应台账内容与规范化路径身份。无法确定归属、台账不可读或扫描不完整时，跳过本轮审批删除。
 
 ### 11.5 威胁模型口径（v0.7 增量）
 
@@ -2199,18 +2204,19 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 
 ### 24.8 唤醒复验、组合锁与 held 静默读取
 
-- 普通消息重试在最终签票锁内重跑成员状态门，removed/failed/provisioning 等非 ready 状态拒绝，并检查新鲜的 `compactInProgressAt` 压缩标记；任一不满足都不签票、不 spawn。首次签票也在锁内复验实际信封、正文、`readAt`、`discardedAt` 与现行资格，允许沿用本轮已有租约；对 `reason:"message"` 的唤醒，ticket 可以是消息正文或当前消息的渲染摘要（watchdog 告警摘要）。watchdog 摘要票额外绑定原消息完整正文摘要（`messageBodyHash`），锁内只走完整正文摘要与预期渲染摘要双校验，正文相等不短路，首行相同而详情变化也拒绝；重试要求旧租约已释放。首次最终读板后按当前时刻重验新鲜 `compactInProgressAt`，命中时记 `member-compacting` 且不签票、不 spawn。首次与重试签票点都独立读取当前 SID 会话记录，不以未消费票缺失证明空闲；steer 签票保存 SID、成员供给身份、PID、会话状态与运行记录标识，两把锁释放后重新读取并逐项核实，目标变化或无法确认即释放租约、消费新票、保留邮箱且不终止旧 PID、不 spawn。存在新鲜活体在途票时，首次 steer 必须取得可抢占目标；未登记 PID 的启动窗口保留邮箱、不 spawn。steer 重试的早期与最终复检共用同一在途资格判据，只确认活体票据的抢占资格，不提前终止旧回合；所有跳过闸、正文复验与最终签票复验通过后，才在组合锁外执行抢占并启动新回合，不持 registry/team 锁等待优雅终止。抢占失败或无法确认时释放租约、消费新票、保留邮箱且不并发启动；回退路径以最终复读的 steer 分类为准，避免误杀已结束回合；未发起新回合（如容量不足等跳过）时旧回合保持不动。签票复验读邮箱失败时，回执的准确错误值为 `message-not-deliverable: message-reverification-failed`，并保留已落箱 `messageId`、`delivered:"mailbox"` 与该失败原因，不表示投递失败；邮箱追加阶段错误仍按原路径抛出。普通重试闸序不变。
-- `withRegistryThenTeamLocks` 入口计算一次绝对截止时刻，registry/team 进程锁与两个文件锁逐层共享剩余等待预算；团队文件锁获取成功后、执行回调前复核入口绝对截止时刻，过期则释放该锁并抛 `LockBusyError`，不迟到执行；`waitMs:0` 保持单次立即尝试语义。首次签票区分 registry 与 team 锁超时文案；team 锁超时统一保留邮箱。首次、重试与注册表锁超时回退三条签票路径统一先确认 claim 成功再签票；租约提交返回实际命中集合，零命中或部分命中时不签票并释放本次已取得的租约；已有本轮有效租约允许沿用，claim 失败不产生新票、不终止、不 spawn，签票失败释放租约。steer 的 registry 锁超时例外不再直接签票，而是在团队锁内复验目标并完成 claim 后签发；team 锁也竞争则降级邮箱。单锁语义不变。
-- held 静默读取按共享消息形状校验身份与时间字段；主 `ts` 与五个可选状态章 `deliveryClaimedAt`/`deliveredAt`/`consumedAt`/`readAt`/`discardedAt` 均须有限且 `|v| <= 8.64e15`，主 `ts` 缺失/非法或任一可选章越界计入坏行，主邮箱 `statusOnly` 同样过滤并计数，`statusOnly` 不因日期解析失败抛错。旧格式 held 的五个可选时间章显式 `null` 按未设置处理，状态渲染不出现 1970 时间戳或误报 milestones；accept 保留 `steer` 等元数据。坏行审计错误文本固定为 `invalid item shape`，不复制原始对象、正文或持久回复摘录，只保留行号与文件；主邮箱 `malformed-lines.firstError` 同样不复制正文。变更路径的 `malformed-line` 审计语义不变。
+- 普通消息重试在最终签票锁内重跑成员状态门，removed/failed/provisioning 等非 ready 状态拒绝，并检查新鲜的 `compactInProgressAt` 压缩标记；任一不满足都不签票、不 spawn。首次签票也在锁内复验实际信封、正文、`readAt`、`discardedAt` 与现行资格，允许沿用本轮已有租约；对 `reason:"message"` 的唤醒，ticket 可以是消息正文或当前消息的渲染摘要（watchdog 告警摘要）。watchdog 摘要票额外绑定原消息完整正文摘要（`messageBodyHash`），锁内只走完整正文摘要与预期渲染摘要双校验，正文相等不短路，首行相同而详情变化也拒绝；重试要求旧租约已释放。首次最终读板后按当前时刻重验新鲜 `compactInProgressAt`，命中时记 `member-compacting` 且不签票、不 spawn。首次与重试签票点都独立读取当前 SID 会话记录，不以未消费票缺失证明空闲；steer 签票保存 SID、成员供给身份、PID、会话状态与运行记录标识，两把锁释放后重新读取并逐项核实，目标变化或无法确认即释放租约、消费新票、保留邮箱且不终止旧 PID、不 spawn。存在新鲜活体在途票时，首次 steer 必须取得可抢占目标；未登记 PID 的启动窗口保留邮箱、不 spawn。steer 重试的早期与最终复检共用同一在途资格判据，只确认活体票据的抢占资格，不提前终止旧回合；所有跳过闸、正文复验与最终签票复验通过后，才在组合锁外执行抢占并启动新回合，不持 registry/team 锁等待优雅终止。抢占失败或无法确认时释放租约、消费新票、保留邮箱且不并发启动；回退路径以最终复读的 steer 分类为准，避免误杀已结束回合；未发起新回合（如容量不足等跳过）时旧回合保持不动。签票复验读邮箱失败时，回执保留已落箱 `messageId`、`delivered:"mailbox"`，`note` 以 `message-not-deliverable: message-reverification-failed` 为前缀并说明未继续签票，不表示投递失败；邮箱追加阶段错误仍按原路径抛出。默认交互式 lead 的预判读箱失败同样按邮箱降级，公开载荷保留 `messageId` 与 `receiptIds`；正常 wake 回执仍维持单消息契约，不新增 `receiptIds`。普通重试在提前复检与最终签票前都检查抢占标记，命中时保留 `inflight-nonce` 原因。普通重试闸序不变。
+- `withRegistryThenTeamLocks` 入口计算一次绝对截止时刻，registry/team 进程锁与两个文件锁逐层共享剩余等待预算；团队文件锁获取成功后、执行回调前复核入口绝对截止时刻，过期则释放该锁并抛 `LockBusyError`，不迟到执行；`waitMs:0` 保持单次立即尝试语义。首次签票区分 registry 与 team 锁超时文案；team 锁超时统一保留邮箱。首次、重试与注册表锁超时回退三条签票路径统一先确认 claim 成功再签票；租约提交返回实际命中集合，零命中或部分命中时不签票；部分命中回滚恢复命中消息在本轮前的原 `deliveryClaimedAt`，只删除本轮新盖租约，已有有效租约允许沿用。claim 失败不产生新票、不终止、不 spawn，签票失败释放租约。steer 的 registry 锁超时例外不再直接签票，而是在团队锁内复验目标并完成 claim 后签发；team 锁也竞争则降级邮箱。单锁语义不变。
+- held 静默读取按共享消息形状校验身份与时间字段；主 `ts` 与五个可选状态章 `deliveryClaimedAt`/`deliveredAt`/`consumedAt`/`readAt`/`discardedAt` 均须有限且 `|v| <= 8.64e15`，主 `ts` 缺失/非法或任一可选章越界计入坏行，主邮箱 `statusOnly` 同样过滤并计数，`statusOnly` 不因日期解析失败抛错。旧格式 held 的五个可选时间章显式 `null` 按未设置处理，状态渲染不出现 1970 时间戳或误报 milestones；accept 保留 `steer` 等元数据。坏行审计错误文本按 `invalid JSON` 与 `invalid item shape` 分类，均不复制原始对象、正文或持久回复摘录，只保留行号与文件；主邮箱 `malformed-lines.firstError` 同样不复制正文。变更路径的 `malformed-line` 审计语义不变。
 
 ### 24.9 唤醒抢占、租约与摘要复验（v0.10.13）
 
-- 并发 steer 抢占互斥：首次抢占完成或明确失败前，第二张 steer 只保留邮箱，不重复终止旧回合、不消费首张新票。抢占标记在新回合启动成功或明确失败后清除。锁外抢占复验要求成员仍为 ready；签票后停员则取消签票、释放租约并保留邮箱，不终止、不 spawn。
-- 租约提交返回实际命中消息集合；请求消息号非空但零命中或部分命中时不签票，并释放本次已取得的租约。默认交互式 lead 的预判读箱失败按落箱后降级返回 `delivered:"mailbox"`，保留 `messageId`、`receiptIds` 与 `message-reverification-failed` 原因，不继续签票，不把已落箱消息报告为投递失败。
+- 抢占标记是独立于普通票据的互斥侧文件，普通扫描不把它当票据。标记读失败或内容损坏时，按文件名关联可读 nonce；同目标、未消费且无 `wake-child-start` 启动证据时保守互斥，无关目标放行，孤立坏文件清理。标记的非空目标字段与有限 `expiresAt` 均须校验，过期按墙钟有界回收，不依赖普通票据 TTL。普通首次签票、重试前复检与重试最终签票统一检查有效抢占标记，普通唤醒保留 `inflight-nonce` 原因；抢占标记写失败完成补偿后按邮箱降级返回，保留 `messageId`/`receiptIds` 与固定子原因 `steer-target-unconfirmed: preemption-marker-write-failed`，不携带底层路径。
+- 首次与重试都在优雅终止完成后、启动替代回合前重新核对 ready、SID、`joinedAt`、`provisionedAt`、`provisionAttemptId` 与供给身份。停员、换人或供给代次变化时不启动，清理新租约与新票；回执保留旧回合已经发生的终止事实。并发抢占完成或明确失败前，后续 steer 与普通唤醒都不重复终止或启动；标记在新回合启动成功或明确失败后清除。
+- 租约提交返回实际命中消息集合；请求消息号非空但零命中或部分命中时不签票。部分命中回滚恢复原 `deliveryClaimedAt`，只删除本轮新盖租约，不撤销其它投递路径此前已有的有效租约。默认交互式 lead 的预判读箱失败按落箱后降级返回 `delivered:"mailbox"`，公开载荷保留 `messageId`、`receiptIds` 与 `message-reverification-failed` 原因，不继续签票，不把已落箱消息报告为投递失败；正常 wake 回执仍只承诺单消息 `messageId`。
 - 携带 `messageBodyHash` 的摘要票只走完整正文摘要与渲染摘要双校验，正文相等不再短路；不带该摘要的普通票保留正文相等判断。消息身份、收件人、正文、已读与作废状态仍须同时通过复验。
 
 ## 25. v0.10.13 恢复与观察边界
 
-- 过期清扫只清台账与审批文件，不清请求方邮箱历史；同号历史结果仍触发 `request_result_conflict`，过期后仍须使用新请求号。终态保留期以有限数值 `decidedAt` 为优先锚点，否则使用 `expiresAt`；锚点与保留期之和须有限且已到期才删除，损坏的终态时间字段按不可读台账处理，台账与审批文件同时保留，无法证明保留期已达的条目不删除。Windows 下清扫按大小写不敏感的规范化文件身份判定审批文件归属：非终态台账的显式 `approvalFile` 与隐含标准审批路径、终态台账的标准审批文件均受统一身份保护与保留期约束，其他平台保持精确路径比较。台账目录不可读，或存在任何 unreadable/损坏台账时，本轮跳过全部审批文件删除而不中断回投与通知；扫描完整时才清理无台账孤儿与确定超期的终态审批文件。已记结果号的 `tool_result` 重复零消息、零 `tool-executed` 审计；孤儿同文补偿可能补写带 `compensated:true` 的审计。审批清单的 `approvable:false` 请求不给出可执行批准指引，`bindingReason` 区分缺绑定、绑定不符、不安全工具标识、非法审批路径与审批文件不可读。
+- 过期清扫只清台账与审批文件，不清请求方邮箱历史；同号历史结果仍触发 `request_result_conflict`，过期后仍须使用新请求号。终态保留期以有限数值 `decidedAt` 为优先锚点，否则使用 `expiresAt`；锚点与保留期之和须有限且已到期才删除，损坏的终态时间字段按不可读台账处理，台账与审批文件同时保留，无法证明保留期已达的条目不删除。Windows 下台账与审批目录共用大小写不敏感的扩展名识别，`.JSON` 与 `.json` 都可枚举；审批删除使用实际文件名，并按台账内容与规范化路径身份核对归属。非终态台账的显式 `approvalFile` 与隐含标准审批路径、终态台账的标准审批文件均受统一身份保护与保留期约束，其他平台保持精确路径比较。台账目录不可读，或存在任何 unreadable/损坏台账时，本轮跳过全部审批文件删除而不中断回投与通知；扫描完整时才清理无台账孤儿与确定超期的终态审批文件。已记结果号的 `tool_result` 重复零消息、零 `tool-executed` 审计；孤儿同文补偿可能补写带 `compensated:true` 的审计。审批清单的 `approvable:false` 请求不给出可执行批准指引，`bindingReason` 区分缺绑定、绑定不符、不安全工具标识、非法审批路径与审批文件不可读。
 - 首次压缩签票与读箱均以完整对象身份为准；首次签票的目标复验、票据签发与租约盖章共用 registry→team 临界区，普通消息重试最终签票也在该临界区重跑成员状态与新鲜压缩标记门；检查点请求文案明确完成状态拉取式，不等待额外完成通知。补醒只使用可信基线与当前对象的合格新到消息。
 - 观察面读邮箱不写 `malformed-lines`/`frame-rejected` 审计，坏行与拒帧计数只在本次结果内披露；观察模式只关闭本次读取的修复与审计副作用，不改变显式变更、修复动作或进程台账的既有写入；team/panel 的派生缓存仍按第 5 节披露。
