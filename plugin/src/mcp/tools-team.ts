@@ -42,9 +42,9 @@ import { bootstrapTimeoutFromEnv, provisionMember, ProvisionError, ProvisionSupe
 import { COMPACT_IN_PROGRESS_STALE_MS, compactMemberSession, type CompactOutcome } from "../engine/compact.js";
 import { engineHolderIsHeadless } from "../core/config.js";
 import { LOCK_WAIT_MS, LockBusyError, SessionTurnBusyError, pidAlive, withRegistryThenTeamLocks, withSessionTurnLock, withTeamLock } from "../core/lock.js";
-import { logEngineEvent } from "../core/log.js";
+import { logEngineEvent, logEngineEventChecked } from "../core/log.js";
 import { toolRequestObservationMask } from "../core/mail-summary.js";
-import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, mutateMailbox, readMailbox, readMailboxStrict, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
+import { appendMailbox, appendMailboxLocked, classifyFrame, createMessage, isCurrentMail, mutateMailbox, readMailbox, readMailboxStrict, readUnreadMailbox, urgentFirst } from "../core/mailbox.js";
 import { bindName, readNames, readSession, readSessionWitness, writeSession } from "../core/registry.js";
 import { sanitizeKey, validateMemberName } from "../core/sanitize.js";
 import { clearBlockedMarkers, getTask, leadKeyOf, memberOpenTasks, newTeamState, orderedExecutingTasks, prepareUnclaimedRepoolLocked, readTeam, sortTasksForBoard, transitionTask, unblockTask, writeTeam, provisionStaleAfterMs, sweepStaleProvisioningLocked, memberAddSoftBudgetFromEnv } from "../core/teamstate.js";
@@ -3082,6 +3082,31 @@ type CompactCatchUpResult = {
   residualMarkClear?: "cleared" | "not-cleared" | "failed" | "not-needed";
 };
 
+async function compactWindowMessages(
+  stateRoot: string,
+  teamId: string,
+  toAgentKey: string,
+  baselineUnreadIds: ReadonlySet<string> | undefined,
+  excludeIds: ReadonlySet<string>,
+): Promise<{ ids: string[]; unknown: boolean; error?: string }> {
+  if (baselineUnreadIds === undefined) return { ids: [], unknown: true };
+  try {
+    const team = await readTeam(stateRoot, teamId);
+    if (team === undefined) return { ids: [], unknown: true, error: "团队板缺失，无法确认窗口消息" };
+    const ids = (await readUnreadMailbox(stateRoot, teamId, toAgentKey))
+      .filter((message) => {
+        if (baselineUnreadIds.has(message.id) || excludeIds.has(message.id) || !isCurrentMail(team, message)) return false;
+        const frame = classifyFrame(message.content);
+        // Transfer requests/results are pull-only and must never trigger a wake.
+        return frame.kind === "chat" || (frame.frameType !== "tool_request" && frame.frameType !== "tool_result");
+      })
+      .map((message) => message.id);
+    return { ids, unknown: false };
+  } catch (error) {
+    return { ids: [], unknown: true, error: String(error instanceof Error ? error.message : error) };
+  }
+}
+
 async function catchUpWakeAfterCompact(
   stateRoot: string,
   teamId: string,
@@ -3089,7 +3114,7 @@ async function catchUpWakeAfterCompact(
   toSessionId: string,
   workspace: string,
   env: NodeJS.ProcessEnv,
-  baselineUnreadIds: ReadonlySet<string>,
+  baselineUnreadIds: ReadonlySet<string> | undefined,
   excludeIds: ReadonlySet<string>,
   finishedNote: string,
   byAgentKey: string,
@@ -3126,9 +3151,15 @@ async function catchUpWakeAfterCompact(
   }
   let arrivedIds: string[];
   try {
-    arrivedIds = (await readUnreadMailbox(stateRoot, teamId, toAgentKey))
-      .map((m) => m.id)
-      .filter((id) => !baselineUnreadIds.has(id) && !excludeIds.has(id));
+    const window = await compactWindowMessages(stateRoot, teamId, toAgentKey, baselineUnreadIds, excludeIds);
+    if (window.unknown) {
+      return { messageIds: [], delivered: "mailbox", residualMarkClear,
+        warning: [clearWarning, baselineUnreadIds === undefined
+          ? "压缩前未读基线读取失败，无法确认窗口新消息；未补唤醒，需自行查收未读（xc_read({scope:\"inbox\"})）。"
+          : `无法读取成员邮箱或团队板以确认压缩窗口消息${window.error !== undefined ? `（${window.error}）` : ""}；未补唤醒，需自行查收未读。`]
+          .filter((part): part is string => part !== undefined).join("；") };
+    }
+    arrivedIds = window.ids;
   } catch {
     return { messageIds: [], delivered: "mailbox", residualMarkClear,
       warning: [clearWarning, "无法读取成员邮箱以确认压缩窗口消息；未补唤醒，需自行查收未读。"]
@@ -3535,46 +3566,50 @@ export async function handleTeamCompact(
     const instructions = buildCompactInstructions(args.note, args.force);
     // 评审 F7：压缩前邮箱未读基线——结束后超出基线的未读 = 压缩窗口内到达的消息
     // （其唤醒被标记闸跳过、只入箱），由补唤醒机制补偿（见 catchUpWakeAfterCompact）。
-    let baselineUnreadIds: ReadonlySet<string>;
+    let resumePendingAuditWarning: string | undefined;
+    let baselineUnreadIds: ReadonlySet<string> | undefined;
     try {
       baselineUnreadIds = new Set((await readUnreadMailbox(stateRoot, me.teamId, key)).map((m) => m.id));
     } catch {
-      baselineUnreadIds = new Set<string>(); // 读失败按空基线（宁多补醒一次，不漏）
+      baselineUnreadIds = undefined; // Unknown baseline must not turn old unread into new arrivals.
+      resumePendingAuditWarning = "压缩前未读基线读取失败；未自动补唤醒，需自行查收未读（xc_read({scope:\"inbox\"})）。";
     }
     const operationId = randomUUID();
-    let resumePendingAuditWarning: string | undefined;
     const recordResumePendingBeforeClear = async (): Promise<void> => {
       let messageIds: string[] | null = null;
-      try {
-        messageIds = (await readUnreadMailbox(stateRoot, me.teamId, key))
-          .map((message) => message.id)
-          .filter((id) => !baselineUnreadIds.has(id));
-      } catch (error) {
-        resumePendingAuditWarning = `补醒前未能读取窗口消息：${String(error instanceof Error ? error.message : error)}；仍记录待补醒操作，需拉取邮箱核对。`;
+      if (baselineUnreadIds === undefined) {
+        messageIds = [];
+      } else {
+        try {
+          messageIds = (await readUnreadMailbox(stateRoot, me.teamId, key))
+            .map((message) => message.id)
+            .filter((id) => !baselineUnreadIds.has(id));
+        } catch (error) {
+          resumePendingAuditWarning = `补醒前未能读取窗口消息：${String(error instanceof Error ? error.message : error)}；仍记录待补醒操作，需拉取邮箱核对。`;
+        }
       }
-      try {
-        // This record precedes mark clearing, so a crash before catch-up wake
-        // still leaves the operation identity, target and unread baseline observable.
-        await logEngineEvent(stateRoot, {
-          event: "member-compact-resume-pending", teamId: me.teamId, to: key,
-          sessionId: target.sessionId, compactOperationId: operationId,
-          messageIds, baselineUnreadIds: [...baselineUnreadIds], compactTarget: target,
-        });
-      } catch (error) {
-        resumePendingAuditWarning = `压缩补醒义务未能写入审计：${String(error instanceof Error ? error.message : error)}；若进程中断，只能通过邮箱未读恢复。`;
+      const written = await logEngineEventChecked(stateRoot, {
+        event: "member-compact-resume-pending", teamId: me.teamId, to: key,
+        sessionId: target.sessionId, compactOperationId: operationId,
+        messageIds, baselineUnreadIds: baselineUnreadIds === undefined ? null : [...baselineUnreadIds], compactTarget: target,
+      });
+      if (!written.ok) {
+        resumePendingAuditWarning = `压缩补醒义务未能写入审计：${written.error}；若进程中断，只能通过邮箱未读恢复。`;
       }
     };
     const finishResumeRecovery = async (
       result: CompactCatchUpResult | undefined,
       objectCheck: "current" | "changed" | "unknown",
     ): Promise<void> => {
+      const warning = [result?.warning, resumePendingAuditWarning]
+        .filter((part): part is string => part !== undefined && part !== "").join("；");
       await logEngineEvent(stateRoot, {
         event: "member-compact-resume-finished", teamId: me.teamId, to: key,
         sessionId: target.sessionId, compactOperationId: operationId,
         messageIds: result?.messageIds ?? [], wakeAttempted: result !== undefined && result.messageIds.length > 0,
         delivered: result?.delivered ?? "mailbox", objectCheck,
         ...(result?.residualMarkClear !== undefined ? { residualMarkClear: result.residualMarkClear } : {}),
-        ...(result?.warning !== undefined ? { warning: result.warning } : {}),
+        ...(warning !== "" ? { warning } : {}),
       });
     };
     let markedAt = 0;
@@ -3727,7 +3762,7 @@ export async function handleTeamCompact(
     // Completion is pull-only: the compact result, token counts and operation
     // identity are returned below; no mailbox write can lose that committed fact.
     const warnings: string[] = resumePendingAuditWarning !== undefined ? [resumePendingAuditWarning] : [];
-    let objectCheck: "current" | "changed" | "unknown" = "current";
+    let objectCheck: "current" | "changed" | "unknown" = objectChanged ? "changed" : "current";
     const operation = operationSnapshot;
     if (clearFailed) {
       objectCheck = await compactObjectStatus(stateRoot, me.teamId, target, operationId, markedAt, false);

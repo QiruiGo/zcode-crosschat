@@ -72,19 +72,24 @@ export function auditDegradationWarning(stateRoot: string): string | undefined {
  * v0.5.2（故障注-3 修复）：写失败不再完全无声——记入进程内降级台账
  * （工具面据此披露）；写成功即清除该状态根的降级记录（恢复自动复明）。
  */
-export async function logEngineEvent(stateRoot: string, event: EngineEvent): Promise<void> {
+export type EngineEventWriteResult = { ok: true } | { ok: false; error: string };
+
+/** Best-effort audit write that also reports this individual append's outcome. */
+export async function logEngineEventChecked(stateRoot: string, event: EngineEvent): Promise<EngineEventWriteResult> {
   const key = resolve(stateRoot);
   try {
     await mkdir(logsDir(stateRoot), { recursive: true });
     const { event: name, ...fields } = event;
     await appendJsonl(engineLogFile(stateRoot), [JSON.stringify({ ts: Date.now(), event: name, ...fields })]);
     degradations.delete(key);
+    return { ok: true };
   } catch (error) {
     const now = Date.now();
     const previous = degradations.get(key);
+    const message = error instanceof Error ? error.message : String(error);
     degradations.set(key, {
       file: engineLogFile(stateRoot),
-      error: previous?.error ?? (error instanceof Error ? error.message : String(error)),
+      error: previous?.error ?? message,
       dropped: (previous?.dropped ?? 0) + 1,
       firstFailureAt: previous?.firstFailureAt ?? now,
       lastFailureAt: now,
@@ -94,5 +99,10 @@ export async function logEngineEvent(stateRoot: string, event: EngineEvent): Pro
       const oldest = degradations.keys().next();
       if (!oldest.done) degradations.delete(oldest.value);
     }
+    return { ok: false, error: message };
   }
+}
+
+export async function logEngineEvent(stateRoot: string, event: EngineEvent): Promise<void> {
+  await logEngineEventChecked(stateRoot, event);
 }

@@ -9,6 +9,9 @@ import { writeSession } from "../core/registry.js";
 import { readTeam, writeTeam } from "../core/teamstate.js";
 import { appendMailbox, createMessage, readMailbox } from "../core/mailbox.js";
 import { attemptWake } from "../engine/wake.js";
+import { compactMemberSession } from "../engine/compact.js";
+import { engineLogFile } from "../core/paths.js";
+import { readJsonl } from "../core/jsonl.js";
 import type { TeamMember, TeamState } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
 
@@ -103,6 +106,24 @@ async function compact(): Promise<{ result: ToolResult; payload: Record<string, 
 }
 
 describe("compact object binding after completion notice", () => {
+  it("keeps finished objectCheck changed when the clear step already observed a replacement", async () => {
+    vi.mocked(compactMemberSession).mockImplementationOnce(async () => {
+      const current = (await readTeam(stateRoot, "default"))!;
+      current.members.find((row) => row.key === "worker")!.sessionId = "sess_worker_replaced";
+      await writeTeam(stateRoot, current);
+      return { preCompactTokenCount: 7, postCompactTokenCount: 3, durationMs: 1 };
+    });
+    const { result, payload } = await compact();
+    expect(result.isError).toBeFalsy();
+    expect(payload["objectChanged"]).toBe(true);
+    const events = await readJsonl<Record<string, unknown>>(engineLogFile(stateRoot), (value): value is Record<string, unknown> =>
+      typeof value === "object" && value !== null && !Array.isArray(value));
+    const operationEvents = events.filter((event) => event["compactOperationId"] === payload["compactOperationId"]);
+    expect(operationEvents.find((event) => event["event"] === "member-compact-resume-finished")?.["objectCheck"]).toBe("changed");
+    expect(operationEvents.find((event) => event["event"] === "member-compacted")?.["objectChanged"]).toBe(true);
+    expect(attemptWake).not.toHaveBeenCalled();
+  });
+
   it.each(["different-sid", "same-sid-new-supply"] as const)("does not catch up after the target becomes %s once the notice lock is released", async (mode) => {
     windowFault.mode = mode;
     const { result, payload, text } = await compact();
@@ -115,5 +136,10 @@ describe("compact object binding after completion notice", () => {
     const mailbox = await readMailbox(stateRoot, "default", "worker");
     expect(mailbox).toHaveLength(1);
     expect(mailbox.some((message) => message.content.includes("你的上下文已被主控"))).toBe(false);
+    const events = await readJsonl<Record<string, unknown>>(engineLogFile(stateRoot), (value): value is Record<string, unknown> =>
+      typeof value === "object" && value !== null && !Array.isArray(value));
+    const operationEvents = events.filter((event) => event["compactOperationId"] === payload["compactOperationId"]);
+    expect(operationEvents.find((event) => event["event"] === "member-compact-resume-finished")?.["objectCheck"]).toBe("changed");
+    expect(operationEvents.find((event) => event["event"] === "member-compacted")?.["objectChanged"]).toBe(true);
   });
 });

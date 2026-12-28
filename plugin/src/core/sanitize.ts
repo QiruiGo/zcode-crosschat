@@ -264,6 +264,34 @@ export function scanTextSecrets(text: string): TextSecretMatch[] {
   return matches;
 }
 
+/** Extract detected credential values without broadening free-text detection. */
+export function scanTextSecretValues(text: string): string[] {
+  return scanTextSecrets(text).map((match) => {
+    const raw = text.slice(match.start, match.end);
+    if (match.ruleId.startsWith("assignment-")) {
+      const separator = raw.search(/[:=]/);
+      return separator < 0 ? raw : raw.slice(separator + 1).replace(/^[\s"']+/, "");
+    }
+    if (match.ruleId === "bearer-token") {
+      return raw.replace(/^.*?\bBearer\s+/i, "");
+    }
+    return raw;
+  }).filter((value) => value !== "");
+}
+
+/**
+ * Conservative path-only masking. Unlike free text, credential shapes in a
+ * filename may follow another word character (for example an underscore).
+ */
+export function maskPathSecrets(text: string): string {
+  return text
+    .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g, "[redacted]")
+    .replace(/((?<![A-Za-z0-9])(?:[a-z][a-z0-9]*_)*(?:api_key|secret|token|password)\s*["']?\s*[:=]\s*["']?)([^"'\s,;}&]{6,})/gi, (_match, prefix: string, value: string) => {
+      const extension = value.match(/\.([A-Za-z0-9]{1,8})$/)?.[0] ?? "";
+      return `${prefix}[redacted]${extension}`;
+    });
+}
+
 /** Mask credential-shaped spans while preserving surrounding diagnostic text. */
 export function maskTextSecrets(text: string): string {
   let masked = "";

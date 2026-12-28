@@ -9,6 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { DOCTOR_ACTION_SHAPE } from "./server.js";
 import { registerDoctorTool, renderSecretScanText, runSecretScan, secretScanToolResult } from "./doctor-tool.js";
+import { maskPathSecrets, scanTextSecretValues } from "../core/sanitize.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -112,6 +113,80 @@ describe("xc_doctor secret-scan", () => {
     expect(structured.stoppedAt.file).toBe("[redacted].txt");
     for (const value of [secret, skippedName, stoppedName]) expect(returned).not.toContain(value);
     expect(returned).toContain("state/[redacted].txt:1:1");
+  });
+
+  it("masks a detected credential embedded after an underscore in a filename", async () => {
+    const stateRoot = tempDir("xc-secret-embedded-");
+    const peerRoot = tempDir("xc-secret-embedded-peer-");
+    const secret = "sk-" + "A1b2".repeat(8);
+    writeFileSync(join(stateRoot, `copy_${secret}.txt`), `${secret}\n`);
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.hits[0]!.maskedPreview).toContain("[redacted:");
+    expect(report.hits[0]!.maskedPreview).not.toContain(secret);
+    const returned = secretScanToolResult(report);
+    const textBlocks = returned.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+    const structured = JSON.parse((returned.content[1] as { text: string }).text);
+    for (const output of [textBlocks, JSON.stringify(structured.hits[0])]) expect(output).not.toContain(secret);
+    expect(structured.hits[0].file).toBe("copy_[redacted].txt");
+  });
+
+  it("masks a detected assignment value embedded in a numeric-prefixed filename", async () => {
+    const stateRoot = tempDir("xc-secret-assignment-path-");
+    const peerRoot = tempDir("xc-secret-assignment-path-peer-");
+    const secret = "abc" + "123456789";
+    writeFileSync(join(stateRoot, `2026_token=${secret}.txt`), `token=${secret}\n`);
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.hits[0]!.ruleId).toBe("assignment-token");
+    const returned = secretScanToolResult(report);
+    const blocks = returned.content.map((block) => block.text);
+    for (const output of blocks) expect(output).not.toContain(secret);
+    expect(JSON.parse(blocks[1]!).hits[0].file).toBe("2026_token=[redacted].txt");
+  });
+
+  it("masks the actual bearer value embedded in a filename", async () => {
+    const stateRoot = tempDir("xc-secret-bearer-path-");
+    const peerRoot = tempDir("xc-secret-bearer-path-peer-");
+    const secret = "abc" + "123456789";
+    const body = `Authorization: Bearer ${secret}`;
+    expect(scanTextSecretValues(body)).toEqual([secret]);
+    writeFileSync(join(stateRoot, `copy_${secret}.txt`), body);
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.hits[0]!.ruleId).toBe("bearer-token");
+    const blocks = secretScanToolResult(report).content.map((block) => block.text);
+    for (const output of blocks) expect(output).not.toContain(secret);
+    expect(JSON.parse(blocks[1]!).hits[0].file).toBe("copy_[redacted].txt");
+  });
+
+  it("masks a detected value repeated as plain text before the first hit", async () => {
+    const stateRoot = tempDir("xc-secret-preview-repeat-");
+    const peerRoot = tempDir("xc-secret-preview-repeat-peer-");
+    const secret = "abc" + "123456789";
+    writeFileSync(join(stateRoot, "probe.txt"), `value ${secret} token=${secret}`);
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.hits[0]!.maskedPreview).not.toContain(secret);
+    for (const block of secretScanToolResult(report).content) expect(block.text).not.toContain(secret);
+  });
+
+  it.each(["skipped", "stopped"] as const)("masks assignment-shaped %s paths without scanning their contents", async (mode) => {
+    const stateRoot = tempDir("xc-secret-unscanned-path-");
+    const peerRoot = tempDir("xc-secret-unscanned-path-peer-");
+    const secret = "abc" + "123456789";
+    writeFileSync(join(stateRoot, `2026_token=${secret}.txt`), "clean contents");
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot }, {
+      maxFileBytes: 5, maxFiles: mode === "stopped" ? 0 : 2, maxTotalBytes: 1024,
+    });
+    expect(report.hitCount).toBe(0);
+    const blocks = secretScanToolResult(report).content.map((block) => block.text);
+    for (const output of blocks) expect(output).not.toContain(secret);
+    const structured = JSON.parse(blocks[1]!);
+    expect(mode === "skipped" ? structured.skipped[0].file : structured.stoppedAt.file).not.toContain(secret);
+  });
+
+  it("does not treat ordinary hyphenated filenames as credential shapes", () => {
+    for (const file of ["ta" + "sk-" + "1234567890123456.txt", "ri" + "sk-" + "assessment-20260101.json", "di" + "sk-" + "usage-report-2026-01.txt"]) {
+      expect(maskPathSecrets(file)).toBe(file);
+    }
+    expect(maskPathSecrets("copy_" + "sk-" + "A1b2".repeat(8) + ".txt")).toBe("copy_[redacted].txt");
   });
 
   it.each([

@@ -141,6 +141,9 @@ describe("故障注-1 陈旧 .bak 回滚（FI-1 二番战）", () => {
     expect(statusText).toContain("WARNING board/receipt contradiction");
     expect(statusText).toContain("rolled back");
 
+    // Observation discloses recovery without writing audit or process notices.
+    expect(teamRecoveryWarning(stateRoot, "default")).toBeUndefined();
+
     // xc_claim：回滚任务不再可被静默重新认领（红队 FI-1e 的判定面）
     const claim = await core.xc_claim({ taskId: t1 }, "conn-b");
     expect(claim.isError).toBe(true);
@@ -148,7 +151,7 @@ describe("故障注-1 陈旧 .bak 回滚（FI-1 二番战）", () => {
     expect(err.error).toBe("rollback_conflict");
     expect(err.message).toContain("holds a completed receipt");
 
-    // 审计：恢复事件带回滚明细
+    // Mutation path: claim performs repair reading and records audit + process notice.
     const events = await engineEvents();
     const recovered = events.find((e) => e["event"] === "team-state-recovered");
     expect(recovered).toBeDefined();
@@ -182,7 +185,10 @@ describe("故障注-1 陈旧 .bak 回滚（FI-1 二番战）", () => {
   it("真源被 writeTeam 重写后恢复披露清除；矛盾披露按磁盘态持续到回执链一致", async () => {
     const { t1 } = await seedCompletedThenClaimed();
     await injectStaleBackup(t1);
-    await core.xc_status({}, "conn-a"); // 触发恢复 + 台账
+    await core.xc_status({}, "conn-a"); // Observation only: no process recovery ledger.
+    expect(teamRecoveryWarning(stateRoot, "default")).toBeUndefined();
+    const conflict = await core.xc_claim({ taskId: t1 }, "conn-b");
+    expect((payloadOf(conflict) as { error: string }).error).toBe("rollback_conflict");
     expect(teamRecoveryWarning(stateRoot, "default")).toBeDefined();
 
     // 任意变更工具落盘（writeTeam）→ 恢复披露清除
@@ -274,7 +280,7 @@ describe("故障注-3 审计不可写降级披露（FI-3 二番战）", () => {
     await rm(engineLogFile(stateRoot), { force: true });
     await mkdir(engineLogFile(stateRoot), { recursive: true });
 
-    const degraded = await core.xc_status({}, "conn-a");
+    const degraded = await core.xc_dispatch({ to: "b", title: "audit unavailable", prompt: "p" }, "conn-a");
     expect(degraded.isError).toBeUndefined(); // 业务不受影响（fail-open 方向）
     expect(degraded.content.length).toBe(3); // 末尾多一个告警块
     const last = degraded.content[degraded.content.length - 1];
@@ -283,7 +289,7 @@ describe("故障注-3 审计不可写降级披露（FI-3 二番战）", () => {
 
     // 恢复后告警消失
     await rm(engineLogFile(stateRoot), { recursive: true });
-    const recovered = await core.xc_status({}, "conn-a");
+    const recovered = await core.xc_dispatch({ to: "b", title: "audit restored", prompt: "p" }, "conn-a");
     expect(recovered.content).toHaveLength(2);
   });
 });

@@ -112,8 +112,7 @@ export function lastTeamRecoveryNotice(stateRoot: string, teamId: string): TeamR
  * v0.5.2（故障注-1 修复）：备份恢复的工具面告警行（undefined = 无）。
  * 有回滚矛盾时明示「已完成工作被退回」，无矛盾时仅提示验证任务板。
  */
-export function teamRecoveryWarning(stateRoot: string, teamId: string): string | undefined {
-  const notice = lastTeamRecoveryNotice(stateRoot, teamId);
+export function teamRecoveryWarningForNotice(notice: TeamRecoveryNotice | undefined): string | undefined {
   if (notice === undefined) return undefined;
   if (notice.rolledBackTaskIds.length > 0) {
     return (
@@ -127,6 +126,11 @@ export function teamRecoveryWarning(stateRoot: string, teamId: string): string |
     `WARNING team state was recovered from the last-known-good backup (${notice.defect}); `
     + 'verify the task board matches what members actually did.'
   );
+}
+
+/** Process-ledger wrapper retained for mutation-path consumers. */
+export function teamRecoveryWarning(stateRoot: string, teamId: string): string | undefined {
+  return teamRecoveryWarningForNotice(lastTeamRecoveryNotice(stateRoot, teamId));
 }
 
 /**
@@ -202,29 +206,42 @@ async function preserveCorruptTeamFile(stateRoot: string, teamId: string, raw: s
  * 本函数从不写主文件：持锁的变更路径随后 writeTeam 自然把磁盘治好。
  */
 export async function readTeam(stateRoot: string, teamId: string): Promise<TeamState | undefined> {
-  return readTeamInternal(stateRoot, teamId, !teamObservation.getStore());
+  return (await readTeamInternal(stateRoot, teamId, !teamObservation.getStore())).state;
 }
 
 /** Observation-only read: use a valid backup without preserving, repairing or auditing it. */
 export async function readTeamForObservation(stateRoot: string, teamId: string): Promise<TeamState | undefined> {
+  return readTeamInternal(stateRoot, teamId, false).then((result) => result.state);
+}
+
+export interface TeamObservationResult {
+  state: TeamState | undefined;
+  recovery?: TeamRecoveryNotice;
+}
+
+/** Return recovery evidence with this read, never inherited from another observation. */
+export async function readTeamObservation(stateRoot: string, teamId: string): Promise<TeamObservationResult> {
   return readTeamInternal(stateRoot, teamId, false);
 }
 
-async function readTeamInternal(stateRoot: string, teamId: string, repair: boolean): Promise<TeamState | undefined> {
+async function readTeamInternal(stateRoot: string, teamId: string, repair: boolean): Promise<TeamObservationResult> {
   const file = teamFile(stateRoot, teamId);
   let raw: string;
   try {
     raw = await readFile(file, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (repair) recoveryNotices.delete(recoveryNoticeKey(stateRoot, teamId));
+      return { state: undefined };
+    }
     throw error;
   }
   const primary = parseTeamText(raw, teamId);
   if (primary.state !== undefined) {
     // v0.10.3：本次读的是健康主文件（不是 .bak 回退）。清掉本进程可能残留的旧
     // 恢复告警，避免其它进程修好真源后看门狗仍永久 fail-closed。
-    recoveryNotices.delete(recoveryNoticeKey(stateRoot, teamId));
-    return primary.state;
+    if (repair) recoveryNotices.delete(recoveryNoticeKey(stateRoot, teamId));
+    return { state: primary.state };
   }
 
   // 真源损坏：尝试 last-known-good 镜像自愈。
@@ -249,14 +266,16 @@ async function readTeamInternal(stateRoot: string, teamId: string, repair: boole
         backup.state.members.map((member) => member.key),
         backup.state.tasks,
       );
-      recoveryNotices.set(recoveryNoticeKey(stateRoot, teamId), {
+      const recovery: TeamRecoveryNotice = {
         teamId,
         defect: primary.defect ?? 'unparseable',
         backup: backupPath,
         at: Date.now(),
         rolledBackTaskIds,
-      });
+      };
       if (repair) {
+        // Only repair reads update the process ledger; observations return local evidence.
+        recoveryNotices.set(recoveryNoticeKey(stateRoot, teamId), recovery);
         await preserveCorruptTeamFile(stateRoot, teamId, raw);
         await logEngineEvent(stateRoot, {
           event: 'team-state-recovered',
@@ -268,7 +287,7 @@ async function readTeamInternal(stateRoot: string, teamId: string, repair: boole
             : {}),
         });
       }
-      return backup.state;
+      return { state: backup.state, recovery };
     }
   }
   if (repair) {

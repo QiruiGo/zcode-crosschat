@@ -14,6 +14,21 @@ import type { TeamState } from '../core/types.js';
 import type { ToolDeps } from './core.js';
 
 const effects = vi.hoisted(() => ({ compact: vi.fn(), wake: vi.fn() }));
+const auditFault = vi.hoisted(() => ({ failPending: false, failed: false }));
+vi.mock('../core/jsonl.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../core/jsonl.js')>();
+  return {
+    ...actual,
+    appendJsonl: async (...args: Parameters<typeof actual.appendJsonl>) => {
+      if (auditFault.failPending && args[1].some((line) => line.includes('"event":"member-compact-resume-pending"'))) {
+        auditFault.failPending = false;
+        auditFault.failed = true;
+        throw new Error('injected pending audit write failure');
+      }
+      return actual.appendJsonl(...args);
+    },
+  };
+});
 const fault = vi.hoisted(() => ({
   mode: 'none' as 'none' | 'write' | 'lock' | 'uncheckable', remaining: 0, armed: false, failClearRead: false,
   replaceBeforeRetry: false, retryReadCount: 0, observePreClear: false, pendingAtClear: [] as Array<Record<string, unknown>>,
@@ -115,6 +130,8 @@ beforeEach(async () => {
     sessionId: 'sid-lead', role: 'peer', boundAt: Date.now(),
   });
   effects.compact.mockReset();
+  auditFault.failPending = false;
+  auditFault.failed = false;
   effects.wake.mockReset();
   effects.wake.mockResolvedValue({ delivered: 'wake', startConfirmed: true });
 });
@@ -146,6 +163,21 @@ async function runCompact(): Promise<{ result: Awaited<ReturnType<typeof callToo
 }
 
 describe('compact failure clear object recheck', () => {
+  it('retains a one-time pending audit failure after later audit writes succeed', async () => {
+    await seedCheckpoint();
+    effects.compact.mockResolvedValue({ preCompactTokenCount: 10, postCompactTokenCount: 5 });
+    auditFault.failPending = true;
+    const { result, payload } = await runCompact();
+    expect(auditFault.failed).toBe(true);
+    expect(result.isError).toBeFalsy();
+    expect(payload['warnings']).toEqual([expect.stringContaining('补醒义务未能写入审计')]);
+    const logged = await events();
+    expect(logged.some((event) => event['event'] === 'member-compact-resume-pending')).toBe(false);
+    expect(logged.find((event) => event['event'] === 'member-compact-resume-finished')?.['warning'])
+      .toEqual(expect.stringContaining('补醒义务未能写入审计'));
+    expect(logged.some((event) => event['event'] === 'member-compacted')).toBe(true);
+  });
+
   it('freezes the pre-checkpoint supply identity before taking the mark', async () => {
     await seedCheckpoint();
     let injected = false;

@@ -87,6 +87,26 @@ describe("timeline read-only observation", () => {
     expect(payloadOf(observed)["stateRecovery"]).toBeUndefined();
   });
 
+  it("a missing primary does not inherit a prior observation recovery notice", async () => {
+    await mkdir(dirname(teamFile(stateRoot, "default")), { recursive: true });
+    const healthy = JSON.stringify(newTeamState({ teamId: "default", founderKey: "lead", now: 1 }));
+    await writeFile(teamFile(stateRoot, "default"), "{bad\n");
+    await writeFile(teamBackupFile(stateRoot, "default"), healthy);
+    expect(payloadOf(await view({ view: "team" }))["stateRecovery"]).toBeDefined();
+    await rm(teamFile(stateRoot, "default"));
+    const observed = await view({ view: "team" });
+    expect(payloadOf(observed)["stateRecovery"]).toBeUndefined();
+    expect(textOf(observed)).not.toContain("recovered from");
+  });
+
+  it.each(["team", "status"] as const)("%s observation does not append a status audit", async (viewName) => {
+    await mkdir(dirname(teamFile(stateRoot, "default")), { recursive: true });
+    await writeFile(teamFile(stateRoot, "default"), JSON.stringify(newTeamState({ teamId: "default", founderKey: "lead", now: 1 })));
+    const result = await view({ view: viewName });
+    expect(result.isError).toBeUndefined();
+    await expect(readFile(join(stateRoot, "logs", "engine.jsonl"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it.each(["team", "status", "panel"] as const)("%s observes a valid backup without repairing or auditing", async (viewName) => {
     await mkdir(dirname(teamFile(stateRoot, "default")), { recursive: true });
     await writeFile(teamFile(stateRoot, "default"), "{bad\n");

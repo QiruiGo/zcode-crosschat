@@ -23,6 +23,7 @@ import { createToolCore, type ToolDeps } from "./core.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
 import { appendMailbox, createMessage } from "../core/mailbox.js";
 import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
+import { teamBackupFile, teamCorruptFile, teamFile, engineLogFile } from "../core/paths.js";
 import type { Task, TeamMember, TeamState } from "../core/types.js";
 import type { ToolResult } from "./protocol.js";
 
@@ -141,6 +142,21 @@ function renderLineOf(res: ToolResult): string {
 
 // ---------------------------------------------------------------------------
 describe("xc_read scope=handoff：路由与前置闸", () => {
+  it("reads a corrupt primary from backup without preserving or auditing it", async () => {
+    await seedTeam();
+    bind("alice", "conn-alice");
+    const raw = await readFile(teamFile(stateRoot, "default"), "utf8");
+    await writeFile(teamFile(stateRoot, "default"), raw.slice(0, 30), "utf8");
+    const before = await readFile(teamBackupFile(stateRoot, "default"), "utf8");
+    const res = await handoff({}, "conn-alice");
+    expect(res.isError).toBeUndefined();
+    expect((payloadOf(res) as { stateRecovery?: unknown }).stateRecovery).toBeDefined();
+    expect(textOf(res)).toContain("recovered from the last-known-good backup");
+    await expect(readFile(teamCorruptFile(stateRoot, "default"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(teamBackupFile(stateRoot, "default"), "utf8")).toBe(before);
+  });
+
   it("shape 接受 handoff（含 id 收窄）；路由到接手包", async () => {
     expect(z.object(ReadShape).safeParse({ scope: "handoff" }).success).toBe(true);
     expect(z.object(ReadShape).safeParse({ scope: "handoff", id: "t-1" }).success).toBe(true);

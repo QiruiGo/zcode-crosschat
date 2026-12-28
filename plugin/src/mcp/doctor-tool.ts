@@ -25,7 +25,7 @@ import { engineLogFile, sessionsDir } from "../core/paths.js";
 import { readSession } from "../core/registry.js";
 import { readTimelineTailWindow } from "../core/timeline.js";
 import { DEFAULT_TEAM_ID } from "../core/types.js";
-import { maskTextSecrets, scanTextSecrets } from "../core/sanitize.js";
+import { maskPathSecrets, maskTextSecrets, scanTextSecrets, scanTextSecretValues } from "../core/sanitize.js";
 import { peerRootFromEnv } from "../core/peerdir.js";
 import {
   capacityCacheFile,
@@ -546,23 +546,36 @@ function sanitizeSecretScanText(text: string): string {
   return maskTextSecrets(text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " "));
 }
 
+/** Detected values stay internal to the scan report and never enter its JSON shape. */
+const detectedSecretValues = new WeakMap<DoctorSecretScan, ReadonlySet<string>>();
+
+function maskSecretValues(text: string, values: Iterable<string>): string {
+  let masked = sanitizeSecretScanText(text);
+  for (const value of [...values].sort((left, right) => right.length - left.length)) {
+    masked = masked.split(value).join("[redacted]");
+  }
+  return masked;
+}
+
 /** Use one sanitized report for both the human-readable and structured output blocks. */
 function sanitizeSecretScanReport(report: DoctorSecretScan): DoctorSecretScan {
+  const values = detectedSecretValues.get(report) ?? [];
+  const maskPath = (file: string): string => maskSecretValues(maskPathSecrets(file), values);
   return {
     ...report,
     hits: report.hits.map((hit) => ({
       ...hit,
-      file: sanitizeSecretScanText(hit.file),
+      file: maskPath(hit.file),
       ...(hit.maskedPreview !== undefined
-        ? { maskedPreview: sanitizeSecretScanText(hit.maskedPreview) }
+        ? { maskedPreview: maskSecretValues(hit.maskedPreview, values) }
         : {}),
     })),
     skipped: report.skipped.map((entry) => ({
       ...entry,
-      file: sanitizeSecretScanText(entry.file),
+      file: maskPath(entry.file),
     })),
     ...(report.stoppedAt !== undefined
-      ? { stoppedAt: { ...report.stoppedAt, file: sanitizeSecretScanText(report.stoppedAt.file) } }
+      ? { stoppedAt: { ...report.stoppedAt, file: maskPath(report.stoppedAt.file) } }
       : {}),
   };
 }
@@ -604,6 +617,7 @@ export async function runSecretScan(
   let seenFiles = 0;
   let readBytes = 0;
   let stopped = false;
+  const secretValues = new Set<string>();
   const skip = (
     root: SecretScanRoot,
     file: string,
@@ -721,12 +735,14 @@ export async function runSecretScan(
     let lineIndex = 0;
     for (const line of text.split(/\r?\n/)) {
       const matches = scanTextSecrets(line);
+      const lineValues = scanTextSecretValues(line);
+      for (const value of lineValues) secretValues.add(value);
       for (const [matchIndex, match] of matches.entries()) {
         report.hitCount += 1;
         report.byRule[match.ruleId] = (report.byRule[match.ruleId] ?? 0) + 1;
         report.hits.push({
           root, file, line: lineIndex + 1, column: match.start + 1, ruleId: match.ruleId,
-          ...(matchIndex === 0 ? { maskedPreview: secretPreview(line, matches) } : {}),
+          ...(matchIndex === 0 ? { maskedPreview: maskSecretValues(secretPreview(line, matches), lineValues) } : {}),
         });
       }
       lineIndex += 1;
@@ -751,6 +767,7 @@ export async function runSecretScan(
     const absolute = resolve(configured);
     await walk(absolute, absolute, root, true);
   }
+  detectedSecretValues.set(report, secretValues);
   return report;
 }
 

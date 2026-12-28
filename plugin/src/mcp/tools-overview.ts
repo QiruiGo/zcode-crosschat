@@ -46,7 +46,7 @@ import {
   type StatusSnapshot,
 } from "./render.js";
 import { identityStore } from "./identity.js";
-import { memberBindingVerdict, readTeamForObservation, withTeamObservation } from "../core/teamstate.js";
+import { memberBindingVerdict, readTeamForObservation, readTeamObservation, teamRecoveryWarningForNotice, withTeamObservation } from "../core/teamstate.js";
 import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding.js";
 import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 // v0.9.3（A2）：唤醒三级指标（判据与取数的单一真源在 engine/wake.ts）。
@@ -55,10 +55,8 @@ import { readWatchdogState, residualAuditCounts } from "../engine/watchdog-state
 import { computeWriteOverlaps, hasWriteDeclarations as hasActiveWriteDeclarations, type WriteOverlapGroup } from "../core/write-overlap.js";
 import { headlessTurnMembers, orderedExecutingTasks, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
 import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
-import { logEngineEvent } from "../core/log.js";
 import { receiverInjectBudget, contextCharsFromEnv, batchWindowCount, truncateField } from "../core/budget.js";
 import { sha256Of } from "../core/msgstore.js";
-import { lastTeamRecoveryNotice, teamRecoveryWarning } from "../core/teamstate.js";
 import { stalledTasks, stallThresholdMs, stallSuggestion, type StallFlag } from "../core/stall.js";
 import { staleThresholdMsFromEnv } from "./task-edges.js";
 // v0.9.8（组 O R2）：成员行可寻址名的单一解析（panel agents() 与本 team 板面共用）。
@@ -513,7 +511,7 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
       return runCore(stateRoot, async () => {
         const teamId = "default"; // v1 单队固定 default（v0.6：teamId 调用面参数移除）
         const bound = identityStore.get(connectionKey); // 豁免注册（§2.8）：未注册省略个人字段
-        const team = await readTeamForObservation(stateRoot, teamId);
+        const { state: team, recovery } = await readTeamObservation(stateRoot, teamId);
         const me = bound !== undefined && (team === undefined || memberBindingVerdict(team, bound.agentKey, bound.sessionId) !== "identity_stale") ? bound : undefined;
         const now = Date.now();
         // v0.5（R-23）：任务 result/error 观测面截断（磁盘真源 team.json 不动，xc_read scope:"task" 拉全文）。
@@ -585,13 +583,12 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
             snapshot.me = { agentKey: me.agentKey, unread: snapshot.unread[me.agentKey] ?? 0 };
           }
         }
-        const recoveryNotice = lastTeamRecoveryNotice(stateRoot, teamId);
-        if (recoveryNotice !== undefined) {
+        if (recovery !== undefined) {
           snapshot.stateRecovery = {
-            at: recoveryNotice.at,
-            defect: recoveryNotice.defect,
-            backup: recoveryNotice.backup,
-            rolledBackTaskIds: recoveryNotice.rolledBackTaskIds,
+            at: recovery.at,
+            defect: recovery.defect,
+            backup: recovery.backup,
+            rolledBackTaskIds: recovery.rolledBackTaskIds,
           };
         }
 
@@ -659,16 +656,6 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
         const stalled = team !== undefined ? stalledTasks(team.tasks, now, stall.ms) : [];
         const stallClamped = team !== undefined && stall.clamped;
         const stallFellBack = team !== undefined && stall.fellBack;
-
-        await logEngineEvent(stateRoot, {
-          event: "status",
-          teamId,
-          agentKey: me?.agentKey ?? null,
-          tasks: snapshot.tasks.length,
-          ...(orphanTasks !== undefined ? { orphanAgents: Object.keys(orphanTasks).length } : {}),
-          ...(boardTruncated ? { boardShown: boardShown, boardOffset: boardOffset, boardBudgetChars: budget.total } : {}),
-          ...(stalled.length > 0 ? { stalled: stalled.length } : {}),
-        });
 
         // C3 挂载（M6）：容量采样在 payload 组装前做；采样失败只丢观测块，任务板不受影响。
         const capacity = await capacityMount(deps);
@@ -821,7 +808,7 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
             `WARNING board/receipt contradiction (tasks show unfinished but a completed receipt is on file — state was rolled back, claiming those tasks is refused): ${parts}`,
           );
         }
-        const recoveryWarning = teamRecoveryWarning(stateRoot, teamId);
+        const recoveryWarning = teamRecoveryWarningForNotice(recovery);
         if (recoveryWarning !== undefined) rollbackWarnings.push(recoveryWarning);
         if (stallClamped) {
           rollbackWarnings.push(

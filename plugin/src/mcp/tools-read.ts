@@ -26,7 +26,7 @@ import { identityStore } from "./identity.js";
 import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding.js";
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
-import { getTask, leadKeyOf, memberOpenTasks, orderedExecutingTasks, readTeam, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
+import { getTask, leadKeyOf, memberOpenTasks, orderedExecutingTasks, readTeam, readTeamObservation, teamRecoveryWarningForNotice, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
 import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority, HISTORICAL_REPLY_EXCERPT_PLACEHOLDER } from "../core/mail-summary.js";
 // v0.9.6（A8/V095-21）：死亡成员名下任务的「待回池 + 回池时刻」面——判死判据与
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
@@ -1145,7 +1145,7 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
   return runCore(deps.stateRoot, async () => {
     const me = identityStore.require(connectionKey);
   const now = Date.now();
-  const team = await readTeam(deps.stateRoot, me.teamId);
+  const { state: team, recovery } = await readTeamObservation(deps.stateRoot, me.teamId);
   if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
   requireCurrentMemberRead(team, me, "team-axis");
   const filter = resolveHandoffFilter(args.id, team);
@@ -1158,6 +1158,7 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     );
   }
   const warnings: string[] = [];
+  if (recovery !== undefined) warnings.push(teamRecoveryWarningForNotice(recovery)!);
 
   // 1. 身份（三视角都是调用方自己；受领人信息在 tasks[].assignee）
   // v0.8.1（M02 修复）：memberState 走 teamstate 的 W2 访问器（m.state ?? 'ready'，
@@ -1354,10 +1355,16 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
   const requeueNote = requeueShown.length === 0
     ? undefined
     : renderRequeuePendingNote(requeueShown, requeueAll.length);
-  const text = requeueNote === undefined ? assembled.text : `${assembled.text}\n${requeueNote}`;
-  const payload = requeueNote === undefined
-    ? assembled.payload
-    : { ...assembled.payload, requeuePending: requeueShown };
+  const text = `${requeueNote === undefined ? assembled.text : `${assembled.text}\n${requeueNote}`}`
+    + (warnings.length > 0 ? `\nWarnings: ${warnings.join("; ")}` : "");
+  const payload = {
+    ...(requeueNote === undefined
+      ? assembled.payload
+      : { ...assembled.payload, requeuePending: requeueShown }),
+    ...(recovery !== undefined ? { stateRecovery: {
+      at: recovery.at, defect: recovery.defect, backup: recovery.backup, rolledBackTaskIds: recovery.rolledBackTaskIds,
+    } } : {}),
+  };
   return okResult(text, payload);
   });
 }
