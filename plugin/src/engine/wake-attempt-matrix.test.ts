@@ -722,16 +722,15 @@ describe('wake attempt cross-stage matrix', () => {
     const result = await fixture.run(fixture.requestFor(id, { reason: 'steer',
       ...(path === 'retry' ? { failureSettledProbe: installFault } : {}),
       steer: { by: 'lead', kill: fixture.steerKill([]), sleep: async () => { fixture.stopTarget(); } } }));
-    if (path === 'retry') await fixture.waitFor(() => fixture.events().some((event) => event['event'] === 'wake-retry')
-      && fixture.spawnCount() === 2);
+    if (path === 'retry') await fixture.waitFor(() => fixture.events().some((event) => event['event'] === 'wake-retry-skipped'));
     expect(pending).toBeDefined();
-    expect(result.delivered).toBe('wake');
+    expect(result.delivered).toBe(path === 'retry' ? 'wake' : 'mailbox');
     expect(fixture.events().some((event) => event['event'] === 'wake-skipped'
       && String(event['reason']).includes('steer-preemption-ownership-unknown'))).toBe(true);
     expect(readFileSync(wakeFile(fixture.root, pending!.token), 'utf8')).toBe(nonceBefore);
     expect(readFileSync(pending!.file, 'utf8')).toBe(markerBefore);
     expect((await fixture.evidence()).markers).toContain(`${pending!.token}.steer-preempting.json`);
-    expect((await fixture.evidence()).spawns).toBe(path === 'retry' ? 2 : 1);
+    expect((await fixture.evidence()).spawns).toBe(path === 'retry' ? 1 : 0);
     // The failed scan must not retain either registry or team lock.
     ownershipReadFault.paths = [];
     const otherTeam = newTeamState({ teamId: 'other', founderKey: 'lead', now: Date.now() });
@@ -741,7 +740,7 @@ describe('wake attempt cross-stage matrix', () => {
     await appendMailbox(fixture.root, 'other', 'c', other);
     const otherResult = await fixture.run(fixture.requestFor(other.id, { teamId: 'other', toAgentKey: 'c', toSessionId: 'sid-c', ticket: other.content }));
     expect(otherResult.delivered).toBe('wake');
-    expect((await fixture.evidence()).spawns).toBe(path === 'retry' ? 3 : 2);
+    expect((await fixture.evidence()).spawns).toBe(path === 'retry' ? 2 : 1);
     const bMessage = await fixture.seedMessage();
     expect((await fixture.run(fixture.requestFor(bMessage))).delivered).toBe('mailbox');
   });

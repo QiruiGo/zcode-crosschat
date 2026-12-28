@@ -2065,6 +2065,93 @@ describe('signing regressions', () => {
     if (path === 'primary') expect(result.delivered).toBe('mailbox');
   });
 
+  it.each(['primary', 'retry'] as const)('%s handles an old ticket read failure without masking other cancellations', async (path) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    let stops = 0;
+    let oldToken = '';
+    let otherToken = '';
+    let claimed: Awaited<ReturnType<typeof consumeWakeTicketForSession>>;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {
+      stops++;
+      if (stops === (path === 'primary' ? 1 : 2)) {
+        const old = await createWakeNonce(root, {
+          teamId: 'default', agentKey: 'b', sid: 'sid-b', now: Date.now(), issuedToSid: 'sid-b', name: 'b',
+        });
+        oldToken = old.token;
+        claimed = await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' });
+        const other = await createWakeNonce(root, {
+          teamId: 'default', agentKey: 'b', sid: 'sid-b', now: Date.now(), issuedToSid: 'sid-b', name: 'b',
+        });
+        otherToken = other.token;
+        preemptionReadFault.path = wakeFile(root, oldToken);
+        preemptionReadFault.remaining = 1;
+      }
+      livePids.delete(5252);
+    } };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    if (path === 'retry') request.failureSettledProbe = () => { createOtherTicket(); writeLiveSession(); livePids.add(5252); };
+    const result = await attemptWake(request);
+    if (path === 'retry') await waitForRetryOutcome(captured);
+    expect(result.delivered).toBe('wake');
+    expect(claimed?.token).toBe(oldToken);
+    expect(preemptionReadFault.remaining).toBe(0);
+    expect(await readWakeNonce(root, oldToken)).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(await readWakeNonce(root, otherToken)).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(await restoreWakeNonce(root, claimed!)).toBe(false);
+  });
+
+  it.each(['primary', 'retry'] as const)('%s blocks replacement when an old ticket stays unreadable despite other cancellations', async (path) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    let stops = 0;
+    let oldToken = '';
+    let otherToken = '';
+    let claimed: Awaited<ReturnType<typeof consumeWakeTicketForSession>>;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {
+      stops++;
+      if (stops === (path === 'primary' ? 1 : 2)) {
+        const old = await createWakeNonce(root, {
+          teamId: 'default', agentKey: 'b', sid: 'sid-b', now: Date.now(), issuedToSid: 'sid-b', name: 'b',
+        });
+        oldToken = old.token;
+        claimed = await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' });
+        const other = await createWakeNonce(root, {
+          teamId: 'default', agentKey: 'b', sid: 'sid-b', now: Date.now(), issuedToSid: 'sid-b', name: 'b',
+        });
+        otherToken = other.token;
+        preemptionReadFault.path = wakeFile(root, oldToken);
+      }
+      livePids.delete(5252);
+    } };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    if (path === 'retry') request.failureSettledProbe = () => { createOtherTicket(); writeLiveSession(); livePids.add(5252); };
+    const result = await attemptWake(request);
+    if (path === 'retry') await waitForRetryOutcome(captured);
+    expect(captured).toHaveLength(path === 'primary' ? 0 : 1);
+    expect(claimed?.token).toBe(oldToken);
+    expect(await readWakeNonce(root, otherToken)).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(events().some((event) => String(event['reason']).startsWith('steer-preemption-ownership-unknown: 终止后旧票取消证据无法确认'))).toBe(true);
+    preemptionReadFault.path = '';
+    expect((await readWakeNonce(root, oldToken))?.cancelledAt).toBeUndefined();
+    expect(await restoreWakeNonce(root, claimed!)).toBe(true);
+    if (path === 'primary') expect(result.delivered).toBe('mailbox');
+  });
+
   it('cancels a claimed old ticket after expiry when no operation takes over', async () => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;
@@ -2332,10 +2419,10 @@ describe('signing regressions', () => {
       }));
     };
     const result = await attemptWake(request);
-    expect(result.delivered).toBe(expired ? 'wake' : 'mailbox');
+    expect(result.delivered).toBe('mailbox');
     if (!expired) expect(result.nonce).toBeUndefined();
     expect(kills).toBe(expired ? 1 : 0);
-    expect(captured).toHaveLength(expired ? 1 : 0);
+    expect(captured).toHaveLength(0);
     expect(existsSync(markerFile)).toBe(!expired);
   });
 

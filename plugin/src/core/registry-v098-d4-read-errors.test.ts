@@ -291,6 +291,21 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     expect((await readWakeNonce(root, late.token))?.cancelledAt).toBe(authorized ? now : undefined);
   });
 
+  it('reports a corrupt candidate as uncertain while retaining completed cancellations', async () => {
+    const now = Date.now();
+    const match = { teamId: 'default', agentKey: 'b', sid: 'sess_b' };
+    const owner = await createWakeNonce(root, {
+      ...match, now, issuedToSid: 'sess_b', steerPreemptionExpiresAt: now + 120_000,
+      steerPreemptionStage: 'prepared',
+    });
+    const old = await createWakeNonce(root, { ...match, now: now - 1, issuedToSid: 'sess_b' });
+    plantCorruptTicket('wake-broken');
+    const cancellation = await cancelStoppedTurnWakeTickets(root, { ...match, excludeToken: owner.token }, now,
+      async () => 'owned');
+    expect(cancellation).toEqual({ kind: 'evidence-error', cancelled: 1 });
+    expect(await readWakeNonce(root, old.token)).toMatchObject({ used: true, cancelledAt: now });
+  });
+
   it('records cancellation on a committed ticket without clearing its commit stage', async () => {
     const now = Date.now();
     const created = await createWakeNonce(root, {

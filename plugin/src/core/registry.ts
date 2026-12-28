@@ -761,6 +761,28 @@ export async function readWakeNonce(
   return parsed.ok ? parsed.nonce : undefined;
 }
 
+type WakeNonceEvidence =
+  | { kind: 'nonce'; nonce: WakeNonce }
+  | { kind: 'missing' }
+  | { kind: 'invalid' }
+  | { kind: 'error' };
+
+/** Preserve read uncertainty for destructive cancellation instead of treating it as absence. */
+async function readWakeNonceEvidence(stateRoot: string, token: string): Promise<WakeNonceEvidence> {
+  let raw: string;
+  try {
+    raw = await readFile(wakeFile(stateRoot, token), 'utf8');
+  } catch (error) {
+    return { kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'error' };
+  }
+  try {
+    const parsed = coerceWakeNonce(JSON.parse(raw));
+    return parsed.ok ? { kind: 'nonce', nonce: parsed.nonce } : { kind: 'invalid' };
+  } catch {
+    return { kind: 'invalid' };
+  }
+}
+
 /**
  * Consume one nonce on the xc_register wakeToken path: marks `used` when the
  * stored nonce matches the given teamId/agentKey/sid and is still fresh.
@@ -833,7 +855,7 @@ export async function voidWakeNonceUnderLock(
 
 export type StoppedTurnCancellation =
   | { kind: 'cancelled' | 'no-match'; cancelled: number; ownership: 'owned' | 'transferred' }
-  | { kind: 'evidence-error'; cancelled: 0 };
+  | { kind: 'evidence-error'; cancelled: number };
 
 /** Cancel old stopped-turn tickets only with ownership or independent age proof. */
 export async function cancelStoppedTurnWakeTickets(
@@ -845,8 +867,11 @@ export async function cancelStoppedTurnWakeTickets(
   return withRegistryLock(stateRoot, async () => {
     const ownership = await authorize();
     if (ownership === 'evidence-error') return { kind: 'evidence-error', cancelled: 0 };
-    const owner = await readWakeNonce(stateRoot, target.excludeToken);
-    if (owner === undefined || owner.cancelledAt !== undefined) return { kind: 'evidence-error', cancelled: 0 };
+    const ownerRead = await readWakeNonceEvidence(stateRoot, target.excludeToken);
+    if (ownerRead.kind !== 'nonce' || ownerRead.nonce.cancelledAt !== undefined) {
+      return { kind: 'evidence-error', cancelled: 0 };
+    }
+    const owner = ownerRead.nonce;
     // An unowned operation may only cancel tickets issued no later than its own
     // ticket. A takeover ticket is necessarily newer and remains untouched.
     const issuedThrough = ownership === 'owned'
@@ -860,12 +885,22 @@ export async function cancelStoppedTurnWakeTickets(
       throw error;
     }
     let cancelled = 0;
+    let unconfirmed = false;
     for (const entry of entries) {
       if (!isWakeTicketEntry(entry)) continue;
       const token = entry.slice(0, -'.json'.length);
       if (token === target.excludeToken) continue;
-      const nonce = await readWakeNonce(stateRoot, token);
-      if (nonce === undefined || nonce.cancelledAt !== undefined || nonce.ts > issuedThrough) continue;
+      let evidence = await readWakeNonceEvidence(stateRoot, token);
+      if (evidence.kind === 'error' || evidence.kind === 'invalid') {
+        evidence = await readWakeNonceEvidence(stateRoot, token);
+      }
+      if (evidence.kind === 'error' || evidence.kind === 'invalid') {
+        unconfirmed = true;
+        continue;
+      }
+      if (evidence.kind === 'missing') continue;
+      const nonce = evidence.nonce;
+      if (nonce.cancelledAt !== undefined || nonce.ts > issuedThrough) continue;
       if (nonce.teamId !== target.teamId || nonce.agentKey !== target.agentKey || nonce.sid !== target.sid
         || (nonce.issuedToSid ?? nonce.sid) !== target.sid) continue;
       // Another operation's prepared ticket still owns its preemption.
@@ -875,6 +910,7 @@ export async function cancelStoppedTurnWakeTickets(
       }, null, 2));
       cancelled++;
     }
+    if (unconfirmed) return { kind: 'evidence-error', cancelled };
     return { kind: cancelled > 0 ? 'cancelled' : 'no-match', cancelled, ownership };
   });
 }
