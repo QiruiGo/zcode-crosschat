@@ -259,6 +259,18 @@ export async function countPendingInterrupts(
   }
 }
 
+/** Compact control mail belongs only to the exact ready supply generation that requested it. */
+export function isCurrentCompactTarget(team: TeamState | undefined, message: TeamMessage): boolean {
+  if (message.compactTarget === undefined) return true;
+  if (team === undefined) return false;
+  const target = message.compactTarget;
+  const holder = team.members.find((member) => member.key === target.key);
+  return holder !== undefined && holder.key === target.key && holder.sessionId === target.sessionId
+    && holder.joinedAt === target.joinedAt && holder.provisionedAt === target.provisionedAt
+    && holder.provisionAttemptId === target.provisionAttemptId
+    && (holder.state === undefined || holder.state === 'ready');
+}
+
 /**
  * Freshness adjudication, ported from mailbox.js:6-17; v0.10.10 起收件侧
  * 状态集补认 blocked（见下方注），与上游不再一一对应。
@@ -275,14 +287,7 @@ export async function countPendingInterrupts(
  */
 export function isCurrentMail(team: TeamState, message: TeamMessage): boolean {
   if (message.discardedAt !== undefined) return false;
-  if (message.compactTarget !== undefined) {
-    const target = message.compactTarget;
-    const holder = team.members.find((member) => member.key === target.key);
-    if (holder === undefined || holder.key !== target.key || holder.sessionId !== target.sessionId
-      || holder.joinedAt !== target.joinedAt || holder.provisionedAt !== target.provisionedAt
-      || holder.provisionAttemptId !== target.provisionAttemptId
-      || (holder.state !== undefined && holder.state !== 'ready')) return false;
-  }
+  if (!isCurrentCompactTarget(team, message)) return false;
   if (message.sourceAttemptId !== undefined
     && !team.tasks.some((task) => task.id === message.sourceTaskId
       && task.attemptId === message.sourceAttemptId

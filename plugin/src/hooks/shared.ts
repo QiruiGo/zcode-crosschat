@@ -33,7 +33,7 @@ import { readFileSync } from 'node:fs';
 import { isSameAbsolutePath, isUsableStateRootAnchor, resolveStateRootWithDiscovery, workspaceFromEnv, type StateRootVia } from '../core/paths.js';
 import { readPeerStateRootAnchorSync } from '../core/peerdir.js';
 import { readNames, namesBoundToSession, readSession, refreshSessionLastSeen } from '../core/registry.js';
-import { readMailboxStrict, readUnreadMailbox, urgentFirst, markMailboxConsumed, markMailboxGuarded } from '../core/mailbox.js';
+import { isCurrentCompactTarget, readMailboxStrict, readUnreadMailbox, urgentFirst, markMailboxConsumed, markMailboxGuarded } from '../core/mailbox.js';
 import { scanPeers } from '../core/peerregistry.js';
 import { renderMailSummary, type MailSummary } from '../core/mail-summary.js';
 import { withRegistryLock, withRegistryThenTeamLocks, withTeamLock, LockBusyError } from '../core/lock.js';
@@ -472,7 +472,8 @@ export async function collectBoundUnread(
   const byId = new Map<string, TeamMessage>();
   for (const box of boxes) {
     for (const message of box.history) {
-      if (message.readAt === undefined && message.discardedAt === undefined) byId.set(message.id, message);
+      if (message.readAt === undefined && message.discardedAt === undefined
+        && isCurrentCompactTarget(team, message)) byId.set(message.id, message);
     }
   }
   const peers = await scanPeers(peerRootFromEnv()).then((scan) => scan.active
@@ -482,7 +483,7 @@ export async function collectBoundUnread(
   return {
     names,
     messages: urgentFirst([...byId.values()]),
-    history: boxes.flatMap((box) => box.history),
+    history: boxes.flatMap((box) => box.history).filter((message) => isCurrentCompactTarget(team, message)),
     team,
     peers,
   };
@@ -613,8 +614,8 @@ export function summarizeBoundUnread(
   options: { twoStepAction?: boolean; messages?: readonly TeamMessage[]; stoppedNames?: readonly string[]; activeNames?: readonly string[] } = {},
 ): MailSummary {
   return renderMailSummary({
-    messages: options.messages ?? collection.messages,
-    history: collection.history,
+    messages: (options.messages ?? collection.messages).filter((message) => isCurrentCompactTarget(collection.team, message)),
+    history: collection.history.filter((message) => isCurrentCompactTarget(collection.team, message)),
     ...(collection.team !== undefined ? { team: collection.team } : {}),
     peers: collection.peers,
     ...(options.twoStepAction === true ? { twoStepAction: true } : {}),
@@ -663,7 +664,8 @@ export async function markInjectedConsumed(
         const binding = names[agentKey];
         if (binding !== undefined && binding.sessionId !== expectedSid) return;
         const ids = (await readUnreadMailbox(stateRoot, DEFAULT_TEAM_ID, agentKey))
-          .filter((m) => m.to === agentKey && m.consumedAt === undefined && requestedIds.has(m.id))
+          .filter((m) => m.to === agentKey && m.consumedAt === undefined && requestedIds.has(m.id)
+            && isCurrentCompactTarget(team, m))
           .map((m) => m.id);
         if (ids.length === 0) return;
         await markMailboxConsumed(stateRoot, DEFAULT_TEAM_ID, agentKey, ids, now);
