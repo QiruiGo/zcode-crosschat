@@ -292,6 +292,60 @@ export function maskPathSecrets(text: string): string {
     });
 }
 
+export type ErrorProjectionPurpose = 'ticket' | 'lock' | 'mailbox' | 'approval' | 'file' | 'operation';
+
+export interface ErrorProjectionOptions {
+  stage?: string;
+  ticketDigest?: string;
+}
+
+const PROJECTION_ERRNOS = new Set([
+  'EACCES', 'EPERM', 'ENOENT', 'EIO', 'EISDIR', 'ENOTDIR', 'EMFILE', 'ENFILE', 'ELOOP',
+  'EEXIST', 'ENOSPC', 'EROFS', 'EBUSY', 'EINVAL',
+]);
+
+function projectionErrno(error: unknown): string {
+  const code = typeof error === 'object' && error !== null
+    ? (error as NodeJS.ErrnoException).code : undefined;
+  return code !== undefined && PROJECTION_ERRNOS.has(code) ? code : 'EIO';
+}
+
+/**
+ * Project an exception into a fixed, share-safe diagnostic. Raw exception text
+ * can contain state roots, usernames, tickets and credentials; callers may still
+ * expose explicitly supported path fields separately.
+ */
+export function projectErrorText(
+  error: unknown,
+  purpose: ErrorProjectionPurpose,
+  options: ErrorProjectionOptions = {},
+): string {
+  if (purpose === 'lock' || (typeof error === 'object' && error !== null
+    && ((error as { name?: unknown }).name === 'LockBusyError' || typeof (error as { lock?: unknown }).lock === 'string'))) {
+    const lock = typeof error === 'object' && error !== null
+      ? (error as { lock?: unknown }).lock : undefined;
+    const name = typeof error === 'object' && error !== null
+      ? (error as { name?: unknown }).name : undefined;
+    if (name === 'LockBusyError' || typeof lock === 'string') {
+      const kind = typeof lock === 'string'
+        ? lock.startsWith('team') ? 'team' : lock.startsWith('registry') ? 'registry' : 'shared'
+        : 'shared';
+      return `${kind} lock is busy`;
+    }
+  }
+  const errno = projectionErrno(error);
+  if (purpose === 'ticket') {
+    const stage = options.stage !== undefined && /^[a-z-]+$/.test(options.stage) ? options.stage : 'read';
+    const digest = options.ticketDigest !== undefined && /^[a-f0-9]{12}$/.test(options.ticketDigest)
+      ? options.ticketDigest : 'unavailable';
+    return `ticket-${stage}-failed: ${digest} (${errno})`;
+  }
+  if (purpose === 'mailbox') return `mailbox-error (${errno}): check mailbox permissions and retry`;
+  if (purpose === 'approval') return `approval-error (${errno}): inspect approval state and retry`;
+  if (purpose === 'file') return `file-error (${errno}): check file permissions and retry`;
+  return `operation-error (${errno}): check local state and retry`;
+}
+
 /** Mask credential-shaped spans while preserving surrounding diagnostic text. */
 export function maskTextSecrets(text: string): string {
   let masked = "";

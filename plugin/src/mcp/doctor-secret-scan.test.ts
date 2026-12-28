@@ -9,7 +9,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { DOCTOR_ACTION_SHAPE } from "./server.js";
 import { registerDoctorTool, renderSecretScanText, runSecretScan, secretScanToolResult } from "./doctor-tool.js";
-import { maskPathSecrets, scanTextSecretValues } from "../core/sanitize.js";
+import { maskPathSecrets, projectErrorText, scanTextSecretValues } from "../core/sanitize.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -58,6 +58,19 @@ function allFiles(dir: string): string[] {
 }
 
 describe("xc_doctor secret-scan", () => {
+  it("does not flag projected failure diagnostics as secret-bearing content", async () => {
+    const stateRoot = tempDir("xc-secret-projected-");
+    const peerRoot = tempDir("xc-secret-projected-peer-");
+    const secret = "sk-" + "A1b2".repeat(8);
+    const projected = projectErrorText(new Error(`EIO ${stateRoot} user=private-user token=${secret}`), "file");
+    writeFileSync(join(stateRoot, "audit.jsonl"), projected + "\n");
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot });
+    expect(report.ok).toBe(true);
+    expect(report.hitCount).toBe(0);
+    expect(JSON.stringify(secretScanToolResult(report))).not.toContain(secret);
+    expect(JSON.stringify(secretScanToolResult(report))).not.toContain(stateRoot);
+  });
+
   it("reports relative file, line, rule and masked preview without leaking the credential", async () => {
     const stateRoot = tempDir("xc-secret-state-");
     const peerRoot = tempDir("xc-secret-peer-");

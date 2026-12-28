@@ -122,6 +122,8 @@ describe('v0.10.10-03：后台回执隔离', () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]).toMatchObject({ teamId: 'default', to: 'aye', kind: 'tool-expired' });
     expect(typeof failures[0]!['error']).toBe('string');
+    expect(JSON.stringify(failures)).not.toContain(stateRoot);
+    expect(String(failures[0]!['error'])).toContain('approval-error');
   }, 10_000);
 
   it('B2 持锁不放时后台追加带预算，以 LockBusyError 结束并落审计，不挂起', async () => {
@@ -146,7 +148,7 @@ describe('v0.10.10-03：后台回执隔离', () => {
       const failures = (await events()).filter((event) => event['event'] === 'mailbox-notice-append-failed');
       expect(failures).toHaveLength(1);
       expect(failures[0]).toMatchObject({ to: 'bee', kind: 'tool-expired' });
-      expect(String(failures[0]!['error'])).toContain('busy');
+      expect(String(failures[0]!['error'])).toContain('lock is busy');
     } finally {
       appendGate.proceed?.();
       release();

@@ -202,7 +202,7 @@ import {
   type StoredWakeNonce,
   WAKE_INFLIGHT_MS,
 } from "../core/registry";
-import { maskTextSecrets, sanitizeKey } from "../core/sanitize";
+import { maskTextSecrets, projectErrorText, sanitizeKey } from "../core/sanitize";
 import { decideWakePreemption, type WakePreemptionMarkerRead } from "./wake-preemption";
 import { createWakeAttempt, wakeAttemptLeaseOptions, type WakeAttempt } from "./wake-attempt";
 import { wakeDegradedRecoveryNote } from "../core/wake-summary";
@@ -251,13 +251,14 @@ export type DeliveredMode = "wake" | "mailbox" | "duplicate";
 
 // ─────────────────────────── 唤醒子进程失败侦听（v0.5.1 FI-7） ───────────────────────────
 
-/** 所有错误文本出口共用：先按凭据形状脱敏，再按需截断。 */
+/** Diagnostic evidence keeps semantics but never exposes absolute fault paths. */
 function safeErrorText(error: unknown, maxChars?: number): string {
-  // 锁键包含状态根绝对路径；共享审计只保留逻辑锁名，不泄露用户名或目录。
   const text = error instanceof LockBusyError
-    ? `${error.lock.startsWith('team') ? 'team' : error.lock.startsWith('registry') ? 'registry' : 'shared'} lock is busy`
+    ? projectErrorText(error, 'lock')
     : error instanceof Error ? error.message : String(error);
-  const masked = maskTextSecrets(text);
+  const masked = maskTextSecrets(text)
+    .replace(/\b(user(?:name)?|owner)=[^\s"'<>]+/gi, '$1=[redacted]')
+    .replace(/(?:[A-Za-z]:[\\/]|\/)(?:[^ \t\r\n"'<>]+)/g, '[path]');
   return maxChars === undefined ? masked : masked.slice(0, maxChars);
 }
 
@@ -2223,7 +2224,7 @@ export async function capacityWakeDeferral(
     } catch (err) {
       await logEngineEvent(stateRoot, {
         event: "wake-capacity-probe-failed",
-        error: safeErrorText(err),
+        error: projectErrorText(err, 'file', { stage: 'capacity-probe' }),
         note: "容量闸 fail-open：采样异常不挡唤醒（pull 兜底不变）",
       });
       return undefined;
@@ -3152,7 +3153,7 @@ async function notifyLeadUrgent(
       } catch (error) {
         await logEngineEvent(stateRoot, {
           event: 'mailbox-notice-append-failed', teamId, to: leadKey, kind: 'lead-alert',
-          error: safeErrorText(error),
+          error: projectErrorText(error, 'mailbox', { stage: 'notice-append' }),
         });
         return;
       }
@@ -3460,7 +3461,7 @@ export function platformSteerKill(pid: number, force: boolean): { ok: boolean; e
     const result = spawnSync("taskkill", args, { windowsHide: true });
     if (result.status === 0) return { ok: true, tree };
     const detail = (result.stderr?.toString() ?? result.stdout?.toString() ?? "").trim();
-    return { ok: false, error: `taskkill exit ${result.status ?? "signal"}: ${safeErrorText(detail, 200)}`, tree };
+    return { ok: false, error: `taskkill exit ${result.status ?? "signal"}: ${projectErrorText(detail, 'operation', { stage: 'process-stop' })}`, tree };
   }
   try {
     process.kill(pid, force ? "SIGKILL" : "SIGTERM");
@@ -3473,7 +3474,7 @@ export function platformSteerKill(pid: number, force: boolean): { ok: boolean; e
     }
     return { ok: true, tree: [pid] };
   } catch (err) {
-    return { ok: false, error: `signal ${force ? "SIGKILL" : "SIGTERM"} failed: ${safeErrorText(err, 300)}` };
+    return { ok: false, error: `signal ${force ? "SIGKILL" : "SIGTERM"} failed: ${projectErrorText(err, 'operation', { stage: 'process-stop' })}` };
   }
 }
 
@@ -3573,7 +3574,7 @@ export async function stopTurnForSteer(
   absorbTree(graceful);
   // 优雅信号被 OS 拒绝的原文（Windows 无头进程常态）——两条返回路径都要带（审计要能
   // 解释「为何 graceful=false 而 waitedMs 远小于宽限窗」）。
-  const gracefulRefusal = graceful.ok ? undefined : graceful.error;
+  const gracefulRefusal = graceful.ok ? undefined : projectErrorText(graceful.error, 'operation', { stage: 'process-stop' });
   if (graceful.ok) {
     while (now() - startedAt < graceMs) {
       if (!alive(pid)) return withTree({ pid, graceful: true, waitedMs: now() - startedAt, stopped: true });
@@ -3592,7 +3593,7 @@ export async function stopTurnForSteer(
       waitedMs: now() - startedAt,
       stopped: !stillAlive,
       ...(gracefulRefusal !== undefined ? { gracefulRefusal } : {}),
-      ...(stillAlive ? { error: forced.error ?? "force kill failed; process still alive" } : {}),
+      ...(stillAlive ? { error: projectErrorText(forced.error, 'operation', { stage: 'process-stop' }) } : {}),
     });
   }
   const forceDeadline = now() + STEER_FORCE_CONFIRM_MS;
@@ -4056,7 +4057,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               to: cfg.to,
               sessionId: cfg.sid,
               attempts: WAKE_IDLE_FLIP_ATTEMPTS,
-              error: safeErrorText(flipFailure, 300),
+              error: projectErrorText(flipFailure, 'file', { stage: 'session-idle-write' }),
             }).catch(() => undefined);
           }
         }
@@ -4594,7 +4595,7 @@ async function retryMessageBodiesDeliverable(
   try {
     history = await readMailbox(req.stateRoot, req.teamId, req.toAgentKey);
   } catch (error) {
-    return `message-not-deliverable: message-reverification-failed: ${safeErrorText(error, 160)}`;
+    return `message-not-deliverable: message-reverification-failed: ${projectErrorText(error, 'mailbox', { stage: 'body-read' })}`;
   }
   return req.receiptIds.every((id) => {
     const message = history.find((entry) => entry.id === id);
@@ -5334,7 +5335,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       gateSource: gate.source,
     });
   } catch (error) {
-    const reason = `message-not-deliverable: message-reverification-failed: ${safeErrorText(error, 160)}`;
+    const reason = `message-not-deliverable: message-reverification-failed: ${projectErrorText(error, 'mailbox', { stage: 'body-read' })}`;
     await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
       receiptIds: [...req.receiptIds] });
     return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: [...req.receiptIds] }, { skipReason: reason });
@@ -5487,7 +5488,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       }
     } catch (error) {
       await restoreMailboxDelivery(stateRoot, req.teamId, toKey, attempt.previousClaims, leaseOptions, attempt.previousOwners).catch(() => undefined);
-      const reason = `message-delivery-claim-failed: ${safeErrorText(error, 160)}`;
+      const reason = `message-delivery-claim-failed: ${projectErrorText(error, 'mailbox', { stage: 'claim' })}`;
       await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
       return { kind: "abandoned", reason };
     }
@@ -5504,7 +5505,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
     } catch (error) {
       await restoreMailboxDelivery(stateRoot, req.teamId, toKey, attempt.previousClaims, leaseOptions, attempt.previousOwners).catch(() => undefined);
-      const reason = `wake-ticket-issue-failed: ${safeErrorText(error, 160)}`;
+      const reason = `wake-ticket-issue-failed: ${projectErrorText(error, 'ticket', { stage: 'issue' })}`;
       await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
       return { kind: "abandoned", reason };
     }
@@ -5726,12 +5727,12 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       ...(req.steerNow !== undefined ? { now: req.steerNow } : {}),
     });
     if (!stop.stopped) {
-      const reason = `steer 终止失败（pid ${stop.pid} 仍在存活：${stop.error ?? "unknown"}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
+      const reason = `steer 终止失败（pid ${stop.pid} 仍在存活：${projectErrorText(stop.error ?? 'unknown', 'operation', { stage: 'process-stop' })}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
       await logEngineEvent(stateRoot, {
         event: "steer-stop-failed",
         pid: stop.pid,
         waitedMs: stop.waitedMs,
-        error: safeErrorText(stop.error ?? "still alive", 300),
+        error: projectErrorText(stop.error ?? 'still alive', 'operation', { stage: 'process-stop' }),
         gracefulRefusal: stop.gracefulRefusal ?? null,
         scene: req.reason,
         teamId: req.teamId,
@@ -5865,9 +5866,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
     await logEngineEvent(stateRoot, {
       event: "wake-failed", where: "prompt", scene: req.reason, teamId: req.teamId, to: toKey,
-      nonce: wakeNonceDigest(token), error: safeErrorText(error),
+      nonce: wakeNonceDigest(token), error: projectErrorText(error, 'operation', { stage: 'prompt' }),
     });
-    const reason = `wake-prompt-preparation-failed: ${safeErrorText(error, 160)}`;
+    const reason = `wake-prompt-preparation-failed: ${projectErrorText(error, 'operation', { stage: 'prompt' })}`;
     return attachSteer({ delivered: 'mailbox', note: mailboxOnlyNote(reason), receiptIds: ids }, { skipReason: reason });
   }
   const logFile = wakeLogFile(stateRoot, toKey, now);
@@ -5900,10 +5901,12 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 同步/异步 spawn 失败=没有真正的唤醒在途：立即消费 nonce，别让 15min 在途标记
     // 挡住租约（60s）承诺的重试资格（§2.5 mailbox 行"投递租约到期后可重试"）。
     await failSteerPreemption(stateRoot, lease.nonce).catch(() => undefined);
+    const errorText = where === 'wake-child' || where === 'wake-retry-child'
+      ? safeErrorText(err) : projectErrorText(err, 'operation', { stage: where });
     await logEngineEvent(stateRoot, {
       event, where, scene: req.reason, teamId: req.teamId,
       // 供应商失败只记稳定原因；原始日志可能带路径或凭据，不进入审计。
-      ...(reason === undefined ? { error: safeErrorText(err) } : {}),
+      ...(reason === undefined ? { error: errorText } : {}),
       // v0.9.1 打回第 1 轮（V091-01）：失败事件只记 nonce 摘要，真值不进共享日志。
       to: toKey, nonce: wakeNonceDigest(lease.nonce),
       ...(reason !== undefined ? { reason } : {}),
@@ -5919,7 +5922,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         durationMs: 0,
         exitCode: null,
         startConfirmed: false,
-        spawnError: safeErrorText(err),
+        spawnError: projectErrorText(err, 'operation', { stage: where }),
       });
     }
     if (suppressLeadUrgent) {
@@ -5929,7 +5932,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // v0.9.1（G-12v3）：wake-failed 告警通道——urgent 告知 lead（邮箱复用，不新增工具）。
     // 已有 provider reason 时只外发稳定分类与固定恢复指引，原始日志证据仅留本地源日志。
     const alertText = reason === undefined
-      ? `[zcode-crosschat 引擎信号] ${event}：唤醒 "${toKey}" 失败（${where}）：${safeErrorText(err, 300)}`
+      ? `[zcode-crosschat 引擎信号] ${event}：唤醒 "${toKey}" 失败（${where}）：${errorText}`
       : `[zcode-crosschat 引擎信号] ${event}：唤醒 "${toKey}" 失败（${where}）：${reason}`;
     await notifyLeadUrgent(
       stateRoot,
@@ -6029,7 +6032,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 回执必须同时说清「终止已发生」与「新回合未起来」：result 显式降为
     // deferred-next-turn（没有新回合就不是抢占成功），stopped 块记终止实况，
     // turn 块缺席（没有新回合，不虚构）。
-    const spawnFailReason = `spawn-failed: ${safeErrorText(err, 300)}`;
+    const spawnFailReason = `spawn-failed: ${projectErrorText(err, 'operation', { stage: 'spawn' })}`;
     return attachSteer(
       {
         delivered: "mailbox",
@@ -6316,10 +6319,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         ...(req.steerNow !== undefined ? { now: req.steerNow } : {}),
       });
       if (!stop.stopped) {
-        const reason = `inflight-nonce: steer 终止失败（pid ${stop.pid} 仍在存活：${stop.error ?? "unknown"}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
+        const reason = `inflight-nonce: steer 终止失败（pid ${stop.pid} 仍在存活：${projectErrorText(stop.error ?? 'unknown', 'operation', { stage: 'process-stop' })}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
         await logEngineEvent(stateRoot, {
           event: "steer-stop-failed", pid: stop.pid, waitedMs: stop.waitedMs,
-          error: safeErrorText(stop.error ?? "still alive", 300),
+          error: projectErrorText(stop.error ?? 'still alive', 'operation', { stage: 'process-stop' }),
           gracefulRefusal: stop.gracefulRefusal ?? null,
           scene: req.reason, teamId: req.teamId, to: toKey, by: steer.by,
           ...(steer.viaUser === true ? { viaUser: true } : {}),
@@ -6407,7 +6410,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         gateSource: retryGate.source,
       });
     } catch (error) {
-      const reason = `message-not-deliverable: message-reverification-failed: ${safeErrorText(error, 160)}`;
+      const reason = `message-not-deliverable: message-reverification-failed: ${projectErrorText(error, 'mailbox', { stage: 'body-read' })}`;
       await logEngineEvent(stateRoot, {
         event: "wake-retry-skipped", reason, teamId: req.teamId, to: toKey,
         receiptIds: req.receiptIds, trigger: "session-not-found",

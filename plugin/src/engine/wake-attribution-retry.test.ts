@@ -2142,7 +2142,7 @@ describe('signing regressions', () => {
       captured.push(opts);
       throw new Error('retry spawn failed');
     }), now });
-    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-failed'));
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-failed' && event['where'] === 'retry-spawn'));
     const primary = lifecycleLines(wakeLifecycleFile(root, 'b', now));
     expect(primary.filter((line) => line['event'] === 'wake-child-exit')).toEqual([]);
     const retry = ticketRecords().find((ticket) => ticket.ts !== now)!;

@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
 import * as mailboxModule from '../core/mailbox.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
-import { writeSession } from '../core/registry.js';
+import { createWakeNonce, writeSession } from '../core/registry.js';
+import { wakeFile } from '../core/paths.js';
 import { LockBusyError, sessionTurnLockName, withFileLock } from '../core/lock.js';
 import { attemptWake, buildWakePrompt, WAKE_TURN_LOCK_WAIT_MS, type WakeRequest } from './wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
@@ -68,6 +69,30 @@ async function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs = 30
 }
 
 describe('v0.10.4 wake delivery', () => {
+  it('projects raw spawn failures out of receipts, audit and lead notifications', async () => {
+    await team();
+    const ticket = await createWakeNonce(root, { teamId: 'default', agentKey: 'lead', sid: 'sid-lead' });
+    const secret = 'sk-' + 'A1b2'.repeat(8);
+    const faultPath = wakeFile(root, ticket.token);
+    const raw = `EIO: open '${faultPath}'\nuser=private-user token=${ticket.token} secret=${secret}`;
+    const result = await attemptWake(req({ env: { XC_WAKE_ENABLED: 'true' },
+      spawn: (() => { throw new Error(raw); }) as NonNullable<WakeRequest['spawn']> }));
+    const audit = JSON.stringify(events());
+    const notices = JSON.stringify(await readMailbox(root, 'default', 'lead'));
+    for (const output of [audit, notices]) {
+      expect(output).not.toContain(root);
+      expect(output).not.toContain('private-user');
+      expect(output).not.toContain(ticket.token);
+      expect(output).not.toContain(secret);
+      expect(output).not.toContain('EIO: open');
+    }
+    expect(JSON.stringify(result)).not.toContain('private-user');
+    expect(JSON.stringify(result)).not.toContain(ticket.token);
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain('EIO: open');
+    expect(result.delivered).toBe('mailbox');
+  });
+
   it('interactive-lead-filters-chat-only', async () => {
     await team();
     await mail('ordinary chat');
@@ -225,7 +250,7 @@ describe('v0.10.4 wake delivery', () => {
         env: { XC_WAKE_ENABLED: 'true' }, spawn: (() => { throw new Error('spawn failed'); }) as NonNullable<WakeRequest['spawn']>,
       }))).resolves.toMatchObject({ delivered: 'mailbox' });
       expect(events().some((event) => event['event'] === 'mailbox-notice-append-failed'
-        && event['kind'] === 'lead-alert' && String(event['error']).includes('append-disk-failure'))).toBe(true);
+        && event['kind'] === 'lead-alert' && String(event['error']).includes('mailbox-error'))).toBe(true);
     } finally {
       append.mockRestore();
     }

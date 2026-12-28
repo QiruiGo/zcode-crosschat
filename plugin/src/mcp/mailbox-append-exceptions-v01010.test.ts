@@ -70,7 +70,7 @@ describe("v0.10.10（审查后修订）：task-edges 后台追加异常边界", 
     vi.spyOn(mailboxModule, "appendMailbox").mockRejectedValueOnce(fault);
     await expect(sweepToolRequestsOnce(deps)).resolves.toMatchObject({ expired: 1 });
     expect(events().some((event) => event["event"] === "mailbox-notice-append-failed"
-      && event["kind"] === "tool-expired" && String(event["error"]).includes("test-team-lock"))).toBe(true);
+      && event["kind"] === "tool-expired" && String(event["error"]).includes("shared lock is busy"))).toBe(true);
     expect(events().some((event) => event["event"] === "tool-expired")).toBe(false);
   });
 
@@ -95,7 +95,7 @@ describe("v0.10.10（审查后修订）：task-edges 后台追加异常边界", 
     const failure = events().find((event) => event["event"] === "mailbox-notice-append-failed"
       && event["kind"] === "tool-expired");
     expect(failure).toMatchObject({ to: "b" });
-    expect(String(failure!["error"])).toContain("append-disk-failure");
+    expect(String(failure!["error"])).toContain("approval-error");
   });
 
   it("A2 approval-expired 追加遇 LockBusyError：落审计并结束该收尾", async () => {
@@ -109,12 +109,13 @@ describe("v0.10.10（审查后修订）：task-edges 后台追加异常边界", 
     await expect(sweepToolRequestsOnce(deps)).resolves.toMatchObject({ expired: 1 });
     expect(events().some((event) => event["event"] === "approval-expired-notice-failed"
       && event["kind"] === "approval-expired" && event["requestId"] === "approval-expired"
-      && event["to"] === "a" && String(event["error"]).includes("test-team-lock"))).toBe(true);
+      && event["to"] === "a" && String(event["error"]).includes("shared lock is busy"))).toBe(true);
   });
 
   it("A2 approval-expired 追加遇其他异常：同样落审计并降级，清扫不抛", async () => {
     await seedExpired(true);
-    const fault = new Error("append-disk-failure");
+    const secret = "sk-" + "A1b2".repeat(8);
+    const fault = new Error(`EIO: open '${stateRoot}/private/approval.json'\nuser=private-user token=valid-token-123 secret=${secret}`);
     const actual = mailboxModule.appendMailbox;
     vi.spyOn(mailboxModule, "appendMailbox").mockImplementation(async (...args) => {
       if (args[3].content.includes('"approval_result"')) throw fault;
@@ -124,6 +125,10 @@ describe("v0.10.10（审查后修订）：task-edges 后台追加异常边界", 
     const failure = events().find((event) => event["event"] === "approval-expired-notice-failed"
       && event["kind"] === "approval-expired");
     expect(failure).toMatchObject({ to: "a", requestId: "approval-expired" });
-    expect(String(failure!["error"])).toContain("append-disk-failure");
+    expect(String(failure!["error"])).toContain("approval-error");
+    const serialized = JSON.stringify(events());
+    for (const value of [stateRoot, "private-user", "valid-token-123", secret, "EIO: open"]) {
+      expect(serialized).not.toContain(value);
+    }
   });
 });

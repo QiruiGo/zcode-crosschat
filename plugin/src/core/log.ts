@@ -18,6 +18,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { appendJsonl } from './jsonl.js';
 import { engineLogFile, logsDir } from './paths.js';
+import { projectErrorText } from './sanitize.js';
 
 export interface EngineEvent {
   event: string;
@@ -28,7 +29,7 @@ export interface EngineEvent {
 export interface AuditDegradation {
   /** 目标审计文件路径（诊断用）。 */
   file: string;
-  /** 首次失败的错误信息（后续同因失败不覆盖，保持首因）。 */
+  /** 首次失败的安全投影（固定类别与稳定 errno，不含原始异常）。 */
   error: string;
   /** 自首次失败以来被丢弃的事件条数。 */
   dropped: number;
@@ -86,7 +87,7 @@ export async function logEngineEventChecked(stateRoot: string, event: EngineEven
   } catch (error) {
     const now = Date.now();
     const previous = degradations.get(key);
-    const message = error instanceof Error ? error.message : String(error);
+    const message = projectErrorText(error, 'file', { stage: 'audit-write' });
     degradations.set(key, {
       file: engineLogFile(stateRoot),
       error: previous?.error ?? message,

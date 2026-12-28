@@ -59,6 +59,7 @@ import {
 } from "../core/liveness.js";
 import { appendMailbox, appendMailboxLocked, createMessage, readMailbox } from "../core/mailbox.js";
 import { logEngineEvent, type EngineEvent } from "../core/log.js";
+import { projectErrorText } from "../core/sanitize.js";
 import { LOCK_WAIT_MS, LockBusyError, pidAlive, withTeamLock } from "../core/lock.js";
 import { appendTaskHistory, leadKeyOf, memberOpenTasks, readTeam, writeTeam } from "../core/teamstate.js";
 import {
@@ -855,7 +856,7 @@ async function cascadeDependencyDeadlockLocked(
     try {
       await writeTeam(stateRoot, team);
     } catch (err) {
-      writeError = String(err instanceof Error ? err.message : err);
+      writeError = projectErrorText(err, 'operation');
       incomplete.push(...tasks.slice(index).map((item) => item.id));
       break;
     }
@@ -890,7 +891,7 @@ async function cascadeDependencyDeadlockLocked(
       await appendMailboxLocked(stateRoot, teamId, task.createdBy, msg);
       delivered = true;
     } catch (err) {
-      warnings.push(`cancel receipt not delivered for task ${task.id} to ${task.createdBy}: ${String(err instanceof Error ? err.message : err)}`);
+      warnings.push(`cancel receipt not delivered for task ${task.id} to ${task.createdBy}: ${projectErrorText(err, 'operation')}`);
     }
     deadlocked.push({
       taskId: task.id, createdBy: task.createdBy,
@@ -935,7 +936,7 @@ async function refreshSnapshotBestEffort(deps: ToolDeps): Promise<void> {
       event: "snapshot-refresh-failed",
       teamId: DEFAULT_TEAM_ID,
       where: "task-edges",
-      error: String(err instanceof Error ? err.message : err),
+      error: projectErrorText(err, 'operation'),
     });
   }
 }
@@ -962,7 +963,7 @@ async function runWakePlan(deps: ToolDeps, plan: readonly WakePlanItem[]): Promi
         event: "task-edges-failed",
         where: "wake-plan",
         to: item.to,
-        error: String(err instanceof Error ? err.message : err),
+        error: projectErrorText(err, 'operation'),
       });
     }
   }
@@ -1123,7 +1124,7 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
           recorded = await updateToolRequest(stateRoot, ledger.requestId, (current) => ({ ...current, gateReceiptMessageIds: appendGateReceiptMessageId(current, msg.id) }));
           if (recorded === undefined) receiptFailure = `台账读不回: requestId=${ledger.requestId}`;
         } catch (error) {
-          receiptFailure = `台账回执号写失败: requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`;
+          receiptFailure = `台账回执号写失败: requestId=${ledger.requestId}; ${projectErrorText(error, 'approval')}`;
         }
         if (receiptFailure !== undefined) {
           await logEngineEvent(stateRoot, {
@@ -1137,7 +1138,7 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
             } catch (error) {
               await logEngineEvent(stateRoot, {
                 event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
-                to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+                to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${projectErrorText(error, 'approval')}`,
               });
             }
           }
@@ -1154,7 +1155,7 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
           // 请求方邮箱与 lead 审批收尾是独立事实，分别执行、分别记结果。
           await logEngineEvent(stateRoot, {
             event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
-            to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+            to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${projectErrorText(error, 'approval')}`,
           });
         }
         if (ledger.approvalNotifiedAt !== undefined) {
@@ -1164,14 +1165,14 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
             await logEngineEvent(stateRoot, {
               event: 'approval-expired-notice-failed', teamId: DEFAULT_TEAM_ID,
               requestId: ledger.requestId, to: await leadKeyForClosureAudit(stateRoot),
-              kind: 'approval-expired', error: `lead closure requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+              kind: 'approval-expired', error: `lead closure requestId=${ledger.requestId}; ${projectErrorText(error, 'approval')}`,
             });
           }
         }
       } catch (error) {
         await logEngineEvent(stateRoot, {
           event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
-          to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+          to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${projectErrorText(error, 'approval')}`,
         });
       }
     }
@@ -1183,7 +1184,7 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
         await logEngineEvent(stateRoot, {
           event: 'approval-expired-notice-failed', teamId: DEFAULT_TEAM_ID,
           requestId: ledger.requestId, to: await leadKeyForClosureAudit(stateRoot),
-          kind: 'approval-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+          kind: 'approval-expired', error: `requestId=${ledger.requestId}; ${projectErrorText(error, 'approval')}`,
         });
       }
     }
@@ -1229,10 +1230,10 @@ async function closeLeadApprovalRequest(stateRoot: string, ledger: ToolRequestLe
   try {
     await appendMailbox(stateRoot, DEFAULT_TEAM_ID, leadKey, closeMsg, { waitMs: LOCK_WAIT_MS });
   } catch (error) {
-    // 任何追加失败都落审计并降级（错误原文进 error 字段）。
+    // 任何追加失败都落审计并降级（仅固定类别与稳定 errno 进 error 字段）。
     await logEngineEvent(stateRoot, {
       event: 'approval-expired-notice-failed', teamId: DEFAULT_TEAM_ID,
-      requestId: ledger.requestId, to: leadKey, kind: 'approval-expired', error: String(error instanceof Error ? error.message : error),
+      requestId: ledger.requestId, to: leadKey, kind: 'approval-expired', error: projectErrorText(error, 'approval'),
     });
     return;
   }
@@ -1351,7 +1352,7 @@ export function withTaskEdges(core: ToolCore, deps: ToolDeps): ToolCore {
           teamId,
           taskId,
           reportStatus: status,
-          error: String(err instanceof Error ? err.message : err),
+          error: projectErrorText(err, 'operation'),
         });
         return result;
       }
