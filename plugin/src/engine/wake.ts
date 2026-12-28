@@ -139,7 +139,6 @@ import {
   markMailboxConsumed,
   markMailboxDelivered,
   readMailbox,
-  releaseMailboxDelivery,
   restoreMailboxDelivery,
   appendMailbox,
   createMessage,
@@ -191,6 +190,7 @@ import { readTeam, leadKeyOf, orderedExecutingTasks, readTeamObservation } from 
 import { memberAllowsWake, memberSnapshotOf, readMemberSnapshot, sameMemberSupply, type MemberSnapshot } from "../core/member-snapshot";
 import {
   adoptByPpidEnabledFromEnv,
+  cancelStoppedTurnWakeTickets,
   voidWakeNonce,
   voidWakeNonceUnderLock,
   createWakeNonce,
@@ -5533,13 +5533,15 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       const claimed = await claimMailboxDelivery(stateRoot, req.teamId, toKey, ids, at,
         attempt.previousClaims, leaseOptions, attempt.previousOwners);
       if (ids.length > 0 && ids.some((id) => !claimed.has(id))) {
-        await restoreMailboxDelivery(stateRoot, req.teamId, toKey, attempt.previousClaims, leaseOptions, attempt.previousOwners);
+        await restoreMailboxDelivery(stateRoot, req.teamId, toKey, attempt.previousClaims,
+          { ...leaseOptions, restoreUnowned: true }, attempt.previousOwners);
         const reason = `message-not-deliverable: 签票前部分或全部消息未命中租约（${[...claimed].join(",")}/${ids.join(",")}）`;
         await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
         return { kind: "abandoned", reason };
       }
     } catch (error) {
-      await restoreMailboxDelivery(stateRoot, req.teamId, toKey, attempt.previousClaims, leaseOptions, attempt.previousOwners).catch(() => undefined);
+      await restoreMailboxDelivery(stateRoot, req.teamId, toKey, attempt.previousClaims,
+        { ...leaseOptions, restoreUnowned: true }, attempt.previousOwners).catch(() => undefined);
       const reason = `message-delivery-claim-failed: ${projectErrorText(error, 'mailbox', { stage: 'claim' })}`;
       await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
       return { kind: "abandoned", reason };
@@ -5843,11 +5845,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     });
     // The old turn has been stopped: cancel its ticket before any membership
     // revalidation can take an early return.
-    if (inflight !== undefined) {
-      await voidWakeNonce(stateRoot, inflight.token, {
-        teamId: inflight.nonce.teamId, agentKey: inflight.nonce.agentKey, sid: inflight.nonce.sid,
-      }, now).catch(() => undefined);
-    }
+    await cancelStoppedTurnWakeTickets(stateRoot, {
+      teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, excludeToken: token,
+    }, now).catch(() => undefined);
     if (nonceIssue.steerSnapshot === undefined || !(await steerMemberStillCurrent(
       stateRoot, req.teamId, nonceIssue.steerSnapshot,
     ))) {
@@ -6419,11 +6419,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       // Termination is already committed; cancel the matching old ticket before
       // membership revalidation can return early.
-      if (candidate !== undefined) {
-        await voidWakeNonce(stateRoot, candidate.token, {
-          teamId: candidate.nonce.teamId, agentKey: candidate.nonce.agentKey, sid: candidate.nonce.sid,
-        }, at).catch(() => undefined);
-      }
+      await cancelStoppedTurnWakeTickets(stateRoot, {
+        teamId: req.teamId, agentKey: toKey, sid, excludeToken: token,
+      }, at).catch(() => undefined);
       if (!(await steerMemberStillCurrent(stateRoot, req.teamId, snapshot))) {
         const reason = "steer-target-unconfirmed: 终止后成员已停员、换人或供给代次变化，未发起替代回合";
         await logEngineEvent(stateRoot, {
@@ -6437,17 +6435,11 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     type RetrySteerTarget = { candidate?: StoredWakeNonce; member: TeamMember | undefined; snapshot: SteerTargetSnapshot };
     let retrySteerQualified = false;
     let retryExpectedSnapshot: SteerTargetSnapshot | undefined;
-    let earlyRetryTicket: StoredWakeNonce | undefined;
-    let earlyRetrySnapshot: SteerTargetSnapshot | undefined;
     const steerInflight = req.steer !== undefined
       ? await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now: retryNow })
       : undefined;
     if (steerInflight !== undefined) {
-      earlyRetryTicket = steerInflight;
-      if (await classifyRetryInflight(steerInflight, rebound, retryNow, (target) => {
-        retryExpectedSnapshot = target;
-        earlyRetrySnapshot = target;
-      }) === undefined) return;
+      if (await classifyRetryInflight(steerInflight, rebound, retryNow, (target) => { retryExpectedSnapshot = target; }) === undefined) return;
       retrySteerQualified = true;
     } else if (primarySteerSnapshot !== undefined) {
       retryExpectedSnapshot = primarySteerSnapshot;
@@ -6685,18 +6677,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
             });
             return;
           }
-          if (currentSteer.result === "preempted" && steerSnapshot !== undefined) {
-            const retainedCandidate = earlyRetryTicket !== undefined && earlyRetrySnapshot !== undefined
-              && sameMemberSupply(req.teamId, holder, earlyRetrySnapshot)
-              && earlyRetrySnapshot.pid === steerSnapshot.pid
-              && earlyRetrySnapshot.startedAt === steerSnapshot.startedAt
-              && earlyRetryTicket.nonce.teamId === req.teamId
-              && earlyRetryTicket.nonce.agentKey === toKey
-              && earlyRetryTicket.nonce.sid === sid
-              ? earlyRetryTicket : undefined;
-            steerTarget = { ...(retainedCandidate !== undefined ? { candidate: retainedCandidate } : {}),
-              member: holder, snapshot: steerSnapshot };
-          }
+          if (currentSteer.result === "preempted" && steerSnapshot !== undefined) steerTarget = { member: holder, snapshot: steerSnapshot };
         }
         const retryAttempt = createWakeAttempt({
           kind: 'retry', request: req, memberSnapshot, messageIds: retryIds,

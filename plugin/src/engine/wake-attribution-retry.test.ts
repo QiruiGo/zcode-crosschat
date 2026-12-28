@@ -872,6 +872,41 @@ async function steerPromptFailure(): Promise<{ result: Awaited<ReturnType<typeof
 }
 
 describe('final signing revalidation', () => {
+  it.each(['dispatch', 'message'] as const)('%s clears an unowned initial delivery stamp on pre-spawn cancellation', async (reason) => {
+    const id = await seed();
+    const initialAt = Date.now() - 1_000;
+    await mailboxModule.claimMailboxDelivery(root, 'default', 'b', [id], initialAt);
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = reason;
+    const realLog = logModule.logEngineEvent;
+    vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+      if (args[1].event === 'zcode-locate') {
+        const current = JSON.parse(readFileSync(teamFile(root, 'default'), 'utf8')) as TeamState;
+        current.members[1]!.compactInProgressAt = Date.now();
+        writeFileSync(teamFile(root, 'default'), JSON.stringify(current));
+      }
+      return realLog(...args);
+    });
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
+    expect((await mailboxModule.readPendingMailbox(root, 'default', 'b')).map((message) => message.id)).toContain(id);
+  });
+
+  it.each(['dispatch', 'message'] as const)('%s clears an unowned initial delivery stamp on spawn failure', async (reason) => {
+    const id = await seed();
+    const initialAt = Date.now() - 1_000;
+    await mailboxModule.claimMailboxDelivery(root, 'default', 'b', [id], initialAt);
+    const request = req(id, () => { throw new Error('spawn failed'); });
+    request.reason = reason;
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
+    expect((await mailboxModule.readPendingMailbox(root, 'default', 'b')).map((message) => message.id)).toContain(id);
+  });
+
   it('does not cancel an unrelated ordinary ticket when no old turn is terminated', async () => {
     const id = await seed();
     const other = await createWakeNonce(root, {
@@ -1871,6 +1906,40 @@ describe('signing regressions', () => {
     expect(firstResult.delivered).toBe('wake');
     expect(captured).toHaveLength(1);
     expect(captured[0]!.sessionId).toBe('sid-b');
+  });
+
+  it.each(['primary', 'retry'] as const)('%s cancels an old ticket claimed after the final inflight scan', async (path) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    let stops = 0;
+    let oldToken = '';
+    let claimed: Awaited<ReturnType<typeof consumeWakeTicketForSession>>;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {
+      stops++;
+      if (stops === (path === 'primary' ? 1 : 2)) {
+        const old = await createWakeNonce(root, {
+          teamId: 'default', agentKey: 'b', sid: 'sid-b', now: Date.now(), issuedToSid: 'sid-b', name: 'b',
+        });
+        oldToken = old.token;
+        claimed = await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' });
+      }
+      livePids.delete(5252);
+    } };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    if (path === 'retry') request.failureSettledProbe = () => { createOtherTicket(); writeLiveSession(); livePids.add(5252); };
+    await attemptWake(request);
+    if (path === 'retry') await waitForRetryOutcome(captured);
+    expect(claimed?.token).toBe(oldToken);
+    expect(await readWakeNonce(root, oldToken)).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(await restoreWakeNonce(root, claimed!)).toBe(false);
+    expect((await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' }))?.token).not.toBe(oldToken);
   });
 
   it.each(['primary', 'retry'] as const)('%s steer abandons replacement after member removal during graceful stop', async (path) => {

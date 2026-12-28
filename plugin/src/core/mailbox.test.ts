@@ -121,6 +121,26 @@ describe('mailbox JSONL lifecycle', () => {
     expect((await readMailbox(dir, 'default', 'b'))[0]?.deliveryClaimedAt).toBeUndefined();
   });
 
+  it('clears an unowned initial delivery stamp when the current attempt is cancelled', async () => {
+    const message = { ...createMessage('a', 'b', 'initial stamp'), deliveryClaimedAt: 100 };
+    await appendMailbox(dir, 'default', 'b', message);
+    const previousClaims = new Map<string, number | undefined>();
+    const previousOwners = new Map<string, string | undefined>();
+    await claimMailboxDelivery(dir, 'default', 'b', [message.id], 200, previousClaims, { owner: 'attempt-b' }, previousOwners);
+    await restoreMailboxDelivery(dir, 'default', 'b', previousClaims, { owner: 'attempt-b' }, previousOwners);
+    expect((await readMailbox(dir, 'default', 'b'))[0]?.deliveryClaimedAt).toBeUndefined();
+  });
+
+  it('restores an owned prior lease when the current attempt is cancelled', async () => {
+    const message = { ...createMessage('a', 'b', 'owned lease'), deliveryClaimedAt: 100, deliveryClaimOwner: 'owner-a' };
+    await appendMailbox(dir, 'default', 'b', message);
+    const previousClaims = new Map<string, number | undefined>();
+    const previousOwners = new Map<string, string | undefined>();
+    await claimMailboxDelivery(dir, 'default', 'b', [message.id], 200, previousClaims, { owner: 'attempt-b' }, previousOwners);
+    await restoreMailboxDelivery(dir, 'default', 'b', previousClaims, { owner: 'attempt-b' }, previousOwners);
+    expect((await readMailbox(dir, 'default', 'b'))[0]).toMatchObject({ deliveryClaimedAt: 100, deliveryClaimOwner: 'owner-a' });
+  });
+
   it('ack stamps deliveredAt AND readAt, and never resurrects an older deliveredAt', async () => {
     const m: TeamMessage = { ...createMessage('a', 'b', 'one'), deliveredAt: 111 };
     await appendMailbox(dir, 'default', 'b', m);

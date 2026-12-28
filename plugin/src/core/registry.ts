@@ -805,32 +805,6 @@ async function consumeWakeNonceLocked(
   return used;
 }
 
-/** Void an uncommitted prepared ticket without consuming ordinary or committed tickets. */
-export async function consumePreparedWakeNonce(
-  stateRoot: string,
-  token: string,
-  match: { teamId: string; agentKey: string; sid: string },
-  now: number = Date.now(),
-): Promise<WakeNonce | undefined> {
-  return withRegistryLock(stateRoot, () => consumePreparedWakeNonceLocked(stateRoot, token, match, now));
-}
-
-async function consumePreparedWakeNonceLocked(
-  stateRoot: string,
-  token: string,
-  match: { teamId: string; agentKey: string; sid: string },
-  now: number,
-): Promise<WakeNonce | undefined> {
-  const existing = await readWakeNonce(stateRoot, token);
-  if (existing === undefined || existing.cancelledAt !== undefined || existing.steerPreemptionStage !== 'prepared' || existing.used === true) return undefined;
-  if (!isWakeNonceFresh(existing, now)) return undefined;
-  if (existing.teamId !== match.teamId || existing.agentKey !== match.agentKey || existing.sid !== match.sid) return undefined;
-  if ((existing.issuedToSid ?? existing.sid) !== match.sid) return undefined;
-  const used: WakeNonce = { ...existing, used: true };
-  await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify(used, null, 2));
-  return used;
-}
-
 /** Atomically cancel a matching ticket, including already claimed or committed tickets. */
 export async function voidWakeNonce(
   stateRoot: string,
@@ -855,6 +829,40 @@ export async function voidWakeNonceUnderLock(
   const cancelled: WakeNonce = { ...existing, used: true, cancelledAt: now };
   await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify(cancelled, null, 2));
   return cancelled;
+}
+
+/** Cancel every matching stopped-turn ticket, including already claimed tickets. */
+export async function cancelStoppedTurnWakeTickets(
+  stateRoot: string,
+  target: { teamId: string; agentKey: string; sid: string; excludeToken: string },
+  now: number = Date.now(),
+): Promise<number> {
+  return withRegistryLock(stateRoot, async () => {
+    let entries: string[];
+    try {
+      entries = await readdir(wakeDir(stateRoot));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+      throw error;
+    }
+    let cancelled = 0;
+    for (const entry of entries) {
+      if (!isWakeTicketEntry(entry)) continue;
+      const token = entry.slice(0, -'.json'.length);
+      if (token === target.excludeToken) continue;
+      const nonce = await readWakeNonce(stateRoot, token);
+      if (nonce === undefined || nonce.cancelledAt !== undefined) continue;
+      if (nonce.teamId !== target.teamId || nonce.agentKey !== target.agentKey || nonce.sid !== target.sid
+        || (nonce.issuedToSid ?? nonce.sid) !== target.sid) continue;
+      // Another operation's prepared ticket still owns its preemption.
+      if (nonce.steerPreemptionStage === 'prepared') continue;
+      await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify({
+        ...nonce, used: true, cancelledAt: now,
+      }, null, 2));
+      cancelled++;
+    }
+    return cancelled;
+  });
 }
 
 /** Whether a nonce is unused and inside its TTL window. */

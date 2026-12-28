@@ -22,7 +22,6 @@ import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
   consumeWakeTicketForSession,
-  consumePreparedWakeNonce,
   createWakeNonce,
   readWakeNonce,
   restoreWakeNonce,
@@ -284,24 +283,6 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now))
       .toMatchObject({ used: true, cancelledAt: now, steerPreemptionStage: 'committed' });
     expect((await readWakeNonce(root, created.token))?.used).toBe(true);
-  });
-
-  it("voids only an unused prepared ticket with the exact target", async () => {
-    const now = Date.now();
-    const created = await createWakeNonce(root, {
-      teamId: "default", agentKey: "b", sid: "sess_b", now,
-      steerPreemptionExpiresAt: now + 120_000, steerPreemptionStage: "prepared",
-    });
-    const match = { teamId: "default", agentKey: "b", sid: "sess_b" };
-    expect(await consumePreparedWakeNonce(root, created.token, { ...match, agentKey: "other" }, now)).toBeUndefined();
-    expect(await consumePreparedWakeNonce(root, created.token, match, now)).toMatchObject({ used: true, steerPreemptionStage: "prepared" });
-    expect(await consumePreparedWakeNonce(root, created.token, match, now)).toBeUndefined();
-    const committed = await createWakeNonce(root, {
-      teamId: "default", agentKey: "b", sid: "sess_b", now,
-      steerPreemptionExpiresAt: now + 120_000, steerPreemptionStage: "committed",
-    });
-    expect(await consumePreparedWakeNonce(root, committed.token, match, now)).toBeUndefined();
-    expect((await readWakeNonce(root, committed.token))?.used).toBeUndefined();
   });
 
   it("preserves the issuer deadline and stage through consume and restore", async () => {

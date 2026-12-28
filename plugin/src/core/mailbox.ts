@@ -701,16 +701,20 @@ export async function claimMailboxDelivery(
 /** Restore the leases captured before a partial claim, removing newly acquired ones. */
 export async function restoreMailboxDelivery(
   stateRoot: string, teamId: string, agentKey: string, previousClaims: ReadonlyMap<string, number | undefined>,
-  options: { owner?: string } = {}, previousOwners?: ReadonlyMap<string, string | undefined>,
+  options: { owner?: string; restoreUnowned?: boolean } = {}, previousOwners?: ReadonlyMap<string, string | undefined>,
 ): Promise<void> {
   await mutateMailbox(stateRoot, teamId, agentKey, [...previousClaims.keys()], (message) => {
     if (options.owner !== undefined && message.deliveryClaimOwner !== options.owner) return undefined;
     const claimedAt = previousClaims.get(message.id);
     const owner = previousOwners?.get(message.id);
     const { deliveryClaimedAt: _claimed, deliveryClaimOwner: _owner, ...rest } = message;
+    // Production entry stamps have no owner: they are not live prior leases and
+    // must be cleared on cancellation. Legacy callers without an owner snapshot
+    // retain the previous restore behavior.
+    const restorePrior = previousOwners === undefined || owner !== undefined || options.restoreUnowned === true;
     return { ...rest,
-      ...(claimedAt === undefined ? {} : { deliveryClaimedAt: claimedAt }),
-      ...(owner === undefined ? {} : { deliveryClaimOwner: owner }) };
+      ...(restorePrior && claimedAt !== undefined ? { deliveryClaimedAt: claimedAt } : {}),
+      ...(restorePrior && owner !== undefined ? { deliveryClaimOwner: owner } : {}) };
   });
 }
 

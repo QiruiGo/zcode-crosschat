@@ -554,7 +554,7 @@ describe("attemptWake", () => {
     // 租约已释放（deliveryClaimedAt 移除），消息仍留在邮箱
     const after = (await readMailbox(root, "default", "b")).find((m) => m.id === message.id);
     expect(after).toBeDefined(); // 消息未丢
-    expect(after?.deliveryClaimedAt).toBe(message.deliveryClaimedAt);
+    expect(after?.deliveryClaimedAt).toBeUndefined();
     expect(after?.deliveredAt).toBeUndefined();
 
     // nonce 已消费（used=true），15min 在途标记不再挡重试
