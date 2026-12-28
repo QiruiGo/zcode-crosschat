@@ -11,11 +11,13 @@ import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import type { TeamMessage, TeamState } from '../core/types.js';
 import { attemptWake, type WakeRequest } from '../engine/wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from '../engine/resume-cli.js';
-import { decideWakePreemption, type WakePreemptionMarkerRead, type WakePreemptionNonceRead } from '../engine/wake-preemption.js';
 
 export interface WakeEvidence {
   tickets: number;
   consumed: number;
+  consumedTokens: string[];
+  cancelledTokens: string[];
+  ticketStates: Array<Record<string, unknown>>;
   markers: string[];
   terminations: number;
   spawns: number;
@@ -36,8 +38,8 @@ export interface WakeFixture {
   recordSpawnFailure: () => void;
   enableSteer: () => Promise<void>;
   steerKill: (kills: number[]) => NonNullable<WakeRequest['steer']>['kill'];
-  stopTarget: () => void;
-  writeLiveSession: () => void;
+  stopTarget: (pid?: number) => void;
+  writeLiveSession: (pid?: number) => void;
   mutateMessage: (id: string, change: 'withdrawn' | 'read' | 'discarded' | 'changed') => void;
   mutateMember: (change: 'removed' | 'provisionAttemptId') => void;
   addCompact: () => void;
@@ -47,7 +49,6 @@ export interface WakeFixture {
   waitFor: (predicate: () => boolean | Promise<boolean>) => Promise<void>;
   evidence: () => Promise<WakeEvidence>;
   events: () => Array<Record<string, unknown>>;
-  preemptionDecision: (input: { path: 'primary' | 'retry'; marker: WakePreemptionMarkerRead; nonce: WakePreemptionNonceRead; now: number; explicitCommit?: boolean }) => 'block' | 'ignore' | 'reclaim' | 'uncertain';
   createPendingPreemption: () => Promise<{ token: string; file: string }>;
   dispose: () => void;
 }
@@ -84,7 +85,7 @@ export function createWakeFixture(): WakeFixture {
   const captured: SpawnResumeOptions[] = [];
   const kills: number[] = [];
   let failedSpawns = 0;
-  const livePids = new Set([5252]);
+  const livePids = new Set([5252, 6262]);
 
   const request = (overrides: Partial<WakeRequest> = {}): WakeRequest => ({
     stateRoot, teamId: 'default', toAgentKey: 'b', toSessionId: 'sid-b', workspace: root,
@@ -132,7 +133,7 @@ export function createWakeFixture(): WakeFixture {
       writeLiveSession();
     },
     steerKill: (terminations) => (pid) => { terminations.push(pid); return { ok: true }; },
-    stopTarget: () => { livePids.delete(5252); },
+    stopTarget: (pid = 5252) => { livePids.delete(pid); },
     writeLiveSession,
     mutateMessage,
     mutateMember,
@@ -156,6 +157,9 @@ export function createWakeFixture(): WakeFixture {
       return {
         tickets: ticketRecords(root).length,
         consumed: consumedTickets(root),
+        consumedTokens: ticketRecords(root).filter((ticket) => ticket['used'] === true && ticket['cancelledAt'] === undefined).map((ticket) => String(ticket['token'])),
+        cancelledTokens: ticketRecords(root).filter((ticket) => ticket['cancelledAt'] !== undefined).map((ticket) => String(ticket['token'])),
+        ticketStates: ticketRecords(root),
         markers: existsSync(wakeDir(root)) ? readdirSync(wakeDir(root)).filter((name) => name.endsWith('.steer-preempting.json')) : [],
         terminations: Math.max(kills.length, events().filter((event) => event['event'] === 'steer-stopped').length),
         spawns: captured.length + failedSpawns,
@@ -168,11 +172,6 @@ export function createWakeFixture(): WakeFixture {
       };
     },
     events,
-    preemptionDecision: ({ path, marker, nonce, now: decisionNow, explicitCommit }) => {
-      const result = decideWakePreemption({ teamId: 'default', to: 'b', now: decisionNow, marker, nonce, explicitCommit });
-      void path;
-      return result;
-    },
     createPendingPreemption: async () => {
       const created = await registry.createWakeNonce(root, {
         teamId: 'default', agentKey: 'b', sid: 'sid-b', now, voiceOwner: 'sid-b', issuedToSid: 'sid-b', name: 'b',
@@ -196,6 +195,9 @@ export function createWakeFixture(): WakeFixture {
     return {
       tickets: ticketRecords(root).length,
       consumed: consumedTickets(root),
+      consumedTokens: ticketRecords(root).filter((ticket) => ticket['used'] === true && ticket['cancelledAt'] === undefined).map((ticket) => String(ticket['token'])),
+      cancelledTokens: ticketRecords(root).filter((ticket) => ticket['cancelledAt'] !== undefined).map((ticket) => String(ticket['token'])),
+      ticketStates: ticketRecords(root),
       markers: existsSync(wakeDir(root)) ? readdirSync(wakeDir(root)).filter((name) => name.endsWith('.steer-preempting.json')) : [],
       terminations: Math.max(kills.length, events().filter((event) => event['event'] === 'steer-stopped').length),
       spawns: captured.length + failedSpawns,
@@ -219,14 +221,14 @@ export function createWakeFixture(): WakeFixture {
   return fixture;
 }
 
-function writeLiveSession(): void {
+function writeLiveSession(pid = 5252): void {
   // The active fixture is installed before a scenario calls this helper.
   const root = useWakeFixture().root;
   const file = sessionFile(root, 'sid-b');
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify({
     sessionId: 'sid-b', cwd: root, startedAt: Date.now() - 1_000, lastSeen: Date.now(),
-    boundName: 'b', liveness: 'running', livenessTs: Date.now(), pid: 5252,
+    boundName: 'b', liveness: 'running', livenessTs: Date.now(), pid,
   }));
 }
 
@@ -262,13 +264,14 @@ function ticketRecords(root: string): Array<Record<string, unknown>> {
   return readdirSync(wakeDir(root)).filter((name) => name.endsWith('.json') && !name.endsWith('.steer-preempting.json')).flatMap((name) => {
     try {
       const value = JSON.parse(readFileSync(wakeFile(root, name.slice(0, -5)), 'utf8')) as unknown;
-      return value !== null && typeof value === 'object' && !Array.isArray(value) ? [value as Record<string, unknown>] : [];
+      return value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? [{ ...value as Record<string, unknown>, token: name.slice(0, -5) }] : [];
     } catch { return []; }
   });
 }
 
 function consumedTickets(root: string): number {
-  return ticketRecords(root).filter((ticket) => ticket['used'] === true).length;
+  return ticketRecords(root).filter((ticket) => ticket['used'] === true && ticket['cancelledAt'] === undefined).length;
 }
 
 function lifecycleEvents(file: string | undefined): string[] {

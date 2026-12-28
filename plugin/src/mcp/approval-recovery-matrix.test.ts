@@ -2,6 +2,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as approval from '../core/toolapproval.js';
+import type { ApprovalFile } from '../core/toolapproval.js';
+import * as atomic from '../core/atomic.js';
 import * as ledger from '../core/toolledger.js';
 import * as toolgate from '../core/toolgate.js';
 import { readMailbox } from '../core/mailbox.js';
@@ -106,6 +108,11 @@ describe('approval recovery cross-stage matrix', () => {
     });
     const response = await fixture.review({ action: 'approve', axis: 'approval', id: APPROVAL_REQUEST, ttlMs: 1_000, note: 'original' });
     expect(approvalPayload(response)).toMatchObject({ error: 'approval_window_closed', ledgerPendingRecovery: true });
+    expect((await fixture.evidence()).ledger?.state).toBe('pending');
+    expect((await fixture.evidence()).receipts).toBe(0);
+    expect((await fixture.evidence()).audits).toBe(0);
+    const repeated = await fixture.review({ action: 'approve', axis: 'approval', id: APPROVAL_REQUEST, ttlMs: 1_000, note: 'original' });
+    expect(approvalPayload(repeated)).toMatchObject({ error: 'approval_window_closed' });
     expect((await fixture.evidence()).receipts).toBe(0);
     expect((await fixture.evidence()).audits).toBe(0);
   });
@@ -162,6 +169,49 @@ describe('approval recovery cross-stage matrix', () => {
     expect((await fixture.evidence()).receipts).toBe(0);
   });
 
+  it.each(['approve', 'deny'] as const)('clamped %s TTL survives identical half-commit recovery without reopening the request window', async (action) => {
+    const fixture = useApprovalFixture();
+    await fixture.seed();
+    const originalWrite = approval.writeApprovalFile;
+    vi.mocked(approval.writeApprovalFile).mockImplementationOnce(async (...args) => {
+      const file = await originalWrite(...args);
+      vi.mocked(ledger.commitToolRequest).mockRejectedValueOnce(new Error('ledger unavailable'));
+      return file;
+    });
+    const args = { action, axis: 'approval', id: APPROVAL_REQUEST, note: 'clamped operation', ttlMs: 20_000 };
+    expect(approvalPayload(await fixture.review(args))).toMatchObject({ error: 'approval_half_committed' });
+    const before = await ledgerFile(fixture);
+    fixture.advance(500);
+    const recovered = await fixture.review(args);
+    expect(approvalPayload(recovered)).toMatchObject({ decision: action === 'approve' ? 'approved' : 'denied',
+      ...(action === 'approve' ? { approvalWindowClamped: true } : {}) });
+    expect(await ledgerFile(fixture)).not.toBe(before);
+    expect((await fixture.evidence()).approval).toMatchObject({ decidedAt: APPROVAL_NOW,
+      expiresAt: action === 'approve' ? APPROVAL_NOW + 10_000 : APPROVAL_NOW });
+    expect((await fixture.evidence()).receipts).toBe(1);
+  });
+
+  it('rekeys a replacement decision instead of confirming the previous operation receipt', async () => {
+    const fixture = useApprovalFixture();
+    await fixture.seed();
+    const firstResponse = await fixture.review({ action: 'approve', axis: 'approval', id: APPROVAL_REQUEST, note: 'same note' });
+    const firstReceiptId = approvalPayload(firstResponse)['receiptMessageId'];
+    const previous = (await fixture.evidence()).approval!;
+    const replacement = { ...previous, decision: 'denied', expiresAt: APPROVAL_NOW };
+    await approval.writeApprovalFile(fixture.stateRoot, replacement as ApprovalFile);
+    const response = await fixture.review({ action: 'deny', axis: 'approval', id: APPROVAL_REQUEST, note: 'same note' });
+    expect(approvalPayload(response)).toMatchObject({ decision: 'denied', ledgerState: 'denied' });
+    const current = (await fixture.evidence()).approval!;
+    expect(current['reviewOperationId']).not.toBe(previous['reviewOperationId']);
+    expect(current['reviewReceiptMessageId']).not.toBe(previous['reviewReceiptMessageId']);
+    expect(approvalPayload(response)['receiptMessageId']).toBe(current['reviewReceiptMessageId']);
+    expect(approvalPayload(response)['receiptMessageId']).not.toBe(firstReceiptId);
+    expect((await fixture.evidence()).ledger).toMatchObject({ state: 'denied',
+      reviewOperation: { operationId: current['reviewOperationId'], receiptMessageId: current['reviewReceiptMessageId'], receiptConfirmed: true } });
+    expect((await fixture.evidence()).receipts).toBe(2);
+    expect((await fixture.evidence()).audits).toBe(2);
+  });
+
   it.each(['approve', 'deny'] as const)('completed %s operation repeated with identical parameters has one effective receipt', async (action) => {
     const fixture = useApprovalFixture();
     await fixture.seed();
@@ -190,6 +240,33 @@ describe('approval recovery cross-stage matrix', () => {
     expect((await fixture.evidence()).receipts).toBe(1);
     expect((await fixture.evidence()).audits).toBe(1);
     expect(commitSpy()).toHaveBeenCalledTimes(3);
+  });
+
+  it('turns a receipt confirmation write failure into pending notification without a success audit', async () => {
+    const fixture = useApprovalFixture();
+    await fixture.seed();
+    const actualWrite = (await vi.importActual<typeof atomic>('../core/atomic.js')).writeFileAtomic;
+    let confirmationFailed = false;
+    vi.spyOn(atomic, 'writeFileAtomic').mockImplementation(async (...args) => {
+      if (!confirmationFailed && /"receiptConfirmed"\s*:\s*true/.test(String(args[1]))) {
+        confirmationFailed = true;
+        throw new Error('confirmation storage unavailable');
+      }
+      return actualWrite(...args);
+    });
+    const args = { action: 'approve', axis: 'approval', id: APPROVAL_REQUEST, ttlMs: 1_000 };
+    const first = await fixture.review(args);
+    expect(confirmationFailed).toBe(true);
+    expect(approvalPayload(first)).toMatchObject({ error: 'approval_notification_pending', decisionCommitted: true });
+    expect((await fixture.evidence()).ledger).toMatchObject({ state: 'approved', reviewOperation: { receiptConfirmed: false } });
+    expect((await fixture.evidence()).receipts).toBe(1);
+    expect((await fixture.evidence()).audits).toBe(0);
+    fixture.advance(500);
+    const recovered = await fixture.review(args);
+    expect(approvalPayload(recovered)).toMatchObject({ decision: 'approved' });
+    expect((await fixture.evidence()).ledger).toMatchObject({ state: 'approved', reviewOperation: { receiptConfirmed: true } });
+    expect((await fixture.evidence()).receipts).toBe(1);
+    expect((await fixture.evidence()).audits).toBe(1);
   });
 
   it('rejects first result delivery after the request envelope is withdrawn', async () => {

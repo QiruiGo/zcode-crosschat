@@ -1,24 +1,32 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as atomic from '../core/atomic.js';
 import * as jsonl from '../core/jsonl.js';
 import * as lock from '../core/lock.js';
 import * as log from '../core/log.js';
 import * as registry from '../core/registry.js';
-import { appendMailbox, appendMailboxLocked, createMessage, readMailbox } from '../core/mailbox.js';
-import { sessionFile, teamFile, wakeFile } from '../core/paths.js';
-import { readTeam, writeTeam } from '../core/teamstate.js';
+import { appendMailbox, appendMailboxLocked, claimMailboxDelivery, createMessage, readMailbox, restoreMailboxDelivery } from '../core/mailbox.js';
+import { sessionFile, teamFile, wakeDir, wakeFile } from '../core/paths.js';
+import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
+import type { StoredWakeNonce } from '../core/registry.js';
 import { attemptWake } from './wake.js';
 import { holdFirstMarkerWrite, lockTimeout, useWakeFixture } from '../test-setup/wake-attempt-fixture.js';
 
-const ownershipReadFault = vi.hoisted(() => ({ path: '' }));
+const ownershipReadFault = vi.hoisted(() => ({ paths: [] as string[] }));
+const directoryReadFault = vi.hoisted(() => ({ path: '' }));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    readdir: async (...args: Parameters<typeof actual.readdir>) => {
+      if (directoryReadFault.path !== '' && String(args[0]) === directoryReadFault.path) {
+        throw Object.assign(new Error('wake directory EIO'), { code: 'EIO' });
+      }
+      return actual.readdir(...args);
+    },
     readFile: async (...args: Parameters<typeof actual.readFile>) => {
-      if (ownershipReadFault.path !== '' && String(args[0]) === ownershipReadFault.path) {
+      if (ownershipReadFault.paths.includes(String(args[0]))) {
         throw Object.assign(new Error('ownership read EIO'), { code: 'EIO' });
       }
       return actual.readFile(...args);
@@ -28,7 +36,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 const paths = ['primary', 'retry'] as const;
 const realCreateWakeNonce = registry.createWakeNonce;
-afterEach(() => { ownershipReadFault.path = ''; });
+afterEach(() => { ownershipReadFault.paths = []; directoryReadFault.path = ''; });
 type Path = typeof paths[number];
 type Phase = 'before-signing' | 'after-signing' | 'during-stop' | 'final-preparation';
 
@@ -104,6 +112,20 @@ describe('wake attempt cross-stage matrix', () => {
     expect(evidence.tickets).toBe(path === 'retry' ? 2 : 1);
     expect(evidence.spawns, JSON.stringify(fixture.events())).toBe(path === 'retry' ? 1 : 0);
     expect(result.delivered).toBe(path === 'retry' ? 'wake' : 'mailbox');
+  });
+
+  it.each(['dispatch', 'steer'] as const)('%s rejects a same-session supply change before signing', async (reason) => {
+    const fixture = useWakeFixture();
+    const { id } = await preparePath('primary');
+    if (reason === 'steer') await fixture.enableSteer();
+    const result = await fixture.run(fixture.requestFor(id, { reason,
+      beforeNonceCreate: () => fixture.mutateMember('provisionAttemptId'),
+      ...(reason === 'steer' ? { steer: { by: 'lead', kill: fixture.steerKill([]), sleep: async () => { fixture.stopTarget(); } } } : {}),
+    }));
+    const evidence = await fixture.evidence();
+    expect(result.delivered).toBe('mailbox');
+    expect(evidence.spawns).toBe(0);
+    expect(evidence.tickets).toBe(0);
   });
 
   it.each(paths.flatMap((path) => (['before-signing', 'after-signing', 'during-stop', 'final-preparation'] as const)
@@ -242,17 +264,100 @@ describe('wake attempt cross-stage matrix', () => {
     expect((await readMailbox(fixture.root, 'default', 'b')).find((entry) => entry.id === first)?.deliveryClaimedAt).toBe(claimedAt);
   });
 
-  it('normal success signs, consumes and leaves a delivery receipt on both attempts', async () => {
+  it('full claim cancellation restores the prior lease and releases only the new lease', async () => {
+    const fixture = useWakeFixture();
+    const first = await fixture.seedMessage();
+    const claimedAt = Date.now() - 1_000;
+    const second = createMessage('a', 'b', 'new lease');
+    await appendMailbox(fixture.root, 'default', 'b', second);
+    const { withTeamLock } = await import('../core/lock.js');
+    const { deleteMailboxMessagesLocked } = await import('../core/mailbox.js');
+    await withTeamLock(fixture.root, 'default', async () => {
+      await deleteMailboxMessagesLocked(fixture.root, 'default', 'b', [first]);
+      const original = createMessage('a', 'b', 'original body');
+      original.id = first;
+      await appendMailboxLocked(fixture.root, 'default', 'b', { ...original, deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner' });
+    });
+    const previousClaims = new Map<string, number | undefined>();
+    const previousOwners = new Map<string, string | undefined>();
+    const claimed = await claimMailboxDelivery(fixture.root, 'default', 'b', [first, second.id], Date.now(), previousClaims, { owner: 'new-owner' }, previousOwners);
+    expect(claimed).toEqual(new Set([first, second.id]));
+    await restoreMailboxDelivery(fixture.root, 'default', 'b', previousClaims, { owner: 'new-owner' }, previousOwners);
+    const messages = await readMailbox(fixture.root, 'default', 'b');
+    expect(messages.find((entry) => entry.id === first)).toMatchObject({ deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner' });
+    expect(messages.find((entry) => entry.id === second.id)?.deliveryClaimedAt).toBeUndefined();
+    expect(previousOwners.get(first)).toBe('previous-owner');
+  });
+
+  it('cancellation cannot release a lease that a replacement owner has acquired', async () => {
+    const fixture = useWakeFixture();
+    const id = await fixture.seedMessage();
+    const previousClaims = new Map<string, number | undefined>();
+    await claimMailboxDelivery(fixture.root, 'default', 'b', [id], Date.now(), previousClaims, { owner: 'old-owner' });
+    const file = join(fixture.root, 'teams', 'default', 'inbox', 'b.jsonl');
+    const messages = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    writeFileSync(file, messages.map((message) => JSON.stringify({ ...message, deliveryClaimOwner: 'replacement-owner' })).join('\n') + '\n');
+    await restoreMailboxDelivery(fixture.root, 'default', 'b', previousClaims, { owner: 'old-owner' });
+    expect((await readMailbox(fixture.root, 'default', 'b'))[0]).toMatchObject({ deliveryClaimOwner: 'replacement-owner', deliveryClaimedAt: expect.any(Number) });
+  });
+
+  it('retry prompt failure compensates both steer tickets after stopping the old target', async () => {
+    const fixture = useWakeFixture();
+    const { id } = await preparePath('retry');
+    await fixture.enableSteer();
+    const kills: number[] = [];
+    const request = fixture.requestFor(id, { reason: 'steer',
+      steer: { by: 'lead', kill: fixture.steerKill(kills), sleep: async () => { fixture.stopTarget(); } } });
+    let promptReads = 0;
+    Object.defineProperty(request, 'source', { get: () => {
+      promptReads += 1;
+      if (promptReads === 2) throw new Error('retry prompt failed');
+      return undefined;
+    } });
+    await fixture.run(request);
+    await fixture.waitFor(() => fixture.events().some((event) => event['event'] === 'wake-retry-failed' && event['where'] === 'retry-prompt'));
+    const evidence = await fixture.evidence();
+    expect(evidence.spawns).toBe(1);
+    expect(kills).toEqual([5252, 5252]);
+    expect(evidence.markers).toEqual([]);
+    expect(evidence.ticketStates).toHaveLength(2);
+    expect(evidence.ticketStates.every((ticket) => ticket['cancelledAt'] !== undefined)).toBe(true);
+    expect((await readMailbox(fixture.root, 'default', 'b')).every((entry) => entry.deliveryClaimedAt === undefined)).toBe(true);
+  });
+
+  it('normal success consumes the live ticket through SessionStart without counting a cancelled ticket', async () => {
     const fixture = useWakeFixture();
     const { id } = await preparePath('retry');
     await fixture.run(fixture.requestFor(id));
     await fixture.waitForRetry();
-    const evidence = await fixture.evidence();
-    expect(evidence.tickets).toBe(2);
-    expect(evidence.spawns).toBe(2);
-    expect(evidence.consumed).toBeGreaterThanOrEqual(1);
-    expect(evidence.receipts).toBe(1);
-    expect(evidence.lifecycle.some((entry) => entry.events.includes('wake-child-start'))).toBe(true);
+    await fixture.waitFor(async () => (await fixture.evidence()).receipts === 1);
+    const before = await fixture.evidence();
+    const consumed = await registry.consumeWakeTicketForSession(fixture.root, { sid: 'sid-b', teamId: 'default' });
+    expect(consumed).toBeDefined();
+    const consumedToken = consumed!.token;
+    expect(before.consumedTokens).not.toContain(consumedToken);
+    const after = await fixture.evidence();
+    expect(after.consumedTokens).toContain(consumedToken);
+    expect(after.cancelledTokens.filter((token) => after.consumedTokens.includes(token))).toEqual([]);
+    expect(after.ticketStates.find((ticket) => ticket['token'] === consumedToken)).toMatchObject({ used: true });
+    const repeated = await registry.consumeWakeTicketForSession(fixture.root, { sid: 'sid-b', teamId: 'default' });
+    expect(repeated).toBeUndefined();
+    expect((await fixture.evidence()).consumed).toBe(1);
+  });
+
+  it('a cancelled ticket cannot be revived by SessionStart consumption or rollback', async () => {
+    const fixture = useWakeFixture();
+    const { id } = await preparePath('primary');
+    await fixture.run(fixture.requestFor(id, { spawn: () => { throw new Error('spawn unavailable'); } }));
+    const cancelled = (await fixture.evidence()).cancelledTokens;
+    expect(cancelled).toHaveLength(1);
+    expect(await registry.consumeWakeTicketForSession(fixture.root, { sid: 'sid-b', teamId: 'default' })).toBeUndefined();
+    const stored = (await fixture.evidence()).ticketStates.find((ticket) => ticket['token'] === cancelled[0])!;
+    expect(await registry.restoreWakeNonce(fixture.root, { token: cancelled[0]!, nonce: stored as unknown as StoredWakeNonce['nonce'] })).toBe(false);
+    expect((await fixture.evidence()).ticketStates.find((ticket) => ticket['token'] === cancelled[0]))
+      .toMatchObject({ cancelledAt: expect.any(Number) });
+    expect((await fixture.evidence()).consumed).toBe(0);
   });
 
   it('does not append a retry lock-timeout exit to the successful primary lifecycle', async () => {
@@ -284,20 +389,34 @@ describe('wake attempt cross-stage matrix', () => {
     const { id } = await preparePath('retry');
     const realSpawn = fixture.requestFor(id).spawn!;
     let primaryOptions: Parameters<NonNullable<typeof realSpawn>>[0] | undefined;
+    let retryLeaseOwner: string | undefined;
+    let spawnCalls = 0;
     await fixture.run(fixture.requestFor(id, { spawn: (options) => {
       const result = realSpawn(options);
+      spawnCalls += 1;
+      if (spawnCalls === 2) void readMailbox(fixture.root, 'default', 'b')
+        .then((messages) => { retryLeaseOwner = messages[0]?.deliveryClaimOwner; });
       if (primaryOptions === undefined) primaryOptions = options;
       fixture.setSpawnLine('host accepted');
       fixture.clock.advance(10);
       return result;
     } }));
     await fixture.waitFor(() => fixture.events().some((event) => event['event'] === 'wake-retry'));
+    await fixture.waitFor(() => retryLeaseOwner !== undefined);
+    expect(retryLeaseOwner).toEqual(expect.any(String));
+    await fixture.waitFor(async () => (await fixture.evidence()).receipts === 1);
+    const mailbox = () => readMailbox(fixture.root, 'default', 'b');
+    const beforeMessages = await mailbox();
+    const beforeTickets = (await fixture.evidence()).ticketStates;
     primaryOptions?.onAsyncError?.(new Error('late primary failure'));
-    await fixture.waitForRetry();
-    const evidence = await fixture.evidence();
-    expect(evidence.tickets).toBe(2);
-    expect(evidence.spawns).toBe(2);
-    expect(evidence.receipts).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await mailbox()).toEqual(beforeMessages);
+    expect((await fixture.evidence()).ticketStates).toEqual(beforeTickets);
+    const retryToken = beforeTickets.find((ticket) => ticket['cancelledAt'] === undefined)?.['token'];
+    expect(retryToken).toBeDefined();
+    expect(beforeMessages[0]?.deliveredAt).toEqual(expect.any(Number));
+    expect(beforeTickets.find((ticket) => ticket['token'] === retryToken)).toMatchObject({ teamId: 'default', agentKey: 'b', sid: 'sid-b' });
+    expect(beforeTickets.find((ticket) => ticket['token'] === retryToken)?.used).toBeUndefined();
   });
 
   it('an expired old operation cannot spawn after takeover by a different PID', async () => {
@@ -339,19 +458,25 @@ describe('wake attempt cross-stage matrix', () => {
     const sleeping = new Promise<void>((resolve) => { signalSleeping = resolve; });
     const held = new Promise<void>((resolve) => { releaseSleep = resolve; });
     let clock = 0;
+    const firstKills: number[] = [];
+    const secondKills: number[] = [];
     fixture.setSpawnLine('Error: Session not found: sid-b');
     const first = attemptWake(fixture.requestFor(firstId, { reason: 'steer',
       env: { XC_STEER_GRACE_MS: '31000' }, steerNow: () => clock,
-      steer: { by: 'lead', kill: fixture.steerKill([]), sleep: async () => { signalSleeping(); await held; clock += 31_001; fixture.stopTarget(); } } }));
+      steer: { by: 'lead', kill: fixture.steerKill(firstKills), sleep: async () => { signalSleeping(); await held; clock += 31_001; fixture.stopTarget(5252); } } }));
     await sleeping;
-    fixture.writeLiveSession();
+    fixture.clock.advance(151_001);
+    fixture.writeLiveSession(6262);
     fixture.setSpawnLine('host accepted');
     const secondResult = await attemptWake(fixture.requestFor(second.id, { reason: 'steer', ticket: second.content,
-      now: Date.now() + 31_000, steerNow: () => clock,
-      steer: { by: 'lead', kill: fixture.steerKill([]), sleep: async () => { fixture.stopTarget(); } } }));
+      now: Date.now(), steerNow: () => clock,
+      steer: { by: 'lead', kill: fixture.steerKill(secondKills), sleep: async () => { fixture.stopTarget(6262); } } }));
     releaseSleep();
-    await first;
-    expect(secondResult.delivered).toBe('mailbox');
+    const firstResult = await first;
+    expect(firstResult.delivered).toBe('mailbox');
+    expect(firstKills).toEqual([5252]);
+    expect(secondKills).toEqual([6262]);
+    expect(secondResult.delivered).toBe('wake');
     expect((await fixture.evidence()).spawns).toBe(1);
   });
 
@@ -380,6 +505,7 @@ describe('wake attempt cross-stage matrix', () => {
     fixture.setSpawnLine(path === 'retry' ? 'Error: Session not found: sid-b' : 'host accepted');
     let pending: Awaited<ReturnType<typeof fixture.createPendingPreemption>> | undefined;
     let nonceExpiry: number | undefined;
+    const kills: number[] = [];
     const installFault = async (): Promise<void> => {
       pending = await fixture.createPendingPreemption();
       nonceExpiry = (await registry.readWakeNonce(fixture.root, pending.token))?.steerPreemptionExpiresAt;
@@ -388,21 +514,91 @@ describe('wake attempt cross-stage matrix', () => {
     };
     if (path === 'primary') await installFault();
     const result = await fixture.run(fixture.requestFor(id, {
-      reason: 'steer', steer: { by: 'lead', kill: fixture.steerKill([]), sleep: async () => { fixture.stopTarget(); } },
+      reason: 'steer', steer: { by: 'lead', kill: fixture.steerKill(kills), sleep: async () => { fixture.stopTarget(); } },
       ...(path === 'retry' ? { failureSettledProbe: () => { void installFault(); } } : {}),
     }));
     if (path === 'retry') await fixture.waitForRetry();
     expect(pending).toBeDefined();
+    expect(kills).toEqual(path === 'retry' ? [5252] : []);
     expect(result.delivered).toBe(path === 'retry' ? 'wake' : 'mailbox');
     expect((await fixture.evidence()).spawns).toBe(path === 'retry' ? 1 : 0);
     expect(readFileSync(pending!.file, 'utf8')).toContain('"to":"b"');
     if (fault === 'nonce-shape') expect(readFileSync(wakeFile(fixture.root, pending!.token), 'utf8')).toBe('null');
     else expect(JSON.parse(readFileSync(wakeFile(fixture.root, pending!.token), 'utf8'))).toMatchObject({ steerPreemptionExpiresAt: nonceExpiry });
+    if (fault === 'nonce-eio') {
+      const audit = JSON.stringify(fixture.events());
+      expect(audit).not.toContain(pending!.token);
+      expect(audit).not.toContain('ownership read EIO');
+      expect(result.note).not.toContain(pending!.token);
+      expect(result.note).not.toContain('ownership read EIO');
+      if (path === 'primary') expect(result.note).toContain('steer-target-unconfirmed');
+    }
   });
 
-  it.each(paths)('%s records an uncertain boundary when both ownership reads fail', (path) => {
+  it.each(paths)('%s records an uncertain boundary through its real scan when both ownership reads fail', async (path) => {
     const fixture = useWakeFixture();
-    expect(fixture.preemptionDecision({ path, marker: { kind: 'error' }, nonce: { kind: 'error' }, now: Date.now() })).toBe('uncertain');
+    const id = await fixture.seedMessage();
+    await fixture.enableSteer();
+    let pending: Awaited<ReturnType<typeof fixture.createPendingPreemption>> | undefined;
+    let nonceBefore = '';
+    let markerBefore = '';
+    const installFault = (): void => {
+      if (pending === undefined) {
+        const token = readdirSync(wakeDir(fixture.root)).find((name) => name.endsWith('.json') && !name.endsWith('.steer-preempting.json'))!.slice(0, -5);
+        const nonceFile = wakeFile(fixture.root, token);
+        const file = wakeFile(fixture.root, `${token}.steer-preempting`);
+        nonceBefore = readFileSync(nonceFile, 'utf8');
+        markerBefore = JSON.stringify({ teamId: 'default', to: 'b', sid: 'sid-b', expiresAt: Date.now() + 120_000 });
+        writeFileSync(file, markerBefore);
+        pending = { token, file };
+      } else {
+        nonceBefore = readFileSync(wakeFile(fixture.root, pending.token), 'utf8');
+        markerBefore = readFileSync(pending.file, 'utf8');
+      }
+      ownershipReadFault.paths = [pending.file, wakeFile(fixture.root, pending.token)];
+    };
+    if (path === 'primary') {
+      pending = await fixture.createPendingPreemption();
+      installFault();
+    }
+    fixture.setSpawnLine(path === 'retry' ? 'Error: Session not found: sid-b' : 'host accepted');
+    const result = await fixture.run(fixture.requestFor(id, { reason: 'steer',
+      ...(path === 'retry' ? { failureSettledProbe: installFault } : {}),
+      steer: { by: 'lead', kill: fixture.steerKill([]), sleep: async () => { fixture.stopTarget(); } } }));
+    if (path === 'retry') await fixture.waitForRetry();
+    expect(pending).toBeDefined();
+    expect(result.delivered).toBe('wake');
+    expect(fixture.events().some((event) => event['event'] === 'wake-skipped'
+      && String(event['reason']).includes('steer-preemption-ownership-unknown'))).toBe(true);
+    expect(readFileSync(wakeFile(fixture.root, pending!.token), 'utf8')).toBe(nonceBefore);
+    expect(readFileSync(pending!.file, 'utf8')).toBe(markerBefore);
+    expect((await fixture.evidence()).markers).toContain(`${pending!.token}.steer-preempting.json`);
+    expect((await fixture.evidence()).spawns).toBe(1);
+    // The failed scan must not retain either registry or team lock.
+    ownershipReadFault.paths = [];
+    const otherTeam = newTeamState({ teamId: 'other', founderKey: 'lead', now: Date.now() });
+    otherTeam.members.push({ key: 'c', sessionId: 'sid-c', role: 'worker', joinedAt: Date.now(), lastSeen: Date.now() });
+    await writeTeam(fixture.root, otherTeam);
+    const other = createMessage('lead', 'c', 'unrelated work');
+    await appendMailbox(fixture.root, 'other', 'c', other);
+    const otherResult = await fixture.run(fixture.requestFor(other.id, { teamId: 'other', toAgentKey: 'c', toSessionId: 'sid-c', ticket: other.content }));
+    expect(otherResult.delivered).toBe('wake');
+    expect((await fixture.evidence()).spawns).toBe(path === 'retry' ? 3 : 2);
+    const bMessage = await fixture.seedMessage();
+    expect((await fixture.run(fixture.requestFor(bMessage))).delivered).toBe('mailbox');
+  });
+
+  it('degrades a real wake directory scan failure to mailbox without losing the message', async () => {
+    const fixture = useWakeFixture();
+    const id = await fixture.seedMessage();
+    directoryReadFault.path = wakeDir(fixture.root);
+    const result = await fixture.run(fixture.requestFor(id));
+    directoryReadFault.path = '';
+    expect(result.delivered).toBe('mailbox');
+    expect(fixture.events().some((event) => event['event'] === 'wake-skipped'
+      && String(event['reason']).includes('wake-scan-failed'))).toBe(true);
+    expect((await readMailbox(fixture.root, 'default', 'b')).map((entry) => entry.id)).toContain(id);
+    expect((await fixture.evidence()).spawns).toBe(0);
   });
 
   it('a corrupt marker held by another member survives an unrelated scan', async () => {
@@ -423,7 +619,7 @@ describe('wake attempt cross-stage matrix', () => {
 });
 
 async function failRead(file: string): Promise<void> {
-  ownershipReadFault.path = file;
+  ownershipReadFault.paths = [file];
 }
 
 async function removeMemberLocked(): Promise<void> {

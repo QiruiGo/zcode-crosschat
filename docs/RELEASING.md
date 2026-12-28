@@ -13,6 +13,7 @@
 - [ ] `cd plugin && npm run typecheck && npm test` 全绿（上一版基线不回退：v0.9.2 全量 = 118 文件 / 1999 例，口径见 `plugin/vitest.config.ts` 注释；默认不重试（vitest 配置 retry 0）；失败必须修复后重跑，不得靠重试放行）
 - [ ] 跨阶段矩阵门禁通过：`cd plugin && npx vitest run --retry=0 src/engine/wake-attempt-matrix.test.ts src/mcp/approval-recovery-matrix.test.ts`；关键并发矩阵重复至少 20 次，Windows 专属清扫与至少一个大小写敏感平台的完整回归均有实际执行证据，跳过的平台用例不计为通过
 - [ ] 矩阵覆盖仍包含唤醒签票、抢占、终止、重试与补偿，以及审批半提交、恢复、回执确认、撤回和清扫的相邻阶段；新增缺口已通过场景参数补入，夹具证据未发现未解释的副作用
+- [ ] 矩阵具备变异敏感性证据：在仓库外副本分别破坏抢占租约 owner 校验与审批旧文件恢复身份，对应矩阵必须变红；原始通过与恢复后结果均已记录
 - [ ] `docs/RELEASE-RECON.md` 已提交；README 走查通过（DESIGN-V0.4 §4.5 检查单）
 
 ## 2. 版本冻结（唯一写入窗口）

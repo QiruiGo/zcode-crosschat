@@ -55,7 +55,7 @@
 
 唤醒与审批分别使用共享确定性夹具，夹具位于 `plugin/src/test-setup/`：
 
-- `wake-attempt-fixture.ts` 在 `os.tmpdir()` 下创建独立状态根，提供签票与消费统计、文件操作和锁的注入点、受控 Promise、模拟时钟及 steer 终止探针。场景可在签票前、签票后、终止等待和最终准备阶段暂停；`evidence()` 汇总签票数、消费数、抢占标记、终止数、spawn 数、租约前后值、生命周期事件与落箱回执数。
+- `wake-attempt-fixture.ts` 在 `os.tmpdir()` 下创建独立状态根，提供签票与消费统计、文件操作和锁的注入点、受控 Promise、模拟时钟及 steer 终止探针。场景可在签票前、签票后、终止等待和最终准备阶段暂停；`evidence()` 汇总票据状态、按 token 区分的正常消费与取消、抢占标记、终止数、spawn 数、租约前后值、生命周期事件与落箱回执数。目标 PID 由运行记录显式注入，终止断言记录实际传给 kill 探针的 PID，不以 spawn 返回的子进程 PID 代替。
 - `approval-recovery-fixture.ts` 通过真实 MCP Client/InMemoryTransport 调用工具，提供审批文件、台账提交、回执与审计的观测点，可在文件写入、台账提交、回执落箱和写后复验处注入故障。
 
 矩阵入口为 `src/engine/wake-attempt-matrix.test.ts` 与 `src/mcp/approval-recovery-matrix.test.ts`。覆盖按等价类与相邻阶段成对选择，不生成完整笛卡尔积；新增相邻阶段缺口时，优先向现有场景表添加一行参数，复用夹具的暂停点和证据读取，不复制整套流程。
@@ -68,4 +68,4 @@
 npx vitest run src/engine/wake-attempt-matrix.test.ts src/mcp/approval-recovery-matrix.test.ts
 ```
 
-矩阵测试只使用显式临时状态根，不读写真实用户目录；发现生产缺陷时保留失败复现并记录，不以修改断言掩盖行为变化。
+矩阵测试只使用显式临时状态根，不读写真实用户目录；发现生产缺陷时保留失败复现并记录，不以修改断言掩盖行为变化。故障注入必须经过真实生产入口：扫描失败同时检查审计、证据文件保留、锁释放与其他目标可用性；消费断言通过 SessionStart 或显式注册消费取得 token，并把 `used` 与 `cancelledAt` 分开统计；迟到回调比较回调前后的邮箱租约 owner、`deliveredAt` 与票据状态，不仅比较事件或计数。文档契约除正向关键词外，还须保留注入相反旧段落时失败的负向用例。
