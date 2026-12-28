@@ -11,9 +11,10 @@
  * - 永不抛出：坏状态根 → 零计数（与 sweepStaleTasksOnce 同纪律）。
  */
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sweepToolRequestsOnce } from './task-edges.js';
 import { createToolRequest, readToolRequest, TOOL_APPROVAL_KEEP_MS, type ToolRequestLedger } from '../core/toolledger.js';
 import { writeApprovalFile } from '../core/toolapproval.js';
@@ -21,6 +22,14 @@ import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { readMailbox } from '../core/mailbox.js';
 import { approvalsFile, engineLogFile, toolRequestFile } from '../core/paths.js';
 import { readJsonl } from '../core/jsonl.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, readFile: vi.fn(actual.readFile), readdir: vi.fn(actual.readdir) };
+});
+
+const actualReadFile = vi.mocked(fs.readFile).getMockImplementation()!;
+const actualReaddir = vi.mocked(fs.readdir).getMockImplementation()!;
 
 let stateRoot: string;
 
@@ -39,6 +48,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.mocked(fs.readFile).mockReset().mockImplementation(actualReadFile);
+  vi.mocked(fs.readdir).mockReset().mockImplementation(actualReaddir);
   rmSync(join(stateRoot, '..'), { recursive: true, force: true });
 });
 
@@ -133,6 +144,92 @@ describe('sweepToolRequestsOnce v0.7: 终态清理', () => {
     const out = await sweepToolRequestsOnce({ stateRoot: broken, workspace: broken, env: {} }, NOW);
     expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
     rmSync(join(broken, '..'), { recursive: true, force: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// unavailable ledgers must not turn valid approvals into orphans
+// ---------------------------------------------------------------------------
+
+describe('sweepToolRequestsOnce: 台账不可读保护', () => {
+  async function approved(requestId: string): Promise<void> {
+    await createToolRequest(stateRoot, ledger({ requestId, state: 'approved' }));
+    await writeApprovalFile(stateRoot, {
+      requestId, decision: 'approved', approvedBy: 'lead', decidedAt: NOW,
+      expiresAt: NOW + 3_600_000, tool: 'mcp__probe__ping',
+    });
+  }
+
+  it('已批准台账 readFile EACCES → 审批文件与 approved 台账均保留', async () => {
+    await approved('r-eacces');
+    const original = vi.mocked(fs.readFile).getMockImplementation()!;
+    vi.mocked(fs.readFile).mockImplementation(async (file, ...args) => {
+      if (String(file) === toolRequestFile(stateRoot, 'r-eacces')) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return original(file, ...args);
+    });
+    const out = await sweepToolRequestsOnce(deps(), NOW);
+    expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(approvalsFile(stateRoot, 'r-eacces'))).toBe(true);
+    vi.mocked(fs.readFile).mockImplementation(original);
+    expect((await readToolRequest(stateRoot, 'r-eacces'))?.state).toBe('approved');
+  });
+
+  it('损坏台账不按孤儿清理，仍可删除确定缺失台账的审批文件', async () => {
+    await approved('r-malformed');
+    writeFileSync(toolRequestFile(stateRoot, 'r-malformed'), '{truncated');
+    await writeApprovalFile(stateRoot, {
+      requestId: 'r-orphan', decision: 'approved', approvedBy: 'lead', decidedAt: NOW,
+      expiresAt: NOW + 3_600_000, tool: 'mcp__probe__ping',
+    });
+    const out = await sweepToolRequestsOnce(deps(), NOW);
+    expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 1 });
+    expect(existsSync(approvalsFile(stateRoot, 'r-malformed'))).toBe(true);
+    expect(existsSync(approvalsFile(stateRoot, 'r-orphan'))).toBe(false);
+  });
+
+  it('过期迁移完成后台账目录 readdir 失败 → 回投仍执行、审批保留、计数如实', async () => {
+    await createToolRequest(stateRoot, ledger({ requestId: 'r-expired-dir-eacces', expiresAt: NOW - 1 }));
+    await writeApprovalFile(stateRoot, {
+      requestId: 'r-expired-dir-eacces', decision: 'approved', approvedBy: 'lead', decidedAt: NOW - 1000,
+      expiresAt: NOW, tool: 'mcp__probe__ping',
+    });
+    const original = vi.mocked(fs.readdir).getMockImplementation()!;
+    let toolRequestDirectoryReads = 0;
+    vi.mocked(fs.readdir).mockImplementation(async (dir, ...args) => {
+      if (String(dir).replaceAll('\\', '/').endsWith('/toolrequests')) {
+        toolRequestDirectoryReads += 1;
+        if (toolRequestDirectoryReads >= 4) {
+          throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        }
+      }
+      return original(dir, ...args);
+    });
+    const out = await sweepToolRequestsOnce(deps(), NOW);
+    expect(toolRequestDirectoryReads).toBeGreaterThanOrEqual(4);
+    expect(out).toEqual({ expired: 1, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(approvalsFile(stateRoot, 'r-expired-dir-eacces'))).toBe(true);
+    expect((await readToolRequest(stateRoot, 'r-expired-dir-eacces'))?.state).toBe('expired');
+    const beeMail = await readMailbox(stateRoot, 'default', 'bee');
+    expect(beeMail).toHaveLength(1);
+    expect(JSON.parse(beeMail[0]!.content)).toMatchObject({
+      type: 'tool_result', requestId: 'r-expired-dir-eacces', status: 'refused', reason: 'request expired',
+    });
+  });
+
+  it('台账目录 readdir 失败 → 不删任何审批文件', async () => {
+    await approved('r-dir-eacces');
+    const original = vi.mocked(fs.readdir).getMockImplementation()!;
+    vi.mocked(fs.readdir).mockImplementation(async (dir, ...args) => {
+      if (String(dir).replaceAll('\\', '/').endsWith('/toolrequests')) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return original(dir, ...args);
+    });
+    const out = await sweepToolRequestsOnce(deps(), NOW);
+    expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(approvalsFile(stateRoot, 'r-dir-eacces'))).toBe(true);
   });
 });
 

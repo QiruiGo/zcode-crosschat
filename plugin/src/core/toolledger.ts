@@ -368,10 +368,24 @@ export async function cleanupToolArtifacts(
     }
   }
   // 审批文件：无对应台账的孤儿（台账已清）或台账终态且同锚点超期的，一并清。
-  const liveLedgers = new Map((await listToolRequests(stateRoot)).map((l) => [l.requestId, l]));
+  // 目录不可读时不能把台账误判为空；单条不可读/损坏时保留同号审批文件。
+  const unreadable = new Set<string>();
+  let liveLedgers: Map<string, ToolRequestLedger>;
+  try {
+    liveLedgers = new Map((await listToolRequests(stateRoot, {
+      failOnUnavailable: true,
+      quiet: true,
+      onUnreadable: (requestId) => { unreadable.add(requestId); },
+    })).map((l) => [l.requestId, l]));
+  } catch (error) {
+    // 仅跳过审批删除，保留已完成过期迁移的结果供调用方回投。
+    if (error instanceof ToolRequestListUnavailableError) return result;
+    throw error;
+  }
   for (const name of await listApprovalNames(stateRoot)) {
     if (!name.endsWith('.json')) continue;
     const requestId = name.slice(0, -'.json'.length);
+    if (unreadable.has(requestId)) continue;
     const ledger = liveLedgers.get(requestId);
     if (ledger !== undefined && !isTerminalToolState(ledger.state)) continue; // 在途请求的审批文件不动
     if (ledger !== undefined) {
