@@ -138,6 +138,108 @@ describe('approval operation recovery', () => {
     expect(await successAudits()).toHaveLength(1);
   });
 
+  it('recovers a clamped explicit TTL with the same original argument after a half commit', async () => {
+    await seed();
+    const originalWrite = approval.writeApprovalFile;
+    vi.spyOn(approval, 'writeApprovalFile').mockImplementationOnce(async (...args) => {
+      const file = await originalWrite(...args);
+      ledgerIo.fail = true;
+      return file;
+    });
+    const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 20_000, note: 'clamped' };
+    let half: Awaited<ReturnType<typeof callToolWithWire>>;
+    try {
+      half = await callToolWithWire(clients[2]!, 'xc_review', args);
+    } finally {
+      ledgerIo.fail = false;
+    }
+    expect(toolPayload(half.result)).toMatchObject({ error: 'approval_half_committed' });
+    const before = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    expect(JSON.parse(before)).toMatchObject({ decidedAt: NOW, expiresAt: NOW + 10_000 });
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(toolPayload(recovered.result)).toMatchObject({ expiresAt: NOW + 10_000 });
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(before);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('repeats a successful clamped approval with the same original TTL without conflict', async () => {
+    await seed();
+    const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 20_000 };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(first.result.isError, JSON.stringify(toolPayload(first.result))).not.toBe(true);
+    const receiptId = toolPayload(first.result)['receiptMessageId'];
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+    const repeated = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(repeated.result.isError, JSON.stringify(toolPayload(repeated.result))).not.toBe(true);
+    expect(toolPayload(repeated.result)).toMatchObject({ expiresAt: NOW + 10_000, receiptMessageId: receiptId });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('assigns a new operation when a file-track denial reuses the prior approval identifiers', async () => {
+    await seed();
+    const approved = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 5_000, note: 'approve',
+    });
+    expect(approved.result.isError).not.toBe(true);
+    const oldOperationId = toolPayload(approved.result)['receiptMessageId'];
+    const file = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
+    const oldFileOperationId = file['reviewOperationId'];
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+    await writeFile(approvalsFile(stateRoot, REQUEST), JSON.stringify({
+      ...file, decision: 'denied', decidedAt: NOW + 500, expiresAt: NOW + 500, note: 'deny',
+    }));
+
+    const denied = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'deny', axis: 'approval', id: REQUEST, note: 'deny',
+    });
+    expect(denied.result.isError, JSON.stringify(toolPayload(denied.result))).not.toBe(true);
+    expect(toolPayload(denied.result)['receiptMessageId']).not.toBe(oldOperationId);
+    const currentFile = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
+    expect(currentFile).toMatchObject({ decision: 'denied', decidedAt: NOW + 500, note: 'deny' });
+    expect(currentFile['reviewOperationId']).not.toBe(oldFileOperationId);
+    expect(currentFile['reviewReceiptMessageId']).not.toBe(oldOperationId);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
+      state: 'denied', decidedAt: NOW + 500, reviewOperation: { receiptConfirmed: true, decision: 'denied' },
+    });
+    const receipts = (await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result');
+    expect(receipts).toHaveLength(2);
+    expect(JSON.parse(receipts[1]!.content)).toMatchObject({ decision: 'denied', decidedAt: NOW + 500 });
+    expect(await successAudits()).toHaveLength(2);
+  });
+
+  it('converts a receipt confirmation write rejection into recoverable notification pending', async () => {
+    await seed();
+    const originalCommit = ledgerModule.commitToolRequest;
+    let calls = 0;
+    vi.spyOn(ledgerModule, 'commitToolRequest').mockImplementation(async (...args) => {
+      calls += 1;
+      if (calls === 2) throw Object.assign(new Error('confirmation write failed'), { code: 'EIO' });
+      return await originalCommit(...args);
+    });
+    const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 5_000 };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(first.result.isError).toBe(true);
+    expect(toolPayload(first.result)).toMatchObject({
+      error: 'approval_notification_pending', decisionCommitted: true, notificationPending: true,
+      receiptMessageId: expect.any(String), ledgerState: 'approved',
+    });
+    const receiptId = toolPayload(first.result)['receiptMessageId'];
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ reviewOperation: { receiptConfirmed: false } });
+    expect(await successAudits()).toEqual([]);
+
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(toolPayload(recovered.result)['receiptMessageId']).toBe(receiptId);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
   it('keeps the committed ledger identity when file metadata changes', async () => {
     await seed();
     const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 5_000 };
@@ -207,7 +309,7 @@ describe('approval operation recovery', () => {
     expect(await successAudits()).toEqual([]);
   });
 
-  it('recovers a missing approval receipt after the executor has finalized the request', async () => {
+  it('does not resend a successful approval notification after the original window closed', async () => {
     await seed();
     vi.spyOn(mailbox, 'appendMailboxLocked').mockRejectedValueOnce(new Error('receipt storage unavailable'));
     const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 1_000, note: 'original' };
@@ -220,15 +322,16 @@ describe('approval operation recovery', () => {
     vi.mocked(Date.now).mockReturnValue(NOW + 2_000);
 
     const recovered = await callToolWithWire(clients[2]!, 'xc_review', args);
-    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(recovered.result.isError).toBe(true);
     expect(toolPayload(recovered.result)).toMatchObject({
-      decision: 'approved', ledgerState: 'executed', notificationRecovered: true,
+      error: 'request_already_finalized', ledgerState: 'executed',
+      decisionCommitted: true, notificationPending: true,
     });
     expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
-      state: 'executed', resultMessageId: 'executor-result', reviewOperation: { receiptConfirmed: true },
+      state: 'executed', resultMessageId: 'executor-result', reviewOperation: { receiptConfirmed: false },
     });
-    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
-    expect(await successAudits()).toHaveLength(1);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
   });
 
   it('does not advise retry when a finalized request approval file no longer matches the pending receipt', async () => {

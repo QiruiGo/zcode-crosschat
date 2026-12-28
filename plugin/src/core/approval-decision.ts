@@ -119,7 +119,8 @@ export function planApprovalDecision(input: ApprovalDecisionInput): PlannedAppro
   }
   if (timeFailure !== undefined) return { kind: 'conflict', reason: timeFailure };
   const originalTtl = approval.expiresAt - approval.decidedAt;
-  if (approval.decision === 'approved' && input.ttlMs !== undefined && input.ttlMs !== originalTtl
+  const normalizedTtl = input.ttlMs === undefined ? undefined : Math.min(input.ttlMs, request.expiresAt - approval.decidedAt);
+  if (approval.decision === 'approved' && normalizedTtl !== undefined && normalizedTtl !== originalTtl
     || approval.decision === 'approved' && approval.reviewOperation === 'xc_review-v1' && input.ttlMs === undefined
       && originalTtl !== request.expiresAt - approval.decidedAt) {
     return { kind: 'conflict', reason: 'approval_decision_conflict' };
