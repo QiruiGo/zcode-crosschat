@@ -13,6 +13,7 @@ import { listHeldPeerMessages, writeHeldPeerMessage } from '../core/peermsg.js';
 import { peerAuditLogFile } from '../core/peerdir.js';
 import { engineLogFile } from '../core/paths.js';
 import { HISTORICAL_REPLY_EXCERPT_PLACEHOLDER, TOOL_REQUEST_OBSERVATION_PLACEHOLDER } from '../core/mail-summary.js';
+import { sweepToolRequestsOnce } from './task-edges.js';
 
 let root: string;
 let stateRoot: string;
@@ -599,6 +600,31 @@ describe('real-link legacy approval path listing', () => {
       });
       expect(String(row!['approveHow'])).toContain('file-track');
     }
+  });
+  it('keeps an in-flight legacy custom approval file and its ok listing across a sweep', async () => {
+    const now = Date.now();
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    await seedRequest('legacy-approved-sweep');
+    const file = join(stateRoot, 'approvals', 'legacy-approved-sweep-custom.json');
+    await updateToolRequest(stateRoot, 'legacy-approved-sweep', (ledger) => ({
+      ...ledger, expiresAt: now + 60_000, approvalFile: file,
+    }));
+    writeFileSync(file, JSON.stringify({
+      requestId: 'legacy-approved-sweep', decision: 'approved', approvedBy: 'lead', decidedAt: now,
+      expiresAt: now + 30_000, tool: 'mcp__probe__ping',
+    }), 'utf8');
+    const listed = await review('alice', { action: 'list', axis: 'approval' });
+    const rows = toolPayload(listed.result)['rows'] as Array<Record<string, unknown>>;
+    expect(rows.find((row) => row['requestId'] === 'legacy-approved-sweep')).toMatchObject({ approvalPathStatus: 'ok' });
+
+    const swept = await sweepToolRequestsOnce({ stateRoot, workspace: root, env: {} }, now);
+
+    expect(swept).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(file)).toBe(true);
+    expect((await readToolRequest(stateRoot, 'legacy-approved-sweep'))?.state).toBe('pending');
+    const after = await review('alice', { action: 'list', axis: 'approval' });
+    const afterRows = toolPayload(after.result)['rows'] as Array<Record<string, unknown>>;
+    expect(afterRows.find((row) => row['requestId'] === 'legacy-approved-sweep')).toMatchObject({ approvalPathStatus: 'ok' });
   });
 });
 

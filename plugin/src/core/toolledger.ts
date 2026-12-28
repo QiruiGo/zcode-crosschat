@@ -24,6 +24,7 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { logEngineEvent } from './log.js';
 import { approvalsDir, approvalsFile, toolRequestFile, toolRequestsDir } from './paths.js';
@@ -135,7 +136,9 @@ function isLedgerShape(value: unknown): value is ToolRequestLedger {
     && typeof v['maxResultChars'] === 'number'
     && typeof v['state'] === 'string'
     && typeof v['createdAt'] === 'number'
-    && typeof v['expiresAt'] === 'number';
+    && typeof v['expiresAt'] === 'number'
+    && (v['decidedAt'] === undefined
+      || (typeof v['decidedAt'] === 'number' && Number.isFinite(v['decidedAt'])));
 }
 
 export interface ToolRequestReadOptions {
@@ -350,6 +353,13 @@ export interface ToolArtifactCleanupResult {
   approvals: string[];
 }
 
+/** 只有锚点与期限均可计算且已到期，才允许删除终态残留。 */
+function hasRetentionElapsed(ledger: ToolRequestLedger, now: number, keepMs: number): boolean {
+  const anchor = ledger.decidedAt ?? ledger.expiresAt;
+  const deadline = anchor + keepMs;
+  return Number.isFinite(anchor) && Number.isFinite(deadline) && now >= deadline;
+}
+
 export async function cleanupToolArtifacts(
   stateRoot: string,
   now: number,
@@ -358,8 +368,7 @@ export async function cleanupToolArtifacts(
   const result: ToolArtifactCleanupResult = { ledgers: [], approvals: [] };
   for (const ledger of await listToolRequests(stateRoot)) {
     if (!isTerminalToolState(ledger.state)) continue;
-    const anchor = ledger.decidedAt ?? ledger.expiresAt;
-    if (now - anchor < keepMs) continue;
+    if (!hasRetentionElapsed(ledger, now, keepMs)) continue;
     try {
       await unlink(toolRequestFile(stateRoot, ledger.requestId));
       result.ledgers.push(ledger.requestId);
@@ -368,7 +377,8 @@ export async function cleanupToolArtifacts(
     }
   }
   // 审批文件：无对应台账的孤儿（台账已清）或台账终态且同锚点超期的，一并清。
-  // 目录不可读时不能把台账误判为空；单条不可读/损坏时保留同号审批文件。
+  // 目录不可读时不能把台账误判为空；任一不可读/损坏台账都可能引用任意旧自定义路径，
+  // 扫描不完整时保留全部审批文件，完整扫描时保护存活台账引用的路径。
   const unreadable = new Set<string>();
   let liveLedgers: Map<string, ToolRequestLedger>;
   try {
@@ -382,18 +392,22 @@ export async function cleanupToolArtifacts(
     if (error instanceof ToolRequestListUnavailableError) return result;
     throw error;
   }
+  // 坏台账可能通过 approvalFile 引用任意旧路径；扫描不完整时不能证明任何孤儿。
+  if (unreadable.size > 0) return result;
+  const referencedApprovals = new Set<string>();
+  for (const ledger of liveLedgers.values()) {
+    if (ledger.approvalFile !== undefined) referencedApprovals.add(resolve(ledger.approvalFile));
+  }
   for (const name of await listApprovalNames(stateRoot)) {
     if (!name.endsWith('.json')) continue;
     const requestId = name.slice(0, -'.json'.length);
-    if (unreadable.has(requestId)) continue;
+    const file = approvalsFile(stateRoot, requestId);
+    if (referencedApprovals.has(resolve(file))) continue;
     const ledger = liveLedgers.get(requestId);
     if (ledger !== undefined && !isTerminalToolState(ledger.state)) continue; // 在途请求的审批文件不动
-    if (ledger !== undefined) {
-      const anchor = ledger.decidedAt ?? ledger.expiresAt;
-      if (now - anchor < keepMs) continue;
-    }
+    if (ledger !== undefined && !hasRetentionElapsed(ledger, now, keepMs)) continue;
     try {
-      await unlink(approvalsFile(stateRoot, requestId));
+      await unlink(file);
       result.approvals.push(requestId);
     } catch {
       // best-effort。

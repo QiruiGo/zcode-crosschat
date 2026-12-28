@@ -20,7 +20,7 @@ import { createToolRequest, readToolRequest, TOOL_APPROVAL_KEEP_MS, type ToolReq
 import { writeApprovalFile } from '../core/toolapproval.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { readMailbox } from '../core/mailbox.js';
-import { approvalsFile, engineLogFile, toolRequestFile } from '../core/paths.js';
+import { approvalsDir, approvalsFile, engineLogFile, toolRequestFile, toolRequestsDir } from '../core/paths.js';
 import { readJsonl } from '../core/jsonl.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -134,6 +134,28 @@ describe('sweepToolRequestsOnce v0.7: 终态清理', () => {
     expect(log.some((e) => e['event'] === 'tool-artifacts-cleaned')).toBe(true);
   });
 
+  it('executed 台账 decidedAt 损坏 → 台账与审批文件均保留', async () => {
+    await createToolRequest(stateRoot, ledger({
+      requestId: 'r-broken-time', state: 'executed', decidedAt: NOW, expiresAt: NOW + 3_600_000,
+    }));
+    await writeApprovalFile(stateRoot, {
+      requestId: 'r-broken-time', decision: 'approved', approvedBy: 'lead', decidedAt: NOW,
+      expiresAt: NOW + 3_600_000, tool: 'mcp__probe__ping',
+    });
+    const ledgerFile = toolRequestFile(stateRoot, 'r-broken-time');
+    const approvalFile = approvalsFile(stateRoot, 'r-broken-time');
+    writeFileSync(ledgerFile, JSON.stringify({ ...ledger({
+      requestId: 'r-broken-time', state: 'executed', decidedAt: NOW, expiresAt: NOW + 3_600_000,
+    }), decidedAt: 'broken' }), 'utf8');
+
+    const out = await sweepToolRequestsOnce(deps(), NOW);
+
+    expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(ledgerFile)).toBe(true);
+    expect(existsSync(approvalFile)).toBe(true);
+    expect((await events()).filter((event) => event['event'] === 'tool-artifacts-cleaned')).toHaveLength(0);
+  });
+
   it('无台账目录 → 零成本（不炸）', async () => {
     expect(await sweepToolRequestsOnce(deps(), NOW)).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
   });
@@ -176,7 +198,7 @@ describe('sweepToolRequestsOnce: 台账不可读保护', () => {
     expect((await readToolRequest(stateRoot, 'r-eacces'))?.state).toBe('approved');
   });
 
-  it('损坏台账不按孤儿清理，仍可删除确定缺失台账的审批文件', async () => {
+  it('损坏台账存在 → 所有审批文件均保留，不能按孤儿清理', async () => {
     await approved('r-malformed');
     writeFileSync(toolRequestFile(stateRoot, 'r-malformed'), '{truncated');
     await writeApprovalFile(stateRoot, {
@@ -184,8 +206,32 @@ describe('sweepToolRequestsOnce: 台账不可读保护', () => {
       expiresAt: NOW + 3_600_000, tool: 'mcp__probe__ping',
     });
     const out = await sweepToolRequestsOnce(deps(), NOW);
-    expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 1 });
+    expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(toolRequestFile(stateRoot, 'r-malformed'))).toBe(true);
     expect(existsSync(approvalsFile(stateRoot, 'r-malformed'))).toBe(true);
+    expect(existsSync(approvalsFile(stateRoot, 'r-orphan'))).toBe(true);
+  });
+
+  it('台账扫描不完整时保留任意自定义审批文件', async () => {
+    mkdirSync(approvalsDir(stateRoot), { recursive: true });
+    const custom = join(approvalsDir(stateRoot), 'unrelated-custom.json');
+    writeFileSync(custom, '{}');
+    mkdirSync(toolRequestsDir(stateRoot), { recursive: true });
+    writeFileSync(toolRequestFile(stateRoot, 'r-broken'), '{truncated');
+
+    const out = await sweepToolRequestsOnce(deps(), NOW);
+
+    expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(custom)).toBe(true);
+  });
+
+  it('扫描完整时确定缺失台账的孤儿审批文件仍删除', async () => {
+    await writeApprovalFile(stateRoot, {
+      requestId: 'r-orphan', decision: 'approved', approvedBy: 'lead', decidedAt: NOW,
+      expiresAt: NOW + 3_600_000, tool: 'mcp__probe__ping',
+    });
+    const out = await sweepToolRequestsOnce(deps(), NOW);
+    expect(out).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 1 });
     expect(existsSync(approvalsFile(stateRoot, 'r-orphan'))).toBe(false);
   });
 
@@ -195,6 +241,8 @@ describe('sweepToolRequestsOnce: 台账不可读保护', () => {
       requestId: 'r-expired-dir-eacces', decision: 'approved', approvedBy: 'lead', decidedAt: NOW - 1000,
       expiresAt: NOW, tool: 'mcp__probe__ping',
     });
+    const custom = join(approvalsDir(stateRoot), 'legacy-expired-custom.json');
+    writeFileSync(custom, '{}');
     const original = vi.mocked(fs.readdir).getMockImplementation()!;
     let toolRequestDirectoryReads = 0;
     vi.mocked(fs.readdir).mockImplementation(async (dir, ...args) => {
@@ -210,6 +258,7 @@ describe('sweepToolRequestsOnce: 台账不可读保护', () => {
     expect(toolRequestDirectoryReads).toBeGreaterThanOrEqual(4);
     expect(out).toEqual({ expired: 1, cleanedLedgers: 0, cleanedApprovals: 0 });
     expect(existsSync(approvalsFile(stateRoot, 'r-expired-dir-eacces'))).toBe(true);
+    expect(existsSync(custom)).toBe(true);
     expect((await readToolRequest(stateRoot, 'r-expired-dir-eacces'))?.state).toBe('expired');
     const beeMail = await readMailbox(stateRoot, 'default', 'bee');
     expect(beeMail).toHaveLength(1);
