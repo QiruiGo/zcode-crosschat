@@ -369,6 +369,11 @@ export interface ToolArtifactCleanupResult {
   approvals: string[];
 }
 
+/** Windows 审批读取与目录枚举共用大小写不敏感身份；其他平台保持精确路径比较。 */
+function approvalPathIdentity(file: string): string {
+  return process.platform === 'win32' ? resolve(file).toLowerCase() : resolve(file);
+}
+
 /** 只有锚点与期限均可计算且已到期，才允许删除终态残留。 */
 function hasRetentionElapsed(ledger: ToolRequestLedger, now: number, keepMs: number): boolean {
   const anchor = ledger.decidedAt ?? ledger.expiresAt;
@@ -411,16 +416,23 @@ export async function cleanupToolArtifacts(
   // 坏台账可能通过 approvalFile 引用任意旧路径；扫描不完整时不能证明任何孤儿。
   if (unreadable.size > 0) return result;
   const referencedApprovals = new Set<string>();
+  const liveApprovals = new Set<string>();
+  const terminalApprovals = new Map<string, ToolRequestLedger>();
   for (const ledger of liveLedgers.values()) {
-    if (ledger.approvalFile !== undefined) referencedApprovals.add(resolve(ledger.approvalFile));
+    // 无显式路径的在途台账仍引用隐含标准路径；终态标准审批文件须继续按保留期清理。
+    const approval = ledger.approvalFile ?? approvalsFile(stateRoot, ledger.requestId);
+    const identity = approvalPathIdentity(approval);
+    if (ledger.approvalFile !== undefined) referencedApprovals.add(identity);
+    if (!isTerminalToolState(ledger.state)) liveApprovals.add(identity);
+    else terminalApprovals.set(approvalPathIdentity(approvalsFile(stateRoot, ledger.requestId)), ledger);
   }
   for (const name of await listApprovalNames(stateRoot)) {
     if (!name.endsWith('.json')) continue;
     const requestId = name.slice(0, -'.json'.length);
     const file = approvalsFile(stateRoot, requestId);
-    if (referencedApprovals.has(resolve(file))) continue;
-    const ledger = liveLedgers.get(requestId);
-    if (ledger !== undefined && !isTerminalToolState(ledger.state)) continue; // 在途请求的审批文件不动
+    const identity = approvalPathIdentity(file);
+    if (referencedApprovals.has(identity) || liveApprovals.has(identity)) continue;
+    const ledger = terminalApprovals.get(identity);
     if (ledger !== undefined && !hasRetentionElapsed(ledger, now, keepMs)) continue;
     try {
       await unlink(file);

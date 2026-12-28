@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, toolPayload } from '../test-setup/mcp-client.js';
 import { identityStore } from './identity.js';
@@ -672,6 +672,55 @@ describe('real-link legacy approval path listing', () => {
     const after = await review('alice', { action: 'list', axis: 'approval' });
     const afterRows = toolPayload(after.result)['rows'] as Array<Record<string, unknown>>;
     expect(afterRows.find((row) => row['requestId'] === 'legacy-approved-sweep')).toMatchObject({ approvalPathStatus: 'ok' });
+  });
+
+  it.skipIf(process.platform !== 'win32')('keeps a legacy approval whose actual filename casing differs across a sweep', async () => {
+    const now = Date.now();
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    await seedRequest('legacy-case-sweep');
+    const file = join(stateRoot, 'approvals', 'Legacy-Case-Sweep-Custom.json');
+    await updateToolRequest(stateRoot, 'legacy-case-sweep', (ledger) => ({
+      ...ledger, expiresAt: now + 60_000, approvalFile: join(dirname(file), basename(file).toLowerCase()),
+    }));
+    writeFileSync(file, JSON.stringify({
+      requestId: 'legacy-case-sweep', decision: 'approved', approvedBy: 'lead', decidedAt: now,
+      expiresAt: now + 30_000, tool: 'mcp__probe__ping',
+    }), 'utf8');
+    const listed = await review('alice', { action: 'list', axis: 'approval' });
+    const rows = toolPayload(listed.result)['rows'] as Array<Record<string, unknown>>;
+    expect(rows.find((row) => row['requestId'] === 'legacy-case-sweep')).toMatchObject({ approvalPathStatus: 'ok' });
+
+    const swept = await sweepToolRequestsOnce({ stateRoot, workspace: root, env: {} }, now);
+
+    expect(swept).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(file)).toBe(true);
+    expect((await readToolRequest(stateRoot, 'legacy-case-sweep'))?.state).toBe('pending');
+    const after = await review('alice', { action: 'list', axis: 'approval' });
+    const afterRows = toolPayload(after.result)['rows'] as Array<Record<string, unknown>>;
+    expect(afterRows.find((row) => row['requestId'] === 'legacy-case-sweep')).toMatchObject({ approvalPathStatus: 'ok' });
+  });
+
+  it.skipIf(process.platform !== 'win32')('keeps a pending canonical approval whose filename casing differs across a sweep', async () => {
+    const now = Date.now();
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    await seedRequest('legacy-case-canonical');
+    const file = join(stateRoot, 'approvals', 'Legacy-Case-Canonical.json');
+    writeFileSync(file, JSON.stringify({
+      requestId: 'legacy-case-canonical', decision: 'approved', approvedBy: 'lead', decidedAt: now,
+      expiresAt: now + 30_000, tool: 'mcp__probe__ping',
+    }), 'utf8');
+    expect(await readApprovalFile(stateRoot, 'legacy-case-canonical')).toMatchObject({ status: 'ok' });
+    const listed = await review('alice', { action: 'list', axis: 'approval' });
+    const rows = toolPayload(listed.result)['rows'] as Array<Record<string, unknown>>;
+    // 已有有效标准审批的 pending 请求不属于待批清单；读取状态单独核对。
+    expect(rows.find((row) => row['requestId'] === 'legacy-case-canonical')).toBeUndefined();
+
+    const swept = await sweepToolRequestsOnce({ stateRoot, workspace: root, env: {} }, now);
+
+    expect(swept).toEqual({ expired: 0, cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(file)).toBe(true);
+    expect((await readToolRequest(stateRoot, 'legacy-case-canonical'))?.state).toBe('pending');
+    expect(await readApprovalFile(stateRoot, 'legacy-case-canonical')).toMatchObject({ status: 'ok' });
   });
 });
 

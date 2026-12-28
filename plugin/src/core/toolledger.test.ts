@@ -204,6 +204,70 @@ describe('toolledger v0.7: 终态清理（7 天）', () => {
     expect(existsSync(approvalsFile(stateRoot, 'r-orphan'))).toBe(false);
   });
 
+  it.skipIf(process.platform !== 'win32')('keeps a live legacy approval whose actual filename casing differs on Windows', async () => {
+    const now = Date.now();
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    await createToolRequest(stateRoot, ledger({ approvalFile: join(stateRoot, 'approvals', 'legacy-custom.json') }));
+    const file = join(stateRoot, 'approvals', 'Legacy-Custom.json');
+    writeFileSync(file, '{}');
+
+    const cleaned = await cleanupToolArtifacts(stateRoot, now);
+
+    expect(cleaned).toEqual({ ledgers: [], approvals: [] });
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it.skipIf(process.platform !== 'win32')('keeps a pending canonical approval whose actual filename casing differs on Windows', async () => {
+    const now = Date.now();
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    await createToolRequest(stateRoot, ledger({ requestId: 'legacy-case' }));
+    const file = join(stateRoot, 'approvals', 'Legacy-Case.json');
+    writeFileSync(file, '{}');
+    const orphan = join(stateRoot, 'approvals', 'Orphan.json');
+    writeFileSync(orphan, '{}');
+
+    const cleaned = await cleanupToolArtifacts(stateRoot, now);
+
+    expect(cleaned).toEqual({ ledgers: [], approvals: ['Orphan'] });
+    expect(existsSync(file)).toBe(true);
+    expect(existsSync(orphan)).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'win32')('honors retention for a terminal canonical approval whose actual filename casing differs on Windows', async () => {
+    const now = Date.now();
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    await createToolRequest(stateRoot, ledger({ requestId: 'legacy-case', state: 'denied', decidedAt: now }));
+    const file = join(stateRoot, 'approvals', 'Legacy-Case.json');
+    writeFileSync(file, '{}');
+
+    const retained = await cleanupToolArtifacts(stateRoot, now + TOOL_APPROVAL_KEEP_MS - 1);
+
+    expect(retained).toEqual({ ledgers: [], approvals: [] });
+    expect(existsSync(file)).toBe(true);
+    expect(existsSync(toolRequestFile(stateRoot, 'legacy-case'))).toBe(true);
+
+    const expired = await cleanupToolArtifacts(stateRoot, now + TOOL_APPROVAL_KEEP_MS);
+
+    expect(expired).toEqual({ ledgers: ['legacy-case'], approvals: ['Legacy-Case'] });
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(toolRequestFile(stateRoot, 'legacy-case'))).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'win32')('removes an unreferenced approval whose filename casing differs from another live reference on Windows', async () => {
+    const now = Date.now();
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    await createToolRequest(stateRoot, ledger({ approvalFile: join(stateRoot, 'approvals', 'referenced.json') }));
+    writeFileSync(join(stateRoot, 'approvals', 'Referenced.json'), '{}');
+    const orphan = join(stateRoot, 'approvals', 'Orphan.json');
+    writeFileSync(orphan, '{}');
+
+    const cleaned = await cleanupToolArtifacts(stateRoot, now);
+
+    expect(cleaned).toEqual({ ledgers: [], approvals: ['Orphan'] });
+    expect(existsSync(join(stateRoot, 'approvals', 'Referenced.json'))).toBe(true);
+    expect(existsSync(orphan)).toBe(false);
+  });
+
   it('无目录时零成本（readdir 失败 → 空）', async () => {
     expect(await cleanupToolArtifacts(stateRoot, Date.now())).toEqual({ ledgers: [], approvals: [] });
     expect(await listToolRequests(stateRoot)).toEqual([]);
