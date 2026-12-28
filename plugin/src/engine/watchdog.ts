@@ -71,6 +71,7 @@ import { peerRootFromEnv } from '../core/peerdir.js';
 import { logEngineEvent } from '../core/log.js';
 import { deadRetentionDaysFromEnv, claimRegistryPruneSweep, pruneDeadSessionRecords } from '../core/registry-prune.js';
 import { claimResidualAuditSweep, runResidualAuditSweep, type ResidualAuditDeps } from './residual-audit.js';
+import { createHash } from 'node:crypto';
 import { mustProcessMessage, renderMailSummary } from '../core/mail-summary.js';
 // v0.9.3 打回第 2 轮（V093-01 残留①）：重发路径补发 member-dead 事件前的「是否已有」判据，
 // 复用 M1 的 engine.jsonl 尾部窗口读单一实现（不复制一套 tail 读）。
@@ -1204,6 +1205,7 @@ async function notifyAndWake(
       ticket: renderMailSummary({ messages: [{
         id: messageId, from: 'engine', to: recipient.key, content: text, ts: now, urgent: true,
       }] }).text,
+      messageBodyHash: createHash('sha256').update(text).digest('hex'),
       urgent: true,
       env,
       ...(deps.capacitySample !== undefined ? { capacitySample: deps.capacitySample } : {}),

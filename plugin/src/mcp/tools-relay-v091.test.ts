@@ -908,3 +908,34 @@ describe('v0.9.1 契约：PROTOCOL §15.3 consumedAt 冻结块 ↔ 组 A 实现�
     expect(again[0]!.consumedAt).toBe(now); // 幂等：不被二次改写
   });
 });
+
+describe('post-append verification receipt', () => {
+  it('keeps the landed message id and mailbox delivery fact when signing reread fails', async () => {
+    await seedTeam();
+    bindIdentity();
+    const wake = await import('../engine/wake.js');
+    const mailbox = await import('../core/mailbox.js');
+    const realWake = wake.attemptWake;
+    const realRead = mailbox.readMailbox;
+    let failRead = false;
+    const read = vi.spyOn(mailbox, 'readMailbox').mockImplementation(async (...args) => {
+      if (failRead) throw Object.assign(new Error('inbox EIO'), { code: 'EIO' });
+      return realRead(...args);
+    });
+    vi.spyOn(wake, 'attemptWake').mockImplementation(async (request) => {
+      request.beforeNonceCreate = () => { failRead = true; };
+      return realWake(request);
+    });
+    const relay = createTeamRelayCore({ stateRoot, workspace: workDir,
+      env: { XC_MESSAGING_DIR: peerRoot, XC_WAKE_ENABLED: 'true', XC_MEM_WAKE_GATE: 'off' } });
+    const result = await relay.xc_message({ to: 'b', msg: 'post-append verification' }, 'conn-a');
+    read.mockRestore();
+    const payload = payloadOf_(result);
+    expect(payload['delivered']).toBe('mailbox');
+    expect(payload['messageId']).toEqual(expect.any(String));
+    expect(payload['note']).toContain('message-reverification-failed');
+    expect(payload['note']).toContain('EIO');
+    expect((await realRead(stateRoot, 'default', 'b')).some((row) => row.id === payload['messageId'])).toBe(true);
+    expect(engineEvents().some((event) => event['event'] === 'wake')).toBe(false);
+  });
+});

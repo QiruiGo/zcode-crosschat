@@ -3,6 +3,7 @@
  * sessionNotFound retries only replay still-deliverable message bodies.
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -157,6 +158,13 @@ async function waitFor(predicate: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error('timed out waiting for wake event');
+}
+async function waitForAsync(predicate: () => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 500; i += 1) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('timed out waiting for asynchronous wake state');
 }
 
 describe('retry eligibility', () => {
@@ -832,6 +840,7 @@ describe('final signing revalidation', () => {
     const captured: SpawnResumeOptions[] = [];
     const request = req(id, spawnLog(captured, 'host accepted'));
     request.ticket = renderMailSummary({ messages: [message] }).text;
+    request.messageBodyHash = createHash('sha256').update(message.content).digest('hex');
     request.beforeNonceCreate = () => {
       if (change === 'unchanged') return;
       mutateSeededMessage(id, (entry) => change === 'read'
@@ -955,6 +964,192 @@ describe('final signing revalidation', () => {
     expect(events().some((event) => event['event'] === 'steer-stopped')).toBe(false);
     expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
     expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+});
+
+describe('signing regressions', () => {
+  it.each(['primary', 'retry'] as const)('%s steer rechecks the signed session before killing', async (path) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const kills: number[] = [];
+    const livePids = new Set([5252]);
+    const request = req(id, (opts) => {
+      const spawned = spawnLog(captured, path === 'retry' ? 'Error: Session not found: sid-b' : 'host accepted')(opts);
+      if (path === 'retry') livePids.add(5252);
+      return spawned;
+    });
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: (pid) => { kills.push(pid); livePids.delete(pid); return { ok: true }; }, sleep: async () => {} };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    const realClaim = (await vi.importActual<typeof mailboxModule>('../core/mailbox.js')).claimMailboxDelivery;
+    let claims = 0;
+    vi.spyOn(mailboxModule, 'claimMailboxDelivery').mockImplementation(async (...args) => {
+      await realClaim(...args);
+      claims++;
+      if (claims === (path === 'primary' ? 1 : 2)) {
+        const record = JSON.parse(readFileSync(sessionFile(root, 'sid-b'), 'utf8')) as Record<string, unknown>;
+        writeFileSync(sessionFile(root, 'sid-b'), JSON.stringify(path === 'primary'
+          ? { ...record, liveness: 'idle' } : { ...record, pid: 6262 }));
+      }
+    });
+    if (path === 'retry') request.pidAliveProbe = (pid) => livePids.has(pid) || pid === 6262;
+    const result = await attemptWake(request);
+    if (path === 'retry') {
+      await waitForRetryOutcome(captured);
+      expect(JSON.parse(readFileSync(sessionFile(root, 'sid-b'), 'utf8'))).toMatchObject({ liveness: 'running', pid: 6262 });
+    }
+    expect(kills).toEqual(path === 'retry' ? [5252] : []);
+    expect(claims).toBe(path === 'retry' ? 2 : 1);
+    expect(captured, JSON.stringify(events())).toHaveLength(path === 'retry' ? 1 : 0);
+    expect(events().some((event) => String(event['reason']).startsWith('steer-target-unconfirmed'))).toBe(true);
+    await waitForAsync(async () =>
+      (await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt === undefined);
+    expect(result.delivered).toBe(path === 'retry' ? 'wake' : 'mailbox');
+  });
+
+  it('primary steer does not kill a replacement PID after signing', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const kills: number[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => {} };
+    request.pidAliveProbe = () => true;
+    const lock = await import('../core/lock.js');
+    const original = lock.withRegistryLock;
+    vi.spyOn(lock, 'withRegistryLock').mockImplementation(async (...args: Parameters<typeof original>) => {
+      const result = await original(...args);
+      const record = JSON.parse(readFileSync(sessionFile(root, 'sid-b'), 'utf8')) as Record<string, unknown>;
+      writeFileSync(sessionFile(root, 'sid-b'), JSON.stringify({ ...record, pid: 6262, startedAt: record.startedAt }));
+      return result;
+    });
+    await attemptWake(request);
+    expect(kills).toEqual([]);
+    expect(captured).toHaveLength(0);
+    expect(events().some((event) => String(event['reason']).startsWith('steer-target-unconfirmed'))).toBe(true);
+  });
+
+  it.each(['primary', 'registry-timeout'] as const)('%s first steer preserves mail during a fresh unregistered in-flight startup window', async (path) => {
+    const firstId = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    await attemptWake(req(firstId, spawnLog(captured, 'host accepted')));
+    const second = createMessage('a', 'b', 'correction');
+    await appendMailbox(root, 'default', 'b', second);
+    if (path === 'registry-timeout') {
+      vi.spyOn(await import('../core/lock.js'), 'withRegistryLock').mockRejectedValueOnce(new LockBusyError('registry'));
+    }
+    const kills: number[] = [];
+    const result = await attemptWake({ ...req(second.id, spawnLog(captured, 'host accepted')), ticket: second.content, reason: 'steer',
+      steer: { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => {} },
+      pidAliveProbe: () => true });
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(1);
+    expect(kills).toEqual([]);
+    expect(result.note).toContain('steer-target-unconfirmed');
+    expect(events().some((event) => String(event['reason']).includes('steer-target-unconfirmed'))).toBe(true);
+  });
+
+  it.each(['primary', 'retry'] as const)('%s claim failure leaves no new nonce, kill, spawn or lease', async (path) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const kills: number[] = [];
+    const livePids = new Set([5252]);
+    const request = req(id, spawnLog(captured, path === 'retry' ? 'Error: Session not found: sid-b' : 'host accepted'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: (pid) => { kills.push(pid); livePids.delete(pid); return { ok: true }; }, sleep: async () => {} };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    let claims = 0;
+    const registry = await import('../core/registry.js');
+    const createNonce = vi.spyOn(registry, 'createWakeNonce');
+    const realClaim = (await vi.importActual<typeof mailboxModule>('../core/mailbox.js')).claimMailboxDelivery;
+    vi.spyOn(mailboxModule, 'claimMailboxDelivery').mockImplementation(async (...args) => {
+      claims++;
+      if (claims === (path === 'primary' ? 1 : 2)) throw new Error('claim failed');
+      return realClaim(...args);
+    });
+    const result = await attemptWake(request);
+    if (path === 'retry') await waitForRetryOutcome(captured);
+    expect(result.delivered).toBe(path === 'retry' ? 'wake' : 'mailbox');
+    expect(createNonce).toHaveBeenCalledTimes(path === 'retry' ? 1 : 0);
+    if (path === 'primary') expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(path === 'retry' ? 1 : 0);
+    expect(kills).toEqual(path === 'retry' ? [5252] : []);
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+
+  it('stops a retry when the first body reread fails even if a later reread would recover', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    const realRead = (await vi.importActual<typeof mailboxModule>('../core/mailbox.js')).readMailbox;
+    let retryReads = 0;
+    vi.spyOn(mailboxModule, 'readMailbox').mockImplementation(async (...args) => {
+      if (captured.length === 1) {
+        retryReads++;
+        if (retryReads === 1) throw Object.assign(new Error('first retry read EIO'), { code: 'EIO' });
+      }
+      return realRead(...args);
+    });
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.capacitySample = { sampledAt: Date.now(), totalBytes: 16 * 1024 ** 3, freeBytes: 8 * 1024 ** 3,
+      watermark: 0.5, steadyTreeBytes: 1024 ** 3, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null };
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    expect(retryReads).toBe(1);
+    expect(captured).toHaveLength(1);
+    expect(events().some((event) => String(event['reason']).includes('message-reverification-failed'))).toBe(true);
+  });
+
+  it('an inbox read EIO after append keeps the mailbox delivery receipt', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    let landed = false;
+    const realRead = (await vi.importActual<typeof mailboxModule>('../core/mailbox.js')).readMailbox;
+    const read = vi.spyOn(mailboxModule, 'readMailbox').mockImplementation(async (...args) => {
+      if (landed) throw Object.assign(new Error('read EIO'), { code: 'EIO' });
+      return realRead(...args);
+    });
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.beforeNonceCreate = () => { landed = true; };
+    const result = await attemptWake(request);
+    read.mockRestore();
+    expect(landed).toBe(true);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.receiptIds).toEqual([id]);
+    expect(result.note).toContain('message-reverification-failed');
+    expect(result.note).toContain('EIO');
+    expect(captured).toHaveLength(0);
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+
+  it.each(['unchanged', 'changed-details'] as const)('summary ticket binds the full original body: %s', async (change) => {
+    const id = await seed();
+    mutateSeededMessage(id, (message) => ({ ...message, content: 'alert title\noriginal details' }));
+    const message = (await readMailbox(root, 'default', 'b')).find((entry) => entry.id === id)!;
+    const ticket = renderMailSummary({ messages: [message] }).text;
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.ticket = ticket;
+    request.messageBodyHash = createHash('sha256').update(message.content).digest('hex');
+    request.beforeNonceCreate = () => {
+      if (change === 'changed-details') mutateSeededMessage(id, (entry) => ({ ...entry, content: 'alert title\nchanged details' }));
+    };
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe(change === 'unchanged' ? 'wake' : 'mailbox');
+    expect(captured).toHaveLength(change === 'unchanged' ? 1 : 0);
   });
 });
 
