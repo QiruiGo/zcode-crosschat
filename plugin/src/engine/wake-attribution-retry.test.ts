@@ -875,12 +875,9 @@ describe('final signing revalidation', () => {
     await writeTeam(root, team);
     const captured: SpawnResumeOptions[] = [];
     const request = req(id, spawnLog(captured, 'host accepted'));
-    let failPrompt = false;
     let token = '';
-    Object.defineProperty(request, 'ticket', { get: () => {
-      if (failPrompt) throw new Error('prompt preparation failed');
-      return 'retry body';
-    } });
+    // source is read only while assembling the prompt, so this throws inside its catch.
+    Object.defineProperty(request, 'source', { get: () => { throw new Error('prompt preparation failed'); } });
     if (kind === 'idle-steer') {
       request.reason = 'steer';
       request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {} };
@@ -893,14 +890,10 @@ describe('final signing revalidation', () => {
       token = created.token;
       return created;
     });
-    const realLog = logModule.logEngineEvent;
-    vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
-      if (args[1].event === 'zcode-locate') failPrompt = true;
-      return realLog(...args);
-    });
     const result = await attemptWake(request);
     expect(result.delivered).toBe('mailbox');
     expect(captured).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-failed')).toMatchObject({ where: 'prompt' });
     expect(await readWakeNonce(root, token)).toMatchObject({ used: true });
     expect((await readWakeNonce(root, token))?.steerPreemptionStage).toBeUndefined();
     expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
