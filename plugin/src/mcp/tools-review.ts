@@ -248,6 +248,19 @@ function approvalNotificationPending(requestId: string, approvalFile: string, le
   });
 }
 
+function approvalNotificationClosed(requestId: string, approvalFile: string, ledger: ToolRequestLedger, operation: ToolReviewOperation): ToolError {
+  return new ToolError({
+    error: 'approval_window_closed',
+    requestId,
+    approvalFile,
+    decisionCommitted: true,
+    notificationPending: true,
+    ledgerState: ledger.state,
+    receiptMessageId: operation.receiptMessageId,
+    message: `the decision for tool-transfer request "${requestId}" is committed, but its approval window closed before the success notification could be sent; no historical success approval receipt will be sent — ask the requester to send a fresh request`,
+  });
+}
+
 function operationMatchesApproval(operation: ToolReviewOperation, approval: ApprovalFile): boolean {
   return operation.decision === approval.decision
     && operation.approvedBy === approval.approvedBy
@@ -282,7 +295,9 @@ async function commitApprovalDecision(
   expectedState: ToolRequestState,
   landedGateReceiptId: string | undefined,
   operation: ToolReviewOperation,
+  fileWritten: boolean,
 ): Promise<{ ledger: ToolRequestLedger; committed: boolean }> {
+  const commitOptions = expectedState === 'denied' ? { expiresAt: previous.expiresAt } : {};
   const matchesExpectedDecision = (ledger: ToolRequestLedger): boolean => ledger.state === expectedState
     && ledger.decidedAt === operation.decidedAt
     && ledger.decidedBy === operation.approvedBy
@@ -319,7 +334,7 @@ async function commitApprovalDecision(
     if (ledger.reviewOperation?.operationId === operation.operationId
       && ledger.reviewOperation.receiptConfirmed && matchesExpectedDecision(ledger)) return undefined;
     return patch(ledger);
-  }).catch(() => ({ status: 'unreadable' as const, reason: 'read-failed' as const }));
+  }, commitOptions).catch(() => ({ status: 'unreadable' as const, reason: 'read-failed' as const }));
   // A confirmed historical receipt does not prove the current ledger still carries that
   // decision. If an unchanged result is stale, force the state migration explicitly.
   if (result.status === 'unchanged' && !matchesExpectedDecision(result.ledger)) {
@@ -332,8 +347,9 @@ async function commitApprovalDecision(
         decisionSource: stale.decisionSource,
         reviewOperation: stale.reviewOperation,
       },
-    }, patch).catch(() => ({ status: 'unreadable' as const, reason: 'read-failed' as const }));
+    }, patch, commitOptions).catch(() => ({ status: 'unreadable' as const, reason: 'read-failed' as const }));
   }
+  if (result.status === 'closed') throw approvalClosedAfterWrite(requestId, approvalFile, result.ledger, false, fileWritten);
   if (result.status === 'unreadable' || result.status === 'missing' || result.status === 'conflict') {
     throw approvalHalfCommit(requestId, approvalFile, result.status === 'conflict' ? result.ledger : previous);
   }
@@ -379,7 +395,7 @@ async function finishApprovalReceipt(
     const history = await readMailbox(stateRoot, teamId, previous.from);
     receiptLanded = history.some((entry) => receiptMatchesOperation(entry, requestId, previous.from, operation));
     if (!receiptLanded && operation.decision === 'approved' && operation.expiresAt <= Date.now()) {
-      throw approvalNotificationPending(requestId, approvalFile, previous, operation);
+      throw approvalNotificationClosed(requestId, approvalFile, previous, operation);
     }
     if (!receiptLanded) await appendMailboxLocked(stateRoot, teamId, previous.from, receipt);
   } catch (error) {
@@ -678,7 +694,7 @@ async function handleApprovalDecision(
         : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
       await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, shouldWrite);
       if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, ledger, false, shouldWrite);
-      const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, operation);
+      const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, operation, shouldWrite);
       if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, committed.ledger, true, shouldWrite);
       const finished = await finishApprovalReceipt(
         stateRoot, me.teamId, requestId, file, committed.ledger, committed.committed, operation,
@@ -782,7 +798,7 @@ async function handleApprovalDecision(
       : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
     await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, shouldWrite);
     if (ledger.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, ledger, false, shouldWrite);
-    const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, operation);
+    const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, operation, shouldWrite);
     const finished = await finishApprovalReceipt(
       stateRoot, me.teamId, requestId, file, committed.ledger, committed.committed, operation,
       buildApprovalResult(requestId, "denied", me.agentKey, decidedAt),

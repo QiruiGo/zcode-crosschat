@@ -75,6 +75,8 @@ describe('conditional tool request commits', () => {
       .toMatchObject({ status: 'unchanged', ledger: { state: 'approved' } });
     expect(await commitToolRequest(stateRoot, 'r-001', { requestBinding: { requestMessageId: 'other' } }, (l) => l))
       .toMatchObject({ status: 'conflict' });
+    expect(await commitToolRequest(stateRoot, 'r-001', {}, (l) => ({ ...l, state: 'denied' }), { expiresAt: 0 }))
+      .toMatchObject({ status: 'closed', ledger: { state: 'approved' } });
     writeFileSync(toolRequestFile(stateRoot, 'r-001'), '{broken');
     expect(await commitToolRequest(stateRoot, 'r-001', {}, (l) => l))
       .toMatchObject({ status: 'unreadable', reason: 'unparseable-json' });

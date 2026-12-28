@@ -324,12 +324,18 @@ export interface ToolRequestCommitCondition {
     'state' | 'decidedAt' | 'decidedBy' | 'decisionSource' | 'gateReceiptPendingMessageId' | 'reviewOperation'>>;
 }
 
+export interface ToolRequestCommitOptions {
+  /** Request deadline rechecked after the asynchronous ledger read and condition match. */
+  expiresAt?: number;
+}
+
 export type ToolRequestCommitResult =
   | { status: 'committed'; ledger: ToolRequestLedger }
   | { status: 'unchanged'; ledger: ToolRequestLedger }
   | { status: 'missing' }
   | { status: 'unreadable'; reason: ToolRequestUnreadable }
-  | { status: 'conflict'; ledger: ToolRequestLedger };
+  | { status: 'conflict'; ledger: ToolRequestLedger }
+  | { status: 'closed'; ledger: ToolRequestLedger };
 
 function matchesCommitCondition(ledger: ToolRequestLedger, condition: ToolRequestCommitCondition): boolean {
   if (condition.requestBinding !== undefined
@@ -350,6 +356,7 @@ export async function commitToolRequest(
   requestId: string,
   condition: ToolRequestCommitCondition,
   mutate: (ledger: ToolRequestLedger) => ToolRequestLedger | undefined,
+  options: ToolRequestCommitOptions = {},
 ): Promise<ToolRequestCommitResult> {
   const current = await readToolRequestStatus(stateRoot, requestId);
   if (current.unreadable !== undefined) {
@@ -358,6 +365,7 @@ export async function commitToolRequest(
   }
   if (current.ledger === undefined) return { status: 'missing' };
   if (!matchesCommitCondition(current.ledger, condition)) return { status: 'conflict', ledger: current.ledger };
+  if (options.expiresAt !== undefined && options.expiresAt <= Date.now()) return { status: 'closed', ledger: current.ledger };
   const next = mutate(current.ledger);
   if (next === undefined || next === current.ledger) return { status: 'unchanged', ledger: current.ledger };
   await writeFileAtomic(toolRequestFile(stateRoot, requestId), JSON.stringify(next, null, 2));
