@@ -26,6 +26,7 @@ import {
   type ApprovalRequestView,
 } from './toolapproval.js';
 import { approvalsFile } from './paths.js';
+import { planApprovalDecision, type ApprovalDecisionLedger } from './approval-decision.js';
 
 let stateRoot: string;
 
@@ -204,6 +205,91 @@ describe('toolapproval v0.7: 写入与 containment', () => {
     expect(isWithinStateRoot(stateRoot, stateRoot)).toBe(false);
     expect(isWithinStateRoot(stateRoot, 'approvals/r.json')).toBe(false);
     expect(isWithinStateRoot(stateRoot, join(stateRoot, '..', 'evil.json'))).toBe(false);
+  });
+});
+
+describe('planApprovalDecision', () => {
+  const pending: ApprovalDecisionLedger = { state: 'pending' };
+  const plan = (read: Parameters<typeof checkApproval>[0], ledger: ApprovalDecisionLedger = pending, ttlMs?: number, action: 'approve' | 'deny' = 'approve', approvedBy = 'lead', note?: string) =>
+    planApprovalDecision({ request, ledger, read, action, approvedBy, note, now: NOW, ttlMs });
+
+  it('recovers the original legacy approval window when TTL is omitted', () => {
+    const existing = approval({ expiresAt: NOW + 1_000 });
+    expect(plan({ status: 'ok', approval: existing })).toMatchObject({ kind: 'recover', approval: existing });
+  });
+
+  it('allows an omitted TTL for a tool-track approval using the full request window', () => {
+    const existing = approval({ decidedAt: NOW, expiresAt: request.expiresAt, reviewOperation: 'xc_review-v1' });
+    expect(plan({ status: 'ok', approval: existing })).toMatchObject({ kind: 'recover', approval: existing });
+  });
+
+  it('keeps the explicit short-window conflict for tool-track files when TTL is omitted', () => {
+    const existing = approval({ decidedAt: NOW, expiresAt: NOW + 1_000, reviewOperation: 'xc_review-v1' });
+    expect(plan({ status: 'ok', approval: existing })).toMatchObject({ kind: 'conflict', reason: 'approval_decision_conflict' });
+  });
+
+  it('preserves a matching short tool-track window', () => {
+    const existing = approval({ decidedAt: NOW, expiresAt: NOW + 1_000, reviewOperation: 'xc_review-v1' });
+    expect(plan({ status: 'ok', approval: existing }, pending, 1_000)).toMatchObject({ kind: 'recover', approval: existing });
+  });
+
+  it.each([2_000, 20_000])('rejects a different explicit tool-track window without reopening it (ttl=%s)', (ttlMs) => {
+    const existing = approval({ decidedAt: NOW, expiresAt: NOW + 1_000, reviewOperation: 'xc_review-v1' });
+    expect(plan({ status: 'ok', approval: existing }, pending, ttlMs)).toMatchObject({ kind: 'conflict', reason: 'approval_decision_conflict' });
+  });
+
+  it('closes an expired same decision instead of creating a new approval', () => {
+    const existing = approval({ expiresAt: NOW });
+    expect(plan({ status: 'ok', approval: existing })).toMatchObject({ kind: 'closed', reason: 'approval_window_closed' });
+  });
+
+  it.each([
+    { decidedAt: NOW + 1 },
+    { expiresAt: NOW - 1_001 },
+  ])('conflicts on impossible disk times (%j)', (times) => {
+    expect(plan({ status: 'ok', approval: approval(times) })).toMatchObject({ kind: 'conflict', reason: 'approval_decision_conflict' });
+  });
+
+  it('rejects an existing same decision beyond the request limit before TTL handling', () => {
+    const existing = approval({ expiresAt: request.expiresAt + 1 });
+    expect(plan({ status: 'ok', approval: existing }, pending, 1_000)).toMatchObject({ kind: 'conflict', reason: 'approval_window_exceeds_request' });
+  });
+
+  it('recognizes a legacy approval already migrated by the gate as replay', () => {
+    const existing = approval();
+    expect(plan({ status: 'ok', approval: existing }, {
+      state: 'approved', decidedAt: existing.decidedAt, decidedBy: existing.approvedBy, decisionSource: 'review',
+    })).toMatchObject({ kind: 'replay', approval: existing });
+  });
+
+  it('reports ambiguous legacy provenance instead of silently continuing it', () => {
+    expect(plan({ status: 'ok', approval: approval() }, {
+      state: 'approved', decidedAt: NOW - 99, decidedBy: 'lead', decisionSource: 'review',
+    })).toMatchObject({ kind: 'conflict', reason: 'approval_decision_conflict' });
+  });
+
+  it('replaces a different valid file-track decision while preserving revocation', () => {
+    const existing = approval({ decision: 'denied', approvedBy: 'other', expiresAt: NOW });
+    const result = plan({ status: 'ok', approval: existing }, { state: 'denied', decidedBy: 'other' }, undefined, 'approve');
+    expect(result).toMatchObject({ kind: 'replace', decision: 'approved', decidedAt: NOW });
+    expect(plan({ status: 'ok', approval: approval() }, { state: 'approved' }, undefined, 'deny')).toMatchObject({ kind: 'replace', decision: 'denied' });
+  });
+
+  it('recovers an unanswered gate refusal but closes answered and expired requests', () => {
+    expect(plan({ status: 'ok', approval: approval() }, {
+      state: 'refused', decisionSource: 'gate', decidedBy: 'gate',
+    })).toMatchObject({ kind: 'recover' });
+    expect(plan({ status: 'ok', approval: approval() }, {
+      state: 'refused', decisionSource: 'executor', decidedBy: 'b', resultMessageId: 'result',
+    })).toMatchObject({ kind: 'closed', reason: 'request_already_finalized' });
+    expect(plan({ status: 'missing' }, { state: 'expired' })).toMatchObject({ kind: 'closed', reason: 'request_already_finalized' });
+  });
+
+  it('creates a new bounded window and clamps an oversized requested TTL', () => {
+    expect(plan({ status: 'missing' })).toMatchObject({ kind: 'create', decidedAt: NOW, expiresAt: request.expiresAt, ttlMs: request.expiresAt - NOW, clamped: false });
+    expect(plan({ status: 'missing' }, pending, request.expiresAt)).toMatchObject({ kind: 'create', clamped: true });
+    expect(planApprovalDecision({ request: { ...request, expiresAt: NOW }, ledger: pending, read: { status: 'missing' }, action: 'approve', approvedBy: 'lead', now: NOW }))
+      .toMatchObject({ kind: 'closed', reason: 'approval_window_closed' });
   });
 });
 

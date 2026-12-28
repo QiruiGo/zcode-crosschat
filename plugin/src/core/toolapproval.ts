@@ -228,6 +228,18 @@ export async function approvalFileExists(stateRoot: string, requestId: string, o
   return await approvalFilePresence(stateRoot, requestId, overridePath) === 'file';
 }
 
+/** Shared disk-time and request-bound validation for gate checks and review recovery plans. */
+export function approvalTimeFailure(
+  approval: ApprovalFile,
+  request: ApprovalRequestView,
+  now: number,
+): 'approval_expired' | 'approval_window_exceeds_request' | 'approval_decision_conflict' | undefined {
+  if (approval.decidedAt > now || approval.expiresAt < approval.decidedAt) return 'approval_decision_conflict';
+  if (approval.expiresAt > request.expiresAt || approval.decidedAt > request.expiresAt) return 'approval_window_exceeds_request';
+  if (approval.decision === 'approved' && approval.expiresAt <= now) return 'approval_expired';
+  return undefined;
+}
+
 /**
  * 审批校验纯函数（§2.3 全矩阵；E4 §6.4 实测三种形态的正确拒绝在此确定性化）。
  *
@@ -254,8 +266,10 @@ export function checkApproval(read: ApprovalRead, request: ApprovalRequestView, 
     return { ok: false, reason: 'self-approval refused' };
   }
   if (approval.tool !== request.tool) return { ok: false, reason: 'approval tool mismatch' };
-  if (approval.expiresAt <= now) return { ok: false, reason: 'approval expired' };
-  if (approval.expiresAt > request.expiresAt) return { ok: false, reason: 'approval window exceeds request ttl' };
+  const timeFailure = approvalTimeFailure(approval, request, now);
+  if (timeFailure === 'approval_expired') return { ok: false, reason: 'approval expired' };
+  if (timeFailure === 'approval_window_exceeds_request') return { ok: false, reason: 'approval window exceeds request ttl' };
+  if (timeFailure === 'approval_decision_conflict') return { ok: false, reason: 'approval file malformed (invalid fields: inconsistent decision times)' };
   return { ok: true };
 }
 

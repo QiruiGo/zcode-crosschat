@@ -99,6 +99,191 @@ async function successAudits(): Promise<Array<Record<string, unknown>>> {
   return events.filter((event) => event['event'] === 'tool-approval');
 }
 
+async function assertApprovalEvidence(beforeApproval: string | undefined, expected: {
+  approval?: Record<string, unknown>;
+  ledgerState: string;
+  decidedAt?: number;
+  receipts: number;
+  audits: number;
+}): Promise<void> {
+  const currentApproval = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8').catch(() => undefined);
+  expect(currentApproval).toBe(beforeApproval);
+  if (expected.approval !== undefined) expect(JSON.parse(currentApproval!)).toMatchObject(expected.approval);
+  expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
+    state: expected.ledgerState,
+    ...(expected.decidedAt !== undefined ? { decidedAt: expected.decidedAt } : {}),
+  });
+  expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(expected.receipts);
+  expect(await successAudits()).toHaveLength(expected.audits);
+}
+
+describe('approval decision matrix', () => {
+  it.each([
+    { marker: false, state: 'pending' },
+    { marker: false, state: 'approved' },
+    { marker: false, state: 'refused' },
+    { marker: true, state: 'approved' },
+  ] as const)('preserves the original window for $state recovery (marker=$marker)', async ({ marker, state }) => {
+    await seed();
+    const original = {
+      requestId: REQUEST, decision: 'approved' as const, approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW + 1_000, tool: TOOL, note: 'original',
+      ...(marker ? { reviewOperation: 'xc_review-v1' as const } : {}),
+    };
+    await approval.writeApprovalFile(stateRoot, original);
+    if (state !== 'pending') {
+      await updateToolRequest(stateRoot, REQUEST, (ledger) => ({
+        ...ledger, state, decidedAt: NOW, decidedBy: 'c', decisionSource: state === 'refused' ? 'gate' : 'review',
+      }));
+    }
+    const before = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const write = vi.spyOn(approval, 'writeApprovalFile');
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, note: 'original', ...(marker ? { ttlMs: 1_000 } : {}),
+    });
+    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(toolPayload(recovered.result)).toMatchObject({ expiresAt: NOW + 1_000 });
+    expect(write).not.toHaveBeenCalled();
+    await assertApprovalEvidence(before, { approval: original, ledgerState: 'approved', decidedAt: NOW, receipts: 1, audits: 1 });
+  });
+
+  it('recovers an old file after the gate migrated it to approved without reopening its window', async () => {
+    await seed();
+    const original = {
+      requestId: REQUEST, decision: 'approved' as const, approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW + 1_000, tool: TOOL, note: 'original',
+    };
+    await approval.writeApprovalFile(stateRoot, original);
+    const before = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+    const gated = await callToolWithWire(clients[1]!, 'xc_read', { scope: 'inbox' });
+    expect(toolPayload(gated.result)['toolRequests']).toMatchObject({ gatedPassed: 1 });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', decidedAt: NOW, decidedBy: 'c' });
+    const write = vi.spyOn(approval, 'writeApprovalFile');
+
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, note: 'original',
+    });
+    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(write).not.toHaveBeenCalled();
+    await assertApprovalEvidence(before, { approval: original, ledgerState: 'approved', decidedAt: NOW, receipts: 1, audits: 1 });
+  });
+
+  it.each([
+    { marker: false, state: 'pending' },
+    { marker: false, state: 'denied' },
+    { marker: true, state: 'denied' },
+    { marker: false, state: 'refused' },
+  ] as const)('recovers the original denial for $state (marker=$marker)', async ({ marker, state }) => {
+    await seed();
+    const original = {
+      requestId: REQUEST, decision: 'denied' as const, approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW, tool: TOOL, note: 'original',
+      ...(marker ? { reviewOperation: 'xc_review-v1' as const } : {}),
+    };
+    await approval.writeApprovalFile(stateRoot, original);
+    if (state !== 'pending') {
+      await updateToolRequest(stateRoot, REQUEST, (ledger) => ({
+        ...ledger, state, decidedAt: NOW, decidedBy: 'c', decisionSource: state === 'refused' ? 'gate' : 'review',
+      }));
+    }
+    const before = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const write = vi.spyOn(approval, 'writeApprovalFile');
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'deny', axis: 'approval', id: REQUEST, note: 'original',
+    });
+    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(write).not.toHaveBeenCalled();
+    await assertApprovalEvidence(before, { approval: original, ledgerState: 'denied', decidedAt: NOW, receipts: 1, audits: 1 });
+  });
+
+  it.each(['approved', 'denied', 'refused'] as const)('keeps a closed original approval closed after gate migration (%s)', async (state) => {
+    await seed();
+    const original = {
+      requestId: REQUEST, decision: 'approved' as const, approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW, tool: TOOL,
+    };
+    await approval.writeApprovalFile(stateRoot, original);
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({
+      ...ledger, state, decidedAt: NOW, decidedBy: 'c', decisionSource: state === 'refused' ? 'gate' : 'review',
+    }));
+    const before = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const write = vi.spyOn(approval, 'writeApprovalFile');
+
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
+    expect(recovered.result.isError).toBe(true);
+    expect(toolPayload(recovered.result)).toMatchObject({ error: 'approval_window_closed' });
+    expect(write).not.toHaveBeenCalled();
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    await assertApprovalEvidence(before, { ledgerState: state, decidedAt: NOW, receipts: 0, audits: 0 });
+  });
+
+  it.each([
+    { ttlMs: 1_000, error: undefined },
+    { ttlMs: 2_000, error: 'approval_decision_conflict' },
+    { ttlMs: 20_000, error: 'approval_decision_conflict' },
+  ])('keeps explicit short-window conflict semantics ($ttlMs)', async ({ ttlMs, error }) => {
+    await seed();
+    const original = {
+      requestId: REQUEST, decision: 'approved' as const, approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW + 1_000, tool: TOOL, note: 'original', reviewOperation: 'xc_review-v1' as const,
+    };
+    await approval.writeApprovalFile(stateRoot, original);
+    const before = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const write = vi.spyOn(approval, 'writeApprovalFile');
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, note: 'original', ttlMs,
+    });
+    if (error === undefined) {
+      expect(recovered.result.isError).not.toBe(true);
+      await assertApprovalEvidence(before, { ledgerState: 'approved', decidedAt: NOW, receipts: 1, audits: 1 });
+    } else {
+      expect(toolPayload(recovered.result)).toMatchObject({ error });
+      expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+      await assertApprovalEvidence(before, { ledgerState: 'pending', receipts: 0, audits: 0 });
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each(['approve', 'deny'] as const)('replaces a different legacy file-track %s decision with explicit new evidence', async (action) => {
+    await seed();
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: action === 'approve' ? 'denied' : 'approved', approvedBy: 'c',
+      decidedAt: NOW, expiresAt: action === 'approve' ? NOW : NOW + 5_000, tool: TOOL,
+    });
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+    const response = await callToolWithWire(clients[2]!, 'xc_review', { action, axis: 'approval', id: REQUEST });
+    expect(response.result.isError, JSON.stringify(toolPayload(response.result))).not.toBe(true);
+    const text = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    expect(JSON.parse(text)).toMatchObject({ decision: action === 'approve' ? 'approved' : 'denied', decidedAt: NOW + 500, reviewOperation: 'xc_review-v1' });
+    await assertApprovalEvidence(text, { ledgerState: action === 'approve' ? 'approved' : 'denied', decidedAt: NOW + 500, receipts: 1, audits: 1 });
+  });
+
+  it('conflicts on ambiguous legacy review provenance instead of silently renewing it', async () => {
+    await seed();
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW + 5_000, tool: TOOL,
+    });
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({
+      ...ledger, state: 'approved', decidedAt: NOW + 1, decidedBy: 'c', decisionSource: 'review',
+    }));
+    const before = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const response = await callToolWithWire(clients[2]!, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
+    expect(toolPayload(response.result)).toMatchObject({ error: 'approval_decision_conflict' });
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    await assertApprovalEvidence(before, { ledgerState: 'approved', decidedAt: NOW + 1, receipts: 0, audits: 0 });
+  });
+});
+
 describe('approval commit consistency', () => {
   it.each(['approve', 'deny'] as const)('reports a half commit and recovers the pending receipt when %s hits ledger EIO', async (action) => {
     const receiptId = await seed(true);

@@ -1,0 +1,114 @@
+import {
+  isToolRequestAnswered,
+  approvalTimeFailure,
+  type ApprovalFile,
+  type ApprovalRead,
+  type ApprovalRequestView,
+} from './toolapproval.js';
+
+export interface ApprovalDecisionLedger {
+  state: string;
+  decidedAt?: number;
+  decidedBy?: string;
+  decisionSource?: string;
+  resultMessageId?: string;
+  gateReceiptPendingMessageId?: string;
+}
+
+export type ApprovalDecisionFailure =
+  | 'approval_window_closed'
+  | 'approval_decision_conflict'
+  | 'approval_window_exceeds_request'
+  | 'request_already_finalized';
+
+export type PlannedApprovalDecision =
+  | { kind: 'create'; decision: 'approved' | 'denied'; decidedAt: number; expiresAt: number; ttlMs: number; clamped: boolean }
+  | { kind: 'replace'; decision: 'approved' | 'denied'; decidedAt: number; expiresAt: number; ttlMs: number; clamped: boolean }
+  | { kind: 'recover'; approval: ApprovalFile }
+  | { kind: 'replay'; approval: ApprovalFile }
+  | { kind: 'conflict'; reason: ApprovalDecisionFailure }
+  | { kind: 'closed'; reason: ApprovalDecisionFailure };
+
+export interface ApprovalDecisionInput {
+  request: ApprovalRequestView;
+  ledger: ApprovalDecisionLedger;
+  read: ApprovalRead;
+  action: 'approve' | 'deny';
+  approvedBy: string;
+  note?: string;
+  ttlMs?: number;
+  now: number;
+}
+
+function sameDecision(approval: ApprovalFile, input: ApprovalDecisionInput): boolean {
+  return approval.requestId === input.request.requestId
+    && approval.decision === (input.action === 'approve' ? 'approved' : 'denied')
+    && approval.approvedBy === input.approvedBy
+    && approval.tool === input.request.tool
+    && approval.note === input.note;
+}
+
+type NewApprovalDecision = Extract<PlannedApprovalDecision, { kind: 'create' | 'replace' | 'closed' }>;
+
+function newWindow(input: ApprovalDecisionInput): NewApprovalDecision {
+  const decision = input.action === 'approve' ? 'approved' : 'denied';
+  const remaining = input.request.expiresAt - input.now;
+  if (input.action === 'deny') {
+    return { kind: 'create', decision, decidedAt: input.now, expiresAt: input.now, ttlMs: 0, clamped: false };
+  }
+  if (remaining <= 0) return { kind: 'closed', reason: 'approval_window_closed' };
+  const ttlMs = input.ttlMs === undefined ? remaining : Math.min(input.ttlMs, remaining);
+  return {
+    kind: 'create', decision, decidedAt: input.now, expiresAt: input.now + ttlMs, ttlMs,
+    clamped: input.ttlMs !== undefined && input.ttlMs > remaining,
+  };
+}
+
+/**
+ * Classify a review attempt without performing I/O. The file remains the authorization source;
+ * this plan only decides whether a tool call creates, adopts, or conflicts with its decision.
+ */
+export function planApprovalDecision(input: ApprovalDecisionInput): PlannedApprovalDecision {
+  const { ledger, read, request } = input;
+  if (isToolRequestAnswered(ledger) || ledger.state === 'expired') {
+    return { kind: 'closed', reason: 'request_already_finalized' };
+  }
+  if (read.status === 'unreadable') return { kind: 'conflict', reason: 'approval_decision_conflict' };
+  if (read.status === 'missing') return newWindow(input);
+  if (read.status === 'malformed') {
+    const planned = newWindow(input);
+    return planned.kind === 'closed' ? planned : { ...planned, kind: 'replace' };
+  }
+
+  const approval = read.approval;
+  if (!sameDecision(approval, input)) {
+    const planned = newWindow(input);
+    return planned.kind === 'create' ? { ...planned, kind: 'replace' } : planned;
+  }
+
+  // Recoverability and the request bound precede caller TTL interpretation. In particular,
+  // an expired approval must never fall through to a fresh approval window.
+  const timeFailure = approvalTimeFailure(approval, request, input.now);
+  if (timeFailure === 'approval_expired') return { kind: 'closed', reason: 'approval_window_closed' };
+  if (timeFailure !== undefined) return { kind: 'conflict', reason: timeFailure };
+  const originalTtl = approval.expiresAt - approval.decidedAt;
+  if (approval.decision === 'approved' && input.ttlMs !== undefined && input.ttlMs !== originalTtl
+    || approval.decision === 'approved' && approval.reviewOperation === 'xc_review-v1' && input.ttlMs === undefined
+      && originalTtl !== request.expiresAt - approval.decidedAt) {
+    return { kind: 'conflict', reason: 'approval_decision_conflict' };
+  }
+
+  const expectedState = approval.decision;
+  const matchesLedger = ledger.state === expectedState
+    && ledger.decidedAt === approval.decidedAt
+    && ledger.decidedBy === approval.approvedBy;
+  if (matchesLedger) return { kind: 'replay', approval };
+
+  // A legacy terminal review row whose identity cannot be reconciled with its file is not
+  // evidence of a half commit. Require a fresh request rather than silently extending it.
+  if (approval.reviewOperation === undefined && ledger.decisionSource === 'review'
+    && ledger.state === expectedState && ledger.gateReceiptPendingMessageId === undefined) {
+    return { kind: 'conflict', reason: 'approval_decision_conflict' };
+  }
+  return { kind: 'recover', approval };
+}
