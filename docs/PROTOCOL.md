@@ -218,8 +218,9 @@ duplicateKey = (to 成员键, 任务票文本) ∧ 该派发信封未被读过(r
 
 ## 7. urgent 优先队列与软中断（C1 / v0.9 G-2）
 
-`xc_relay({urgent:true})`：消息在目标一切读取面排所有未读之前（队内邮箱与 peer 队列同一规则），
-并尽力推送一次 wake。离线目标由 wake 回合响应并复述 urgent 标记。urgent 只提高优先级、
+`xc_relay({urgent:true})`：统一优先级为 interrupt/steer → urgent → 普通消息；urgent 排在
+interrupt/steer 之下、所有普通未读之前（队内邮箱与 peer 队列的紧急档同一规则），并尽力推送
+一次 wake。离线目标由 wake 回合响应并复述 urgent 标记。urgent 只提高优先级、
 不扩大权限，说明写在 urgent 唤醒的行动行；队内唤醒只要带来源就注明发送者与「不是本会话授权」，
 命中用户章时明确「发送会话用户原话，不是本会话授权」，无来源的引擎通知保持中性。非 urgent
 消息保留来源归因，但不带 urgent 横幅。sessionNotFound 自动重试仍恰一次；重放前
@@ -313,8 +314,9 @@ v0.9.2 起结构性不可撤）。成功响应 `delivered` ∈ `wake|mailbox`（
 （peer 轴显式拒 `steer_peer_axis_unsupported`）、仅以**引擎供给成员**为目标、仅 **lead 或用户**
 （`origin=user` 盖章）可发；成员互发一律拒 `steer_not_authorized`（审计 `steer-rejected`，
 软中断 `interrupt:true` 仍允许）。语义 = 「杀回合再续」而不是向运行中的回合注入：目标有活唤醒
-回合时先优雅终止（`taskkill` 无 `/F`，`XC_STEER_GRACE_MS` 缺省 8s 超时后强杀，v0.9.9 E1 起
-`taskkill /T` 带整棵进程树），随即 `--resume` 起新回合、纠偏正文作新回合首条指令；目标空闲
+回合时先请求优雅终止（`taskkill` 无 `/F`，`XC_STEER_GRACE_MS` 缺省 8s；仍在运行时带 `/T`
+强杀整棵进程树），随即 `--resume` 起新回合、纠偏正文作新回合首条指令。优雅请求被系统拒绝时
+可直接强杀，不保证完整宽限期；目标空闲
 → 不终止，纠偏随本次投递送达、收方下回合生效；**被中止回合一刻没落盘的进度可能丢**（回执与
 人可读行如实披露）。
 
@@ -336,6 +338,8 @@ v0.9.2 起结构性不可撤）。成功响应 `delivered` ∈ `wake|mailbox`（
   别名只在 steer 请求时出现，普通 interrupt/非 interrupt 路径形状不变。
 
 **抢占互斥与对象复验**：普通票据扫描统一排除 `.steer-preempting.json` 抢占标记，覆盖在途判断、注册消费与投递证据采集；标记诊断只记 nonce 摘要，审计不记录完整票据。标记解析后必须是非空记录，且 `teamId`、`to`、`sid` 为非空字符串、`expiresAt` 为有限数值；`null`、数组或损坏标记不阻断目录。标记不可读或形状损坏时，若能从文件名关联到同目标、未消费且没有 `wake-child-start` 证据的 nonce，仍保守阻止再次抢占或普通唤醒；无关目标放行，孤立坏标记清理。有效标记按自身 `expiresAt` 有界过期，不依赖普通票据宽限窗；普通首次签票、重试前复检与重试最终签票都检查抢占标记，普通唤醒继续返回 `inflight-nonce` 原因。抢占标记写失败时先释放租约并消费新票，再以邮箱降级返回，保留 `messageId`/`receiptIds`，固定子原因 `steer-target-unconfirmed: preemption-marker-write-failed`，不带底层路径。优雅终止结束后、启动替代回合前，首次与重试均重新核对 ready、SID、加入时刻、供给时刻、供给代次与供给身份；目标已停员、换人或换代时不再启动，清理新租约与新票，回执保留已经发生的旧回合终止事实。
+
+**抢占票据、尝试与启动提交**：租约全部命中后继续签票，零命中或部分命中不签票。steer 最终签票时在注册表锁→团队锁内写 `steerPreemptionStage:"prepared"`，只有本次操作启动提交才改为 `committed`；普通 SessionStart、显式注册与生命周期头行不能消费或解除 prepared 抢占。旧格式票据按原签发期限有界兼容，`steerPreemptionExpiresAt` 不因扫描方或恢复而延长。成员供给快照在签票时冻结，启动提交只接受健康主板，备份 ready 不授权启动，compact 授权也不采信备份板；同 SID 换代或换会话在签票与启动前拒绝。每次 attempt 独立拥有租约 owner、生命周期文件与补偿状态，共享统一 `WakeAttempt` 阶段；生命周期头行写失败不留下孤立退出行。终止前与启动前均复验对象和租约 owner，已落箱后 prompt 准备失败只降级邮箱，steer 已终止时同步回执如实带 `stopped`，取消时作废 prepared 票；`compact-checkpoint` 在签票与启动前做正文复验。`withRegistryThenTeamLocks` 共享入口计算的绝对预算，团队锁取得后、回调前再次检查期限，过期不迟到执行。注册表锁超时改为邮箱降级，先 claim 再在团队锁内签票，不再破坏性抢占；claim 或签票失败释放本次租约，不终止、不 spawn。后台重试发生终止时只落 `steer-stopped` 审计，不能追溯补写原同步响应；首次同步回执可以携带 `stopped`，二者不可混写。优雅请求被系统拒绝时可直接强杀，不保证完整宽限期。
 
 **权限闸先于入站守卫**（v0.9.9 V098-02）：steer 权限闸在入站策略（hold/refuse）**之前**判定——
 入站策略为 hold 时，成员发给成员的 steer 被拒并审计、**一个字节不进隔离区**（此前 hold 会把它
@@ -617,6 +621,10 @@ v0.7 修掉该原文旁路：
 crosschat 的 MCP server 是宿主外独立 stdio 进程，不持有其他 MCP 连接，无法代调宿主工具）——
 门的「结构性拒绝」针对未审批请求；批准后执行依赖模型遵从（E4 实测 18/18 按脚本执行）。
 隔离存储下唤醒回合继承发起方环境（R6）是已知边界，门在读取面单点生效不依赖唤醒。
+
+### 11.6 审批操作身份与恢复边界（v0.10.13）
+
+裁决计划 `planApprovalDecision` 只有 create、replace、recover、replay、conflict、closed 六态；读取门每次以实际审批文件授权，文件轨写者胜，不受工具轨恢复策略拦截。工具轨持久化 `reviewOperation`、`reviewOperationId` 与预分配回执号，磁盘裁决、台账迁移及回执投递可幂等恢复。无 marker 的旧文件仅在请求、动作、裁决人、批注、工具、原始期限及状态相符时沿用 `decidedAt`/`expiresAt` 原窗，存储恢复不自动续批。写前状态不允许是零写入拒绝；审批文件写后台账未确认返回 `approval_half_committed` 与 `approvalFileWritten:true`；裁决已提交而通知未确认返回 `approval_notification_pending`，以 `decisionCommitted`/`notificationPending` 区分，并重试同一操作补齐回执，不重开批准窗；`receiptConfirmed` 只在回执实际落箱后为真。共享审计与公开回执只承诺固定错误类别、稳定 errno、票据摘要与逻辑锁种类，不保留原始异常、故障路径、用户名或凭据，受支持的诊断路径字段单独保留。慢读取后清单重新取时，可审批、已回答、可首次回投与可清扫四谓词分别裁决；损坏 `approvalFile` 台账永久保留且后续清扫跳过全部审批删除。外部文件轨无跨文件原子性，读取与提交之间仍可能被用户改文件；标记与票据双重存储故障无法同时保证精确归属、无重复和全队可用；子进程实际开始运行不同于 spawn 发起或 PID 报告。系统长时间挂起或时钟跳变时旧操作恢复后必须复验所有权，补偿本身失败可能留下可观察的待恢复租约，不承诺绝对互斥或补偿必然成功。
 
 ## 12. C8 离线任务转交（v0.7）
 
