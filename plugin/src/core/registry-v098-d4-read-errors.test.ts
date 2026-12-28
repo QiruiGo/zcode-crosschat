@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  cancelStoppedTurnWakeTickets,
   consumeWakeTicketForSession,
   createWakeNonce,
   readWakeNonce,
@@ -272,6 +273,21 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     await cancelling;
     expect(await consuming).toBeUndefined();
     expect(await readWakeNonce(root, created.token)).toMatchObject({ used: true, cancelledAt: now });
+  });
+
+  it.each([false, true])('cancels old tickets only with current preemption authorization (authorized=%s)', async (authorized) => {
+    const now = Date.now();
+    const match = { teamId: 'default', agentKey: 'b', sid: 'sess_b' };
+    const owner = await createWakeNonce(root, {
+      ...match, now, issuedToSid: 'sess_b', steerPreemptionExpiresAt: now + 120_000,
+      steerPreemptionStage: 'prepared',
+    });
+    const old = await createWakeNonce(root, { ...match, now: now - 1, issuedToSid: 'sess_b' });
+    const late = await createWakeNonce(root, { ...match, now: now + 1, issuedToSid: 'sess_b' });
+    const cancelled = await cancelStoppedTurnWakeTickets(root, { ...match, excludeToken: owner.token }, now, async () => authorized);
+    expect(cancelled).toBe(authorized ? 2 : 0);
+    expect((await readWakeNonce(root, old.token))?.cancelledAt).toBe(authorized ? now : undefined);
+    expect((await readWakeNonce(root, late.token))?.cancelledAt).toBe(authorized ? now : undefined);
   });
 
   it('records cancellation on a committed ticket without clearing its commit stage', async () => {

@@ -1554,6 +1554,56 @@ describe('signing regressions', () => {
     expect(captured).toHaveLength(1);
   });
 
+  it('an expired operation cannot cancel the committed takeover ticket', async () => {
+    const firstId = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    let signalSleeping!: () => void;
+    let releaseSleep!: () => void;
+    const sleeping = new Promise<void>((resolve) => { signalSleeping = resolve; });
+    const held = new Promise<void>((resolve) => { releaseSleep = resolve; });
+    const firstRequest = req(firstId, spawnLog(captured, 'host accepted'));
+    firstRequest.reason = 'steer';
+    firstRequest.env = { ...firstRequest.env, XC_STEER_GRACE_MS: '31000' };
+    firstRequest.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {
+      signalSleeping();
+      await held;
+      livePids.delete(5252);
+    } };
+    firstRequest.pidAliveProbe = (pid) => livePids.has(pid);
+    const first = attemptWake(firstRequest);
+    await sleeping;
+    clock += 151_001;
+    writeLiveSession();
+    const second = createMessage('a', 'b', 'second correction');
+    await appendMailbox(root, 'default', 'b', second);
+    const secondResult = await attemptWake({ ...req(second.id, spawnLog(captured, 'host accepted')),
+      ticket: second.content, reason: 'steer', now: clock,
+      steer: { by: 'lead', kill: (pid) => { livePids.delete(pid); return { ok: true }; }, sleep: async () => {} },
+      pidAliveProbe: (pid) => livePids.has(pid) });
+    releaseSleep();
+    const firstResult = await first;
+    expect(secondResult.delivered).toBe('wake');
+    expect(firstResult.delivered).toBe('mailbox');
+    const files = readdirSync(wakeDir(root)).filter((name) => name.endsWith('.json') && !name.endsWith('.steer-preempting.json'));
+    const tickets = await Promise.all(files.map(async (name) => ({ token: name.slice(0, -5), nonce: await readWakeNonce(root, name.slice(0, -5)) })));
+    const takeover = tickets.find((ticket) => ticket.nonce?.steerPreemptionStage === 'committed');
+    expect(takeover).toBeDefined();
+    expect(takeover?.nonce?.used).toBeUndefined();
+    expect(takeover?.nonce?.cancelledAt).toBeUndefined();
+    expect((await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' }))?.token).toBe(takeover?.token);
+    const firstTicket = tickets.find((ticket) => ticket.token !== takeover?.token);
+    expect(firstTicket).toBeDefined();
+    expect(firstTicket?.nonce).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(captured).toHaveLength(1);
+  });
+
   it('stops a retry when the first body reread fails even if a later reread would recover', async () => {
     const id = await seed();
     const captured: SpawnResumeOptions[] = [];

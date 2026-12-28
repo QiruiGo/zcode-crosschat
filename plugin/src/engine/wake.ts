@@ -5847,7 +5847,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // revalidation can take an early return.
     await cancelStoppedTurnWakeTickets(stateRoot, {
       teamId: req.teamId, agentKey: toKey, sid: req.toSessionId, excludeToken: token,
-    }, now).catch(() => undefined);
+    }, now, () => ownsSteerPreemption(stateRoot, token, req.teamId, toKey, req.toSessionId)).catch(() => undefined);
     if (nonceIssue.steerSnapshot === undefined || !(await steerMemberStillCurrent(
       stateRoot, req.teamId, nonceIssue.steerSnapshot,
     ))) {
@@ -6421,7 +6421,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       // membership revalidation can return early.
       await cancelStoppedTurnWakeTickets(stateRoot, {
         teamId: req.teamId, agentKey: toKey, sid, excludeToken: token,
-      }, at).catch(() => undefined);
+      }, at, () => ownsSteerPreemption(stateRoot, token, req.teamId, toKey, sid)).catch(() => undefined);
       if (!(await steerMemberStillCurrent(stateRoot, req.teamId, snapshot))) {
         const reason = "steer-target-unconfirmed: 终止后成员已停员、换人或供给代次变化，未发起替代回合";
         await logEngineEvent(stateRoot, {

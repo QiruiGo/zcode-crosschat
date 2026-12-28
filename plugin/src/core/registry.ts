@@ -831,13 +831,20 @@ export async function voidWakeNonceUnderLock(
   return cancelled;
 }
 
-/** Cancel every matching stopped-turn ticket, including already claimed tickets. */
+/** Cancel old stopped-turn tickets only while the caller still owns this preemption. */
 export async function cancelStoppedTurnWakeTickets(
   stateRoot: string,
   target: { teamId: string; agentKey: string; sid: string; excludeToken: string },
   now: number = Date.now(),
+  authorize: () => Promise<boolean>,
 ): Promise<number> {
   return withRegistryLock(stateRoot, async () => {
+    const owner = await readWakeNonce(stateRoot, target.excludeToken);
+    if (owner === undefined || owner.used === true || owner.cancelledAt !== undefined
+      || owner.steerPreemptionStage !== 'prepared' || !(await authorize())) return 0;
+    // Tickets issued within this operation's ownership window can belong to the
+    // stopped turn even when claimed later. A takeover cannot issue inside it.
+    const issuedThrough = Math.max(owner.ts, owner.steerPreemptionExpiresAt ?? owner.ts);
     let entries: string[];
     try {
       entries = await readdir(wakeDir(stateRoot));
@@ -851,7 +858,7 @@ export async function cancelStoppedTurnWakeTickets(
       const token = entry.slice(0, -'.json'.length);
       if (token === target.excludeToken) continue;
       const nonce = await readWakeNonce(stateRoot, token);
-      if (nonce === undefined || nonce.cancelledAt !== undefined) continue;
+      if (nonce === undefined || nonce.cancelledAt !== undefined || nonce.ts > issuedThrough) continue;
       if (nonce.teamId !== target.teamId || nonce.agentKey !== target.agentKey || nonce.sid !== target.sid
         || (nonce.issuedToSid ?? nonce.sid) !== target.sid) continue;
       // Another operation's prepared ticket still owns its preemption.
