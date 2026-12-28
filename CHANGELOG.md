@@ -91,7 +91,7 @@
 79. 台账状态按 `ToolRequestState` 集合校验，非法状态视为不可读；审批写文件前复核允许迁移状态，读取门在迁移未确认时拒绝放行，不把非法状态报告为已批准。
 80. 审批半提交恢复仅对同一请求号、动作、裁决人、批注、工具与原始期限相符的磁盘裁决复用 `decidedAt`/`expiresAt`，补齐台账与回执且不重写审批文件。复用前校验 `expiresAt <= ledger.expiresAt`，越窗返回 `approval_window_exceeds_request`；原批准已过期返回 `approval_window_closed`，存储恢复不自动续批。
 81. Windows 台账与审批目录共用平台扩展名识别，`.JSON` 与 `.json` 均可枚举；审批清扫使用实际文件名，并核对台账内容与规范化路径身份，无法确定归属时跳过本轮审批删除。
-82. 部分命中回滚恢复本轮之前已有的 `deliveryClaimedAt`，只删除本次新盖租约；全部命中后继续签票并释放本次租约，原有有效租约可沿用的规则不变。
+82. 唤醒租约提交返回实际命中集合：零命中或部分命中时不签票；部分命中恢复本轮前已有租约，只删除本次新盖租约；全部命中后继续签票，不释放本次租约，供动作前复验与投递结算使用。
 83. 交互式 lead 的邮箱降级公开回执透传 `receiptIds` 并保留 `messageId`；正常 wake 回执维持单消息契约，不新增该字段。
 84. 唤醒降级回执的 `note` 以 `message-not-deliverable: message-reverification-failed` 为前缀，仅表示读箱复验失败；已落箱事实与未继续签票的原因分别保留，该前缀不概括其他降级。
 85. 审批与唤醒文档统一标明抢占标记的保守互斥、终止后对象复验、审批状态校验与原裁决恢复边界，不把存储恢复解释为批准续期。写前状态不允许与文件写后提交未确认分别披露：后者返回 `approval_half_committed` 与 `approvalFileWritten:true`，不发送成功回执、不写成功审计；已提交裁决的回执未确认返回 `approval_notification_pending`，以 `decisionCommitted`/`notificationPending` 区分，存储恢复不续批。

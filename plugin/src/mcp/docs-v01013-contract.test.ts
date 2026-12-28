@@ -150,7 +150,19 @@ describe('public document contracts', () => {
       expect(text).toContain('全部命中');
       expect(text).toContain('继续签票');
     }
-    expect(docs.changelog).toContain('全部命中后继续签票');
+    const entries = docs.changelog.split(/\r?\n/).filter((line) => /^\d+\./.test(line));
+    const fullHit = entries.filter((line) => line.includes('全部命中'));
+    expect(fullHit.length).toBeGreaterThan(0);
+    for (const line of fullHit) {
+      expect(line).toContain('继续签票');
+      expect(line).not.toContain('并释放本次租约');
+      expect(line).not.toContain('并释放本轮租约');
+      expect(line).not.toContain('即释放本次租约');
+    }
+    const leaseEntry = entries.find((line) => line.startsWith('82. '));
+    expect(leaseEntry).toContain('零命中或部分命中时不签票');
+    expect(leaseEntry).toContain('部分命中恢复本轮前已有租约');
+    expect(leaseEntry).toContain('全部命中后继续签票，不释放本次租约');
   });
 
   it('documents compact revalidation and explicit external-file atomicity limits', () => {
