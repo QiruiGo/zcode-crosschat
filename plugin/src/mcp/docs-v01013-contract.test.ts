@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { interruptFirst } from '../core/mailbox.js';
+import { decideWakePreemption, type WakePreemptionDecisionInput } from '../engine/wake-preemption.js';
 import { planApprovalDecision, type ApprovalDecisionLedger } from '../core/approval-decision.js';
 import type { ApprovalFile, ApprovalRead, ApprovalRequestView } from '../core/toolapproval.js';
 
@@ -84,7 +85,7 @@ describe('public document contracts', () => {
 
   it('documents lock-timeout mailbox fallback and independent attempt ownership', () => {
     for (const text of [docs.protocol, docs.skill, docs.changelog]) {
-      expect(text).toContain('注册表锁超时');
+      expect(text).toContain('锁竞争');
       expect(text).toContain('邮箱降级');
       expect(text).toContain('每次 attempt');
       expect(text).toContain('WakeAttempt');
@@ -158,5 +159,88 @@ describe('public document contracts', () => {
       expect(text).toContain('无跨文件原子性');
     }
     expect(docs.design).toContain('registry → team');
+  });
+
+  it('removes the deleted third ticket path and lock-timeout exception', () => {
+    for (const text of [docs.protocol, docs.changelog, docs.skill]) {
+      expect(text).not.toContain('三条签票路径');
+      expect(text).not.toContain('注册表锁超时回退');
+      expect(text).not.toContain('注册表锁超时例外');
+      expect(text).not.toContain('先 claim 再在团队锁内签票');
+      expect(text).toContain('锁竞争直接邮箱降级');
+    }
+  });
+
+  it('separates conservative scan blocking from destructive action authorization', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.changelog, docs.skill]) {
+      expect(text).not.toContain('未消费且无');
+      expect(text).not.toContain('未消费且没有');
+      expect(text).toContain('扫描阻断');
+      expect(text).toContain('动作授权');
+      expect(text).toContain('cancelledAt');
+      expect(text).toContain('取消优先');
+    }
+    const base: WakePreemptionDecisionInput = {
+      teamId: 'team', to: 'member', now: 1_000,
+      marker: { kind: 'valid', marker: { teamId: 'team', to: 'member', sid: 'sid', expiresAt: 2_000 } },
+      nonce: { kind: 'missing' },
+    };
+    expect(decideWakePreemption(base)).toBe('block');
+    expect(decideWakePreemption({ ...base, nonce: { kind: 'nonce', nonce: {
+      teamId: 'team', agentKey: 'member', sid: 'sid', ts: 500,
+      used: true, steerPreemptionStage: 'committed', steerPreemptionExpiresAt: 2_000,
+    } } })).toBe('reclaim');
+    expect(decideWakePreemption({ ...base, explicitCommit: true })).toBe('reclaim');
+    expect(decideWakePreemption({ ...base, marker: { kind: 'valid', marker: {
+      teamId: 'team', to: 'other', sid: 'sid', expiresAt: 2_000,
+    } } })).toBe('ignore');
+    expect(decideWakePreemption({ ...base, now: 2_000 })).toBe('reclaim');
+  });
+
+  it('distinguishes pre-commit closure from post-commit notification closure', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
+      expect(text).not.toContain('关窗时台账原文不变');
+      expect(text).not.toContain('`approval_window_closed` 时台账原文不变');
+      expect(text).toContain('提交前关窗');
+      expect(text).toContain('提交后');
+      expect(text).toContain('notificationPending');
+    }
+  });
+
+  it('limits old-turn preservation to skips before termination', () => {
+    for (const text of [docs.protocol, docs.changelog]) {
+      expect(text).not.toContain('未发起新回合（如容量不足等跳过）时旧回合保持不动');
+      expect(text).toContain('终止动作之前');
+      expect(text).toContain('已终止后不启动');
+    }
+  });
+
+  it('describes actual output filtering without a universal sanitization promise', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.changelog, docs.skill]) {
+      expect(text).not.toContain('不保留原始异常、故障路径、用户名或凭据');
+      expect(text).toContain('failureEvidence');
+      expect(text).toContain('固定分类');
+      expect(text).toContain('safeErrorText');
+      expect(text).toContain('自由文本');
+    }
+  });
+
+  it('documents final compensation, TTL and receipt recovery behavior', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
+      for (const term of ['启动前取消', '前序租约', '目录扫描异常', 'retry-prompt', '钳制', '操作身份', '回执身份', '批准过期后', '回执确认写入异常']) {
+        expect(text).toContain(term);
+      }
+    }
+    const request: ApprovalRequestView = {
+      requestId: 'request', from: 'a', to: 'b', tool: 'tool', expiresAt: 1_000,
+    };
+    const approval: ApprovalFile = {
+      requestId: 'request', decision: 'approved', approvedBy: 'lead', tool: 'tool',
+      decidedAt: 900, expiresAt: 1_000, reviewOperation: 'xc_review-v1',
+    };
+    const read: ApprovalRead = { status: 'ok', approval };
+    const ledger: ApprovalDecisionLedger = { state: 'approved', decidedAt: 900, decidedBy: 'lead' };
+    expect(planApprovalDecision({ request, ledger, read, action: 'approve', approvedBy: 'lead', now: 950, ttlMs: 20_000 }))
+      .toMatchObject({ kind: 'replay', approval: { expiresAt: 1_000 } });
   });
 });

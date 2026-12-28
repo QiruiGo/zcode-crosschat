@@ -247,14 +247,14 @@ dsh send_message 的四态（tools.js:2054 output schema，本会话亲读）→
 
 1. **进程内**：每 team 一条 promise 链 `withTeamLock(key, fn)`（照抄 state.js:37-56，本会话亲读，含 settled 清理纪律）。
 2. **跨进程**：`locks/<name>.lock` 用 `fs.openSync(path, 'wx')`（O_EXCL）独占创建；内容 `{pid, ts}`。获取=指数退避重试，**总等待 15 秒**；超时→**变更类工具返回结构化错误 `{error:"busy", lock:<name>}`，不产生半状态**（协议指示：稍后重试一次，仍忙则上报用户）。陈旧强夺条件=**pid 不存活 或 lock 文件年龄>120 秒**（等待期 15 秒内持锁者多半活着且在干活，不夺）。锁粒度=team（`team:<abs stateRoot>:<teamId>`）与 registry。
-3. **锁序全局固定：registry → team**。唤醒、接管与身份变更共用 `withRegistryThenTeamLocks`，由共享入口计算绝对截止时刻，团队文件锁取得后、回调前再次复核，过期释放并返回锁忙，不迟到执行；唯一同时持两把的路径须保持该顺序，**禁止任何路径先 team 后 registry**（防死锁，I8）。注册表锁超时的唤醒不再破坏性抢占，改为邮箱降级后先 claim、再在团队锁内签票。
-4. **锁内纪律**（移植 tools.js:109-123「锁内重读重验」）：持锁后先从盘重读 team.json 再验身份/状态，不用调用方传入的陈旧对象决策；慢操作（唤醒 spawn）一律锁外做，失败不回滚任务（mailbox 态兜底，无需 dsh scheduler.js:366-368 的 CAS 回滚——我们没有锁外改任务状态的操作）。
+3. **锁序全局固定：registry → team**。唤醒、接管与身份变更共用 `withRegistryThenTeamLocks`，由共享入口计算绝对截止时刻，团队文件锁取得后、回调前再次复核，过期释放并返回锁忙，不迟到执行；唯一同时持两把的路径须保持该顺序，**禁止任何路径先 team 后 registry**（防死锁，I8）。注册表或团队锁竞争直接邮箱降级，没有第三条回退签票路径或显式纠偏锁超时例外。
+4. **锁内纪律**（移植 tools.js:109-123「锁内重读重验」）：持锁后先从盘重读 team.json 再验身份/状态，不用调用方传入的陈旧对象决策；优雅终止与宽限等待在锁外做，最终资格复验与同步 spawn 在团队锁内串行提交，失败不回滚任务（mailbox 态兜底，无需 dsh scheduler.js:366-368 的 CAS 回滚——我们没有锁外改任务状态的操作）。
 5. **读侧校验范围**（08 抽查修正 C1 的直接应用 + I6 修正）：严格 coerce+全量形状校验**只施于 team.json 等整文件**（rename 原子写保证读者看到的总是完整文件，坏数据抛诊断不进内存）；**JSONL（inbox/*.jsonl、engine.jsonl）一律容忍读**——它们是跨进程**追加写**（O_APPEND，不走 rename），崩溃可能留半行：解析失败的行**跳过**并在 engine.jsonl 记 `{event:"malformed-line", file, lineNo}`，追加前若尾行不完整先截断。这是 dsh 原版行为（readMailbox 带 onMalformed 容错回调，mailbox.js:29-40 本会话亲读复核），此前「1:1 移植」漏列，现补。
 6. **Windows 原子写**（照抄 dsh state.js:525-631，08 抽查 §1.8/§4-1）：写临时文件 → `rename` 覆盖目标，EPERM/EACCES/EBUSY 时小睡重试（Windows 上目标被占用是常态）；只用于 team.json/names.json/wake nonce/snapshot 等整文件。
 7. **归档非物理删除**（移植 state.js:1134-1170）：`xc_archive`（v1.5）rename 到 `archive/<teamId>`。
-8. **抢占提交**：prepared 票据不可被普通 SessionStart、显式注册或生命周期头行解除，启动提交才写 committed；成员供给快照签票时冻结，同 SID 换代或换会话在终止前、启动前复验。每次 attempt 的租约、生命周期与补偿状态独立，不共享可被后一次尝试覆写的失败状态。
-9. **审批提交**：`planApprovalDecision` 统一 create/replace/recover/replay/conflict/closed 六态，持久操作与回执 ID 支撑幂等恢复。实际审批文件是读取授权来源；外部文件轨无跨文件原子性，文件写后与台账提交未确认必须分别披露，存储恢复不续批。
-10. **公开审计投影**：共享审计与回执只保留固定错误类别、稳定 errno、票据摘要与逻辑锁种类，不承诺保留原始异常、故障路径、用户名或凭据；受支持的诊断路径字段单独保留。
+8. **抢占提交**：扫描阻断与动作授权分离，prepared 票据不可被普通 SessionStart、显式注册或生命周期头行解除，启动提交才写 committed；终止与提交前分别核验本操作目标绑定和原签发期限。启动前取消恢复前序租约，取消优先于回滚；成员供给快照签票时冻结，同 SID 换代或换会话在终止前、启动前复验。每次 attempt 的租约、生命周期与补偿状态独立，不共享可被后一次尝试覆写的失败状态。
+9. **审批提交**：`planApprovalDecision` 统一 create/replace/recover/replay/conflict/closed 六态，持久操作与回执 ID 支撑幂等恢复。实际审批文件是读取授权来源；外部文件轨无跨文件原子性，文件写后与台账提交未确认必须分别披露，存储恢复不续批。提交前关窗不写台账，提交后、通知前关窗保留已提交裁决；批准过期后不补发成功批准回执。
+10. **公开输出投影**：`failureEvidence` 只给固定分类，票据与锁错误使用稳定 errno、票据摘要和逻辑锁种类；`safeErrorText` 对终止诊断过滤秘密形状、用户名/所有者赋值与绝对路径后仍可能保留自由文本，不承诺所有公开输出统一固定类别投影。
 
 ### 2.8 MCP 工具面规格（7 个 `xc_*` 工具，v1）
 
