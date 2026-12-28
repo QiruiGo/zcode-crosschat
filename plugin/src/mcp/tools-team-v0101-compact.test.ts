@@ -858,6 +858,45 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     });
   });
 
+  it("an engine member-provision receipt-only window stays pull-only in pending and finished audits", async () => {
+    await seedCheckpoint("m1");
+    let receiptId = "";
+    vi.mocked(compactMemberSession).mockImplementation(async () => {
+      const receipt = createMessage("engine", "m1", JSON.stringify({
+        type: "member-provision-receipt", teamId: "default", name: "m1", state: "ready", at: 123,
+      }));
+      receiptId = receipt.id;
+      await appendMailbox(stateRoot, "default", "m1", receipt);
+      return { preCompactTokenCount: 1, postCompactTokenCount: 1, durationMs: 1 };
+    });
+    const { payload } = await compact("m1");
+    expect(payload["catchUpWake"]).toMatchObject({ messageIds: [], delivered: "mailbox" });
+    expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
+    expect(await readMailbox(stateRoot, "default", "m1")).toHaveLength(1);
+    expect(auditOf(await auditEvents(), "member-compact-resume-pending")[0]).toMatchObject({ messageIds: [] });
+    expect(auditOf(await auditEvents(), "member-compact-resume-finished")[0]).toMatchObject({
+      messageIds: [], wakeAttempted: false,
+    });
+    expect(receiptId).not.toBe("");
+  });
+
+  it("a user chat with receipt-shaped content still triggers compact-resume wake", async () => {
+    await seedCheckpoint("m1");
+    let chatId = "";
+    vi.mocked(compactMemberSession).mockImplementation(async () => {
+      const chat = createMessage("ldr1", "m1", JSON.stringify({
+        type: "member-provision-receipt", teamId: "default", name: "m1", state: "ready", at: 123,
+      }));
+      chatId = chat.id;
+      await appendMailbox(stateRoot, "default", "m1", chat);
+      return { preCompactTokenCount: 1, postCompactTokenCount: 1, durationMs: 1 };
+    });
+    const { payload } = await compact("m1");
+    expect(payload["catchUpWake"]).toMatchObject({ messageIds: [chatId], delivered: "wake" });
+    expect(vi.mocked(attemptWake)).toHaveBeenCalledTimes(1);
+    expect(auditOf(await auditEvents(), "member-compact-resume-pending")[0]).toMatchObject({ messageIds: [chatId] });
+  });
+
   it("a tool_request-only window does not trigger compact-resume wake", async () => {
     await seedCheckpoint("m1");
     vi.mocked(compactMemberSession).mockImplementation(async () => {

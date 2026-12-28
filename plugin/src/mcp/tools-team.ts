@@ -3082,6 +3082,23 @@ type CompactCatchUpResult = {
   residualMarkClear?: "cleared" | "not-cleared" | "failed" | "not-needed";
 };
 
+/** Engine provision receipts are pull-only notifications even though legacy wire parsing calls them chat. */
+function isProvisionReceiptNotification(team: TeamState, message: TeamMessage): boolean {
+  if (message.from !== "engine") return false;
+  try {
+    const frame: unknown = JSON.parse(message.content);
+    if (typeof frame !== "object" || frame === null || Array.isArray(frame)) return false;
+    const value = frame as Record<string, unknown>;
+    return value["type"] === "member-provision-receipt"
+      && value["teamId"] === team.teamId
+      && typeof value["name"] === "string" && value["name"] !== ""
+      && (value["state"] === "ready" || value["state"] === "failed")
+      && typeof value["at"] === "number";
+  } catch {
+    return false;
+  }
+}
+
 function compactCatchUpMessageIds(
   team: TeamState,
   messages: readonly TeamMessage[],
@@ -3092,6 +3109,7 @@ function compactCatchUpMessageIds(
     .filter((message) => {
       if (baselineUnreadIds.has(message.id) || excludeIds.has(message.id) || !isCurrentMail(team, message)) return false;
       const frame = classifyFrame(message.content);
+      if (isProvisionReceiptNotification(team, message)) return false;
       // Notifications, approvals and transfer receipts stay pull-only.
       return frame.kind === "chat" || !["tool_request", "tool_result", "approval_request", "approval_result"].includes(frame.frameType ?? "");
     })
@@ -3626,6 +3644,8 @@ export async function handleTeamCompact(
     let clearObjectCheck: "current" | "changed" | "unknown" = "current";
     let operationSnapshot: { operationId: string; markedAt: number } | undefined;
     let clearFailed = false;
+    let markSubmission: "not-started" | "unknown" | "committed" = "not-started";
+    let protocolEntered = false;
     let outcome: CompactOutcome | undefined;
     try {
       outcome = await withSessionTurnLock(stateRoot, member.sessionId, async (): Promise<CompactOutcome> => {
@@ -3653,9 +3673,14 @@ export async function handleTeamCompact(
           markedAt = Date.now();
           row.compactInProgressAt = markedAt;
           row.compactOperationId = operationId;
+          // writeTeam is atomic, but only a successful return confirms submission.
+          // The catch path verifies an uncertain result by operation identity.
+          markSubmission = "unknown";
           await writeTeam(stateRoot, marked);
+          markSubmission = "committed";
         });
         try {
+          protocolEntered = true;
           return await compactMemberSession({
             sessionId: target.sessionId,
             workspace,
@@ -3725,6 +3750,62 @@ export async function handleTeamCompact(
       // 锁内复验抛出的既有契约错误（not_lead/unknown_member/member_busy）原样透传：
       // 无审计、不改写语义（失败=无副作用纪律）。
       if (err instanceof ToolError) throw err;
+      if (!protocolEntered) {
+        // The protocol was never entered. An unstarted mark is known absent;
+        // an uncertain submission must be verified by operation identity.
+        // None of these paths may invent compact-window recovery.
+        const detail = String(err instanceof Error ? err.message : err);
+        // Assignments inside the locked callback are not reflected in TS's outer narrowing.
+        const submission = markSubmission as "not-started" | "unknown" | "committed";
+        let markCheck: "not-marked" | "marked" | "changed" | "unknown" =
+          submission === "not-started" ? "not-marked" : "unknown";
+        if (submission === "unknown") {
+          try {
+            markCheck = await withTeamLock(stateRoot, me.teamId, async () => {
+              const board = await readTeam(stateRoot, me.teamId);
+              if (board === undefined) return "unknown";
+              const row = board.members.find((entry) => entry.key === target.key);
+              if (row === undefined || !compactObjectMatches(row, target)) return "changed";
+              if (row.compactOperationId !== operationId || row.compactInProgressAt !== markedAt) return "not-marked";
+              delete row.compactInProgressAt;
+              delete row.compactOperationId;
+              await writeTeam(stateRoot, board);
+              return "marked";
+            });
+          } catch {
+            markCheck = "unknown";
+          }
+        } else if (submission === "committed") {
+          markCheck = "marked";
+        }
+        await logEngineEvent(stateRoot, {
+          event: "member-compact-failed",
+          teamId: me.teamId,
+          name: key,
+          sessionId: target.sessionId,
+          compactOperationId: operationId,
+          objectChanged: markCheck === "changed",
+          markSubmission: submission,
+          markCheck,
+          by: me.agentKey,
+          error: detail.slice(0, 500),
+          ...(checkpointPath !== undefined ? { checkpointPath } : {}),
+          checkpointOwnership,
+          ...(args.force === true ? { force: true } : {}),
+        });
+        throw new ToolError({
+          error: "compact_failed",
+          name: key,
+          sessionId: target.sessionId,
+          compactOperationId: operationId,
+          objectChanged: markCheck === "changed",
+          markSubmission: submission,
+          markCheck,
+          detail: detail.slice(0, 500),
+          message: `compaction of member "${key}" failed before protocol invocation: ${detail}`
+            + (markCheck === "unknown" ? "；压缩标记提交结果未知，未补唤醒，请按操作号核对" : "；未进入压缩协议，未补唤醒"),
+        });
+      }
       // 评审 F7 失败路径补偿：压缩窗口内到达的消息（其唤醒被标记闸跳过）也要补醒，
       // 之后才如实报失败。
       const operation = operationSnapshot;

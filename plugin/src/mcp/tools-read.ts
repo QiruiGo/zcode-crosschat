@@ -26,7 +26,7 @@ import { identityStore } from "./identity.js";
 import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding.js";
 import { withTeamLock } from "../core/lock.js";
 import { sanitizeKey } from "../core/sanitize.js";
-import { getTask, leadKeyOf, memberOpenTasks, orderedExecutingTasks, readTeam, readTeamObservation, teamRecoveryWarningForNotice, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
+import { getTask, leadKeyOf, memberOpenTasks, orderedExecutingTasks, readTeam, readTeamForObservation, readTeamObservation, teamRecoveryWarningForNotice, withTeamObservation, sortTasksForBoard, unsatisfiedDependencies } from "../core/teamstate.js";
 import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKeyOf, mustProcessMessage, messagePriority, HISTORICAL_REPLY_EXCERPT_PLACEHOLDER } from "../core/mail-summary.js";
 // v0.9.6（A8/V095-21）：死亡成员名下任务的「待回池 + 回池时刻」面——判死判据与
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
@@ -73,7 +73,7 @@ import {
 } from "../core/mailbox.js";
 // J4 的隔离区读取：held 队列的属主是 core/policy.ts（W5），本模块只读不写
 // （不 import 其写面，避免把入站策略的写入能力带进状态查询）。
-import { readHeldMessages } from "../core/policy.js";
+import { readHeldMessagesQuiet } from "../core/policy.js";
 import { gateToolRequestRender, maskedToolRequestText, type ToolGateContext, type ToolGateRenderResult } from "../core/toolgate.js";
 import { parseToolFrameType } from "../core/toolrelay.js";
 import type { TeamMessage, TeamState } from "../core/types.js";
@@ -528,7 +528,7 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
       return runCore(stateRoot, async () => {
         const me = identityStore.require(connectionKey);
         if (args.statusOnly === true) {
-          return await messageStatusResult(deps, me, args.messageId);
+          return await withTeamObservation(() => messageStatusResult(deps, me, args.messageId));
         }
         const message = (await readMailbox(stateRoot, me.teamId, me.agentKey)).find((m) => m.id === args.messageId);
         if (message === undefined) {
@@ -690,8 +690,9 @@ export async function findMessageStatus(
   diagnostics?: MessageStatusDiagnostics,
 ): Promise<MessageStatusHit | undefined> {
   for (const key of await listMailboxKeys(stateRoot, teamId)) {
-    const held = await readHeldMessages(stateRoot, teamId, key);
-    const heldHit = held.find((m) => m.id === messageId);
+    const held = await readHeldMessagesQuiet(stateRoot, teamId, key);
+    if (diagnostics !== undefined) diagnostics.malformedLines += held.malformed.length;
+    const heldHit = held.messages.find((m) => m.id === messageId);
     if (heldHit !== undefined) return statusHitOf(heldHit, `held:${key}`, true);
     const box = await readMailboxQuiet(stateRoot, teamId, key);
     if (diagnostics !== undefined) {
@@ -743,7 +744,7 @@ async function messageStatusResult(
   me: { agentKey: string; teamId: string; sessionId: string },
   messageId: string,
 ): Promise<ToolResult> {
-  const team = await readTeam(deps.stateRoot, me.teamId);
+  const team = await readTeamForObservation(deps.stateRoot, me.teamId);
   if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
   requireCurrentMemberRead(team, me, "team-axis");
   const diagnostics: MessageStatusDiagnostics = { malformedLines: 0, rejectedFrames: 0 };

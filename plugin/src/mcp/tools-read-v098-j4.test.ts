@@ -257,6 +257,39 @@ describe("v0.9.8 J4：一行消息状态（发送方视角，与 mailbox 真值�
     expect(audit).toContain('"event":"frame-rejected"');
   });
 
+  it("statusOnly silently counts malformed held rows and still locates the held message", async () => {
+    const held = createMessage("alice", "bob", "held with damaged queue row");
+    await appendHeldMessage(stateRoot, "default", "bob", held);
+    await appendFile(join(stateRoot, "teams", "default", "inbox", "bob.held.jsonl"), "fixture damaged held row\n");
+
+    const observed = await status("conn-alice", held.id);
+    expect(observed.isError).toBe(false);
+    expect(observed.payload).toMatchObject({
+      status: "held", location: "held:bob", mailboxMalformedLines: 1,
+    });
+    await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("statusOnly uses a valid team backup without preserving or auditing corruption", async () => {
+    const id = await send();
+    await writeFile(join(stateRoot, "teams", "default", "team.json"), "fixture damaged team\n");
+    const before = await readFile(join(stateRoot, "teams", "default", "team.json.bak"), "utf8");
+
+    const observed = await status("conn-alice", id);
+    expect(observed.isError).toBe(false);
+    expect(observed.payload).toMatchObject({ status: "queued", location: "mailbox:bob" });
+    expect(await readFile(join(stateRoot, "teams", "default", "team.json"), "utf8")).toBe("fixture damaged team\n");
+    expect(await readFile(join(stateRoot, "teams", "default", "team.json.bak"), "utf8")).toBe(before);
+    await expect(readFile(join(stateRoot, "teams", "default", "team.json.corrupt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    const consumed = await handleRead(deps, { scope: "inbox" }, "conn-bob");
+    expect(consumed.isError).toBeFalsy();
+    const audit = await readFile(engineLogFile(stateRoot), "utf8");
+    expect(audit).toContain('"event":"team-state-recovered"');
+    expect(await readFile(join(stateRoot, "teams", "default", "team.json.corrupt"), "utf8")).toBe("fixture damaged team\n");
+  });
+
   it("statusOnly 不影响普通 mail 分页面（不传时行为不变）", async () => {
     const id = await send();
     const res = await handleRead(deps, { scope: "mail", id }, "conn-bob");

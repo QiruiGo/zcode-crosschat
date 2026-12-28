@@ -19,6 +19,7 @@ import {
   inboundModeFromEnv,
   policyFile,
   readHeldMessages,
+  readHeldMessagesQuiet,
   readInboundPolicy,
   writeInboundPolicy,
 } from "./policy.js";
@@ -368,6 +369,16 @@ describe("held 队列（.held.jsonl）", () => {
     const dropped = await discardHeldMessages(dir, "default", "b", []);
     expect(dropped).toHaveLength(2);
     expect(existsSync(heldInboxFile(dir, "default", "b"))).toBe(false);
+  });
+
+  it("静默读取隔离区时把坏行返回给调用方，不写审计", async () => {
+    await appendHeldMessage(dir, "default", "b", createMessage("a", "b", "ok"));
+    const file = heldInboxFile(dir, "default", "b");
+    writeFileSync(file, `${readFileSync(file, "utf8")}{broken\n`, "utf8");
+    const quiet = await readHeldMessagesQuiet(dir, "default", "b");
+    expect(quiet.messages).toHaveLength(1);
+    expect(quiet.malformed).toEqual([expect.objectContaining({ lineNo: 2 })]);
+    expect(existsSync(join(dir, "logs", "engine.jsonl"))).toBe(false);
   });
 
   it("损坏行容错（跳过 + 审计）；ids 未命中 → 空操作", async () => {

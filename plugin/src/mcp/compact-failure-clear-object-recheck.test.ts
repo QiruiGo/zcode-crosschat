@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, type ToolClientConnection } from '../test-setup/mcp-client.js';
 import { payloadOf } from './protocol.js';
 import { identityStore } from './identity.js';
-import { appendMailbox, readMailbox } from '../core/mailbox.js';
+import { appendMailbox, appendMailboxLocked, readMailbox } from '../core/mailbox.js';
 import { readJsonl } from '../core/jsonl.js';
 import { LockBusyError } from '../core/lock.js';
 import { engineLogFile } from '../core/paths.js';
@@ -32,6 +32,7 @@ vi.mock('../core/jsonl.js', async (importOriginal) => {
 const fault = vi.hoisted(() => ({
   mode: 'none' as 'none' | 'write' | 'lock' | 'uncheckable', remaining: 0, armed: false, failClearRead: 0,
   replaceBeforeRetry: false, retryReadCount: 0, observePreClear: false, pendingAtClear: [] as Array<Record<string, unknown>>,
+  failMark: false, commitMark: false, failPreMarkRead: false,
 }));
 
 vi.mock('../engine/compact.js', async (importOriginal) => ({
@@ -47,6 +48,13 @@ vi.mock('../core/teamstate.js', async (importOriginal) => {
   return {
     ...actual,
     readTeam: async (...args: Parameters<typeof actual.readTeam>) => {
+      if (fault.failPreMarkRead) {
+        fault.failPreMarkRead = false;
+        await appendMailboxLocked(args[0], args[1], 'member', {
+          id: 'probe-arrival', from: 'lead', to: 'member', content: 'arrived after baseline', ts: Date.now(),
+        });
+        throw new Error('injected pre-mark board read failure');
+      }
       if (fault.armed && fault.failClearRead > 0 && --fault.failClearRead === 0) {
         throw new LockBusyError('injected-clear-lock');
       }
@@ -70,6 +78,22 @@ vi.mock('../core/teamstate.js', async (importOriginal) => {
       return actual.readTeam(...args);
     },
     writeTeam: async (...args: Parameters<typeof actual.writeTeam>) => {
+      if (fault.failMark) {
+        const disk = await actual.readTeam(args[0], args[1].teamId);
+        const row = args[1].members.find((entry) => entry.key === 'member');
+        if (!disk?.members.some((entry) => entry.key === 'member' && entry.compactInProgressAt !== undefined)
+          && row?.compactInProgressAt !== undefined) {
+          fault.failMark = false;
+          if (fault.commitMark) {
+            fault.commitMark = false;
+            await actual.writeTeam(args[0], args[1]);
+          }
+          await appendMailboxLocked(args[0], args[1].teamId, 'member', {
+            id: 'after-baseline', from: 'lead', to: 'member', content: 'arrived before mark', ts: Date.now(),
+          });
+          throw new Error('injected mark write failure');
+        }
+      }
       if (fault.observePreClear) {
         const disk = await actual.readTeam(args[0], args[1].teamId);
         const next = args[1].members.find((row) => row.key === 'member');
@@ -108,6 +132,9 @@ beforeEach(async () => {
   fault.retryReadCount = 0;
   fault.observePreClear = false;
   fault.pendingAtClear = [];
+  fault.failMark = false;
+  fault.commitMark = false;
+  fault.failPreMarkRead = false;
   root = createTemporaryFixtureRoot('xc-compact-failure-clear-');
   stateRoot = join(root, 'state');
   deps = { stateRoot, workspace: root, env: { XC_MESSAGING_DIR: join(root, 'peers'), XC_WAKE_ENABLED: 'false', XC_MEM_WAKE_GATE: 'off' } };
@@ -162,6 +189,66 @@ async function runCompact(): Promise<{ result: Awaited<ReturnType<typeof callToo
 }
 
 describe('compact failure clear object recheck', () => {
+  it('does not wake or invent recovery when the board read fails before marking', async () => {
+    const checkpoints = await import('../core/checkpoint.js');
+    const spy = vi.spyOn(checkpoints, 'listCheckpoints').mockImplementationOnce(async (...args) => {
+      const result = await checkpoints.listCheckpoints(...args);
+      fault.failPreMarkRead = true;
+      return result;
+    });
+    const { result, payload } = await runCompact();
+    spy.mockRestore();
+    expect(result.isError).toBe(true);
+    expect(payload).not.toHaveProperty('catchUpWake');
+    expect(payload).toMatchObject({
+      error: 'compact_failed', detail: 'injected pre-mark board read failure', markSubmission: 'not-started',
+    });
+    expect(effects.compact).not.toHaveBeenCalled();
+    expect(effects.wake).not.toHaveBeenCalled();
+    expect(await readMailbox(stateRoot, 'default', 'member')).toHaveLength(1);
+    const audit = await events();
+    expect(audit.some((event) => event['event'] === 'member-compact-resume-pending')).toBe(false);
+    expect(audit.some((event) => event['event'] === 'member-compact-resume-finished')).toBe(false);
+    expect(audit.filter((event) => event['event'] === 'member-compact-failed')).toEqual([
+      expect.objectContaining({ error: 'injected pre-mark board read failure', markSubmission: 'not-started' }),
+    ]);
+  });
+
+  it('does not enter compaction, wake, or invent recovery when the initial mark write fails', async () => {
+    fault.failMark = true;
+    const { result, payload } = await runCompact();
+    expect(result.isError).toBe(true);
+    expect(payload).toMatchObject({ error: 'compact_failed', detail: 'injected mark write failure', objectChanged: false });
+    expect(payload).not.toHaveProperty('catchUpWake');
+    expect(effects.compact).not.toHaveBeenCalled();
+    expect(effects.wake).not.toHaveBeenCalled();
+    expect(await readMailbox(stateRoot, 'default', 'member')).toHaveLength(1);
+    const audit = await events();
+    expect(audit.filter((event) => event['event'] === 'member-compact-resume-pending')).toHaveLength(0);
+    expect(audit.filter((event) => event['event'] === 'member-compact-resume-finished')).toHaveLength(0);
+    expect(audit.filter((event) => event['event'] === 'member-compact-failed')).toEqual([
+      expect.objectContaining({ error: 'injected mark write failure', objectChanged: false }),
+    ]);
+    expect((await readTeam(stateRoot, 'default'))!.members.find((row) => row.key === 'member')!.compactInProgressAt).toBeUndefined();
+  });
+
+  it('verifies and clears only its own mark when submission fails after the write', async () => {
+    fault.failMark = true;
+    fault.commitMark = true;
+    const { result, payload } = await runCompact();
+    expect(result.isError).toBe(true);
+    expect(payload).toMatchObject({
+      error: 'compact_failed', detail: 'injected mark write failure', markSubmission: 'unknown', markCheck: 'marked',
+    });
+    expect(payload).not.toHaveProperty('catchUpWake');
+    expect(effects.compact).not.toHaveBeenCalled();
+    expect(effects.wake).not.toHaveBeenCalled();
+    const audit = await events();
+    expect(audit.some((event) => event['event'] === 'member-compact-resume-finished')).toBe(false);
+    expect(audit.find((event) => event['event'] === 'member-compact-failed')).toMatchObject({ markCheck: 'marked' });
+    expect((await readTeam(stateRoot, 'default'))!.members.find((row) => row.key === 'member')!.compactOperationId).toBeUndefined();
+  });
+
   it('retains a one-time pending audit failure after later audit writes succeed', async () => {
     await seedCheckpoint();
     effects.compact.mockResolvedValue({ preCompactTokenCount: 10, postCompactTokenCount: 5 });

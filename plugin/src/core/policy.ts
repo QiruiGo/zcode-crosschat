@@ -287,6 +287,19 @@ export async function readHeldMessages(
   teamId: string,
   agentKey: string,
 ): Promise<TeamMessage[]> {
+  const result = await readHeldMessagesQuiet(stateRoot, teamId, agentKey);
+  for (const line of result.malformed) {
+    await logEngineEvent(stateRoot, { event: 'malformed-line', file: heldInboxFile(stateRoot, teamId, agentKey), lineNo: line.lineNo, error: line.error });
+  }
+  return result.messages;
+}
+
+/** Observation-only held read: report malformed rows to the caller instead of auditing them. */
+export async function readHeldMessagesQuiet(
+  stateRoot: string,
+  teamId: string,
+  agentKey: string,
+): Promise<{ messages: TeamMessage[]; malformed: MalformedLine[] }> {
   const file = heldInboxFile(stateRoot, teamId, agentKey);
   const malformed: MalformedLine[] = [];
   const messages = await readJsonl<TeamMessage>(
@@ -295,10 +308,7 @@ export async function readHeldMessages(
       isRecord(value) && typeof value['id'] === 'string' && typeof value['content'] === 'string',
     (line) => malformed.push(line),
   );
-  for (const line of malformed) {
-    await logEngineEvent(stateRoot, { event: 'malformed-line', file, lineNo: line.lineNo, error: line.error });
-  }
-  return messages;
+  return { messages, malformed };
 }
 
 /**
