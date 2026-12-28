@@ -193,9 +193,10 @@ describe('v0.10.10-04 审查后修订：来源字段与策略短路', () => {
     expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
     const held = await readHeldMessages(stateRoot, 'default', 'm2');
     expect(held).toHaveLength(1);
-    expect(held[0]).toMatchObject({ replyTo, replyToFrom: 'm2', replyToExcerpt: 'parent message', sourceTaskId, sourceAttemptId: 'attempt-source' });
+    expect(held[0]).toMatchObject({ replyTo, replyToFrom: 'm2', replyToExcerpt: `回复关联 ${replyTo}（原消息摘录已省略）`, sourceTaskId, sourceAttemptId: 'attempt-source' });
+    expect(held[0]?.replyToExcerpt).not.toContain('parent message');
     await acceptHeld(held[0]!.id);
-    expect((await readMailbox(stateRoot, 'default', 'm2'))[0]).toMatchObject({ replyTo, replyToFrom: 'm2', replyToExcerpt: 'parent message' });
+    expect((await readMailbox(stateRoot, 'default', 'm2'))[0]).toMatchObject({ replyTo, replyToFrom: 'm2', replyToExcerpt: `回复关联 ${replyTo}（原消息摘录已省略）` });
   });
 
   it('H4-3 不带来源字段 + refs + replyTo：同样保留', async () => {
@@ -209,7 +210,8 @@ describe('v0.10.10-04 审查后修订：来源字段与策略短路', () => {
     expect(result.isError, JSON.stringify(toolPayload(result))).toBeFalsy();
     const held = await readHeldMessages(stateRoot, 'default', 'm2');
     expect(held).toHaveLength(1);
-    expect(held[0]).toMatchObject({ replyTo, replyToFrom: 'm2', replyToExcerpt: 'parent message' });
+    expect(held[0]).toMatchObject({ replyTo, replyToFrom: 'm2', replyToExcerpt: `回复关联 ${replyTo}（原消息摘录已省略）` });
+    expect(held[0]?.replyToExcerpt).not.toContain('parent message');
     expect(held[0]?.refs).toEqual([expect.objectContaining({ path })]);
   });
 

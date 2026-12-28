@@ -31,6 +31,7 @@ import {
   appendGateReceiptMessageId,
   createToolRequest,
   readToolRequest,
+  toolRequestFingerprint,
   transitionToolRequest,
   updateToolRequest,
   type ToolRequestLedger,
@@ -49,6 +50,7 @@ import {
   type ToolRequestFrame,
 } from './toolrelay.js';
 import { approvalsFile } from './paths.js';
+import { sanitizeKey, scanTextSecrets } from './sanitize.js';
 import type { TeamMessage } from './types.js';
 
 export interface ToolGateContext {
@@ -73,6 +75,10 @@ export async function validateToolResultSubmission(
   ledger: ToolRequestLedger,
   now: number,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (typeof ledger.requestMessageId !== 'string' || ledger.requestMessageId === ''
+    || typeof ledger.requestFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ledger.requestFingerprint)) {
+    return { ok: false, reason: 'request binding missing' };
+  }
   if (now > ledger.expiresAt) return { ok: false, reason: 'request expired' };
   const answered = isToolRequestAnswered(ledger);
   if (ledger.state !== 'approved' && !answered) return { ok: false, reason: 'request not approved' };
@@ -109,7 +115,11 @@ export function maskedToolRequestText(requestId: string | undefined, state: Tool
 
 /** 放行头（§2.7）：APPROVAL VERIFIED + 台账事实，随后接请求全文。 */
 export function approvedToolRequestText(requestId: string, tool: string, approvedBy: string | undefined, content: string): string {
-  const by = approvedBy ?? '(file-track approval)';
+  const normalized = approvedBy === undefined ? '' : sanitizeKey(approvedBy);
+  const by = normalized !== '' && normalized.length <= 48 && normalized === approvedBy?.trim().toLowerCase()
+    && scanTextSecrets(approvedBy ?? '').length === 0
+    && /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u.test(normalized)
+    ? normalized : '(file-track approval)';
   return [
     `[CrossChat APPROVAL VERIFIED requestId=${requestId} tool=${tool} approvedBy=${by} —— 以下为已放行的转办请求全文]`,
     content,
@@ -312,6 +322,42 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
   }
 
+  // ②b 请求实例绑定：同号重发不得借用旧请求的批准，即使工具名相同。
+  if (ledger.requestMessageId === undefined || ledger.requestFingerprint === undefined) {
+    const reason = 'request binding missing';
+    return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
+  }
+  if (message.id !== ledger.requestMessageId || toolRequestFingerprint(message.content) !== ledger.requestFingerprint) {
+    const reason = 'request binding mismatch';
+    return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
+  }
+
+  // ②c 门首拒的半提交恢复：预分配号只是待投递事实，按原号补落并确认。
+  if (ledger.state === 'refused' && ledger.gateReceiptPendingMessageId !== undefined) {
+    const receipt = createRefusalReceipt(ctx, ledger, ledger.decisionReason ?? 'approval refused');
+    receipt.id = ledger.gateReceiptPendingMessageId;
+    const history = await readMailbox(ctx.stateRoot, ctx.teamId, ledger.from);
+    if (!history.some((entry) => entry.id === receipt.id)) await replyRefusal(ctx, ledger, ledger.decisionReason ?? 'approval refused', receipt);
+    await updateToolRequest(ctx.stateRoot, ledger.requestId, (l) => l.state !== 'refused' ? undefined : ({
+      ...l,
+      gateReceiptPendingMessageId: undefined,
+      gateReceiptMessageIds: appendGateReceiptMessageId(l, receipt.id),
+    }));
+    const notifyLead = ledger.decisionReason === 'approval missing' && ledger.approvalNotifiedAt === undefined;
+    const notified = notifyLead ? await notifyLeadApprovalRequest(ctx, ledger) : undefined;
+    if (notified !== undefined) {
+      await updateToolRequest(ctx.stateRoot, ledger.requestId, (l) => l.state === 'refused' ? { ...l, approvalNotifiedAt: ctx.now } : undefined);
+    }
+    await logEngineEvent(ctx.stateRoot, {
+      event: 'tool-decision', teamId: ctx.teamId, requestId: ledger.requestId,
+      decision: 'refused', reason: ledger.decisionReason ?? 'approval refused',
+      from: ledger.from, to: ledger.to, tool: ledger.tool,
+      receiptMessageId: receipt.id, recoveredPendingReceipt: true,
+      ...(notified !== undefined ? { leadNotified: true } : {}),
+    });
+    return { gate: 'refuse', requestId: ledger.requestId, state: 'refused', reason: ledger.decisionReason, text: maskedToolRequestText(ledger.requestId, 'refused', ledger.decisionReason ?? 'approval refused'), transitioned: false };
+  }
+
   // ③ 请求过期（ttl 超期；sweeper 亦会标 expired——同一迁移，幂等）。
   //    安全边界优先于审批文件：请求窗关闭后任何批准窗都不可能同时满足
   //    「> now」与「≤ 请求 expiresAt」（checkApproval 的两条判据），故此处
@@ -326,6 +372,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
         state: 'expired',
         decidedAt: ctx.now,
         decidedBy: 'engine',
+        decisionSource: 'engine',
         decisionReason: reason,
         gateReceiptMessageIds: appendGateReceiptMessageId(l, receipt.id),
       }));
@@ -403,6 +450,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
           state: 'approved',
           decidedAt: decidedAt ?? ctx.now,
           decidedBy: decidedBy ?? '(file-track approval)',
+          decisionSource: 'review',
           decisionReason: `approved via approval file (revived from ${l.state})`,
         }),
       );
@@ -441,11 +489,18 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
       state: 'refused',
       decidedAt: ctx.now,
       decidedBy: 'gate',
+      decisionSource: 'gate',
       decisionReason: reason,
-      gateReceiptMessageIds: appendGateReceiptMessageId(l, receipt.id),
+      gateReceiptPendingMessageId: receipt.id,
     }));
     if (next !== undefined) {
       const receiptId = await replyRefusal(ctx, next, reason, receipt);
+      // 只有 append 成功后才把预分配号迁入已送达集合。
+      await updateToolRequest(ctx.stateRoot, ledger.requestId, (l) => l.state !== 'refused' ? undefined : ({
+        ...l,
+        gateReceiptPendingMessageId: undefined,
+        gateReceiptMessageIds: appendGateReceiptMessageId(l, receipt.id),
+      }));
       let notified: string | undefined;
       if (notifyLead) {
         notified = await notifyLeadApprovalRequest(ctx, next);

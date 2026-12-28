@@ -114,14 +114,15 @@ it('masks held reply summaries after hold release and writes the real member-sto
   expect(toolPayload(reply.result)).toMatchObject({ delivered: 'held' });
   const heldPath = heldInboxFile(stateRoot, 'default', 'alice');
   const heldReply = readJsonl(heldPath).find((message) => message['replyTo'] === request.id);
-  expect(heldReply).toMatchObject({ replyToExcerpt: placeholder });
+  expect(heldReply).toMatchObject({ replyToExcerpt: `回复关联 ${request.id}（原消息摘录已省略）` });
+  expect(heldReply?.['replyToExcerpt']).not.toContain(secret);
   expect(readFileSync(heldPath, 'utf8')).not.toContain(secret);
   const released = await callToolWithWire(lead, 'xc_review', { axis: 'team', action: 'accept' });
   expect(released.result.isError, JSON.stringify(toolPayload(released.result))).not.toBe(true);
   expect(existsSync(heldPath)).toBe(false);
   const mailboxPath = inboxFile(stateRoot, 'default', 'alice');
   const persistedReply = readJsonl(mailboxPath).find((message) => message['replyTo'] === request.id);
-  expect(persistedReply).toMatchObject({ replyToExcerpt: placeholder });
+  expect(persistedReply).toMatchObject({ replyToExcerpt: `回复关联 ${request.id}（原消息摘录已省略）` });
   expect(readFileSync(mailboxPath, 'utf8')).not.toContain(secret);
   const read = await callToolWithWire(lead, 'xc_read', { scope: 'inbox' });
   expect(read.responseBytes).not.toContain(secret);

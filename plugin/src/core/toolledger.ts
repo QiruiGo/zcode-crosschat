@@ -22,6 +22,7 @@
  *
  * @module core/toolledger
  */
+import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { writeFileAtomic } from './atomic.js';
 import { logEngineEvent } from './log.js';
@@ -63,7 +64,15 @@ export interface ToolRequestLedger {
   maxResultChars: number;
   /** 生效审批文件路径（缺省 <stateRoot>/approvals/<requestId>.json）。 */
   approvalFile?: string;
+  /** 新请求帧的邮箱消息号；与摘要共同构成请求实例绑定。 */
+  requestMessageId?: string;
+  /** 规范化请求帧的 SHA-256；旧台账缺此证据时不得放行。 */
+  requestFingerprint?: string;
   state: ToolRequestState;
+  /** 裁决来源，与合法成员名 decidedBy 完全分离。 */
+  decisionSource?: 'gate' | 'executor' | 'engine' | 'review';
+  /** 已预分配但尚未确认落箱的门回执号；不是送达证明。 */
+  gateReceiptPendingMessageId?: string;
   createdAt: number;
   /** 请求过期时刻 = createdAt + ttlMs（§2.5）。 */
   expiresAt: number;
@@ -85,6 +94,21 @@ export interface ToolRequestLedger {
   resultMessageId?: string;
   /** 引擎门/清扫器写的拒绝回执号集合；不是执行方答案，不参与已回答判定。 */
   gateReceiptMessageIds?: string[];
+}
+
+/** 规范化 JSON 的请求摘要：对象键排序，数组顺序保留。 */
+export function toolRequestFingerprint(content: string): string {
+  const canonicalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonicalize);
+    if (typeof value === 'object' && value !== null) {
+      return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+        .filter(([, entry]) => entry !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, canonicalize(entry)]));
+    }
+    return value;
+  };
+  return createHash('sha256').update(JSON.stringify(canonicalize(JSON.parse(content)))).digest('hex');
 }
 
 /** 追加门回执号，按值去重并只保留最新 16 个；旧台账缺字段或类型错误时按空集合处理。 */

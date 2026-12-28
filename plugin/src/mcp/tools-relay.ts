@@ -101,7 +101,7 @@ import {
   type ToolRequestCheck,
 } from "../core/toolrelay.js";
 import { validateToolResultSubmission } from "../core/toolgate.js";
-import { createToolRequest, readToolRequest, transitionToolRequest, type ToolRequestLedger } from "../core/toolledger.js";
+import { createToolRequest, readToolRequest, toolRequestFingerprint, transitionToolRequest, type ToolRequestLedger } from "../core/toolledger.js";
 import { isCanonicalApprovalPath, isToolRequestAnswered } from "../core/toolapproval.js";
 import { sha256File, sanitizeEvidenceNote } from "./tools-tasks.js";
 import type { MessageRef } from "../core/types.js";
@@ -115,7 +115,7 @@ import {
 } from "./protocol.js";
 import { renderMessage, type WakeReceiptState } from "./render.js";
 import { attemptWake, findDuplicateMail, type MailIdentity, type SteerDirective, type SteerOutcome, type WakeDeferral } from "../engine/wake.js";
-import { redactSummarySecrets, toolRequestObservationMask } from "../core/mail-summary.js";
+import { neutralReplyExcerpt } from "../core/mail-summary.js";
 import type { ToolDeps } from "./core.js";
 
 /** v1 单队固定 default（与 tools.ts 同规）。 */
@@ -123,9 +123,12 @@ const TEAM_ID = DEFAULT_TEAM_ID;
 
 /** Only these terminal receipts were recorded without a deliverable result message. */
 function isUndeliveredToolResult(ledger: ToolRequestLedger): ledger is ToolRequestLedger & { state: 'executed' | 'error' | 'refused' } {
+  if (ledger.decisionSource === 'gate') return false;
   return ledger.resultMessageId === undefined
     && (ledger.state === 'executed' || ledger.state === 'error'
-      || (ledger.state === 'refused' && ledger.decidedBy === ledger.to));
+      || (ledger.state === 'refused' && ledger.decidedBy === ledger.to
+        && (ledger.decisionSource === 'executor'
+          || (ledger.decisionSource === undefined && ledger.decidedBy !== 'gate'))));
 }
 
 /** v0.10.12-03: compare result meaning, not the retry's transport timestamp. */
@@ -986,7 +989,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
 
         const replyExtras = replyParent === undefined ? {} : {
           replyToFrom: replyParent.from,
-          replyToExcerpt: toolRequestObservationMask(replyParent.content) ?? redactSummarySecrets(replyParent.content.split(/\r?\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
+          replyToExcerpt: neutralReplyExcerpt(replyParent.id),
         };
 
         // v0.9.8（S4）+ v0.9.9（V098-02）：**steer 权限闸**。v0.9.8 把闸从入站策略
@@ -1057,9 +1060,11 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         // v0.7（C6）：C6/C7 协议帧免入站策略（PROTOCOL §9「协议帧不受影响」口径；
         // 转办/审批帧的控制点是审批门，不是入站策略——hold 会让请求永远躺隔离区）。
         const policyAdjudicated = inboundPolicyAdjudicatedArgs.has(args);
-        const policy = await readInboundPolicy(
-          stateRoot, me.teamId, env, policyAdjudicated ? 'non-accept' : 'always',
-        );
+        const policy: Awaited<ReturnType<typeof readInboundPolicy>> = toolFrameType !== undefined
+          ? { mode: 'accept', source: 'default' }
+          : await readInboundPolicy(
+            stateRoot, me.teamId, env, policyAdjudicated ? 'non-accept' : 'always',
+          );
         if (policy.mode === "hold" && toolFrameType === undefined) {
           const { hint: policyHint, details: policyDetails } = inboundHoldReceipt(policy);
           // Capture the recipient binding before taking the lock. The locked
@@ -1228,6 +1233,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
                 state: nextState,
                 decidedAt: lockedNow,
                 decidedBy: ledger.to,
+                decisionSource: 'executor',
                 decisionReason: `tool_result:${status}`,
                 ...(status === "ok"
                   ? { resultChars: toolResultPayloadChars(frame["result"] ?? null) }
@@ -1443,10 +1449,25 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             return { delivered: "duplicate" as const, messageId: dup.id, toSessionId: recipient.sessionId };
           }
 
+          let boundRequestMessageId: string | undefined;
           // v0.7（C6，§2.5）：tool_request 先建台账(pending)再落箱——「有消息无台账」
           // 会被门 fail-closed 遮蔽，「有台账无消息」只会被 sweeper 安静过期，后者更安全。
           // createToolRequest 用 OS 独占创建（wx）做查建原子化；发送前已预检 requestId。
           if (toolFrameType === "tool_request" && toolRequestCheck !== undefined) {
+            const msg: TeamMessage = {
+              ...createMessage(me.agentKey, toKey, content, {
+                ...src,
+                ...rec,
+                deliveryClaimedAt: now,
+                ...(stamp.hit ? { origin: "user" as const, originSessionId: me.sessionId } : {}),
+                ...(urgent ? { urgent: true } : {}),
+                ...(interruptRequested ? { interrupt: true as const } : {}),
+                ...(args.replyTo !== undefined ? { replyTo: args.replyTo, ...replyExtras } : {}),
+              }),
+              ...(refs !== undefined ? { refs } : {}),
+            };
+            if (steerRequested) (msg as TeamMessage & { steer?: boolean }).steer = true;
+            boundRequestMessageId = msg.id;
             try {
               await createToolRequest(stateRoot, {
                 requestId: toolRequestCheck.frame.requestId,
@@ -1459,6 +1480,8 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
                 ...(toolRequestCheck.frame.approval.file !== undefined
                   ? { approvalFile: toolRequestCheck.frame.approval.file }
                   : {}),
+                requestMessageId: boundRequestMessageId,
+                requestFingerprint: toolRequestFingerprint(content),
                 state: "pending",
                 createdAt: now,
                 expiresAt: now + toolRequestCheck.ttlMs,
@@ -1488,6 +1511,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
               ...(interruptRequested ? { interrupt: true as const } : {}),
               ...(args.replyTo !== undefined ? { replyTo: args.replyTo, ...replyExtras } : {}),
             }),
+            ...(boundRequestMessageId !== undefined ? { id: boundRequestMessageId } : {}),
             ...(refs !== undefined ? { refs } : {}),
           };
           // v0.9.9（V098-02）：steer 元数据随消息落盘（`steer:true`）——读取面
@@ -2312,8 +2336,8 @@ export function registerRelay(
     "Degrades honestly: idle target → plain wake; interactive session → soft interrupt with interrupt.result=\"unsupported\" (only the user can Esc). " +
     "Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}. " +
     "Lead or user (origin=user) only — member-to-member steer is refused (soft interrupt stays allowed); the peer axis is refused (steer_peer_axis_unsupported). " +
-    "withdrawMessageIds (team axis only, v0.9) withdraws your own still-unread messages: all-or-nothing — any read/foreign/missing/discarded id, or a withdrawal-notice frame itself (notices are the accounting anchor and are never withdrawable), rejects the whole order with per-item status. " +
-    "refs (optional, v0.9.1 G-10) attaches file references to the message: each entry must be a real regular file inside the workspace (path+sha256, computed when omitted; the same three hard gates as xc_report evidence), and the receiver's envelope renders a \"open that path with Read\" hint — references are never inlined and never base64. " +
+    "withdrawMessageIds (team axis only, v0.9) withdraws your own still-unread messages: omit msg and delivery (an explicit delivery is rejected); all-or-nothing — any read/foreign/missing/discarded id, or a withdrawal-notice frame itself (notices are the accounting anchor and are never withdrawable), rejects the whole order with per-item status. " +
+    "refs (optional, v0.9.1 G-10) attaches file references on the team axis and peer file fallback only: each entry must be a real regular file inside the workspace (path+sha256, computed when omitted; the same three hard gates as xc_report evidence), and the receiver's envelope renders a \"open that path with Read\" hint — references are never inlined and never base64; peer pipe frames do not carry refs. " +
     "forwardOf was removed in v0.6: write the body directly, send annotations as a separate message. " +
     'msg may carry a JSON protocol frame; v0.7 C6 transfer frames are {type:"tool_request"|"tool_result"} (team axis only): ' +
     "a tool_request asks a teammate who has an MCP tool you lack to run it — it stays invisible until an approval file authorizes it " +

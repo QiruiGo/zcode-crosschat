@@ -123,6 +123,11 @@ function firstLine(text: string): string {
   return (text.split(/\r?\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim();
 }
 
+/** Reply metadata never copies the parent body; only its opaque association id. */
+export function neutralReplyExcerpt(replyTo: string): string {
+  return `回复关联 ${replyTo}（原消息摘录已省略）`;
+}
+
 /** Secrets are never rendered, even if a peer mistakenly put them in body text. */
 export function redactSummarySecrets(text: string): string {
   return text

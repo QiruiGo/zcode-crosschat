@@ -1144,27 +1144,28 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
         }
         try {
           await appendMailbox(stateRoot, DEFAULT_TEAM_ID, ledger.from, msg, { waitMs: LOCK_WAIT_MS });
+          await logEngineEvent(stateRoot, {
+            event: "tool-expired", teamId: DEFAULT_TEAM_ID, requestId: ledger.requestId,
+            from: ledger.from, to: ledger.to, tool: ledger.tool,
+            expiresAt: ledger.expiresAt, receiptMessageId: msg.id,
+          });
         } catch (error) {
-          // 任何追加失败都落审计并降级（错误原文进 error 字段）。
+          // 请求方邮箱与 lead 审批收尾是独立事实，分别执行、分别记结果。
           await logEngineEvent(stateRoot, {
             event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
             to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
           });
-          continue;
         }
-        await logEngineEvent(stateRoot, {
-          event: "tool-expired",
-          teamId: DEFAULT_TEAM_ID,
-          requestId: ledger.requestId,
-          from: ledger.from,
-          to: ledger.to,
-          tool: ledger.tool,
-          expiresAt: ledger.expiresAt,
-          receiptMessageId: msg.id,
-        });
-        // §3.3：lead 收过待批通知 → approval_result{expired} 收尾。
         if (ledger.approvalNotifiedAt !== undefined) {
-          await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+          try {
+            await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
+          } catch (error) {
+            await logEngineEvent(stateRoot, {
+              event: 'approval-expired-notice-failed', teamId: DEFAULT_TEAM_ID,
+              requestId: ledger.requestId, to: await leadKeyForClosureAudit(stateRoot),
+              kind: 'approval-expired', error: `lead closure requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+            });
+          }
         }
       } catch (error) {
         await logEngineEvent(stateRoot, {
@@ -1179,8 +1180,9 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
         await closeLeadApprovalRequest(stateRoot, ledger, now, "expired");
       } catch (error) {
         await logEngineEvent(stateRoot, {
-          event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
-          to: ledger.from, kind: 'tool-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
+          event: 'approval-expired-notice-failed', teamId: DEFAULT_TEAM_ID,
+          requestId: ledger.requestId, to: await leadKeyForClosureAudit(stateRoot),
+          kind: 'approval-expired', error: `requestId=${ledger.requestId}; ${String(error instanceof Error ? error.message : error)}`,
         });
       }
     }
@@ -1202,6 +1204,16 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
   }
 }
 
+/** Best-effort recipient for failure audits; never replace the original closure error. */
+async function leadKeyForClosureAudit(stateRoot: string): Promise<string> {
+  try {
+    const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+    return team !== undefined ? leadKeyOf(team) ?? '' : '';
+  } catch {
+    return '';
+  }
+}
+
 /**
  * 向现任 lead 补一条 `approval_result` 收尾帧（§3.3/§11.4）：lead 收过待批通知的
  * 请求走到窗口关闭时，给通知方一个终态信号。只发通知，不带授权语义；无 lead 时
@@ -1218,8 +1230,8 @@ async function closeLeadApprovalRequest(stateRoot: string, ledger: ToolRequestLe
   } catch (error) {
     // 任何追加失败都落审计并降级（错误原文进 error 字段）。
     await logEngineEvent(stateRoot, {
-      event: 'mailbox-notice-append-failed', teamId: DEFAULT_TEAM_ID,
-      to: leadKey, kind: 'approval-expired', error: String(error instanceof Error ? error.message : error),
+      event: 'approval-expired-notice-failed', teamId: DEFAULT_TEAM_ID,
+      requestId: ledger.requestId, to: leadKey, kind: 'approval-expired', error: String(error instanceof Error ? error.message : error),
     });
     return;
   }

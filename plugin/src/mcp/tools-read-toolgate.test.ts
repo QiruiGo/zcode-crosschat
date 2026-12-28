@@ -19,7 +19,7 @@ import { payloadOf } from './protocol.js';
 import { identityStore } from './identity.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
-import { createToolRequest, readToolRequest } from '../core/toolledger.js';
+import { createToolRequest, readToolRequest, toolRequestFingerprint } from '../core/toolledger.js';
 import { writeApprovalFile } from '../core/toolapproval.js';
 import { createMailboxReadCore } from './tools-read.js';
 
@@ -68,11 +68,13 @@ function requestMessage(): ReturnType<typeof createMessage> {
 }
 
 async function seedRequest(state: 'pending' | 'approved' = 'pending'): Promise<void> {
+  const message = requestMessage();
   await createToolRequest(stateRoot, {
     requestId: REQUEST_ID, from: 'bee', to: 'aye', tool: 'mcp__probe__ping', reason: '宿主注入类工具',
+    requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(message.content),
     ttlMs: 3_600_000, maxResultChars: 64_000, state, createdAt: NOW - 1000, expiresAt: NOW + 3_600_000,
   });
-  await appendMailbox(stateRoot, 'default', 'aye', requestMessage());
+  await appendMailbox(stateRoot, 'default', 'aye', message);
 }
 
 async function approveViaFile(): Promise<void> {

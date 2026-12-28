@@ -9,7 +9,7 @@ import { callTool, connectToolClient, toolPayload } from '../test-setup/mcp-clie
 import { identityStore } from './identity.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
-import { createToolRequest } from '../core/toolledger.js';
+import { createToolRequest, toolRequestFingerprint } from '../core/toolledger.js';
 import { engineLogFile, inboxFile, lockFile, snapshotFile, teamLockNames, toolRequestFile } from '../core/paths.js';
 import { readToolRequest } from '../core/toolledger.js';
 import { readApprovalFile } from '../core/toolapproval.js';
@@ -131,14 +131,15 @@ async function connect(transportSessionId: string, member: 'a' | 'b' | 'c' = 'b'
 }
 
 async function seedRequest(): Promise<string> {
-  await createToolRequest(stateRoot, {
-    requestId: REQUEST_ID, from: 'c', to: 'b', tool: 'mcp__probe__ping', reason: 'mutex test',
-    ttlMs: 3_600_000, maxResultChars: 64_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
-  });
   const message = createMessage('c', 'b', JSON.stringify({
     type: 'tool_request', requestId: REQUEST_ID, from: 'c', tool: 'mcp__probe__ping',
     args: {}, reason: 'mutex test', approval: { required: true },
   }));
+  await createToolRequest(stateRoot, {
+    requestId: REQUEST_ID, from: 'c', to: 'b', tool: 'mcp__probe__ping', reason: 'mutex test',
+    requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(message.content),
+    ttlMs: 3_600_000, maxResultChars: 64_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
+  });
   await appendMailbox(stateRoot, 'default', 'b', message);
   return message.id;
 }

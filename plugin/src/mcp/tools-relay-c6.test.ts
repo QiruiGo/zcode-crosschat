@@ -30,6 +30,7 @@ import type { WakeRequest } from '../engine/wake.js';
 import { engineLogFile, approvalsFile } from '../core/paths.js';
 import { readJsonl } from '../core/jsonl.js';
 import { handleOverview } from './tools-overview.js';
+import { handleReview, mapReviewError } from './tools-review.js';
 
 // attemptWake spy：委托真身（XC_WAKE_ENABLED 未设 → 立即 mailbox 降级，不 spawn）。
 const { attemptWakeSpy, wakeActual } = vi.hoisted(() => ({
@@ -234,6 +235,65 @@ describe('xc_relay v0.7 C6: tool_request 发送侧', () => {
     expect(mail).toHaveLength(1);
     expect(JSON.parse(mail[0]!.content)).toMatchObject({ type: 'tool_request', requestId: REQUEST_ID });
     expect(existsSync(join(stateRoot, 'teams', 'default', 'inbox', 'b.held.jsonl'))).toBe(true);
+  });
+
+  it('invalid inbound mode audits chat but not protocol frames', async () => {
+    await seedTeam();
+    bindIdentity();
+    const core = createTeamRelayCore({ stateRoot, workspace: stateRoot, env: { XC_INBOUND_MODE: 'invalid-mode' } });
+    expect(payloadOf(await core.xc_message(relayArgs({ msg: 'chat' }), 'conn-a'))['delivered']).toBe('held');
+    expect((await events()).some((event) => event['event'] === 'policy-invalid')).toBe(true);
+    const before = (await events()).filter((event) => event['event'] === 'policy-invalid').length;
+    const sent = await core.xc_message(relayArgs({ msg: toolRequestMsg() }), 'conn-a');
+    expect(sent.isError).not.toBe(true);
+    expect((await events()).filter((event) => event['event'] === 'policy-invalid')).toHaveLength(before);
+    expect((await readToolRequest(stateRoot, REQUEST_ID))?.requestMessageId).toBe((await readMailbox(stateRoot, 'default', 'b'))[0]?.id);
+  });
+
+  it('executor named gate records executor provenance and cannot be reopened', async () => {
+    await seedTeam();
+    const team = (await readTeam(stateRoot, 'default'))!;
+    team.leadKey = 'c';
+    team.members.push(
+      { key: 'gate', sessionId: 'sess_gate', role: 'worker', joinedAt: Date.now(), lastSeen: Date.now() },
+      { key: 'c', sessionId: 'sess_c', role: 'peer', joinedAt: Date.now(), lastSeen: Date.now() },
+    );
+    await writeTeam(stateRoot, team);
+    bindIdentity('conn-a', 'a');
+    bindIdentity('conn-gate', 'gate', 'sess_gate');
+    bindIdentity('conn-c', 'c', 'sess_c');
+    const core = createTeamRelayCore({ stateRoot, workspace: stateRoot, env: {} });
+    expect((await core.xc_message(relayArgs({ to: 'gate', msg: toolRequestMsg() }), 'conn-a')).isError).not.toBe(true);
+    const reviewDeps = { stateRoot, workspace: stateRoot, env: { XC_MESSAGING_DIR: join(stateRoot, 'peer-root') } };
+    expect((await handleReview(reviewDeps, { action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-c')).isError).not.toBe(true);
+    const result = await core.xc_message(relayArgs({ to: 'a', msg: toolResultMsg({ from: 'gate', status: 'refused', reason: 'declined' }) }), 'conn-gate');
+    expect(result.isError, JSON.stringify(payloadOf(result))).not.toBe(true);
+    expect(await readToolRequest(stateRoot, REQUEST_ID)).toMatchObject({
+      state: 'refused', decidedBy: 'gate', decisionSource: 'executor', resultMessageId: expect.any(String),
+    });
+    const reopened = await handleReview(reviewDeps, { action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-c').catch(mapReviewError);
+    expect(reopened.isError).toBe(true);
+    expect(payloadOf(reopened)).toMatchObject({ error: 'request_already_finalized' });
+    expect((await readToolRequest(stateRoot, REQUEST_ID))?.state).toBe('refused');
+  });
+
+  it('reply excerpts retain only the parent association id', async () => {
+    await seedTeam();
+    bindIdentity('conn-a', 'a');
+    bindIdentity('conn-b', 'b', 'sess_b');
+    const team = (await readTeam(stateRoot, 'default'))!;
+    team.members.push({ key: 'c', sessionId: 'sess_c', role: 'worker', joinedAt: Date.now(), lastSeen: Date.now() });
+    await writeTeam(stateRoot, team);
+    const core = createTeamRelayCore({ stateRoot, workspace: stateRoot, env: {} });
+    await core.xc_message(relayArgs({ msg: '/fixture/private-marker\nparent body' }), 'conn-a');
+    const parent = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    const sent = await core.xc_message(relayArgs({ to: 'c', msg: 'ack', replyTo: parent.id }), 'conn-b');
+    expect(sent.isError).not.toBe(true);
+    const reply = (await readMailbox(stateRoot, 'default', 'c'))[0]!;
+    expect(reply.replyTo).toBe(parent.id);
+    expect(reply.replyToExcerpt).toContain(parent.id);
+    expect(JSON.stringify(reply)).not.toContain('/fixture/private-marker');
+    expect(JSON.stringify(reply)).not.toContain('parent body');
   });
 });
 

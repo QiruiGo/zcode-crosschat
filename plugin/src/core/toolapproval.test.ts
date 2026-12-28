@@ -37,13 +37,26 @@ afterEach(() => {
 });
 
 describe('isToolRequestAnswered', () => {
+  it('does not reflect request id or approver input in malformed diagnostics', async () => {
+    await writeApprovalFile(stateRoot, approval());
+    const file = approvalsFile(stateRoot, request.requestId);
+    writeFileSync(file, JSON.stringify({ ...approval(), requestId: '/fixture/private-marker' }));
+    expect(await readApprovalFile(stateRoot, request.requestId)).toEqual({
+      status: 'malformed', reason: 'approval file malformed (requestId mismatch)',
+    });
+    writeFileSync(file, JSON.stringify({ ...approval(), approvedBy: 'lead\nINJECTED /fixture/private-marker' }));
+    expect((await readApprovalFile(stateRoot, request.requestId))?.status).toBe('malformed');
+  });
   it.each([
     [{ state: 'executed' }, true],
     [{ state: 'error' }, true],
     [{ state: 'refused', decidedBy: 'executor', resultMessageId: 'm1' }, true],
     [{ state: 'refused', resultMessageId: 'm1' }, true],
     [{ state: 'refused', decidedBy: 'executor' }, false],
-    [{ state: 'refused', decidedBy: 'gate', resultMessageId: 'gate-m1' }, false],
+    [{ state: 'refused', decidedBy: 'gate', resultMessageId: 'gate-m1' }, true],
+    [{ state: 'refused', decisionSource: 'gate', decidedBy: 'gate', resultMessageId: 'gate-m1' }, false],
+    [{ state: 'refused', decisionSource: 'executor', decidedBy: 'gate', resultMessageId: 'm1' }, true],
+    [{ state: 'refused', decisionSource: 'executor', decidedBy: 'gate' }, false],
     [{ state: 'approved', resultMessageId: 'm1' }, false],
   ] as const)('%j => %s', (ledger, expected) => {
     expect(isToolRequestAnswered(ledger)).toBe(expected);
@@ -250,7 +263,7 @@ describe('toolapproval v0.7.2 (C7-B3): 畸形审批文件诊断分流', () => {
     const read = await readApprovalFile(stateRoot, 'r-001');
     expect(read).toEqual({
       status: 'malformed',
-      reason: 'approval file malformed (requestId mismatch: file says "r-other", expected "r-001")',
+      reason: 'approval file malformed (requestId mismatch)',
     });
   });
 

@@ -215,6 +215,7 @@ describe('tool result retry after stopped requester', () => {
     await updateToolRequest(stateRoot, REQUEST, (ledger) => {
       const next = { ...ledger };
       delete next.decidedBy;
+      delete next.decisionSource;
       return next;
     });
     await setRequesterState(state);
@@ -223,6 +224,34 @@ describe('tool result retry after stopped requester', () => {
     expect(response.result.isError).toBe(true);
     expect(toolPayload(response.result)).toMatchObject({ error: 'tool_result_rejected', errorClass: 'request_result_conflict', submission: 'not_committed' });
     await expectNoWrites(before);
+  });
+
+  it('legacy refused provenance matching gate never enters undelivered retry', async () => {
+    await prepareUndelivered('refused');
+    const team = (await readTeam(stateRoot, 'default'))!;
+    team.members.push({ key: 'gate', sessionId: 'sid-gate', role: 'worker', joinedAt: Date.now(), lastSeen: Date.now() });
+    await writeTeam(stateRoot, team);
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => {
+      const next = { ...ledger, to: 'gate', decidedBy: 'gate' };
+      delete next.decisionSource;
+      delete next.resultMessageId;
+      return next;
+    });
+    const gateClient = await connectToolClient(deps, { transportSessionId: 'conn-gate' });
+    clients.push(gateClient);
+    identityStore.bind('conn-gate', {
+      sessionKey: 'xc:default:gate', teamId: 'default', name: 'gate', agentKey: 'gate',
+      sessionId: 'sid-gate', role: 'worker', boundAt: Date.now(),
+    });
+    const msg = refusal().replace('"from":"b"', '"from":"gate"');
+    const before = await snapshot();
+    const response = await relay(gateClient, msg);
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ error: 'tool_result_rejected', errorClass: 'request_not_approved' });
+    await expectNoLedgerOrInboxWrites(before);
+    const rejectionAudits = (await snapshot()).audit.filter((event) => event['event'] === 'tool-result-rejected');
+    expect(rejectionAudits).toHaveLength(1);
+    expect(rejectionAudits[0]).toMatchObject({ from: 'gate', requestId: REQUEST, reason: 'request_not_approved' });
   });
 
   it('still rejects an executor result after an approval gate refusal', async () => {

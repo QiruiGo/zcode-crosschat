@@ -15,20 +15,24 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { approvalsDir, approvalsFile } from './paths.js';
-import { sanitizeKey } from './sanitize.js';
+import { sanitizeKey, scanTextSecrets } from './sanitize.js';
 
 /**
  * A request is answered only by a terminal execution/error, by an executor's refusal that
  * carries a result, or by a refusal of unknown provenance (fails closed). A gate refusal is
  * not an answer — approval may arrive later — and an executor's refusal without a result
  * stays reopenable. Every caller (relay submission check, file gate, rename guard) shares
- * this one predicate; resultMessageId is authoritative only next to non-gate provenance.
+ * this one predicate; resultMessageId resolves ambiguous legacy provenance, while an
+ * explicit gate source never counts as an executor answer.
  */
-export function isToolRequestAnswered(ledger: { state: string; decidedBy?: string; resultMessageId?: string }): boolean {
+export function isToolRequestAnswered(ledger: { state: string; decisionSource?: string; decidedBy?: string; resultMessageId?: string }): boolean {
   if (ledger.state === 'executed' || ledger.state === 'error') return true;
   if (ledger.state !== 'refused') return false;
+  if (ledger.decisionSource === 'gate') return false;
+  if (ledger.resultMessageId !== undefined) return true;
+  if (ledger.decisionSource !== undefined) return false;
   if (ledger.decidedBy === undefined) return true;
-  return ledger.decidedBy !== 'gate' && ledger.resultMessageId !== undefined;
+  return false;
 }
 
 /** 审批文件格式（E4 §5 原型形态，v0.7 落地同款）。 */
@@ -143,12 +147,16 @@ export async function readApprovalFile(
     return { status: 'malformed', reason: `approval file malformed (invalid fields: ${bad.join('; ')})` };
   }
   if (value.requestId !== requestId) {
-    return {
-      status: 'malformed',
-      reason: `approval file malformed (requestId mismatch: file says ${JSON.stringify(value.requestId)}, expected ${JSON.stringify(requestId)})`,
-    };
+    return { status: 'malformed', reason: 'approval file malformed (requestId mismatch)' };
   }
-  return { status: 'ok', approval: value as unknown as ApprovalFile };
+  const rawApprover = value.approvedBy as string;
+  const approver = sanitizeKey(rawApprover);
+  if (approver === '' || approver.length > 48 || rawApprover.normalize('NFC').trim().toLowerCase() !== approver
+    || scanTextSecrets(rawApprover).length > 0
+    || !/^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u.test(rawApprover)) {
+    return { status: 'malformed', reason: 'approval file malformed (invalid fields: approvedBy must be a canonical member key)' };
+  }
+  return { status: 'ok', approval: { ...value, approvedBy: approver } as unknown as ApprovalFile };
 }
 
 /** 工具轨唯一可写目标：本请求专属的 approvals/<requestId>.json。 */

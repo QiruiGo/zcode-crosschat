@@ -190,7 +190,7 @@ describe('tool relay gate receipts and approval validation', () => {
     ['unparseable JSON', '{bad json', 'approval file malformed (unparseable JSON)'],
     ['not a JSON object', '[]', 'approval file malformed (not a JSON object)'],
     ['invalid fields', '{}', 'approval file malformed (invalid fields:'],
-    ['requestId mismatch', JSON.stringify({ requestId: 'other', decision: 'approved', approvedBy: 'lead', decidedAt: Date.now(), expiresAt: Date.now() + 30_000, tool: TOOL }), 'approval file malformed (requestId mismatch:'],
+    ['requestId mismatch', JSON.stringify({ requestId: 'other', decision: 'approved', approvedBy: 'lead', decidedAt: Date.now(), expiresAt: Date.now() + 30_000, tool: TOOL }), 'approval file malformed (requestId mismatch)'],
   ])('malformed approval (%s) reports a stable error class', async (_shape, raw, reason) => {
     await seedApproved();
     const before = await readMailbox(stateRoot, 'default', 'a');

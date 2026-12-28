@@ -71,6 +71,13 @@ async function seedRequest(state: 'pending' | 'refused' = 'pending', ttlMs = 3_6
 }
 
 describe('xc_review v0.7: axis approval 待批清单', () => {
+  it('explicit non-approval axis cannot approve a transfer request', async () => {
+    await seedRequest();
+    const result = await review({ action: 'approve', axis: 'peer', id: REQUEST_ID }, 'conn-lead');
+    expect(result.isError).toBe(true);
+    expect(payloadOf(result)).toMatchObject({ error: 'invalid_params' });
+    expect((await readToolRequest(stateRoot, REQUEST_ID))?.state).toBe('pending');
+  });
   it('pending 且无审批文件 → 在列；规范路径有审批文件/已拒 → 不在列', async () => {
     await seedRequest('pending');
     const { createToolRequest } = await import('../core/toolledger.js');

@@ -107,8 +107,9 @@ describe("v0.10.10（审查后修订）：task-edges 后台追加异常边界", 
       return actual(...args);
     });
     await expect(sweepToolRequestsOnce(deps)).resolves.toMatchObject({ expired: 1 });
-    expect(events().some((event) => event["event"] === "mailbox-notice-append-failed"
-      && event["kind"] === "approval-expired" && String(event["error"]).includes("test-team-lock"))).toBe(true);
+    expect(events().some((event) => event["event"] === "approval-expired-notice-failed"
+      && event["kind"] === "approval-expired" && event["requestId"] === "approval-expired"
+      && event["to"] === "a" && String(event["error"]).includes("test-team-lock"))).toBe(true);
   });
 
   it("A2 approval-expired 追加遇其他异常：同样落审计并降级，清扫不抛", async () => {
@@ -120,9 +121,9 @@ describe("v0.10.10（审查后修订）：task-edges 后台追加异常边界", 
       return actual(...args);
     });
     await expect(sweepToolRequestsOnce(deps)).resolves.toEqual({ expired: 1, cleanedLedgers: 0, cleanedApprovals: 0 });
-    const failure = events().find((event) => event["event"] === "mailbox-notice-append-failed"
+    const failure = events().find((event) => event["event"] === "approval-expired-notice-failed"
       && event["kind"] === "approval-expired");
-    expect(failure).toMatchObject({ to: "a" });
+    expect(failure).toMatchObject({ to: "a", requestId: "approval-expired" });
     expect(String(failure!["error"])).toContain("append-disk-failure");
   });
 });

@@ -18,11 +18,12 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { gateToolRequestRender, maskedToolRequestText, approvedToolRequestText, type ToolGateContext } from './toolgate.js';
-import { createToolRequest, readToolRequest, type ToolRequestLedger } from './toolledger.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { gateToolRequestRender, maskedToolRequestText, approvedToolRequestText, validateToolResultSubmission, type ToolGateContext } from './toolgate.js';
+import { createToolRequest, readToolRequest, toolRequestFingerprint, updateToolRequest, type ToolRequestLedger } from './toolledger.js';
 import { writeApprovalFile, type ApprovalFile } from './toolapproval.js';
 import { newTeamState, writeTeam } from './teamstate.js';
+import * as mailbox from './mailbox.js';
 import { appendMailbox, createMessage, readMailbox } from './mailbox.js';
 import { readJsonl } from './jsonl.js';
 import type { TeamMessage } from './types.js';
@@ -46,20 +47,20 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(join(stateRoot, '..'), { recursive: true, force: true });
 });
 
-function toolRequestMessage(overrides: Record<string, unknown> = {}): TeamMessage {
-  return createMessage('bee', 'aye', JSON.stringify({
-    type: 'tool_request',
-    requestId: REQUEST_ID,
-    from: 'bee',
-    tool: 'mcp__probe__ping',
-    args: { token: SECRET_ARG },
-    reason: '宿主注入类工具，B 侧不可达',
-    approval: { required: true },
+function requestContent(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    type: 'tool_request', requestId: REQUEST_ID, from: 'bee', tool: 'mcp__probe__ping',
+    args: { token: SECRET_ARG }, reason: '宿主注入类工具，B 侧不可达', approval: { required: true },
     ...overrides,
-  }));
+  });
+}
+
+function toolRequestMessage(overrides: Record<string, unknown> = {}): TeamMessage {
+  return { ...createMessage('bee', 'aye', requestContent(overrides)), id: 'bound-request-message' };
 }
 
 async function seedLedger(overrides: Partial<ToolRequestLedger> = {}): Promise<void> {
@@ -71,6 +72,8 @@ async function seedLedger(overrides: Partial<ToolRequestLedger> = {}): Promise<v
     reason: '宿主注入类工具，B 侧不可达',
     ttlMs: 3_600_000,
     maxResultChars: 64_000,
+    requestMessageId: 'bound-request-message',
+    requestFingerprint: toolRequestFingerprint(requestContent()),
     state: 'pending',
     createdAt: NOW - 10_000,
     expiresAt: NOW + 3_600_000,
@@ -251,11 +254,12 @@ describe('toolgate v0.7: 审批缺失首拒三连', () => {
     await createToolRequest(stateRoot, {
       requestId: 'r-002', from: 'bee', to: 'aye', tool: 'mcp__probe__ping', reason: 'x',
       ttlMs: 3_600_000, maxResultChars: 64_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
+      requestMessageId: 'bound-request-message', requestFingerprint: toolRequestFingerprint(requestContent({ requestId: 'r-002', reason: 'x' })),
     });
     await writeApprovalFile(stateRoot, {
       requestId: 'r-002', decision: 'approved', approvedBy: 'lead', decidedAt: NOW, expiresAt: NOW + 60_000, tool: 'mcp__other__x',
     });
-    const result = await gateToolRequestRender(toolRequestMessage({ requestId: 'r-002' }), ctx());
+    const result = await gateToolRequestRender(toolRequestMessage({ requestId: 'r-002', reason: 'x' }), ctx());
     expect(result.reason).toBe('approval tool mismatch');
   });
 });
@@ -293,6 +297,97 @@ describe('toolgate v0.7: 文件轨放行', () => {
     await approvalFile();
     expect((await gateToolRequestRender(toolRequestMessage(), ctx())).transitioned).toBe(true);
     expect((await gateToolRequestRender(toolRequestMessage(), ctx())).transitioned).toBe(false);
+  });
+  it('same request id with different request content cannot borrow an approval', async () => {
+    await seedLedger();
+    await approvalFile();
+    const old = toolRequestMessage({ args: { token: 'OLD-INSTANCE' } });
+    expect((await gateToolRequestRender(old, ctx())).gate).toBe('refuse');
+    expect((await gateToolRequestRender(old, ctx())).text).not.toContain('OLD-INSTANCE');
+  });
+
+  it('an old message id cannot borrow a newly bound ledger approval', async () => {
+    await seedLedger();
+    await approvalFile();
+    const old = { ...toolRequestMessage(), id: 'old-request-message' };
+    const result = await gateToolRequestRender(old, ctx());
+    expect(result).toMatchObject({ gate: 'refuse', reason: 'request binding mismatch' });
+    expect(result.text).not.toContain(SECRET_ARG);
+  });
+
+  it('result submission rejects a ledger without request binding evidence', async () => {
+    await seedLedger({ state: 'approved' });
+    await approvalFile();
+    const ledger = (await readToolRequest(stateRoot, REQUEST_ID))!;
+    const { requestFingerprint: _fingerprint, ...unbound } = ledger;
+    await expect(validateToolResultSubmission(stateRoot, unbound, NOW)).resolves.toEqual({ ok: false, reason: 'request binding missing' });
+  });
+
+  it('a failed gate receipt append remains pending rather than delivered', async () => {
+    await seedLedger();
+    vi.spyOn(mailbox, 'appendMailboxLocked').mockRejectedValueOnce(new Error('injected gate append failure'));
+    await expect(gateToolRequestRender(toolRequestMessage(), ctx())).rejects.toThrow('injected gate append failure');
+    const ledger = (await readToolRequest(stateRoot, REQUEST_ID))!;
+    expect(ledger.state).toBe('refused');
+    expect(ledger.gateReceiptPendingMessageId).toEqual(expect.any(String));
+    expect(ledger.gateReceiptMessageIds).toBeUndefined();
+    expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
+  });
+
+  it('legacy ledgers without request evidence fail closed', async () => {
+    await seedLedger();
+    const { updateToolRequest } = await import('./toolledger.js');
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => {
+      const copy = { ...ledger };
+      delete copy.requestMessageId;
+      delete copy.requestFingerprint;
+      return copy;
+    });
+    await approvalFile();
+    const result = await gateToolRequestRender(toolRequestMessage(), ctx());
+    expect(result).toMatchObject({ gate: 'refuse', reason: 'request binding missing' });
+  });
+
+  it('credential-shaped approvers never reach trusted output', async () => {
+    await seedLedger();
+    await approvalFile({ approvedBy: 'sk-proj-abcdefghijklmnopqrstuvwxyz' });
+    const result = await gateToolRequestRender(toolRequestMessage(), ctx());
+    expect(result.gate).toBe('refuse');
+    expect(result.text).not.toContain('sk-proj');
+    expect(approvedToolRequestText(REQUEST_ID, 'mcp__probe__ping', 'xoxb-1234567890-abcdef', 'BODY'))
+      .toContain('approvedBy=(file-track approval)');
+  });
+
+  it('approvedBy paths and control characters never reach trusted output', async () => {
+    await seedLedger();
+    await approvalFile({ approvedBy: 'lead\nINJECTED /private/token=value' });
+    const result = await gateToolRequestRender(toolRequestMessage(), ctx());
+    expect(result.gate).toBe('refuse');
+    expect(result.reason).toBe('approval file malformed (invalid fields: approvedBy must be a canonical member key)');
+    expect(result.text).not.toContain('INJECTED');
+  });
+
+  it('gate refusal records the receipt as delivered only after append', async () => {
+    await seedLedger();
+    const result = await gateToolRequestRender(toolRequestMessage(), ctx());
+    expect(result.transitioned).toBe(true);
+    const ledger = (await readToolRequest(stateRoot, REQUEST_ID))!;
+    expect(ledger.gateReceiptPendingMessageId).toBeUndefined();
+    expect(ledger.gateReceiptMessageIds).toHaveLength(1);
+  });
+  it('recovers a preallocated gate receipt without treating its id as delivery', async () => {
+    await seedLedger();
+    const message = toolRequestMessage();
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({
+      ...ledger, state: 'refused', decidedBy: 'gate', decisionSource: 'gate',
+      decisionReason: 'approval missing', gateReceiptPendingMessageId: 'pending-receipt',
+    }));
+    const result = await gateToolRequestRender(message, ctx());
+    expect(result.gate).toBe('refuse');
+    const ledger = (await readToolRequest(stateRoot, REQUEST_ID))!;
+    expect(ledger.gateReceiptPendingMessageId).toBeUndefined();
+    expect(ledger.gateReceiptMessageIds).toEqual(['pending-receipt']);
+    expect((await readMailbox(stateRoot, 'default', 'bee'))[0]?.id).toBe('pending-receipt');
   });
 });
 
@@ -391,9 +486,11 @@ describe('toolgate v0.7.2 (F-01): 拒绝态台账的文件轨复活（写者胜�
     expect(result.text).not.toContain(SECRET_ARG);
     // 门自动拒的 refused（无 resultMessageId）仍可复活——两条路径不混。
     const { createToolRequest } = await import('./toolledger.js');
+    const gateContent = requestContent({ requestId: 'r-gate-refused', reason: 'x' });
     await createToolRequest(stateRoot, {
       requestId: 'r-gate-refused', from: 'bee', to: 'aye', tool: 'mcp__probe__ping', reason: 'x',
       ttlMs: 3_600_000, maxResultChars: 64_000, state: 'refused', createdAt: NOW - 10_000,
+      requestMessageId: 'bound-request-message', requestFingerprint: toolRequestFingerprint(gateContent),
       expiresAt: NOW + 3_600_000, decisionReason: 'approval missing', decidedBy: 'gate', approvalNotifiedAt: NOW - 900,
     });
     await writeApprovalFile(stateRoot, {
@@ -401,10 +498,7 @@ describe('toolgate v0.7.2 (F-01): 拒绝态台账的文件轨复活（写者胜�
       decidedAt: NOW - 5_000, expiresAt: NOW + 60_000, tool: 'mcp__probe__ping',
     });
     const revived = await gateToolRequestRender(
-      createMessage('bee', 'aye', JSON.stringify({
-        type: 'tool_request', requestId: 'r-gate-refused', from: 'bee', tool: 'mcp__probe__ping',
-        args: { token: SECRET_ARG }, reason: 'x', approval: { required: true },
-      })),
+      { ...createMessage('bee', 'aye', gateContent), id: 'bound-request-message' },
       ctx(),
     );
     expect(revived.gate).toBe('pass');
@@ -443,9 +537,10 @@ describe('toolgate v0.7: 渲染文本构建器', () => {
     await createToolRequest(stateRoot, {
       requestId: 'r-003', from: 'bee', to: 'aye', tool: 'mcp__probe__ping', reason: 'x',
       ttlMs: 3_600_000, maxResultChars: 64_000, approvalFile: custom,
+      requestMessageId: 'bound-request-message', requestFingerprint: toolRequestFingerprint(requestContent({ requestId: 'r-003', reason: 'x' })),
       state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
     });
-    const result = await gateToolRequestRender(toolRequestMessage({ requestId: 'r-003' }), ctx());
+    const result = await gateToolRequestRender(toolRequestMessage({ requestId: 'r-003', reason: 'x' }), ctx());
     expect(result.gate).toBe('pass');
   });
 });

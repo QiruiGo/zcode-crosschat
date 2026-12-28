@@ -23,6 +23,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
 });
 
+import * as mailbox from '../core/mailbox.js';
 import * as toolledger from '../core/toolledger.js';
 import * as teamstate from '../core/teamstate.js';
 import { readMailbox } from '../core/mailbox.js';
@@ -143,6 +144,49 @@ describe('tool request expiry notice fault isolation', () => {
     await expectSecondFailure('台账回执号写失败');
   });
 
+  it('requester append failure still closes an already notified lead', async () => {
+    await toolledger.createToolRequest(stateRoot, ledger('request-2', 'second', true));
+    const actualAppend = mailbox.appendMailbox;
+    vi.spyOn(mailbox, 'appendMailbox').mockImplementation(async (...args) => {
+      if (args[2] === 'second') throw new Error('injected requester append failure');
+      return actualAppend(...args);
+    });
+    await expect(sweepToolRequestsOnce(deps(), NOW)).resolves.toMatchObject({ expired: 1 });
+    const leadMail = await readMailbox(stateRoot, 'default', 'lead');
+    expect(leadMail).toHaveLength(1);
+    expect(JSON.parse(leadMail[0]!.content)).toMatchObject({ type: 'approval_result', decision: 'expired', requestId: 'request-2' });
+    await expectSecondFailure('injected requester append failure');
+  });
+
+  it('lead closure failure is audited separately from requester delivery failure', async () => {
+    await toolledger.createToolRequest(stateRoot, ledger('request-2', 'second', true));
+    const actualAppend = mailbox.appendMailbox;
+    vi.spyOn(mailbox, 'appendMailbox').mockImplementation(async (...args) => {
+      if (args[2] === 'lead') throw new Error('injected lead closure failure');
+      return actualAppend(...args);
+    });
+    await expect(sweepToolRequestsOnce(deps(), NOW)).resolves.toMatchObject({ expired: 1 });
+    expect((await readMailbox(stateRoot, 'default', 'second'))).toHaveLength(1);
+    const failures = (await events()).filter((event) => event['event'] === 'approval-expired-notice-failed');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ teamId: 'default', to: 'lead', kind: 'approval-expired', requestId: 'request-2' });
+    expect(String(failures[0]!['error'])).toContain('injected lead closure failure');
+  });
+
+  it('persistent team read failure keeps lead closure audit context', async () => {
+    await toolledger.createToolRequest(stateRoot, ledger('request-2', 'second', true));
+    vi.spyOn(teamstate, 'readTeam').mockRejectedValue(new Error('injected persistent team read failure'));
+    await expect(sweepToolRequestsOnce(deps(), NOW)).resolves.toMatchObject({ expired: 1 });
+    expect((await readMailbox(stateRoot, 'default', 'second'))).toHaveLength(1);
+    const failures = (await events()).filter((event) => event['event'] === 'approval-expired-notice-failed');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ kind: 'approval-expired', requestId: 'request-2' });
+    expect(String(failures[0]!['error'])).toContain('lead closure');
+    expect(String(failures[0]!['error'])).toContain('injected persistent team read failure');
+    expect((await events()).some((event) => event['event'] === 'mailbox-notice-append-failed'
+      && event['kind'] === 'tool-expired')).toBe(false);
+  });
+
   it('closed request read failure does not block the next lead closure', async () => {
     await toolledger.createToolRequest(stateRoot, ledger('request-1', 'first', true));
     await toolledger.createToolRequest(stateRoot, ledger('request-2', 'second', true));
@@ -163,8 +207,9 @@ describe('tool request expiry notice fault isolation', () => {
     const leadMail = await readMailbox(stateRoot, 'default', 'lead');
     expect(leadMail).toHaveLength(1);
     expect(JSON.parse(leadMail[0]!.content)).toMatchObject({ type: 'approval_result', decision: 'expired', requestId: 'request-2' });
-    const failures = (await events()).filter((event) => event['event'] === 'mailbox-notice-append-failed');
+    const failures = (await events()).filter((event) => event['event'] === 'approval-expired-notice-failed');
     expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ to: 'lead', kind: 'approval-expired', requestId: 'request-1' });
     expect(String(failures[0]!['error'])).toContain('request-1');
     expect(String(failures[0]!['error'])).toContain('injected closed request read failure');
   });

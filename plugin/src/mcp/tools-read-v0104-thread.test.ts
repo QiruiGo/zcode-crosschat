@@ -111,7 +111,9 @@ describe('v0.10.4 relay/read threading', () => {
     expect(result['isError']).toBeUndefined();
     const stored = (await readMailbox(stateRoot, 'default', 'b')).find((message) => message.id === result['messageId']);
     expect(stored?.replyTo).toBe(root.id);
-    expect(stored).toMatchObject({ replyToFrom: 'a', replyToExcerpt: 'root first line' });
+    expect(stored).toMatchObject({ replyToFrom: 'a' });
+    expect(stored?.replyToExcerpt).toContain(root.id);
+    expect(stored?.replyToExcerpt).not.toContain('root first line');
     expect(stored?.replyToExcerpt).not.toContain('SECOND-LINE-MUST-NOT-LEAK');
     expect(renderMailSummary({ messages: [stored!] }).text).toContain('回复 a的[回复摘录已省略]；reply body');
     const audit = () => existsSync(engineLogFile(stateRoot)) ? readFileSync(engineLogFile(stateRoot), 'utf8') : '';

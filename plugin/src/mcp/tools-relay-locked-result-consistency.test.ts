@@ -74,6 +74,7 @@ async function seed(state = 'approved', approval?: 'approved' | 'denied'): Promi
   await createToolRequest(stateRoot, {
     requestId: REQUEST, from: 'a', to: 'b', tool: TOOL, reason: 'probe', ttlMs: 60_000,
     maxResultChars: 10_000, state: state as 'approved', createdAt: now, expiresAt: now + 60_000,
+    requestMessageId: 'fixture-request', requestFingerprint: '0'.repeat(64),
   });
   if (approval !== undefined) {
     await mkdir(join(stateRoot, 'approvals'), { recursive: true });

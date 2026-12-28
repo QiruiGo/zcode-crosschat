@@ -294,12 +294,12 @@ describe('v0.10.12 cross-lane interactions', () => {
       expect(restored.result.isError, JSON.stringify(toolPayload(restored.result))).not.toBe(true);
     }
 
-    await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing' }));
+    await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state: 'refused', decidedBy: 'gate', decisionSource: 'gate', decisionReason: 'approval missing' }));
     const gateRefused = await callToolWithWire(a, 'xc_identify', { name: 'a-gate-refused', sessionId: 'sid-a' });
     expect(gateRefused.result.isError).toBe(true);
     expect(toolPayload(gateRefused.result)).toMatchObject({ error: 'team_rename_blocked' });
 
-    await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state: 'refused', decidedBy: 'b', resultMessageId: 'executor-refusal-result' }));
+    await updateToolRequest(stateRoot, requestId, (ledger) => ({ ...ledger, state: 'refused', decidedBy: 'b', decisionSource: 'executor', resultMessageId: 'executor-refusal-result' }));
     const answeredRefusal = await callToolWithWire(a, 'xc_identify', { name: 'a-answered-refused', sessionId: 'sid-a' });
     expect(answeredRefusal.result.isError, JSON.stringify(toolPayload(answeredRefusal.result))).not.toBe(true);
     expect((await readNames(stateRoot))['a-answered-refused']?.sessionId).toBe('sid-a');
@@ -364,7 +364,8 @@ describe('v0.10.12 cross-lane interactions', () => {
     const reply = await relay(b, 'a[team]', 'reply body', { replyTo: (await readMailbox(stateRoot, 'default', 'b'))[0]!.id });
     expect(reply.result.isError).not.toBe(true);
     const saved = (await readMailbox(stateRoot, 'default', 'a'))[0]!;
-    expect(saved.replyToExcerpt).toBe(TOOL_REQUEST_OBSERVATION_PLACEHOLDER);
+    expect(saved.replyToExcerpt).toBe(`回复关联 ${saved.replyTo}（原消息摘录已省略）`);
+    expect(saved.replyToExcerpt).not.toContain(SECRET);
     expect(reply.responseBytes).not.toContain(SECRET);
     const read = await callToolWithWire(a, 'xc_read', { scope: 'inbox' });
     expect(read.responseBytes).not.toContain(SECRET);

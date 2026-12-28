@@ -35,7 +35,7 @@ import { readSession } from "../core/registry.js";
 import { memberState, SWEEPABLE_TASK_STATUSES } from "../core/types.js";
 import { lastProgressTs, stallThresholdMs, stalledTasks } from "../core/stall.js";
 import { staleThresholdMsFromEnv } from "./task-edges.js";
-import { capacityCacheFile, judgeCapacity, sampleCapacity } from "../core/capacity.js";
+import { capacityCacheFile, judgeCapacity, sampleCapacityReadOnly } from "../core/capacity.js";
 import { capacityViewOf, latestCheckpoint } from "../core/checkpoint.js";
 import {
   assembleHandoff,
@@ -1221,7 +1221,7 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
   // 5. 容量（C9 采样/判定原样复用；level 由 core/checkpoint.ts 推导助手产出——三视图同口径）
   let capacity: HandoffCapacity | null = null;
   try {
-    const sample = await sampleCapacity(deps.env, capacityCacheFile(deps.stateRoot), now);
+    const sample = await sampleCapacityReadOnly(deps.env, capacityCacheFile(deps.stateRoot), now);
     const view = capacityViewOf(sample, judgeCapacity(sample, deps.env));
     capacity = view === null ? null : { ...view, sampledAt: sample.sampledAt };
   } catch {
@@ -1395,7 +1395,7 @@ export function registerReadTools(
   const description =
     "Unified paged reader (scopes: inbox/mail/task/peer/peer-msg/journal/handoff). " +
     "scope=inbox reads and consumes your team mailbox (urgent messages first, budgeted batches, leftover stays unread); a removed member is refused with member_removed; " +
-    "scope=mail pages one mailbox history item; scope=mail with statusOnly:true returns that one message's delivery status and stamps without the body (sender or lead only). " +
+    "scope=mail pages one mailbox history item; scope=mail with statusOnly:true returns that one message's delivery status and stamps without the body (sender, current lead, or the recipient of their own refused receipt only). " +
     "scope=task pages one team.json task field (field defaults to result); " +
     "scope=peer drains cross-session messages (count = what this response actually presents; leftover stays queued and remaining tells you to poll again); scope=peer-msg pages one cross-session item; " +
     'scope=journal reads a task journal (.crosschat/tasks/<id>/journal.md) or a member handover archive (id="archive:<name>"); ' +

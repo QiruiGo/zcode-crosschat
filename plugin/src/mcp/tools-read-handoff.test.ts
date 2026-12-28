@@ -421,6 +421,16 @@ describe("xc_read scope=handoff：预算与 ≤3 步可达性", () => {
       .toBeLessThanOrEqual(truncated!.cappedItems.unreadTop?.shown ?? 5);
   });
 
+  it("cold capacity observation does not write a sample cache", async () => {
+    await seedTeam();
+    bind("alice", "conn-alice");
+    const before = await readdir(stateRoot).catch(() => []);
+    const res = await handoff({}, "conn-alice");
+    expect(res.isError).not.toBe(true);
+    expect(await readdir(stateRoot)).toEqual(before);
+    await expect(readdir(join(stateRoot, "capacity"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("≤3 步彩排：handoff 的 claim 建议真实可达（identify → handoff → claim）", async () => {
     await seedTeam([task({ id: "t-c3", status: "pending", assignee: null, priority: "high", title: "补单测" })]);
     bind("alice", "conn-alice");

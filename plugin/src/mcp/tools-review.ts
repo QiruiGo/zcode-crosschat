@@ -71,12 +71,12 @@ function heldMessageForResponse(message: TeamMessage): TeamMessage {
 // ---------------------------------------------------------------------------
 
 export const ReviewShape = {
-  action: z.enum(["list", "accept", "discard", "approve", "deny"]).optional().describe("缺省 list；approve/deny 仅对 axis:\"approval\" 的转办请求生效"),
+  action: z.enum(["list", "accept", "discard", "approve", "deny"]).optional().describe("缺省 list；approve/deny 仅对 axis:\"approval\"（或缺省 all）的转办请求生效，显式其他轴拒绝"),
   axis: z.enum(["team", "peer", "approval", "all"]).optional().describe("缺省 all：两轴隔离件一起列出；approval=转办待批清单"),
   ids: z.array(z.string()).optional().describe("accept/discard 的消息 id；缺省=所选轴全部，显式 []=零操作零审计"),
   id: z.string().optional().describe("approve/deny：tool_request 的 requestId"),
   ttlMs: z.number().int().positive().optional().describe("仅 action=approve：批准窗（缺省=请求剩余 ttl；钳制 ≤ 请求窗）"),
-  note: z.string().max(512).optional().describe("approve/deny 的批注（进审批文件与审计）"),
+  note: z.string().max(512).optional().describe("approve/deny 的批注（写入审批文件与台账理由，不进入审计）"),
 } as const;
 
 export type ReviewArgs = {
@@ -265,7 +265,7 @@ async function handleApprovalDecision(
       const next = await updateToolRequest(stateRoot, requestId, (l) =>
         !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved")
-          ? { ...l, state: "approved", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "approved via xc_review" }
+          ? { ...l, state: "approved", decidedAt: now, decidedBy: me.agentKey, decisionSource: 'review', decisionReason: args.note ?? "approved via xc_review" }
           : undefined,
       );
       const receiptFrame = buildApprovalResult(requestId, "approved", me.agentKey, now, expiresAt);
@@ -328,7 +328,7 @@ async function handleApprovalDecision(
     const next = await updateToolRequest(stateRoot, requestId, (l) =>
         !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "approved" || l.state === "refused")
-          ? { ...l, state: "denied", decidedAt: now, decidedBy: me.agentKey, decisionReason: args.note ?? "denied via xc_review" }
+          ? { ...l, state: "denied", decidedAt: now, decidedBy: me.agentKey, decisionSource: 'review', decisionReason: args.note ?? "denied via xc_review" }
           : undefined,
       );
     const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, now);
@@ -435,6 +435,9 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
 
   // v0.7 C7（§3.2）：审批轨——approve/deny 与 axis:"approval" 待批清单。
   if (action === "approve" || action === "deny") {
+    if (axis !== "all" && axis !== "approval") {
+      throw invalidParamsError(`action "${action}" requires axis:"approval" (or omitted axis)`);
+    }
     return await handleApprovalDecision(deps, me, args, action, connectionKey);
   }
   if (axis === "approval") {

@@ -7,7 +7,7 @@ import { identityStore } from './identity.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { readMailbox } from '../core/mailbox.js';
 import { readHeldMessages } from '../core/policy.js';
-import { createToolRequest, readToolRequest, updateToolRequest } from '../core/toolledger.js';
+import { createToolRequest, readToolRequest, toolRequestFingerprint, updateToolRequest } from '../core/toolledger.js';
 import { readApprovalFile, writeApprovalFile } from '../core/toolapproval.js';
 import { listHeldPeerMessages, writeHeldPeerMessage } from '../core/peermsg.js';
 import { peerAuditLogFile } from '../core/peerdir.js';
@@ -314,6 +314,7 @@ describe('real-link selected-axis gates', () => {
       });
       await createToolRequest(stateRoot, {
         requestId, from: 'bob', to: 'alice', tool: 'mcp__probe__ping', reason: reasonSecret,
+        requestMessageId: msgId, requestFingerprint: toolRequestFingerprint(content),
         ttlMs: 60_000, maxResultChars: 1_000, state: 'pending', createdAt: Date.now(), expiresAt: Date.now() + 60_000,
       });
       await appendHeldMessage(stateRoot, 'default', 'alice', {
