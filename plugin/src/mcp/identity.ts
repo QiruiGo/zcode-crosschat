@@ -69,6 +69,17 @@ export { DEFAULT_TEAM_ID };
 /** hook 路径 lastSeen 新鲜度：超 10 分钟仅告警不拒绝（DESIGN §2.3-3）。 */
 export const STALE_LASTSEEN_WARN_MS = 10 * 60 * 1000;
 
+/** A consumed one-shot ticket is never revived after a commit failure. */
+function wakeTicketCommitError(stage: "session-anchor" | "name-bind" | "member-bind", error: unknown): ToolError {
+  const message = error instanceof Error ? error.message : String(error);
+  return new ToolError({
+    error: "wake_ticket_commit_failed",
+    ticketConsumed: true,
+    stage,
+    message: `wake ticket was consumed but registration could not commit (${stage}): ${message}; the ticket cannot be reused`,
+  }, `wake ticket commit failed after consumption (${stage}): ${message}`);
+}
+
 /**
  * 协议摘要：对协议要素的规范串做 sha256 截断，xc_identify 返回给调用方，
  * 让两端可核对各自理解的协议一致（DESIGN §2.8 返回字段 protocolDigest）。
@@ -669,6 +680,29 @@ export async function xcRegisterLocked(
           });
         }
       }
+      // Name-index readability and deterministic occupancy refusals precede
+      // consumption, under the same registry -> team combined lock.
+      const names = await readNames(stateRoot);
+      const existingBinding = names[agentKey];
+      if (via !== "wake" && existingBinding && existingBinding.sessionId !== sessionId) {
+        throw new ToolError({
+          error: "name_taken",
+          name: agentKey,
+          boundSessionId: existingBinding.sessionId,
+          message: `name "${agentKey}" is already bound to session "${existingBinding.sessionId}"; use the explicit takeover flow if that holder is dead`,
+        });
+      }
+      const conflicting = Object.entries(names).find(
+        ([otherName, binding]) => otherName !== agentKey && binding.sessionId === sessionId,
+      );
+      if (conflicting) {
+        throw new ToolError({
+          error: "session_already_bound",
+          sessionId,
+          boundName: conflicting[0],
+          message: `session "${sessionId}" is already bound to name "${conflicting[0]}"`,
+        });
+      }
       const consumed = await consumeWakeNonce(stateRoot, nonce, { teamId, agentKey, sid: sessionId }, now);
       if (consumed === undefined) throw invalidParamsError(`wakeToken "${nonce}" is no longer usable`);
       // v0.9.1（G-11）：从消费掉的 nonce 取 voiceOwner（attemptWake 盖章的「本次唤醒
@@ -703,7 +737,11 @@ export async function xcRegisterLocked(
       // 既有记录已带的 boundName 经 anchorSessionForRegister 的 spread 原样保留
       // （合法成员的记录本就由 member-add 盖过，重写不丢）；记录缺失/无 boundName
       // （交互会话钩子锚定形态）→ 保持缺失，免开关不成立（回落 file/env/默认层，fail-safe）。
-      sess = await anchorSessionForRegister(stateRoot, sessionId, { cwd: process.cwd(), now });
+      try {
+        sess = await anchorSessionForRegister(stateRoot, sessionId, { cwd: process.cwd(), now });
+      } catch (error) {
+        throw wakeTicketCommitError("session-anchor", error);
+      }
     } else {
       // ---- 路径 1：hook 锚定（§2.3-1/3）----
       via = "hook";
@@ -744,36 +782,32 @@ export async function xcRegisterLocked(
       }
     }
 
-    // 名字/sid 交叉校验（§2.3-3）：名字未被其他 sid 绑定；sid 未被其他名字绑定。
-    // wake 路径允许覆盖同名旧绑定（无头回合身份以 nonce 为准，§2.3-4）。
-    const names = await readNames(stateRoot);
-    const existingBinding = names[agentKey];
-    if (existingBinding && existingBinding.sessionId !== sessionId && via !== "wake") {
-      // v0.8.1（C2-B7 修复）：文案补 takeover 指引——「≤3 次工具调用接手」的第 1 步
-      // （同名接管）必须自带 takeover:true，而旧文案只报「已被绑定」，调用方无从
-      // 知道下一步；未注册时 handoff 又读不到（not_registered），错误文案是唯一
-      // 的在途指引面。takeover 语义以 README「接管语义」为准（死会话才该接管；
-      // 活持有者被 takeover_live_holder 拒）。
-      throw new ToolError({
-        error: "name_taken",
-        name: agentKey,
-        boundSessionId: existingBinding.sessionId,
-        message:
-          `name "${agentKey}" is already bound to session "${existingBinding.sessionId}" — `
-          + "if that session is dead (crashed), re-run xc_identify with takeover:true to take the name over "
-          + "(its open tasks are requeued with receipts; a live holder is refused with takeover_live_holder)",
-      });
-    }
-    const conflicting = Object.entries(names).find(
-      ([otherName, binding]) => otherName !== agentKey && binding.sessionId === sessionId,
-    );
-    if (conflicting) {
-      throw new ToolError({
-        error: "session_already_bound",
-        sessionId,
-        boundName: conflicting[0],
-        message: `session "${sessionId}" is already bound to name "${conflicting[0]}"`,
-      });
+    // Name/sid occupancy was checked before wake-ticket consumption above.
+    if (via === "hook") {
+      const hookNames = await readNames(stateRoot);
+      const hookBinding = hookNames[agentKey];
+      if (hookBinding && hookBinding.sessionId !== sessionId) {
+        throw new ToolError({
+          error: "name_taken",
+          name: agentKey,
+          boundSessionId: hookBinding.sessionId,
+          message:
+            `name "${agentKey}" is already bound to session "${hookBinding.sessionId}" — `
+            + "if that session is dead (crashed), re-run xc_identify with takeover:true to take the name over "
+            + "(its open tasks are requeued with receipts; a live holder is refused with takeover_live_holder)",
+        });
+      }
+      const hookConflict = Object.entries(hookNames).find(
+        ([otherName, binding]) => otherName !== agentKey && binding.sessionId === sessionId,
+      );
+      if (hookConflict) {
+        throw new ToolError({
+          error: "session_already_bound",
+          sessionId,
+          boundName: hookConflict[0],
+          message: `session "${sessionId}" is already bound to name "${hookConflict[0]}"`,
+        });
+      }
     }
 
     if (via === "hook" && options.allowMemberRebind !== true) {
@@ -811,14 +845,34 @@ export async function xcRegisterLocked(
     // 威胁模型声明随 README 更新：同机冒充不做密码学防御（与 v0.5 L2 口径延续）。
 
     // 先绑名（registry），后 team 入队；入队失败经 unbindName 回滚（§2.7-3 原顺序）。
-    await bindName(stateRoot, agentKey, { sessionId, role, registeredAt: now });
+    try {
+      await bindName(stateRoot, agentKey, { sessionId, role, registeredAt: now });
+    } catch (error) {
+      if (via === "wake") throw wakeTicketCommitError("name-bind", error);
+      throw error;
+    }
     let team: TeamState;
     let join: Awaited<ReturnType<typeof joinTeam>>;
     try {
       join = await joinTeam(stateRoot, teamId, agentKey, sessionId, role, now, warnings, options.preparedTeam);
       team = join.team;
     } catch (err) {
-      await unbindName(stateRoot, agentKey, sessionId); // 条件回滚：仍指向本 sid 才删
+      if (via === "wake") {
+        let rollbackError: string | undefined;
+        try {
+          await unbindName(stateRoot, agentKey, sessionId); // 条件回滚：仍指向本 sid 才删
+        } catch (error) {
+          rollbackError = error instanceof Error ? error.message : String(error);
+        }
+        const failure = wakeTicketCommitError("member-bind", err);
+        if (rollbackError !== undefined) {
+          failure.payload['rollbackError'] = rollbackError;
+          failure.payload['message'] = `${failure.payload['message']}; name-binding rollback also failed: ${rollbackError}`;
+          failure.message = `${failure.message}; name-binding rollback also failed: ${rollbackError}`;
+        }
+        throw failure;
+      }
+      await unbindName(stateRoot, agentKey, sessionId);
       throw err;
     }
 

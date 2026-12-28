@@ -239,6 +239,13 @@ export interface Task {
   dispatchDelivery?: 'pending' | 'sent';
 }
 
+/** Persistent intent for an explicit takeover interrupted before member rebind commits. */
+export interface TakeoverIntent {
+  previousSessionId: string;
+  sessionId: string;
+  createdAt: number;
+}
+
 /**
  * One team member (independent peer session; DESIGN.md §2.6/§3).
  * v0.2 optional fields (DESIGN-V0.2.md §9.1, W2): `state`/`identity`/
@@ -249,6 +256,8 @@ export interface Task {
 export interface TeamMember {
   key: string;
   sessionId: string;
+  /** Durable explicit-takeover intent; cleared by the committing member rebind. */
+  takeover?: TakeoverIntent;
   role: MemberRole;
   joinedAt: number;
   lastSeen: number;
@@ -1002,6 +1011,14 @@ function coerceMember(value: unknown): TeamMember | undefined {
   // 不整文件拒绝）；**不在读盘侧重新清洗**（清洗属写入侧 sanitizeDuty 的职责，
   // 与 contextChars/stopReason 同款宽容语义）。旧 team.json 无该字段 → absent。
   const duty = optionalString(value['duty']);
+  const takeoverRaw = value['takeover'];
+  const takeoverPrevious = isRecord(takeoverRaw) ? optionalString(takeoverRaw['previousSessionId']) : undefined;
+  const takeoverNext = isRecord(takeoverRaw) ? optionalString(takeoverRaw['sessionId']) : undefined;
+  const takeoverCreatedAt = isRecord(takeoverRaw) ? optionalFinite(takeoverRaw['createdAt']) : undefined;
+  const takeover = takeoverPrevious !== undefined && takeoverNext !== undefined && takeoverCreatedAt !== undefined
+    && takeoverPrevious !== takeoverNext
+    ? { previousSessionId: takeoverPrevious, sessionId: takeoverNext, createdAt: takeoverCreatedAt }
+    : undefined;
   // v0.10.1（G-26）：compact 退出开关宽容读取（非布尔值整字段丢弃；absent = 允许）；
   // compactInProgressAt 置位时刻宽容读取（非有限数整字段丢弃；absent = 不在压缩）。
   // 注：早期实现曾用布尔 `compactInProgress`，从未随任何发布版本落盘（v0.10.1 尚未
@@ -1025,6 +1042,7 @@ function coerceMember(value: unknown): TeamMember | undefined {
     ...(error === undefined ? {} : { error }),
     ...(contextChars === undefined ? {} : { contextChars }),
     ...(duty === undefined || duty.trim() === '' ? {} : { duty }),
+    ...(takeover === undefined ? {} : { takeover }),
     ...(compact === undefined ? {} : { compact }),
     ...(compactInProgressAt === undefined ? {} : { compactInProgressAt }),
     ...(compactOperationId === undefined ? {} : { compactOperationId }),

@@ -73,7 +73,7 @@ export const IdentifyShape = {
   takeover: z.boolean().optional().describe(
     "显式接管：name 在册但绑定旧 sid 已死（进程被杀/崩溃）时立即换绑并回池其未完任务。缺省 false=同名校验与现行一致（name_taken）。旧持有者仍活着时拒（takeover_live_holder，source 为 peer-record 或 session-record；会话记录带存活进程号也拒）——真实活信号，与 wake_enabled 无关。误判可恢复",
   ),
-  wakeToken: z.string().optional().describe("无头唤醒回合的引擎令牌；缺省走钩子锚定路径。普通票必须匹配当前成员行的非空 sessionId；当前供给中的欢迎票允许成员行会话号为空以完成首绑，但非空时必须与票一致。欢迎票还要求相同供给代次，普通票不得占用 provisioning；拒绝时不消费"),
+  wakeToken: z.string().optional().describe("无头唤醒回合的引擎令牌；缺省走钩子锚定路径。普通票必须匹配当前成员行的非空 sessionId；当前供给中的欢迎票允许成员行会话号为空以完成首绑，但非空时必须与票一致。欢迎票还要求相同供给代次，普通票不得占用 provisioning；确定性校验拒绝时不消费，消费后的提交故障不复活票据"),
   displayName: z.string().optional().describe("展示名（可含中文，不参与寻址）"),
   kind: z.enum(["interactive", "bg"]).optional().describe("会话类别；缺省 interactive"),
   modeClass: z.enum(["bypass", "prompting"]).optional().describe("权限档类兜底；仅钩子基记录无档类时生效"),
@@ -783,7 +783,17 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
     const heldByOther = names[newKey] !== undefined && names[newKey]!.sessionId !== rawArgs.sessionId;
     const teamNow = await readTeam(deps.stateRoot, TEAM_ID);
     const rosterMember = teamNow?.members.find((m) => m.key === newKey);
-    if (heldByOther && rawArgs.takeover === true && rosterMember !== undefined && rosterMember.sessionId !== rawArgs.sessionId) {
+    const takeoverIntent = rosterMember?.takeover;
+    // A process may exit after unbindName commits but before xcRegisterLocked
+    // commits the member rebind. Only the exact durable intent authorizes
+    // recovery of that missing index; arbitrary missing indexes stay refused.
+    const recoveringTakeover = rawArgs.takeover === true
+      && rosterMember !== undefined && rosterMember.sessionId !== rawArgs.sessionId
+      && (names[newKey] === undefined || names[newKey]!.sessionId === rawArgs.sessionId)
+      && takeoverIntent?.previousSessionId === rosterMember.sessionId
+      && takeoverIntent.sessionId === rawArgs.sessionId;
+    if (rawArgs.takeover === true && rosterMember !== undefined && rosterMember.sessionId !== rawArgs.sessionId
+      && (heldByOther || recoveringTakeover)) {
       // ---- v0.8.1（29-v080 C6-BUG-1 修复，P2）：takeover **先验后改** ----
       // xcRegister 的 hook 路径会在 bindName/joinTeam **之前**校验 sessionId
       // （锚定存在性 → session_not_anchored；sid 未被别的花名绑 → session_already_bound），
@@ -820,8 +830,14 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
         const lockedNames = await readNames(deps.stateRoot);
         const lockedTeam = await readTeam(deps.stateRoot, TEAM_ID);
         const lockedMember = lockedTeam?.members.find((member) => member.key === newKey);
-        if (lockedNames[newKey]?.sessionId !== rosterMember.sessionId
-          || lockedMember?.sessionId !== rosterMember.sessionId) {
+        const previousTeam = lockedTeam === undefined ? undefined : structuredClone(lockedTeam);
+        const intentMatches = lockedMember?.takeover?.previousSessionId === rosterMember.sessionId
+          && lockedMember.takeover.sessionId === rawArgs.sessionId;
+        if ((!recoveringTakeover && (lockedNames[newKey]?.sessionId !== rosterMember.sessionId
+          || lockedMember?.sessionId !== rosterMember.sessionId))
+          || (recoveringTakeover && (lockedMember?.sessionId !== rosterMember.sessionId
+            || (lockedNames[newKey] !== undefined && lockedNames[newKey]!.sessionId !== rawArgs.sessionId)
+            || !intentMatches))) {
           const nameSessionId = lockedNames[newKey]?.sessionId;
           const memberSessionId = lockedMember?.sessionId;
           const stableReason = memberSessionId === ""
@@ -836,10 +852,23 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
           });
         }
         await takeoverGates(deps, newKey, rawArgs.sessionId, rosterMember.sessionId, now, false);
-        const previousBinding = lockedNames[newKey]!;
+        if (lockedTeam !== undefined && !recoveringTakeover) {
+          const memberIdx = lockedTeam.members.findIndex((member) => member.key === newKey);
+          lockedTeam.members[memberIdx] = {
+            ...lockedTeam.members[memberIdx]!,
+            takeover: { previousSessionId: rosterMember.sessionId, sessionId: rawArgs.sessionId, createdAt: now },
+          };
+          // Persist the recovery authorization before removing the name index.
+          await writeTeam(deps.stateRoot, lockedTeam);
+        }
+        const previousBinding = lockedNames[newKey];
         const takeover = await takeoverRevokeTasksLocked(lockedTeam, newKey, `takeover-by:${rawArgs.sessionId}`, now);
         revoked = takeover.revoked;
-        await unbindName(deps.stateRoot, newKey, rosterMember.sessionId);
+        if (takeover.team !== undefined) {
+          const memberIdx = takeover.team.members.findIndex((member) => member.key === newKey);
+          delete takeover.team.members[memberIdx]!.takeover;
+        }
+        if (previousBinding !== undefined) await unbindName(deps.stateRoot, newKey, rosterMember.sessionId);
         let outcome: Awaited<ReturnType<typeof xcRegisterLocked>>;
         try {
           outcome = await xcRegisterLocked(deps.stateRoot, {
@@ -851,7 +880,8 @@ export async function handleIdentify(deps: ToolDeps, rawArgs: IdentifyArgs, conn
           // The single team write did not commit: restore the pre-takeover name
           // binding as well, so a failed member rebind leaves the old holder usable.
           try {
-            await bindName(deps.stateRoot, newKey, previousBinding);
+            if (previousTeam !== undefined) await writeTeam(deps.stateRoot, previousTeam);
+            if (previousBinding !== undefined) await bindName(deps.stateRoot, newKey, previousBinding);
           } catch (rollbackError) {
             await logEngineEvent(deps.stateRoot, {
               event: "takeover-name-rollback-failed", teamId: TEAM_ID, agentKey: newKey,

@@ -2,7 +2,7 @@
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callToolWithWire, connectToolClient, toolPayload, type ToolClientConnection } from '../test-setup/mcp-client.js';
 import { wakeTicketAuthorizationMessage, xcRegister } from './identity.js';
 import { bindName, createWakeNonce, readNames, readWakeNonce, writeSession } from '../core/registry.js';
@@ -14,6 +14,31 @@ import { createDefaultPeerServices, resetPeerServicesForTests, setPeerServicesFo
 import { ToolError } from './protocol.js';
 import type { TeamMember } from '../core/types.js';
 import type { ToolDeps } from './core.js';
+
+const fault = vi.hoisted(() => ({
+  failSessionAnchor: false, failNameBind: false, failNameBindOnCall: 0, failMemberBind: false, nameBindCalls: 0,
+}));
+vi.mock('../core/atomic.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../core/atomic.js')>();
+  return {
+    ...actual,
+    writeFileAtomic: async (file: string, content: string) => {
+      if (file.replaceAll('\\', '/').endsWith('/names.json')) {
+        fault.nameBindCalls++;
+        if ((fault.failNameBind && fault.nameBindCalls === 1) || fault.nameBindCalls === fault.failNameBindOnCall) {
+          throw new Error('injected name binding commit failure');
+        }
+      }
+      if (fault.failMemberBind && file.replaceAll('\\', '/').endsWith('/team.json')) {
+        throw new Error('injected member binding commit failure');
+      }
+      if (fault.failSessionAnchor && file.replaceAll('\\', '/').includes('/sessions/sid-current.json')) {
+        throw new Error('injected session anchor commit failure');
+      }
+      return actual.writeFileAtomic(file, content);
+    },
+  };
+});
 
 let root: string;
 let stateRoot: string;
@@ -31,6 +56,11 @@ beforeEach(async () => {
     process.env[key] = join(root, 'home');
   }
   clients = [];
+  fault.failSessionAnchor = false;
+  fault.failNameBind = false;
+  fault.failNameBindOnCall = 0;
+  fault.failMemberBind = false;
+  fault.nameBindCalls = 0;
   resetPeerServicesForTests();
 });
 afterEach(async () => {
@@ -188,6 +218,58 @@ describe('ticket authorization', () => {
 });
 
 describe('registration occupancy and rollback', () => {
+  it('an otherwise valid wake ticket survives a deterministic SID occupancy rejection', async () => {
+    await seedMember({ sessionId: 'sid-current', state: 'ready' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current' });
+    await bindName(stateRoot, 'other', { sessionId: 'sid-current', role: 'worker', registeredAt: 1 });
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ticket.token }, 'wake-occupied')).rejects.toMatchObject({
+      payload: expect.objectContaining({ error: 'session_already_bound', boundName: 'other' }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBeUndefined();
+    expect((await readNames(stateRoot))['m']).toBeUndefined();
+
+    const { unbindName } = await import('../core/registry.js');
+    await unbindName(stateRoot, 'other', 'sid-current');
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ticket.token }, 'wake-retry')).resolves.toMatchObject({ via: 'wake' });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBe(true);
+  });
+
+  it('discloses a post-consumption commit failure without reviving the ticket', async () => {
+    await seedMember({ sessionId: 'sid-current', state: 'ready' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current' });
+    fault.failSessionAnchor = true;
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ticket.token }, 'wake-commit-failed')).rejects.toMatchObject({
+      payload: expect.objectContaining({ error: 'wake_ticket_commit_failed', ticketConsumed: true, stage: 'session-anchor' }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBe(true);
+  });
+
+  it('discloses a post-consumption name-binding commit failure without reviving the ticket', async () => {
+    await seedMember({ sessionId: 'sid-current', state: 'ready' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current' });
+    fault.failNameBind = true;
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ticket.token }, 'wake-name-failed')).rejects.toMatchObject({
+      payload: expect.objectContaining({ error: 'wake_ticket_commit_failed', ticketConsumed: true, stage: 'name-bind' }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBe(true);
+    expect((await readNames(stateRoot))['m']).toBeUndefined();
+  });
+
+  it('discloses both member-bind and rollback failures after ticket consumption', async () => {
+    await seedMember({ sessionId: 'sid-current', state: 'ready' });
+    const ticket = await createWakeNonce(stateRoot, { teamId: 'default', agentKey: 'm', sid: 'sid-current' });
+    fault.failMemberBind = true;
+    fault.failNameBindOnCall = 2;
+    await expect(xcRegister(stateRoot, { name: 'm', sessionId: 'sid-current', wakeToken: ticket.token }, 'wake-member-and-rollback-failed')).rejects.toMatchObject({
+      payload: expect.objectContaining({
+        error: 'wake_ticket_commit_failed', ticketConsumed: true, stage: 'member-bind',
+        rollbackError: expect.stringContaining('injected name binding commit failure'),
+        message: expect.stringContaining('injected member binding commit failure'),
+      }),
+    });
+    expect((await readWakeNonce(stateRoot, ticket.token))?.used).toBe(true);
+  });
+
   it('a missing names entry does not overwrite an occupied member row', async () => {
     await seedMember();
     await writeSession(stateRoot, { sessionId: 'sid-new', cwd: root, startedAt: 1, lastSeen: Date.now() });
