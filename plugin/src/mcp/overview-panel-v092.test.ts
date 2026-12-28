@@ -16,7 +16,7 @@
  *
  * 纪律：不跑全量单测（脚本统一恰跑一次）；本文件只测组 C 自有面。
  */
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,8 +24,12 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { payloadOf, type ToolResult } from "./protocol.js";
 import { handleOverview } from "./tools-overview.js";
+import { handleRead } from "./tools-read.js";
 import { resetPeerServicesForTests } from "./peer-services.js";
+import { identityStore } from "./identity.js";
 import { newTeamState, writeTeam } from "../core/teamstate.js";
+import { appendMailbox, createMessage } from "../core/mailbox.js";
+import { engineLogFile, inboxFile } from "../core/paths.js";
 import { TASK_STATUSES, type Task, type TaskStatus, type TeamMember } from "../core/types.js";
 import type { ToolDeps } from "./core.js";
 
@@ -140,6 +144,36 @@ function panelTasksLine(text: string): string {
 }
 
 describe("v0.9.2 C4：panel 任务计数改七态（与 status/team 面可对账）", () => {
+  it("panel observation keeps malformed and rejected mailbox rows out of the audit log", async () => {
+    await seedTeam([]);
+    const mailbox = inboxFile(stateRoot, "default", "alice");
+    await mkdir(dirname(mailbox), { recursive: true });
+    await appendFile(mailbox, "fixture damaged\n");
+    await appendMailbox(stateRoot, "default", "alice", createMessage(
+      "bob",
+      "alice",
+      JSON.stringify({ type: "fixture-rejected" }),
+    ));
+
+    const panel = await handleOverview(deps, { view: "panel" }, "conn-nobody");
+    expect(panel.isError).toBeUndefined();
+    await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    identityStore.bind("conn-alice", {
+      sessionKey: "sess-alice:alice", teamId: "default", name: "alice", agentKey: "alice",
+      sessionId: "sess-alice", role: "worker", boundAt: Date.now(),
+    });
+    try {
+      const consumed = await handleRead(deps, { scope: "inbox" }, "conn-alice");
+      expect(consumed.isError).toBeFalsy();
+      const audit = await readFile(engineLogFile(stateRoot), "utf8");
+      expect(audit).toContain('"event":"malformed-lines"');
+      expect(audit).toContain('"event":"frame-rejected"');
+    } finally {
+      identityStore.unbind("conn-alice");
+    }
+  });
+
   it("payload tasks 七态全量且与构造的 team 逐项相等", async () => {
     await seedTeam();
     const res = await handleOverview(deps, { view: "panel" }, "conn-nobody");

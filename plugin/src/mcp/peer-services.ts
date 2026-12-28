@@ -38,7 +38,7 @@ import { readTeam } from "../core/teamstate.js";
 // 单一真源 unreadCountFor（未读 ∧ 未丢弃 ∧ isCurrentMail）——与 snapshot/status/
 // team 板面/checkpoint/改名守卫同一判据（v0.9.7 起本文件自带一份内联过滤，
 // 现收敛掉）。
-import { readMailbox } from "../core/mailbox.js";
+import { readMailboxQuiet } from "../core/mailbox.js";
 import { unreadCountFor } from "../core/checkpoint.js";
 import {
   localPidDomain,
@@ -1281,8 +1281,8 @@ export function createDefaultPeerServices(deps: ToolDeps): PeerServices {
       const unreadByKey = new Map<string, number>();
       if (team !== undefined) {
         for (const member of team.members) {
-          const msgs = await readMailbox(deps.stateRoot, team.teamId, member.key);
-          unreadByKey.set(member.key, unreadCountFor(team, msgs));
+          const box = await readMailboxQuiet(deps.stateRoot, team.teamId, member.key);
+          unreadByKey.set(member.key, unreadCountFor(team, box.messages));
         }
       }
       // v0.9.8（组 O R2）：成员行补**可寻址名**——队内 key 恒在（`key` 列），此处补
