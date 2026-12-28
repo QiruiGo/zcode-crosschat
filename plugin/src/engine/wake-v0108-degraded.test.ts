@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { markMailboxDelivered, readMailbox, appendMailbox, createMessage } from '../core/mailbox.js';
 import { engineLogFile } from '../core/paths.js';
-import { writeSession } from '../core/registry.js';
+import { findInflightWakeNonce, writeSession } from '../core/registry.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
 import type { CapacitySample } from '../core/capacity.js';
 import { attemptWake, findProviderFailureEvidence, findProviderTransportEvidence, startWakeLifecycleWatch, type WakeLifecycleWatchConfig, type WakeRequest } from './wake.js';
@@ -270,6 +270,31 @@ describe('v0.10.13 provider reason classification', () => {
     ['null error detail auth', '{\n  "error": null,\n  "detail": "APICallError HTTP 401 Unauthorized"\n}', 'provider-auth'],
   ])('does not swallow neutral multiline JSON evidence: %s', (_name, block, reason) => {
     expect(findProviderFailureEvidence(`Error: transient\n${block}`)?.reason).toBe(reason);
+  });
+
+  it.each([
+    ['Error: transient\n{"statusCode":429}', 'provider-rate-limit'],
+    ['Error: request failed\n{"statusCode":502}', 'provider-http-502'],
+    ['Error: transient\n{"status":200,"message":"ok"}\nHTTP 502 Bad Gateway', 'provider-http-502'],
+  ])('keeps provider classification across complete neutral objects: %s', (text, reason) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe(reason);
+  });
+
+  it.each([
+    'Error: APICallError: status code 502',
+    'Error: APICallError [AI_APICallError]: f3 stub forced 502',
+    'Error: APICallError: HTTP 503 Service Unavailable',
+    'Error: APICallError: {"error":"upstream","status":502}',
+    'Error: APICallError: status:502',
+  ])('keeps bare transport status evidence in ordinary text: %s', (text) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe('provider-http-502');
+  });
+
+  it.each([
+    'Error: APICallError: HTTP 429 Too Many Requests at /fixture/503.txt',
+    'APICallError: HTTP 429 Too Many Requests at /fixture/503.txt',
+  ])('does not treat a numeric path segment as transport evidence in ordinary text: %s', (text) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe('provider-rate-limit');
   });
 
   it.each([
@@ -564,6 +589,93 @@ describe('v0.10.13 provider reason classification', () => {
       .map((file) => readFileSync(join(root, 'logs', file), 'utf8')).join('\n');
     expect(lifecycle).not.toContain(marker);
     expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+  });
+
+  it.each([
+    ['numeric transport path', JSON.stringify({ error: 'HTTP 429 Too Many Requests at /fixture/503.txt' }), 0, 'provider-rate-limit'],
+    ['ordinary path', JSON.stringify({ error: 'HTTP 429 Too Many Requests at /fixture/file.txt' }), 0, 'provider-rate-limit'],
+    ['real transport failure', JSON.stringify({ error: 'HTTP 503 Service Unavailable at /fixture/file.txt' }), 1, 'provider-http-502'],
+  ])('classifies complete JSON without path-driven lead mail: %s', async (_name, text, expectedMail, reason) => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'classified provider failure', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest(text + '\n', () => {});
+    request.pidAliveProbe = () => false;
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason });
+    if (expectedMail > 0) {
+      expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === expectedMail)).toBe(true);
+    }
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(expectedMail);
+  });
+
+  it.each([
+    'Error: APICallError: HTTP 429 Too Many Requests at /fixture/503.txt',
+    'APICallError: HTTP 429 Too Many Requests at /fixture/503.txt',
+  ])('keeps non-JSON rate-limit paths silent without lead mail: %s', async (text) => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'non-JSON rate limit', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest(text + '\n', () => {});
+    request.pidAliveProbe = () => false;
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(events('wake-failed')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+  });
+
+  it('keeps neutral structured rate-limit status silent without losing classification', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'neutral status', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest('Error: transient\n{"statusCode":429}\n', () => {});
+    request.pidAliveProbe = () => false;
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(events('wake-failed')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+  });
+
+  it('keeps provider log paths and credentials out of sender receipts', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'safe provider receipt', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const privatePath = '/fixture/private.txt';
+    const credential = credentialShape();
+    const request = wakeRequest(JSON.stringify({ error: `HTTP 429 Too Many Requests at ${privatePath} ${credential}` }) + '\n', () => {});
+    request.pidAliveProbe = () => false;
+    const result = await attemptWake(request);
+    expect(result.wakeFailureSeen).toBe(true);
+    expect(result.note).not.toContain(privatePath);
+    expect(result.failureEvidence).not.toContain(privatePath);
+    expect(JSON.stringify(result)).not.toContain(credential);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+  });
+
+  it.each([
+    ['compact', JSON.stringify({ meta: { success: false } })],
+    ['multiline', JSON.stringify({ meta: { success: false } }, null, 2)],
+  ])('does not settle or release a neutral nested failure flag: %s', async (_shape, text) => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'neutral object', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest(text + '\n', () => {});
+    request.watchWindowMs = 150;
+    await attemptWake(request);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    expect(events('wake-failed')).toEqual([]);
+    expect(events('wake-degraded')).toEqual([]);
+    expect((await readMailbox(root, 'default', 'bob'))[0]!.deliveryClaimedAt).toBeDefined();
+    expect(await findInflightWakeNonce(root, 'bob', { teamId: 'default' })).toBeDefined();
   });
 
   it('merges completion before lifecycle degradation and omits raw exit evidence', async () => {

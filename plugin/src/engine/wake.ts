@@ -199,6 +199,7 @@ import {
   WAKE_INFLIGHT_MS,
 } from "../core/registry";
 import { maskTextSecrets, sanitizeKey } from "../core/sanitize";
+import { wakeDegradedRecoveryNote } from "../core/wake-summary";
 import {
   memberState,
   memberIdentity,
@@ -336,18 +337,22 @@ function failureEvidenceLine(line: string): string | undefined {
 interface WakeFailureBlock {
   first: string;
   lines: string[];
+  /** Generic failure evidence excludes complete neutral objects retained for provider classification. */
+  evidenceLines?: string[];
   endLine: number;
   compactFailure?: string;
+  neutralObjects?: string[];
 }
 
 function wakeFailureBlockEvidence(block: WakeFailureBlock): string | undefined {
   if (block.compactFailure !== undefined) return safeErrorText(block.compactFailure, 200);
-  for (const line of block.lines) {
+  const evidenceLines = block.evidenceLines ?? block.lines;
+  for (const line of evidenceLines) {
     const evidence = failureEvidenceLine(line);
     if (evidence !== undefined) return evidence;
   }
-  if (block.first.startsWith("{") && block.lines.some((line) => JSON_FAILURE_FLAG_RES.some((pattern) => pattern.test(line)))) {
-    return safeErrorText(block.lines.join("\n"), 200);
+  if (block.first.startsWith("{") && evidenceLines.some((line) => JSON_FAILURE_FLAG_RES.some((pattern) => pattern.test(line)))) {
+    return safeErrorText(evidenceLines.join("\n"), 200);
   }
   return undefined;
 }
@@ -443,7 +448,12 @@ function readWakeFailureEvidenceOrUndefined(logFile: string): string | undefined
     const blocks = providerFailureBlocks(text);
     for (let index = blocks.length - 1; index >= 0; index -= 1) {
       const evidence = wakeFailureBlockEvidence(blocks[index]!);
-      if (evidence !== undefined) return evidence;
+      if (evidence === undefined) continue;
+      const provider = findProviderFailureEvidence(text);
+      // 供应商失败的回执只暴露稳定原因；路径、凭据与任意日志正文留在本地源日志。
+      return provider === undefined
+        ? evidence
+        : `${provider.reason}：唤醒子日志已见供应商失败；原始诊断仅保留在本地源日志`;
     }
     return undefined;
   } catch {
@@ -521,16 +531,22 @@ export type ProviderFailureReason = ProviderTransportReason | "provider-auth" | 
 function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): WakeFailureBlock[] {
   const blocks: WakeFailureBlock[] = [];
   let current: string[] = [];
+  let currentEvidenceLines: string[] = [];
+  let currentNeutralObjects: string[] = [];
   let currentEnd = 0;
   let compactFailure: string | undefined;
   const flush = (): void => {
     if (current.length > 0) {
       blocks.push({
         first: current[0]!, lines: current, endLine: currentEnd,
+        ...(currentEvidenceLines.length !== current.length ? { evidenceLines: currentEvidenceLines } : {}),
         ...(compactFailure !== undefined ? { compactFailure } : {}),
+        ...(currentNeutralObjects.length > 0 ? { neutralObjects: currentNeutralObjects } : {}),
       });
     }
     current = [];
+    currentEvidenceLines = [];
+    currentNeutralObjects = [];
     compactFailure = undefined;
   };
   const lines = logText.split(/\r?\n/);
@@ -557,6 +573,20 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
         completeSingleLineObject = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
         if (completeSingleLineObject && isSuccessResponseObject(parsed)) {
           flush();
+          continue;
+        }
+        if (completeSingleLineObject && !isFailureResponseObject(parsed)) {
+          if (isWakeTurnCompletionLine(line)) {
+            flush();
+            continue;
+          }
+          // 中性对象保留在既有失败块中供 provider 分类，但自身不产生通用失败证据。
+          nextJsonCandidate = index + 1;
+          if (current.length > 0) {
+            current.push(line);
+            currentNeutralObjects.push(JSON.stringify(parsed));
+            currentEnd = index;
+          }
           continue;
         }
       } catch {
@@ -594,6 +624,7 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
                 nextJsonCandidate = end + 1;
                 flush();
                 current = blockLines.map((entry) => entry.trim());
+                currentEvidenceLines = [...current];
                 currentEnd = end;
                 compactFailure = JSON.stringify(parsed);
                 index = end;
@@ -603,7 +634,15 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
                 }
                 continue;
               }
-              // 既非成功也非失败的对象仍按普通行扫描，保留状态码与详情续行证据。
+              // 中性对象不产生通用失败证据，但保留原文供既有失败块的 provider 分类。
+              nextJsonCandidate = end + 1;
+              if (current.length > 0) {
+                current.push(...blockLines.map((entry) => entry.trim()));
+                currentNeutralObjects.push(JSON.stringify(parsed));
+                currentEnd = end;
+              }
+              index = end;
+              continue;
             }
           } else {
             opaqueUntil = Math.max(opaqueUntil, end + 1);
@@ -618,12 +657,14 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
     }
     if (!completeSingleLineObject && line.startsWith("{") && current.length === 0 && JSON_RESPONSE_VALUE_RE.test(line)) {
       current = [line];
+      currentEvidenceLines = [line];
       currentEnd = index;
       continue;
     }
     if (failureLine(line, false)) {
       flush();
       current = [line];
+      currentEvidenceLines = [line];
       currentEnd = index;
       try {
         const parsed: unknown = JSON.parse(line);
@@ -647,6 +688,7 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
         flush();
       } else {
         current.push(line);
+        currentEvidenceLines.push(line);
         currentEnd = index;
       }
     }
@@ -684,14 +726,16 @@ function jsonObjectEndByLine(lines: string[]): Map<number, number> {
 
 const PROVIDER_HTTP_STATUS_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?(401|403)\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?(401|403)"?\b|\b(401|403)\s+(?:Unauthorized|Forbidden)\b/i;
 const PROVIDER_HTTP_402_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?402\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?402"?\b|\b402\s+(?:Payment Required|Quota)\b/i;
+const PROVIDER_HTTP_5XX_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?5\d\d\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?5\d\d"?\b/i;
+const PROVIDER_TRANSPORT_HTTP_RE = new RegExp(`${PROVIDER_HTTP_5XX_RE.source}|bad gateway|service unavailable`, "i");
+const PROVIDER_TRANSPORT_TEXT_RE = /(?<![\/\\.:-])50[23]\b(?!\.[A-Za-z0-9])|bad gateway|service unavailable/i;
 const PROVIDER_TRANSPORT_RES = [
-  /\b50[23]\b|bad gateway|service unavailable/i,
+  PROVIDER_TRANSPORT_TEXT_RE,
   /\bETIMEDOUT\b|\btimed out\b|\b\w*Timeout ?Error\b|\bUND_ERR_\w*TIMEOUT\b/i,
   /\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND)\b|\bfailed to connect\b|\bconnection (?:refused|reset|failed|error)\b|APICallError.*\bconnect/i,
 ] as const;
 
 const PROVIDER_HTTP_429_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?429\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?429"?\b|\b429\s+Too Many Requests\b/i;
-const PROVIDER_HTTP_5XX_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?5\d\d\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?5\d\d"?\b/i;
 const PROVIDER_ERRNO_RE = /\b(?:ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH)\b/;
 const PROVIDER_PASCAL_ERROR_RE = /\b[A-Za-z0-9_]*(?:Timeout|Connect|Connection|Network)[A-Za-z0-9_]*Error\b/;
 const FILE_UNAUTHORIZED_RE = /unauthorized\s+access\s+to\s+["']?(?:[A-Za-z]:[\\/]|\\\\|\/|\.\.?[\\/])/i;
@@ -719,6 +763,43 @@ function providerBlockText(block: WakeFailureBlock): string {
   return block.compactFailure ?? block.first;
 }
 
+function isCompleteJsonObject(text: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+function providerTransportHttpMatches(text: string, completeJson: boolean): boolean {
+  return PROVIDER_TRANSPORT_HTTP_RE.test(text) || (!completeJson && PROVIDER_TRANSPORT_TEXT_RE.test(text));
+}
+
+/** 完整对象优先采用结构化状态字段，避免错误正文中的路径数字覆盖真实状态。 */
+function providerStructuredFailureReason(block: WakeFailureBlock): ProviderFailureReason | undefined {
+  const candidates = [
+    ...(block.compactFailure === undefined ? [] : [block.compactFailure]),
+    ...(block.neutralObjects ?? []),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+      const record = parsed as Record<string, unknown>;
+      const raw = record["status"] ?? record["statusCode"];
+      const status = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN;
+      if (status === 401 || status === 403) return "provider-auth";
+      if (status === 402) return "provider-quota";
+      if (status === 429) return "provider-rate-limit";
+      if (status >= 500 && status <= 599) return "provider-http-502";
+    } catch {
+      /* 非完整对象继续使用文本上下文判据。 */
+    }
+  }
+  return undefined;
+}
+
 /** 只在失败块中分类；失败行用完整词表，续行只用 HTTP 状态或结构化供应商标记。 */
 export function findProviderFailureEvidence(logText: string): { reason: ProviderFailureReason; evidence: string } | undefined {
   const blocks = providerFailureBlocks(logText);
@@ -727,17 +808,28 @@ export function findProviderFailureEvidence(logText: string): { reason: Provider
     ({ reason, evidence: safeErrorText(block.lines.join("\n"), 200) });
   const transportReasons: ProviderTransportReason[] = ["provider-http-502", "provider-timeout", "provider-connect"];
   for (let index = 0; index < PROVIDER_TRANSPORT_RES.length; index += 1) {
-    const block = blocks.find((candidate) => candidate.compactFailure !== undefined
-      ? PROVIDER_TRANSPORT_RES[index]!.test(providerBlockText(candidate))
-      : candidate.lines.some((line, lineIndex) =>
-        lineIndex === 0
-          ? /APICallError/i.test(firstText(candidate)) && PROVIDER_TRANSPORT_RES[index]!.test(firstText(candidate))
-          : (index === 0 && PROVIDER_HTTP_5XX_RE.test(line))
-            || (index === 1 && (/\bETIMEDOUT\b/.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Timeout/.test(line))))
-            || (index === 2 && (PROVIDER_ERRNO_RE.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Connect|Connection|Network/.test(line))))));
+    const block = blocks.find((candidate) => {
+      const structured = providerStructuredFailureReason(candidate);
+      if (structured !== undefined) return structured === transportReasons[index];
+      return candidate.compactFailure !== undefined
+        ? (index === 0
+          ? providerTransportHttpMatches(providerBlockText(candidate), true)
+          : PROVIDER_TRANSPORT_RES[index]!.test(providerBlockText(candidate)))
+        : candidate.lines.some((line, lineIndex) =>
+          lineIndex === 0
+            ? /APICallError/i.test(firstText(candidate))
+              && (index === 0
+                ? providerTransportHttpMatches(firstText(candidate), isCompleteJsonObject(firstText(candidate)))
+                : PROVIDER_TRANSPORT_RES[index]!.test(firstText(candidate)))
+            : (index === 0 && PROVIDER_HTTP_5XX_RE.test(line))
+              || (index === 1 && (/\bETIMEDOUT\b/.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Timeout/.test(line))))
+              || (index === 2 && (PROVIDER_ERRNO_RE.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Connect|Connection|Network/.test(line)))));
+    });
     if (block !== undefined) return result(block, transportReasons[index]!);
   }
   const auth = blocks.find((block) => {
+    const structured = providerStructuredFailureReason(block);
+    if (structured !== undefined) return structured === "provider-auth";
     const first = firstText(block);
     if (PROVIDER_HTTP_STATUS_RE.test(first) || /AuthenticationError|invalid api key/i.test(first)
       || (/unauthorized/i.test(first) && !isFileUnauthorizedText(first))) return true;
@@ -747,6 +839,8 @@ export function findProviderFailureEvidence(logText: string): { reason: Provider
   });
   if (auth !== undefined) return result(auth, "provider-auth");
   const quota = blocks.find((block) => {
+    const structured = providerStructuredFailureReason(block);
+    if (structured !== undefined) return structured === "provider-quota";
     const first = firstText(block);
     if (PROVIDER_HTTP_402_RE.test(first) || /insufficient_quota|\bquota\b|余额|额度不足/i.test(first)
       || (/billing/i.test(first) && (/APICallError|provider/i.test(first)
@@ -757,6 +851,8 @@ export function findProviderFailureEvidence(logText: string): { reason: Provider
   });
   if (quota !== undefined) return result(quota, "provider-quota");
   const rateLimited = blocks.find((block) => {
+    const structured = providerStructuredFailureReason(block);
+    if (structured !== undefined) return structured === "provider-rate-limit";
     const first = firstText(block);
     if (/rate\s*limit|ratelimit|too many requests/i.test(first) || PROVIDER_HTTP_429_RE.test(first)) return true;
     return block.lines.slice(1).some((line) => PROVIDER_HTTP_429_RE.test(line)
@@ -902,8 +998,7 @@ async function discloseProviderRateLimit(
       to: input.to,
       nonce: digest,
       sid: input.sid,
-      note: "唤醒子日志含 provider 限流类证据（RateLimitError/429/too many requests）——该轮唤醒疑似被上游限流杀死；"
-        + "消息仍在邮箱（pull 兜底不丢），限流消退后可重发；持续限流请调低唤醒频率或更换 provider 额度",
+      note: wakeDegradedRecoveryNote("provider-rate-limit")!,
     });
   }
 }
@@ -928,9 +1023,7 @@ async function discloseProviderAuthOrQuota(
     to: input.to,
     nonce: digest,
     sid: input.sid,
-    note: input.reason === "provider-auth"
-      ? "唤醒子日志含 provider 认证失败证据——只记审计，不发送消息或唤醒"
-      : "唤醒子日志含 provider 额度耗尽证据——只记审计，不发送消息或唤醒",
+    note: wakeDegradedRecoveryNote(input.reason)!,
   });
 }
 
@@ -955,7 +1048,7 @@ async function discloseProviderTransportFailure(
     to: input.to,
     nonce: digest,
     sid: input.sid,
-    note: "唤醒子日志含 APICallError 传输类证据（502/timeout/connect）——只记审计，不发送消息或唤醒",
+    note: wakeDegradedRecoveryNote(input.reason)!,
   });
 }
 

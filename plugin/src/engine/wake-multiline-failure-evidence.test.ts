@@ -132,6 +132,31 @@ describe("multiline failure evidence", () => {
     expect(findProviderFailureEvidence(text)?.reason).toBe("provider-auth");
   });
 
+  it("keeps numeric path segments from overriding a contextual HTTP 429", () => {
+    for (const path of ["/fixture/503.txt", "/fixture/502.txt"]) {
+      const compact = JSON.stringify({ error: `HTTP 429 Too Many Requests at ${path}` });
+      const multiline = JSON.stringify(JSON.parse(compact), null, 2);
+      expect(findProviderFailureEvidence(compact)?.reason).toBe("provider-rate-limit");
+      expect(findProviderFailureEvidence(multiline)?.reason).toBe("provider-rate-limit");
+    }
+    expect(findProviderFailureEvidence('{"error":"HTTP 429 Too Many Requests at /fixture/file.txt"}')?.reason)
+      .toBe("provider-rate-limit");
+    expect(findProviderFailureEvidence('{"error":"HTTP 503 Service Unavailable at /fixture/file.txt"}')?.reason)
+      .toBe("provider-http-502");
+    expect(findProviderFailureEvidence('{"error":"HTTP 503 Service Unavailable","status":429}')?.reason)
+      .toBe("provider-rate-limit");
+    expect(findProviderFailureEvidence('{"error":"HTTP 503 Service Unavailable"}\n'
+      + '{"error":"HTTP 429 Too Many Requests","status":429}')?.reason)
+      .toBe("provider-http-502");
+  });
+
+  it("uses object-level failure semantics for compact and multiline neutral objects", () => {
+    const compact = JSON.stringify({ meta: { success: false } });
+    const multiline = JSON.stringify({ meta: { success: false } }, null, 2);
+    expect(findWakeFailureEvidence(compact)).toBeUndefined();
+    expect(findWakeFailureEvidence(multiline)).toBeUndefined();
+  });
+
   it("does not treat multiline success or neutral objects as generic failures", () => {
     expect(findWakeFailureEvidence(successObject)).toBeUndefined();
     expect(findWakeFailureEvidence('{\n  "message": "quota exhausted"\n}\n')).toBeUndefined();

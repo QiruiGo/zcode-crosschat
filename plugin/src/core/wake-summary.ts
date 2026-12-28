@@ -66,6 +66,25 @@ function reasonCode(value: unknown): string {
 function groupClass(reason: string): WakeReasonClass {
   return reason === "unspecified" ? "unknown" : WAKE_REASON_CLASS[reason as keyof typeof WAKE_REASON_CLASS] ?? "unknown";
 }
+const WAKE_DEGRADED_RECOVERY_NOTES: Readonly<Record<string, string>> = {
+  "provider-rate-limit": "消息仍在邮箱；限流消退后可重发",
+  "provider-auth": "消息仍在邮箱；请检查 provider 认证配置后重发",
+  "provider-quota": "消息仍在邮箱；请检查 provider 额度后重发",
+  "provider-http-502": "消息仍在邮箱；请检查 provider 服务状态后重发",
+  "provider-timeout": "消息仍在邮箱；请检查 provider 连接后重发",
+  "provider-connect": "消息仍在邮箱；请检查 provider 连接后重发",
+  "capacity-red": "消息仍在邮箱；请缓解内存压力后重发",
+  "wake-disabled": "消息仍在邮箱；请确认推送唤醒已开启",
+  "fake-success-suspected": "消息仍在邮箱；请先核对目标会话的实际进度",
+};
+
+/** 恢复指引只由稳定原因生成；事件 note 是外部文本，不得作为指令展示。 */
+export function wakeDegradedRecoveryNote(reason: string): string | undefined {
+  return Object.hasOwn(WAKE_DEGRADED_RECOVERY_NOTES, reason)
+    ? WAKE_DEGRADED_RECOVERY_NOTES[reason]
+    : undefined;
+}
+
 /** 纯归并：只消费时间线尾窗，不读状态根、不解析错误正文、不产生副作用。 */
 export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
   if (tail === null) {
@@ -127,7 +146,9 @@ export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
       group.count += 1;
     }
     group.lastAt = Math.max(group.lastAt, ts);
-    const note = event === "wake-degraded" ? text(record["note"]) : undefined;
+    const note = event === "wake-degraded" && text(record["note"]) !== undefined
+      ? wakeDegradedRecoveryNote(reason)
+      : undefined;
     if (note !== undefined && (group.noteAt === undefined || ts >= group.noteAt)) {
       group.note = timelineTextField(note);
       group.noteAt = ts;
