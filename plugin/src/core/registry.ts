@@ -682,6 +682,14 @@ export async function createWakeNonce(
   return { token, nonce };
 }
 
+/** Shared sidecar suffix; keep marker scanning and ordinary-ticket filtering in sync. */
+export const STEER_PREEMPTION_SUFFIX = '.steer-preempting';
+
+/** Sidecars are not ordinary tickets, even when their contents are unreadable. */
+export function isWakeTicketEntry(entry: string): boolean {
+  return entry.endsWith('.json') && !entry.endsWith(`${STEER_PREEMPTION_SUFFIX}.json`);
+}
+
 /**
  * Read one wake nonce by token; undefined when absent.
  *
@@ -815,7 +823,7 @@ export async function consumeWakeTicketForSession(
   // 子（钩子在其后跑），钩子执行时票据必已在盘上。
   try {
     const entries = await readdir(wakeDir(stateRoot));
-    if (!entries.some((entry) => entry.endsWith('.json'))) return undefined;
+    if (!entries.some(isWakeTicketEntry)) return undefined;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
@@ -833,7 +841,7 @@ export async function consumeWakeTicketForSession(
       }
       let found: StoredWakeNonce | undefined;
       for (const entry of entries) {
-        if (!entry.endsWith('.json')) continue;
+        if (!isWakeTicketEntry(entry)) continue;
         const token = entry.slice(0, -'.json'.length);
         const nonce = await readWakeNonce(stateRoot, token);
         if (nonce === undefined) continue;
@@ -1244,7 +1252,7 @@ export async function findInflightWakeNonce(
   }
   let found: StoredWakeNonce | undefined;
   for (const entry of entries) {
-    if (!entry.endsWith('.json')) continue;
+    if (!isWakeTicketEntry(entry)) continue;
     const token = entry.slice(0, -'.json'.length);
     const nonce = await readWakeNonce(stateRoot, token);
     if (nonce === undefined) continue;
