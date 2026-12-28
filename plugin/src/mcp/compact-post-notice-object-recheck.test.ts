@@ -39,18 +39,16 @@ vi.mock("../core/lock.js", async (importOriginal) => {
     ...actual,
     withTeamLock: async (...args: Parameters<typeof actual.withTeamLock>) => {
       const value = await (actual.withTeamLock as (...input: unknown[]) => Promise<unknown>)(...args);
-      if (windowFault.mode !== "none" && !windowFault.replaced) {
-        const mailbox = await readMailbox(stateRootRef!, "default", "worker");
-        if (mailbox.some((message) => message.content.includes("你的上下文已被主控"))) {
-          windowFault.replaced = true;
-          const team = (await readTeam(stateRootRef!, "default"))!;
-          const row = team.members.find((member) => member.key === "worker")!;
-          row.joinedAt = (row.joinedAt ?? 1) + 1000;
-          row.provisionedAt = Date.now();
-          row.provisionAttemptId = "replacement-attempt";
-          if (windowFault.mode === "different-sid") row.sessionId = "sess_worker_new";
-          await writeTeam(stateRootRef!, team);
-        }
+      if (windowFault.mode !== "none" && !windowFault.replaced && stateRootRef !== undefined
+        && (await readTeam(stateRootRef, "default"))?.members.some((row) => row.key === "worker" && row.compactInProgressAt === undefined)) {
+        windowFault.replaced = true;
+        const team = (await readTeam(stateRootRef, "default"))!;
+        const row = team.members.find((member) => member.key === "worker")!;
+        row.joinedAt = (row.joinedAt ?? 1) + 1000;
+        row.provisionedAt = Date.now();
+        row.provisionAttemptId = "replacement-attempt";
+        if (windowFault.mode === "different-sid") row.sessionId = "sess_worker_new";
+        await writeTeam(stateRootRef, team);
       }
       return value;
     },
@@ -115,7 +113,7 @@ describe("compact object binding after completion notice", () => {
     expect(text).toContain("已换人");
     expect(attemptWake).not.toHaveBeenCalled();
     const mailbox = await readMailbox(stateRoot, "default", "worker");
-    expect(mailbox).toHaveLength(2);
-    expect(mailbox.some((message) => message.content.includes("你的上下文已被主控"))).toBe(true);
+    expect(mailbox).toHaveLength(1);
+    expect(mailbox.some((message) => message.content.includes("你的上下文已被主控"))).toBe(false);
   });
 });

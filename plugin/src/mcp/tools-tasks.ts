@@ -110,7 +110,7 @@ export const DispatchShape = {
   // v0.9.1（G-13）：查重硬闸的显式越权开关——同一受领人已有同票活任务时默认拒绝
   // （duplicate_active_task），传 true 才放行并落审计。**只**越过任务板查重这一层，
   // 不越过「未读信封幂等」（那一层不建新单，无需越权）。缺省 absent = 不放行。
-  force: z.boolean().optional().describe("同一受领人已有同票活任务时强制建单（默认拒绝；审计留痕 dispatch-force-duplicate）"),
+  force: z.boolean().optional().describe("同一受领人已有同票活任务时强制建单（默认拒绝；审计留痕 dispatch-force-duplicate）。仅越过任务板查重；同票信封幂等与待落恢复优先，不会因此重复建单或重复投递"),
   delivery: z.enum(["auto", "mailbox"]).optional().describe("投递方式：auto（默认，现状）；mailbox=本次只落邮箱、不尝试唤醒；回执为投递时刻的状态"),
 } as const;
 export const ClaimShape = { taskId: z.string().min(1).describe("要认领的任务 id") } as const;
@@ -140,7 +140,7 @@ export const ReportShape = {
   // urgent 时才建（成员半截把重要发现送出去、然后继续干）。防风暴：同一成员 10 分钟内
   // 最多 5 次 urgent（XC_URGENT_REPORT_MAX 可调），超出的自动降级为普通回单并在回执写明。
   note: z.string().optional().describe("可选说明，随本条回执一起送达；不另发消息，不与 continuation 同用"),
-  urgent: z.boolean().optional().describe("插队回单（v0.10.0 R8）：true 时回执消息 urgent 置顶 + 对任务创建者 urgent 唤醒尝试；创建者非 lead 时 lead 邮箱落一份不唤醒的通知。半截（in_progress/blocked）也可用。防风暴：同一成员 10 分钟内最多 5 次（XC_URGENT_REPORT_MAX 可调），超出自动降级为普通回单"),
+  urgent: z.boolean().optional().describe("插队回单（v0.10.0 R8）：true 时回执消息 urgent 置顶 + 对任务创建者 urgent 唤醒尝试；创建者非 lead 时 lead 仅通过现有任务观察面拉取，不额外写邮箱或唤醒。半截（in_progress/blocked）也可用。防风暴：同一成员 10 分钟内最多 5 次（XC_URGENT_REPORT_MAX 可调），超出自动降级为普通回单"),
 } as const;
 
 export type DispatchArgs = { to: string; title: string; prompt: string; acceptance?: string; dependsOn?: string[]; writeKeys?: string[]; priority?: (typeof TASK_PRIORITIES)[number]; force?: boolean; delivery?: "auto" | "mailbox" };
@@ -491,18 +491,6 @@ function receiptText(
   });
 }
 
-/**
- * v0.10.0（R8）：插队回单给 lead 的通知里的**要点摘录**子句（result / error 各截
- * 300 字符；都缺省 → 空串）。半截报送的价值在「重要发现」本身，只给指针主控还要再
- * 去读邮箱——摘录让通知自带信息量（仍以回执消息为完整真源）。
- */
-function pickExcerpt(result: string | undefined, error: string | undefined): string {
-  const r = result?.trim() ?? "";
-  if (r !== "") return `；要点：${r.slice(0, 300)}`;
-  const e = error?.trim() ?? "";
-  if (e !== "") return `；阻塞原因：${e.slice(0, 300)}`;
-  return "";
-}
 
 function requireMember(team: TeamState, agentKey: string): void {
   if (!team.members.some((m) => m.key === agentKey)) {
@@ -1247,7 +1235,7 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 error: "dispatch_delivery_pending",
                 taskId: task.id,
                 status: task.status,
-                message: `任务 ${task.id} 已建单但派单信封尚未落盘；用同一张票重派即可补落，补落成功后再认领。`,
+                message: `任务 ${task.id} 已建单但派单信封投递状态待确认（可能尚未落盘，也可能已追加但 sent 状态未提交）；用同一张票重派恢复或确认后再认领。`,
               });
             }
             const attemptId = beginTaskAttempt(task, me.agentKey, Date.now()); // attempt+1/assignee/pending→claimed
@@ -1585,14 +1573,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             // R8 原文「唤醒收方」）。判据锁内现读（与回执帧上的待补醒标记同一次
             // 判定——标记与唤醒决策必须同源，不能「标记说不醒、实际却醒了」）。
             let recipientTurnRunning = false;
-            // v0.10.0（R8）：创建者不是 lead 时，lead 邮箱也落一份**不唤醒**的通知
-            // （插队信息对主控可见，又不把主控强行拉起——R5 同款纪律）。
-            let leadNotified = false;
-            // v0.10.0（R8 补充）：lead 通知同样遵守回合进行中闸——进行中的 lead 不被
-            // 唤醒（通知本来就不唤醒），消息上打同一个待补醒标记。
-            let leadDeferred = false;
-            let leadMessageId: string | null = null;
-            let leadSessionId: string | null = null;
             const warnings: string[] = [];
             // 收件人（创建者）在花名册上的 sessionId——回合进行中判据与唤醒目标同源。
             const toSessionId = team.members.find((m) => m.key === task.createdBy)?.sessionId ?? null;
@@ -1639,37 +1619,8 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 });
               }
               receipt = { to, messageId: msg.id };
-              if (forcedUrgent) {
-                const leadKey = leadKeyOf(team);
-                if (leadKey !== "" && leadKey !== to) {
-                  // 通知内容 = 指针 + 半截要点摘录（in_progress 的 result / blocked 的
-                  // error，各截 300 字符）——「快速获取重要信息」是 R8 的用户原话，
-                  // 只给一句「有人插队了」对主控没有信息量。
-                  const excerpt = pickExcerpt(args.result, args.error);
-                  const resolvedLeadSessionId = team.members.find((m) => m.key === leadKey)?.sessionId ?? null;
-                  leadSessionId = resolvedLeadSessionId;
-                  leadDeferred = await recipientTurnInProgress(stateRoot, leadKey, resolvedLeadSessionId, Date.now());
-                  const leadMessage = createMessage(
-                    me.agentKey,
-                    leadKey,
-                    `须处理回单：${me.agentKey} 在任务 ${task.id}（${args.status}）发出 urgent 回单`
-                      + `${excerpt}；创建者 ${to} 已收到回执消息。`
-                      + (leadDeferred ? ` wakeDeferred:"${RECIPIENT_TURN_RUNNING}"` : ""),
-                    { urgent: true, taskId: task.id, sourceTaskId: task.id, sourceTaskStatus: args.status },
-                  );
-                  try {
-                    await appendMailboxLocked(stateRoot, me.teamId, leadKey, leadMessage);
-                  } catch (err) {
-                    warnings.push(`lead notice not delivered: ${String(err instanceof Error ? err.message : err)}`);
-                    leadDeferred = false;
-                    leadSessionId = null;
-                  }
-                  if (warnings.length === 0) {
-                    leadMessageId = leadMessage.id;
-                    leadNotified = true;
-                  }
-                }
-              }
+              // A non-creator lead observes the task through existing read
+              // surfaces; reporting never sends an extra urgent message.
             }
             return {
               continuation: false as const,
@@ -1678,11 +1629,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               reportedAt: Date.now(),
               receipt,
               recipientTurnRunning,
-              leadNotified,
-              leadDeferred,
-              leadKey: leadNotified ? leadKeyOf(team) : null,
-              leadMessageId,
-              leadSessionId,
               forcedUrgent,
               warnings,
               ...(remainingExecutingTasks !== undefined && remainingExecutingTasks.length > 0
@@ -1776,11 +1722,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
             wakeDeferredReason = sent.wakeDeferredReason;
             wakeDeferred = sent.wakeDeferred;
           }
-          if (out.leadNotified && out.leadKey !== null && out.leadMessageId !== null
-            && out.leadSessionId !== null && !out.leadDeferred) {
-            const sent = await wake(out.leadKey, out.leadSessionId, "lead-notice", [out.leadMessageId], "主控须处理回单通知", true);
-            if (sent.delivered === "wake") wakeBack = "wake";
-          }
           await logEngineEvent(stateRoot, {
             event: "report",
             teamId: me.teamId,
@@ -1819,13 +1760,10 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
               status: out.status,
               ...(blockedReceipt ? { urgentSource: "blocked" } : {}),
               ...(out.recipientTurnRunning ? { reason: RECIPIENT_TURN_RUNNING } : {}),
-              ...(out.leadNotified === true ? { leadNotified: true } : {}),
-              ...(out.leadDeferred === true ? { leadDeferred: true } : {}),
               ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
             });
-            // v0.10.0（R8 补充）：**每个被挡下的唤醒目标**各落一条 report-urgent-deferred
-            // （创建者唤醒目标；创建者≠lead 且 lead 回合进行中时，lead 通知目标同样
-            // 落一条 to=lead）——看门狗（组 A）按它认「谁欠一次补醒」。
+            // v0.10.0（R8 补充）：每个被挡下的唤醒目标各落一条 report-urgent-deferred
+            // （创建者唤醒目标）——看门狗（组 A）按它认「谁欠一次补醒」。
             if (out.recipientTurnRunning) {
               await logEngineEvent(stateRoot, {
                 event: "report-urgent-deferred",
@@ -1835,18 +1773,6 @@ export function createTaskCore(deps: ToolDeps): TaskCore {
                 to: out.receipt?.to ?? null,
                 reason: RECIPIENT_TURN_RUNNING,
                 status: out.status,
-              });
-            }
-            if (out.leadDeferred && out.leadKey !== null) {
-              await logEngineEvent(stateRoot, {
-                event: "report-urgent-deferred",
-                teamId: me.teamId,
-                taskId: out.taskId,
-                from: me.agentKey,
-                to: out.leadKey,
-                reason: RECIPIENT_TURN_RUNNING,
-                status: out.status,
-                target: "lead-notice",
               });
             }
           }
@@ -1981,19 +1907,19 @@ export function registerTaskTools(
   };
   reg(
     "xc_dispatch",
-    "Dispatch a verifiable task to a registered member (commits the pending task with dispatchDelivery:pending, then appends the mailbox message, marks dispatchDelivery:sent, and finally optionally wakes the target outside the lock). If the board commit fails, no mailbox message or wake is attempted. receipt_delivery_failed with committed:true means the task exists but its assignment envelope did not land; re-dispatch the same ticket to recover that task and append the envelope instead of creating a duplicate. Repooling a reserved task clears its directed recipient and terminates any pending delivery obligation. If multiple same-ticket pending-delivery candidates exist, dispatch returns dispatch_recovery_ambiguous with all taskIds and makes no writes. A successful recovery returns recovered:true and envelopeReused; only a still-current envelope is reused. A reused unread envelope may be woken normally, while an already-read envelope only repairs delivery state and is not woken again. If the source attempt changed or the old envelope is otherwise stale, recovery creates a new envelope with the current source snapshot and leaves the stale envelope for recipient-side inbox discard. If the post-append delivery-state write fails, the receipt keeps deliveryState:pending and warnings and does not wake the recipient. With an unread original envelope, a successful same-ticket retry repairs delivery state without appending another envelope when the existing envelope is still current; only that dispatch-path retry wakes the recipient, while the watchdog may still wake it for the unread dispatch. With an already-read original envelope, retry only repairs delivery state and never wakes again. priority (high/normal/low, default normal) only orders presentation/claim suggestions - it never preempts. writeKeys optionally declares team-visible non-secret resource keys (non-empty strings, each 1-160 chars after trim, no control characters or root-only keys, exact deduplication). Non-string elements are rejected by the input schema; item-count overflow, empty strings, control characters, and root-only keys are rejected by business validation with invalid_write_keys; both reject the whole dispatch with zero task-board writes. Matching keys or directory-prefix pairs on unfinished tasks produce advisory writeOverlap entries (capped with writeOverlapOmitted), and team overview reports writeConflicts/undeclaredCount; each group includes true pairs and omission counts, and taskIds within a group are not necessarily pairwise overlapping. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem). Keys are team-visible: never include credentials or private content. Hints never reject, lock, or authorize work. When a same-ticket re-dispatch hits an existing task whose writeKeys declaration differs, the receipt carries declarationMismatch:true and the existing declaration is left unchanged. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}.",
+    "Dispatch a verifiable task to a registered member (commits the pending task with dispatchDelivery:pending, then appends the mailbox message, marks dispatchDelivery:sent, and finally optionally wakes the target outside the lock). If the board commit fails, no mailbox message or wake is attempted. receipt_delivery_failed with committed:true means the task exists but its assignment envelope may not have landed; re-dispatch the same ticket to recover that task instead of creating a duplicate. Same-ticket recovery and unread-envelope idempotence take precedence over duplicate-active-task checks; force only bypasses the duplicate-active-task check. The single-inflight gate belongs to xc_claim and runs before its delivery-state check. Repooling a reserved task clears its directed recipient and terminates any pending delivery obligation. If multiple same-ticket pending-delivery candidates exist, dispatch returns dispatch_recovery_ambiguous with all taskIds and makes no writes. A successful recovery returns recovered:true and envelopeReused; only a still-current envelope is reused. A reused unread envelope may be woken normally, while an already-read envelope only repairs delivery state and is not woken again. If the source attempt changed or the old envelope is otherwise stale, recovery creates a new envelope with the current source snapshot and leaves the stale envelope for recipient-side inbox discard. If the post-append delivery-state write fails, the receipt keeps deliveryState:pending and warnings and does not wake the recipient. With an unread original envelope, a successful same-ticket retry repairs delivery state without appending another envelope when the existing envelope is still current; only that dispatch-path retry wakes the recipient, while the watchdog may still wake it for the unread dispatch. With an already-read original envelope, retry only repairs delivery state and never wakes again. priority (high/normal/low, default normal) only orders presentation/claim suggestions - it never preempts. writeKeys optionally declares team-visible non-secret resource keys (non-empty strings, each 1-160 chars after trim, no control characters or root-only keys, exact deduplication). Non-string elements are rejected by the input schema; item-count overflow, empty strings, control characters, and root-only keys are rejected by business validation with invalid_write_keys; both reject the whole dispatch with zero task-board writes. Matching keys or directory-prefix pairs on unfinished tasks produce advisory writeOverlap entries (capped with writeOverlapOmitted), and team overview reports writeConflicts/undeclaredCount; each group includes true pairs and omission counts, and taskIds within a group are not necessarily pairwise overlapping. Compared by declared keys using path-segment matching, not filesystem truth; no exclusivity or ownership guarantee (for example, src/App.ts and src/app.ts are two files on a case-sensitive filesystem). Keys are team-visible: never include credentials or private content. Hints never reject, lock, or authorize work. When a same-ticket re-dispatch hits an existing task whose writeKeys declaration differs, the receipt carries declarationMismatch:true and the existing declaration is left unchanged. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}.",
     DispatchShape,
     async (args, extra) => taskCore.xc_dispatch(args as unknown as DispatchArgs, connectionKeyOf(extra)),
   );
   reg(
     "xc_claim",
-    "Atomically claim a pending task; returns the attempt token required by xc_report. Refuses dispatch_delivery_pending when the task board committed but its assignment envelope is still pending; re-dispatch the same ticket to land the envelope before claiming. If the task history contains continuation notes, read them with xc_read({scope:\"journal\", id:taskId}) before starting. When the task has an assignee, only that member may claim it (not_assignee otherwise, same gate as xc_report); a repooled task has no assignee and enters the shared pending pool. Refuses with rollback_conflict when the dispatcher's mailbox already holds a completed receipt for this task (team state was rolled back by a stale backup restore).",
+    "Atomically claim a pending task; returns the attempt token required by xc_report. Refuses dispatch_delivery_pending when the assignment envelope's delivery state is unconfirmed (missing, or appended before the sent-state commit); re-dispatch the same ticket to recover or confirm delivery before claiming. The single-in-flight-task gate runs first: an existing execution order is refused as already_has_open_task rather than treated as a delivery-state error. If the task history contains continuation notes, read them with xc_read({scope:\"journal\", id:taskId}) before starting. When the task has an assignee, only that member may claim it (not_assignee otherwise, same gate as xc_report); a repooled task has no assignee and enters the shared pending pool. Refuses with rollback_conflict when the dispatcher's mailbox already holds a completed receipt for this task (team state was rolled back by a stale backup restore).",
     ClaimShape,
     async (args, extra) => taskCore.xc_claim(args as unknown as ClaimArgs, connectionKeyOf(extra)),
   );
   reg(
     "xc_report",
-    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. note optionally rides the same receipt without sending a second message and cannot be combined with continuation. status=continuation is only for the original owner of a stale-revoked attempt while its task is pending and before re-claim: result is one non-blank handover note; it changes no task state, produces no receipt or wake, and may be filed once per attempt (not accepted with evidence or urgent). urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (when the creator is not the lead, the lead's mailbox also gets a notice and an idle wake attempt), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress: terminal reports, urgent reports, and blocked reports then return top-level wakeDeferred:\"recipient-turn-running\", the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt. A same-terminal original report for completed/failed only reissues a missing creator receipt (receiptReissued): when the receipt is missing it wakes the creator like the first receipt, and when the receipt is already present it does nothing. It does not rerun sweep, dependency release, cascade cancellation, downstream notices, or snapshot refresh. receipt_delivery_failed with committed:true means the board write committed but the creator receipt did not land; repeat the original terminal report to retry, and note that repeating a non-terminal report as an ordinary report records another history entry. cascadeIncomplete lists downstream tasks still pending after a failed-upstream cascade and requires manual handling; a completed upstream does not report it for normal pending dependents.",
+    "Report task progress/completion/failure/blocked with the current attempt token; completion requires result and >=1 evidence (each entry must be a real regular file inside the workspace; the tool computes its sha256 and rejects a carried evidence[].sha256 that does not match - evidence_checksum_mismatch). status=blocked pauses the task keeping the attempt alive and requires a non-blank error as the blocking reason. note optionally rides the same receipt without sending a second message and cannot be combined with continuation. status=continuation is only for the original owner of a stale-revoked attempt while its task is pending and before re-claim: result is one non-blank handover note; it changes no task state, produces no receipt or wake, and may be filed once per attempt (not accepted with evidence or urgent). urgent:true (v0.10.0 R8) sends the receipt as a priority report: the receipt message is urgent (jumps to the front of the recipient's unread), one urgent wake attempt is made on the task creator (a non-creator lead gets no extra mailbox notice or wake and observes the task through existing read surfaces), and the summary line starts with 【插队回单】. The wake is skipped when the recipient's session turn is in progress: terminal reports, urgent reports, and blocked reports then return top-level wakeDeferred:\"recipient-turn-running\", the receipt still lands in the mailbox marked for a post-turn re-wake, and the receipt says so. Top-level wakeDeferred is a union: the busy gate returns the string \"recipient-turn-running\"; the capacity gate returns a WakeDeferral object {reason:\"capacity-red\",detail,watermark,freeBytes,cooldownMs,retryAfterMs,cooldownActive}. Anti-storm: at most 5 urgent reports per member per 10 minutes (XC_URGENT_REPORT_MAX overrides); extra ones are downgraded to a plain receipt and say so in the receipt. A same-terminal original report for completed/failed only reissues a missing creator receipt (receiptReissued): when the receipt is missing it wakes the creator like the first receipt, and when the receipt is already present it does nothing. It does not rerun sweep, dependency release, cascade cancellation, downstream notices, or snapshot refresh. receipt_delivery_failed with committed:true means the board write committed but the creator receipt did not land; repeat the original terminal report to retry, and note that repeating a non-terminal report as an ordinary report records another history entry. cascadeIncomplete lists downstream tasks still pending after a failed-upstream cascade and requires manual handling; a completed upstream does not report it for normal pending dependents.",
     ReportShape,
     async (args, extra) => taskCore.xc_report(args as unknown as ReportArgs, connectionKeyOf(extra)),
   );

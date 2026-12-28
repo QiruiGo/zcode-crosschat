@@ -22,14 +22,14 @@ interface CallerRule { file: string; form: Form; fn: string; count: number }
 /** §2.4「03 之后」登记表；审批门三处经同一锁态分派函数调用。 */
 const CALLERS: CallerRule[] = [
   { file: 'mcp/tools-tasks.ts', form: 'locked', fn: 'xc_dispatch', count: 1 },
-  { file: 'mcp/tools-tasks.ts', form: 'locked', fn: 'xc_report', count: 3 },
+  { file: 'mcp/tools-tasks.ts', form: 'locked', fn: 'xc_report', count: 2 },
   { file: 'mcp/tools-relay.ts', form: 'locked', fn: 'xc_message', count: 3 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'memberStop', count: 2 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'xc_idle', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'xc_cancel', count: 3 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'xc_lead_transfer', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'locked', fn: 'handleTeamUnblock', count: 1 },
-  { file: 'mcp/tools-team.ts', form: 'locked', fn: 'handleTeamCompact', count: 2 },
+  { file: 'mcp/tools-team.ts', form: 'locked', fn: 'handleTeamCompact', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'auto', fn: 'provisionReceipt', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'auto', fn: 'xc_team_init', count: 1 },
   { file: 'mcp/tools-team.ts', form: 'auto', fn: 'xc_lead_transfer', count: 1 },
@@ -87,7 +87,7 @@ function callName(node: ts.CallExpression): string | undefined {
 }
 
 describe('v0.10.10-03：邮箱写入调用点登记', () => {
-  it('36 个业务调用点的形态、函数与次数逐点匹配；未登记调用必须红', () => {
+  it('34 个业务调用点的形态、函数与次数逐点匹配；未登记调用必须红', () => {
     const actual: CallerRule[] = [];
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');
@@ -120,7 +120,7 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
     });
     const sort = (rows: CallerRule[]) => rows.sort((a, b) => `${a.file}|${a.form}|${a.fn}`.localeCompare(`${b.file}|${b.form}|${b.fn}`));
     expect(sort(observed)).toEqual(sort(CALLERS.map((row) => ({ ...row }))));
-    expect(observed.reduce((sum, row) => sum + row.count, 0)).toBe(36);
+    expect(observed.reduce((sum, row) => sum + row.count, 0)).toBe(34);
     const malformedReferences: string[] = [];
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');

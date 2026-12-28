@@ -34,7 +34,7 @@ import { mkdir, readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { stripLeadingBom, writeFileAtomic } from './atomic.js';
 import { appendJsonl, readJsonl, type MalformedLine } from './jsonl.js';
-import { appendMailboxLocked } from './mailbox.js';
+import { appendMailboxLocked, readMailboxStrict } from './mailbox.js';
 import { logEngineEvent, type EngineEvent } from './log.js';
 import { sanitizeKey } from './sanitize.js';
 import { isRecord, type TeamMessage } from './types.js';
@@ -317,16 +317,37 @@ export async function acceptHeldMessages(
   const selected = ids.length === 0 ? held : held.filter((m) => ids.includes(m.id));
   if (selected.length === 0) return [];
   const movedIds = new Set(selected.map((m) => m.id));
-  for (const message of selected) {
-    // 入主邮箱的时机=审阅者放行：此刻盖 deliveredAt/readAt 语义保持 v0.1.0 惯例——
-    // deliveredAt 盖 now（进入主邮箱=一次真实投递），readAt 留给收件人消费。
-    await appendMailboxLocked(stateRoot, teamId, agentKey, {
-      ...message,
-      deliveredAt: message.deliveredAt ?? now,
-      deliveryClaimedAt: undefined,
-    });
+  const committedIds: string[] = [];
+  try {
+    // Strictly re-read the main mailbox under the team lock: an append followed
+    // by a crash before held cleanup is recovered as the same accepted message.
+    const main = await readMailboxStrict(stateRoot, teamId, agentKey);
+    for (const message of selected) {
+      const existing = main.filter((entry) => entry.id === message.id);
+      if (existing.length > 1) {
+        throw new Error(`held message ${message.id} conflicts with duplicate mailbox ids`);
+      }
+      if (existing.length === 1) {
+        if (existing[0]!.content !== message.content || existing[0]!.to !== message.to) {
+          throw new Error(`held message ${message.id} conflicts with different mailbox content`);
+        }
+        committedIds.push(message.id);
+        continue;
+      }
+      // 入主邮箱的时机=审阅者放行：此刻盖 deliveredAt/readAt 语义保持 v0.1.0 惯例——
+      // deliveredAt 盖 now（进入主邮箱=一次真实投递），readAt 留给收件人消费。
+      await appendMailboxLocked(stateRoot, teamId, agentKey, {
+        ...message,
+        deliveredAt: message.deliveredAt ?? now,
+        deliveryClaimedAt: undefined,
+      });
+      committedIds.push(message.id);
+    }
+    await rewriteHeldFile(stateRoot, teamId, agentKey, (m) => !movedIds.has(m.id));
+  } catch (error) {
+    const detail = String(error instanceof Error ? error.message : error);
+    throw new Error(`${detail}; committed mailbox ids: ${committedIds.join(",") || "none"}; held copies retained for retry`);
   }
-  await rewriteHeldFile(stateRoot, teamId, agentKey, (m) => !movedIds.has(m.id));
   return selected;
 }
 
@@ -364,8 +385,8 @@ async function rewriteHeldFile(
     // 空队列直接删除文件：主邮箱/钩子路径从未见过它，删除无副作用。
     try {
       await unlink(file);
-    } catch {
-      /* already gone */
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     return;
   }

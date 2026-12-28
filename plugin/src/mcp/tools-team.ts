@@ -3073,9 +3073,15 @@ export function buildCompactInstructions(note: string | undefined, force: boolea
  *
  * 基线口径：只补**压缩窗口内到达**的消息（超出 baselineUnreadIds 的未读）；压缩前
  * 就已未读的消息属既有状态，由派单回执/看门狗补醒等既有机制负责（不在这里重复补）。
- * excludeIds：本函数不该当作「新到消息」的 id（成功路径的被压通知本身——契约是不唤醒
- * 投递，通知由成员下一回合自然查收）。
+ * excludeIds：本函数不该当作「新到消息」的 id（保留给显式排除项）。
  */
+type CompactCatchUpResult = {
+  messageIds: string[];
+  delivered: "wake" | "mailbox";
+  warning?: string;
+  residualMarkClear?: "cleared" | "not-cleared" | "failed" | "not-needed";
+};
+
 async function catchUpWakeAfterCompact(
   stateRoot: string,
   teamId: string,
@@ -3087,16 +3093,51 @@ async function catchUpWakeAfterCompact(
   excludeIds: ReadonlySet<string>,
   finishedNote: string,
   byAgentKey: string,
-): Promise<{ messageIds: string[]; delivered: "wake" | "mailbox"; warning?: string } | undefined> {
+  compactTarget?: CompactObject,
+  finishedOperation?: { operationId: string; markedAt: number },
+  residualMark = false,
+): Promise<CompactCatchUpResult | undefined> {
+  const recoveryWarnings: string[] = [];
+  let clearWarning: string | undefined;
+  let residualMarkClear: CompactCatchUpResult["residualMarkClear"] = "not-needed";
+  // Retry this operation's failed clear even when the window has no new mail.
+  // Otherwise a successful compact can leave its own fresh mark blocking wakes.
+  if (residualMark && compactTarget !== undefined && finishedOperation !== undefined) {
+    try {
+      clearWarning = await withTeamLock(stateRoot, teamId, async () => {
+        const team = await readTeam(stateRoot, teamId);
+        const row = team?.members.find((entry) => entry.key === compactTarget.key);
+        if (row === undefined || !compactObjectMatches(row, compactTarget)
+          || row.compactInProgressAt !== finishedOperation.markedAt
+          || row.compactOperationId !== finishedOperation.operationId) {
+          residualMarkClear = "not-cleared";
+          return "本次残留压缩标记未解除：对象、供给代次或操作号已变化；未越过其他操作的标记；消息保留在邮箱，需拉取。";
+        }
+        delete row.compactInProgressAt;
+        delete row.compactOperationId;
+        await writeTeam(stateRoot, team!);
+        residualMarkClear = "cleared";
+        return undefined;
+      });
+    } catch (error) {
+      residualMarkClear = "failed";
+      clearWarning = `本次残留标记未能解除：${String(error instanceof Error ? error.message : error)}；消息保留在邮箱，需拉取或等标记陈旧。`;
+    }
+  }
   let arrivedIds: string[];
   try {
     arrivedIds = (await readUnreadMailbox(stateRoot, teamId, toAgentKey))
       .map((m) => m.id)
       .filter((id) => !baselineUnreadIds.has(id) && !excludeIds.has(id));
   } catch {
-    return undefined; // 邮箱读失败：不虚构补醒（pull 兜底不丢消息）
+    return { messageIds: [], delivered: "mailbox", residualMarkClear,
+      warning: [clearWarning, "无法读取成员邮箱以确认压缩窗口消息；未补唤醒，需自行查收未读。"]
+        .filter((part): part is string => part !== undefined).join("；") };
   }
-  if (arrivedIds.length === 0) return undefined;
+  if (arrivedIds.length === 0) {
+    return { messageIds: [], delivered: "mailbox", residualMarkClear,
+      ...(clearWarning !== undefined ? { warning: clearWarning } : {}) };
+  }
   const ticket =
     `你的上下文压缩（主控 ${byAgentKey} 经 xc_team compact 发起）${finishedNote}。`
     + `压缩期间有 ${arrivedIds.length} 条消息到达并已放进你的邮箱（当时为避免并发写，唤醒被跳过）。`
@@ -3109,21 +3150,23 @@ async function catchUpWakeAfterCompact(
       toSessionId,
       workspace,
       reason: "compact-resume",
+      compactTarget,
       receiptIds: arrivedIds,
       ticket,
       env,
     });
-    return { messageIds: arrivedIds, delivered: sent.delivered === "wake" ? "wake" : "mailbox" };
+    const finalWarning = [clearWarning, ...recoveryWarnings,
+      sent.delivered === "wake" ? undefined : `补醒未发起：${sent.note ?? "唤醒 degraded to mailbox"}`]
+      .filter((part): part is string => part !== undefined && part !== "").join("；");
+    return { messageIds: arrivedIds, delivered: sent.delivered === "wake" ? "wake" : "mailbox",
+      residualMarkClear, ...(finalWarning !== "" ? { warning: finalWarning } : {}) };
   } catch (error) {
-    if (error instanceof LockBusyError) {
-      const lockLabel = error.lock.includes('team-') ? `团队锁 ${error.lock}` : `锁 ${error.lock}`;
-      return {
-        messageIds: arrivedIds,
-        delivered: "mailbox",
-        warning: `补醒没能发起：${lockLabel} 被占用；消息已在邮箱，成员需自行查收或等下次唤醒。`,
-      };
-    }
-    return undefined; // 其他唤醒失败不掩盖主结果；消息已在邮箱，pull 兜底
+    const warning = [clearWarning, ...recoveryWarnings,
+      error instanceof LockBusyError
+        ? `补醒没能发起：${error.lock.includes('team-') ? `团队锁 ${error.lock}` : `锁 ${error.lock}`} 被占用；消息已在邮箱，成员需自行查收或等下次唤醒。`
+        : `补醒没能发起：${String(error instanceof Error ? error.message : error)}；消息已在邮箱，成员需自行查收。`]
+      .filter((part): part is string => part !== undefined && part !== "").join("；");
+    return { messageIds: arrivedIds, delivered: "mailbox", residualMarkClear, warning };
   }
 }
 
@@ -3156,10 +3199,9 @@ async function catchUpWakeAfterCompact(
  *    `member_busy`，不误报 compact_failed。
  *
  * 副作用（成功）：`member-compacted` 审计（谁/对谁/前后 token/force/检查点路径）+
- * 该成员邮箱一条**不唤醒**的通知（被谁何时压缩、token 变化、检查点路径或无检查点的
- * force 说明、下回合指引，评审 F15 按有无检查点分叉措辞）+ 补唤醒（评审 F7：压缩
- * 窗口内到达、其唤醒被标记闸跳过的消息，scene `compact-resume` 补发一次 attemptWake；
- * 失败路径同样补偿后才报 compact_failed）。压缩全程：G-16 `withSessionTurnLock`
+ * 拉取式完成回执（不写完成通知）+ 条件化补唤醒（压缩窗口内到达、其唤醒被
+ * 标记闸跳过的消息，scene `compact-resume`；补醒前持久化 pending 审计，清标或进程
+ * 中断后仍可观察未读与操作身份。失败路径同样补偿后才报 compact_failed）。压缩全程：G-16 `withSessionTurnLock`
  * 挡住对该 sid 的 MCP 侧写 + 成员行 `compactInProgressAt`（置位时刻，评审 F1）
  * 标记挡住唤醒路径（wake.ts 成员状态门控：新鲜窗内只入箱不 spawn，超窗 fail-open）；
  * 置位在团队锁内做 lead/在册/标记/活性的权威复验（评审 F14/F6/F13 缩窗）并顺路清扫
@@ -3186,10 +3228,13 @@ function compactCompletionObjectCurrent(row: TeamMember, target: CompactObject, 
     && operationId !== "" && markedAt > 0;
 }
 
-function compactTargetChanged(key: string, sessionId: string, currentSessionId: string): ToolError {
+function compactTargetChanged(target: CompactObject, row: TeamMember): ToolError {
+  const sameSession = target.sessionId === row.sessionId;
   return new ToolError({
-    error: "compact_target_changed", name: key, sessionId, currentSessionId,
-    message: `member "${key}" changed session while preparing the compact (expected "${sessionId}", current "${currentSessionId}"); the replacement was not compacted, cleared or notified`,
+    error: "compact_target_changed", name: target.key, sessionId: target.sessionId, currentSessionId: row.sessionId,
+    message: sameSession
+      ? `member "${target.key}" was re-supplied in the same session while preparing the compact; write a fresh checkpoint for the current supply and retry (the previous supply was not compacted, cleared or notified)`
+      : `member "${target.key}" changed session while preparing the compact (expected "${target.sessionId}", current "${row.sessionId}"); the replacement was not compacted, cleared or notified`,
   });
 }
 
@@ -3207,7 +3252,7 @@ async function requireCompactObjectLocked(
   await requireCurrentMember(stateRoot, team, me, connectionKey, "xc_team.compact");
   const row = team.members.find((entry) => entry.key === target.key);
   if (row === undefined) throw new ToolError({ error: "unknown_member", name: target.key, message: `member "${target.key}" left the team while preparing the compact` });
-  if (row.sessionId !== target.sessionId) throw compactTargetChanged(target.key, target.sessionId, row.sessionId);
+  if (!compactObjectMatches(row, target)) throw compactTargetChanged(target, row);
   const state = memberState(row);
   if (state === "removed") throw new ToolError({ error: "member_removed", name: target.key, message: `member "${target.key}" was removed while preparing the compact` });
   if (state === "provisioning" || state === "failed") throw new ToolError({ error: "member_provisioning", name: target.key, memberState: state, message: `member "${target.key}" is ${state}; retry after provisioning settles` });
@@ -3380,6 +3425,12 @@ export async function handleTeamCompact(
     //      与 xc_overview status/handoff 展示的检查点年龄同一真源。目录里最新一份不
     //      属于当前会话时，向前找更旧但仍在新鲜窗内的一份；都没有则走既有
     //      checkpoint_required 路径。force 可跳过，但不得引用归属不符的检查点路径）----
+    // Freeze every object field before the first checkpoint lookup. The locked
+    // mark revalidates this snapshot rather than adopting a replacement supply.
+    const target: CompactObject = {
+      key, sessionId: member.sessionId, joinedAt: member.joinedAt,
+      provisionedAt: member.provisionedAt, provisionAttemptId: member.provisionAttemptId,
+    };
     const maxAgeMinutes = compactCheckpointMaxAgeMinutes(env);
     const candidates = await listCheckpoints(stateRoot, key, now, {
       currentSessionId: member.sessionId,
@@ -3414,7 +3465,7 @@ export async function handleTeamCompact(
         `主控 ${me.agentKey} 要求你立刻执行 xc_team({action:"checkpoint", note:"<当前进度与下一步>"}) 落一份新检查点。\n`
         + `背景：主控准备压缩你的上下文（xc_team compact）。压缩说明将按：${instructions}\n`
         + "落完检查点后保持空闲、不要领取新任务；主控看到你回到空闲后会压缩你的上下文，完成后会再通知你。";
-      const target: CompactObject = { key, sessionId: member.sessionId };
+      // No checkpoint instruction may outlive the exact preflight supply.
       const message = createMessage(me.agentKey, key, wakeText, { deliveryClaimedAt: now });
       await withTeamLock(stateRoot, me.teamId, async () => {
         const lockedTeam = await readTeam(stateRoot, me.teamId);
@@ -3433,6 +3484,7 @@ export async function handleTeamCompact(
           toSessionId: target.sessionId,
           workspace,
           reason: "compact-checkpoint",
+          compactTarget: target,
           receiptIds: [message.id],
           ticket: wakeText,
           env,
@@ -3489,8 +3541,42 @@ export async function handleTeamCompact(
     } catch {
       baselineUnreadIds = new Set<string>(); // 读失败按空基线（宁多补醒一次，不漏）
     }
-    const target: CompactObject = { key, sessionId: member.sessionId };
     const operationId = randomUUID();
+    let resumePendingAuditWarning: string | undefined;
+    const recordResumePendingBeforeClear = async (): Promise<void> => {
+      let messageIds: string[] | null = null;
+      try {
+        messageIds = (await readUnreadMailbox(stateRoot, me.teamId, key))
+          .map((message) => message.id)
+          .filter((id) => !baselineUnreadIds.has(id));
+      } catch (error) {
+        resumePendingAuditWarning = `补醒前未能读取窗口消息：${String(error instanceof Error ? error.message : error)}；仍记录待补醒操作，需拉取邮箱核对。`;
+      }
+      try {
+        // This record precedes mark clearing, so a crash before catch-up wake
+        // still leaves the operation identity, target and unread baseline observable.
+        await logEngineEvent(stateRoot, {
+          event: "member-compact-resume-pending", teamId: me.teamId, to: key,
+          sessionId: target.sessionId, compactOperationId: operationId,
+          messageIds, baselineUnreadIds: [...baselineUnreadIds], compactTarget: target,
+        });
+      } catch (error) {
+        resumePendingAuditWarning = `压缩补醒义务未能写入审计：${String(error instanceof Error ? error.message : error)}；若进程中断，只能通过邮箱未读恢复。`;
+      }
+    };
+    const finishResumeRecovery = async (
+      result: CompactCatchUpResult | undefined,
+      objectCheck: "current" | "changed" | "unknown",
+    ): Promise<void> => {
+      await logEngineEvent(stateRoot, {
+        event: "member-compact-resume-finished", teamId: me.teamId, to: key,
+        sessionId: target.sessionId, compactOperationId: operationId,
+        messageIds: result?.messageIds ?? [], wakeAttempted: result !== undefined && result.messageIds.length > 0,
+        delivered: result?.delivered ?? "mailbox", objectCheck,
+        ...(result?.residualMarkClear !== undefined ? { residualMarkClear: result.residualMarkClear } : {}),
+        ...(result?.warning !== undefined ? { warning: result.warning } : {}),
+      });
+    };
     let markedAt = 0;
     let objectChanged = false;
     let operationSnapshot: { operationId: string; markedAt: number } | undefined;
@@ -3522,11 +3608,6 @@ export async function handleTeamCompact(
           markedAt = Date.now();
           row.compactInProgressAt = markedAt;
           row.compactOperationId = operationId;
-          // Bind the post-clear notice/catch-up checks to this exact supplied
-          // member row. A same-key same-sid reprovision changes these fields.
-          target.joinedAt = row.joinedAt;
-          target.provisionedAt = row.provisionedAt;
-          target.provisionAttemptId = row.provisionAttemptId;
           await writeTeam(stateRoot, marked);
         });
         try {
@@ -3537,6 +3618,7 @@ export async function handleTeamCompact(
             instructions,
           });
         } finally {
+          await recordResumePendingBeforeClear();
           // 无论成功失败都解除（G-26 契约；标记清除即唤醒路径恢复放行）。
           // 评审 F5：清标记须**自兜错**——这把团队锁一旦抛（15s 等待耗尽/磁盘错误），
           // 不得顶替 compactMemberSession 的真实结果被外层报成 compact_failed；
@@ -3598,12 +3680,15 @@ export async function handleTeamCompact(
           ? "changed"
           : await compactObjectStatus(stateRoot, me.teamId, target, operation.operationId, operation.markedAt, true);
       objectChanged = objectCheck === "changed";
+      let catchUpResult: Awaited<ReturnType<typeof catchUpWakeAfterCompact>>;
       if (objectCheck === "current") {
-        await catchUpWakeAfterCompact(
+        catchUpResult = await catchUpWakeAfterCompact(
           stateRoot, me.teamId, target.key, target.sessionId, workspace, env, baselineUnreadIds,
           new Set<string>(), "已失败（详情见主控的 compact 回执）", me.agentKey,
+          target, { operationId, markedAt }, clearFailed,
         );
       }
+      await finishResumeRecovery(catchUpResult, objectCheck);
       const detail = String(err instanceof Error ? err.message : err);
       await logEngineEvent(stateRoot, {
       event: "member-compact-failed",
@@ -3612,6 +3697,7 @@ export async function handleTeamCompact(
       sessionId: target.sessionId,
       compactOperationId: operationId,
       objectChanged,
+        ...(catchUpResult !== undefined ? { catchUpWake: catchUpResult } : {}),
         by: me.agentKey,
         error: detail.slice(0, 500),
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
@@ -3624,9 +3710,12 @@ export async function handleTeamCompact(
         sessionId: target.sessionId,
         compactOperationId: operationId,
         objectChanged,
+        ...(catchUpResult !== undefined ? { catchUpWake: catchUpResult } : {}),
         detail: detail.slice(0, 500),
         message: `compaction of member "${key}" failed: ${detail}`
-          + (clearFailed ? "；清标记失败" + (objectCheck === "unknown" ? "，且无法核对对象" : objectCheck === "current" ? "，但核对确认对象未变" : "") : ""),
+          + (clearFailed ? "；清标记失败" + (objectCheck === "unknown" ? "，且无法核对对象" : objectCheck === "current" ? "，但核对确认对象未变" : "") : "")
+          + (catchUpResult?.warning !== undefined ? `；${catchUpResult.warning}` : "")
+          + (resumePendingAuditWarning !== undefined ? `；${resumePendingAuditWarning}` : ""),
       });
     }
 
@@ -3635,57 +3724,17 @@ export async function handleTeamCompact(
       outcome.preCompactTokenCount !== undefined && outcome.postCompactTokenCount !== undefined
         ? `${outcome.preCompactTokenCount} → ${outcome.postCompactTokenCount}`
         : "unknown";
-    const noticeText =
-      `你的上下文已被主控 ${me.agentKey} 于 ${new Date(now).toISOString()} 压缩（xc_team compact，`
-      + `${args.force === true ? "force" : "有新检查点"}）。`
-      + `token ${tokensSummary}。`
-      // force 跳过闸时，通知按检查点归属如实说明；归属不符或无法确认时不引用路径。
-      + (checkpointPath !== undefined
-        ? `最新检查点：${checkpointPath}。下一回合先读该检查点再继续（xc_read({scope:"handoff"}) 亦可）。`
-        : checkpointOwnership === "mismatch"
-          ? `最新检查点：磁盘上有检查点，但不属于当前会话，本次 force 未依据它。下一回合先查收邮箱未读并按任务板续作（接手包 xc_read({scope:"handoff"}) 亦可）。`
-          : checkpointOwnership === "unknown"
-            ? `最新检查点：磁盘上有检查点，但归属无法确认，本次 force 未依据它。下一回合先查收邮箱未读并按任务板续作（接手包 xc_read({scope:"handoff"}) 亦可）。`
-            : `最新检查点：无（本次 force 未依据检查点）。下一回合先查收邮箱未读并按任务板续作（接手包 xc_read({scope:"handoff"}) 亦可）。`)
-      + "邮箱里的未读照常处理。";
-    const notice = createMessage(me.agentKey, key, noticeText, { deliveryClaimedAt: now });
-    const warnings: string[] = [];
+    // Completion is pull-only: the compact result, token counts and operation
+    // identity are returned below; no mailbox write can lose that committed fact.
+    const warnings: string[] = resumePendingAuditWarning !== undefined ? [resumePendingAuditWarning] : [];
     let objectCheck: "current" | "changed" | "unknown" = "current";
     const operation = operationSnapshot;
     if (clearFailed) {
       objectCheck = await compactObjectStatus(stateRoot, me.teamId, target, operationId, markedAt, false);
       objectChanged = objectCheck === "changed";
     }
-    let noticeMessageId: string | undefined;
-    try {
-      await withTeamLock(stateRoot, me.teamId, async () => {
-        if (objectCheck === "unknown") return;
-        const current = await readTeam(stateRoot, me.teamId);
-        const row = current?.members.find((entry) => entry.key === target.key);
-        if (clearFailed) {
-          if (row === undefined || !compactObjectMatches(row, target) || memberState(row) === "removed") {
-            objectChanged = true;
-            return;
-          }
-        } else if (operation === undefined || row === undefined
-          || !compactCompletionObjectCurrent(row, target, operation.operationId, operation.markedAt)) {
-          objectChanged = true;
-          return;
-        }
-        await appendMailboxLocked(stateRoot, me.teamId, target.key, notice);
-        noticeMessageId = notice.id;
-      });
-    } catch (error) {
-      if (!(error instanceof LockBusyError)) throw error;
-      warnings.push("完成通知没能写进成员邮箱：团队锁被占用；锁释放后不会自动补写，成员不会自动得知，主控需自行告知或等下次唤醒。");
-      await logEngineEvent(stateRoot, {
-        event: "mailbox-notice-append-failed", teamId: me.teamId, to: key,
-        kind: "compact-completion-notice", error: String(error.message),
-      });
-    }
-    // 评审 F7 成功路径补偿：压缩窗口内到达的消息（不含刚投的通知本身——契约是不唤醒
-    // 投递）补发一次唤醒，成员不再带未读闲置。通知写入失败时不得虚构 noticeMessageId。
-    // 正常路径恢复通知锁内、补醒前两道复核；清标失败路径按标记可能残留复核供给身份。
+    // Catch up only the pre-existing unread baseline. Completion itself is
+    // returned to the lead, not appended to the member's mailbox.
     const recheckOperation = clearFailed ? { operationId, markedAt } : operation;
     if (!objectChanged && recheckOperation !== undefined) {
       objectCheck = await compactObjectStatus(
@@ -3697,44 +3746,38 @@ export async function handleTeamCompact(
     let catchUpSummary = "";
     if (objectCheck === "unknown") {
       warnings.push((clearFailed ? "清标记失败，且无法核对对象：" : "无法核对对象：")
-        + "未补唤醒；"
-        + (noticeMessageId === undefined ? "未写完成通知；" : "完成通知已写入，但无法复核其后对象是否变化；")
-        + "请主控核对成员行后再处理。");
+        + "未补唤醒；完成状态由 compact 回执拉取。请主控核对成员行后再处理。");
     } else if (objectChanged) {
       warnings.push(`压缩对象 ${target.key}@${target.sessionId} 在完成前已换人；未清新持有者标记、未向其投递旧对象通知或补唤醒。压缩结果仍属于原会话 ${target.sessionId}。`);
     } else {
-      if (clearFailed) {
-        warnings.push(`压缩已完成，但清标记失败；标记残留在成员 ${target.key} 行上，唤醒路径需等陈旧窗才放行。`);
-      }
       const catchUp = await catchUpWakeAfterCompact(
         stateRoot, me.teamId, target.key, target.sessionId, workspace, env, baselineUnreadIds,
-        new Set(noticeMessageId === undefined ? [] : [noticeMessageId]),
+        new Set<string>(),
         args.force === true ? "已完成（force，无新鲜检查点依据）" : "已完成",
-        me.agentKey,
+        me.agentKey, target, { operationId, markedAt }, clearFailed,
       );
       catchUpResult = catchUp;
       if (catchUp?.warning !== undefined) {
         warnings.push(catchUp.warning);
-        catchUpSummary = " Catch-up wake was not sent after compaction (no automatic retry; see warnings).";
+        catchUpSummary = ` Catch-up wake (${catchUp.delivered}) for ${catchUp.messageIds.length} message(s); see warnings.`;
       }
-      if (catchUp !== undefined && catchUp.warning === undefined) {
+      if (catchUp !== undefined && catchUp.warning === undefined && catchUp.messageIds.length > 0) {
         warnings.push(`Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).`);
         catchUpSummary = ` Catch-up wake (${catchUp.delivered}) sent for ${catchUp.messageIds.length} message(s) that arrived during the compact window (scene compact-resume).`;
       }
     }
-    const noticeSummary = noticeMessageId === undefined
-      ? objectCheck === "unknown"
-        ? "; completion notice was not written because the compact object could not be rechecked"
-        : objectChanged
-          ? "; completion notice was not written because the original compact object changed"
-          : "; completion notice was not written because the team lock was busy (no automatic retry; the lead must tell the member or wait for the next wake)"
-      : "; notice left in its mailbox (no wake)";
+    if (clearFailed && objectCheck === "current" && catchUpResult !== undefined) {
+      warnings.push(catchUpResult.residualMarkClear === "cleared"
+        ? "压缩已完成，但首次清标记失败；本次残留标记已解除。"
+        : "压缩已完成，但首次清标记失败；本次残留标记仍未解除，需拉取邮箱或等标记陈旧。");
+    }
+    await finishResumeRecovery(catchUpResult, objectCheck);
+    const noticeSummary = "; completion status is pull-only (no completion mailbox notice)";
     const clearFailureSummary = clearFailed
       ? objectCheck === "unknown"
-        ? " 清标记失败，且无法核对对象；未补唤醒。"
-          + (noticeMessageId === undefined ? "未写完成通知。" : "完成通知已写入，但无法复核其后对象是否变化。")
+        ? " 清标记失败，且无法核对对象；未补醒；完成状态由回执拉取。"
         : objectCheck === "current"
-          ? ` 已完成，但清标记失败，标记残留在成员行上；${noticeMessageId === undefined ? "完成通知未写入" : "完成通知已写入"}，${catchUpResult === undefined ? "未发起补醒" : `补醒已发起（${catchUpResult.delivered}）`}；唤醒路径需等陈旧窗才放行。`
+          ? ` 已完成，但首次清标记失败；${catchUpResult?.residualMarkClear === "cleared" ? "本次残留标记已解除" : "本次残留标记仍未解除"}，${catchUpResult === undefined || catchUpResult.messageIds.length === 0 ? "未发起补醒" : `补醒结果（${catchUpResult.delivered}）`}。`
           : " 清标记失败；核对确认对象已变。"
       : "";
     await logEngineEvent(stateRoot, {
@@ -3778,7 +3821,7 @@ export async function handleTeamCompact(
         ...(checkpointPath !== undefined ? { checkpointPath } : {}),
         checkpointOwnership,
         ...(args.force === true ? { force: true } : {}),
-        ...(noticeMessageId !== undefined ? { noticeMessageId } : {}),
+        noticeDelivery: "pull" as const,
         ...(catchUpResult !== undefined ? { catchUpWake: catchUpResult } : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
         durationMs: outcome.durationMs,
@@ -3870,7 +3913,7 @@ export function registerTeamTools(
     "idle reports idleness to the lead; cancel cancels a task (lead or creator), and cancelling an already-cancelled task reissues any missing manual or dependency-deadlock receipts; unblock restores a blocked task: when the member has executing tasks it defaults to claimed and queues behind them (the member may explicitly xc_report(in_progress) to run in parallel; lead/creator/claimant); otherwise it returns to the preBlocked status, with an unblock-notice to the claimant; a committed board change whose notice fails returns notice_delivery_failed; " +
     "checkpoint writes the 7-section handoff checkpoint to .crosschat/checkpoints/<you>/<ISO>.md server-side (keeps the newest 20 per member; note goes into section 7; capacity is fully sampled without writing its cache), plus an optional section 8 with read-only worktree branch/commit and current-directory uncommitted counts for git workspaces (the persisted checkpoint does not list file paths or run a repository-wide stash listing; the handoff view may show paths); this display is not a clean-or-safe guarantee, and path names come from version-control status without file contents; " +
     "there is no PreCompact hook on this platform, so use it before accepting compression or handing over; " +
-    "compact (lead only, v0.10.1) compacts an idle engine member's context via a transient app-server (session/resume + session/compact): gates run in order not_lead/unknown_member/self_not_allowed/member_removed/interactive_unsupported (state=provisioning/failed reports member_provisioning instead)/compact_opted_out/member_busy/checkpoint_required (a fresh checkpoint within XC_COMPACT_CHECKPOINT_MAX_AGE_MIN, default 30 min, else a wake asking the member to run xc_team checkpoint first — force:true skips this gate)/compact_failed; success returns pre/post token counts and the checkpoint path used, the member gets a mailbox notice (no wake) and a catch-up wake (scene compact-resume) for messages that arrived during the compact window.";
+    "compact (lead only, v0.10.13) compacts an idle engine member's context via a transient app-server (session/resume + session/compact): gates run in order not_lead/unknown_member/self_not_allowed/member_removed/interactive_unsupported (state=provisioning/failed reports member_provisioning instead)/compact_opted_out/member_busy/checkpoint_required (a fresh checkpoint within XC_COMPACT_CHECKPOINT_MAX_AGE_MIN, default 30 min, else a wake asking the member to run xc_team checkpoint first — force:true skips this gate)/compact_failed. The target key, session, join time and supply identity are frozen before checkpoint sampling and revalidated before marking; replacement sessions or supply generations are never compacted or woken with the old instruction. Success returns committed pre/post token counts, the checkpoint path used and compactOperationId; completion status is pull-only (noticeDelivery:pull, no completion mailbox write or wake). Only when new unread mail arrived during the compact window does a best-effort catch-up wake (scene compact-resume) run; object changes, wake gates and capacity can reduce it to mailbox delivery, and warnings disclose why. Before that catch-up, a failed clear is retried only for the same operation id, supply identity and session; other operations' marks are never cleared.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>
     handleTeam(deps, args as unknown as TeamActionArgs, connectionKeyOf(extra));
   server.tool("xc_team", description, TeamShape, handler);

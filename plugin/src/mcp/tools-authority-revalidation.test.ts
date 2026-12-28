@@ -251,9 +251,9 @@ describe('compact object revalidation', () => {
     });
     const response = await callToolWithWire(lead, 'xc_team', { action: 'compact', name: 'member', force: true });
     expect(response.result.isError).toBeFalsy();
-    expect(toolPayload(response.result)).toMatchObject({ sessionId: 'sid-member', noticeMessageId: expect.any(String) });
+    expect(toolPayload(response.result)).toMatchObject({ sessionId: 'sid-member', noticeDelivery: 'pull' });
     expect((await readTeam(stateRoot, 'default'))!.members.find((entry) => entry.key === 'member')!.compactInProgressAt).toBeUndefined();
-    expect(await readMailbox(stateRoot, 'default', 'member')).toHaveLength(2);
+    expect(await readMailbox(stateRoot, 'default', 'member')).toHaveLength(1);
     expect(effects.wake).toHaveBeenCalledWith(expect.objectContaining({ toSessionId: 'sid-member', reason: 'compact-resume' }));
   });
 

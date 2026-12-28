@@ -461,8 +461,8 @@ describe('v0.10.4 L2：Client 调 xc_relay 走 interactive-lead 消息过滤（B
   });
 });
 
-describe('v0.10.4 L2：主控通知双态——idle 尝试唤醒 / busy 只落邮箱（B4）', () => {
-  it('client-lead-notice-idle-wakes-and-busy-mailboxes-only', async () => {
+describe('non-creator lead task observation', () => {
+  it('never wakes or writes the lead mailbox for an urgent report', async () => {
     await seedTeam([{ key: 'a', sid: 'sess_a' }, { key: 'b', sid: 'sess_b' }, { key: 'c', sid: 'sess_c' }]);
     const core = createToolCore(deps());
     identityStore.bind('conn-a', { sessionKey: 'xc:default:a', teamId: 'default', name: 'a', agentKey: 'a', sessionId: 'sess_a', role: 'peer', boundAt: 1 });
@@ -473,19 +473,14 @@ describe('v0.10.4 L2：主控通知双态——idle 尝试唤醒 / busy 只落�
     const claimed = await core.xc_claim({ taskId }, 'conn-b');
     const attemptId = payloadOf(claimed)['attemptId'] as string;
 
-    // ① 主控 idle：urgent 回执 → lead 通知尝试唤醒主控（成员回执通知源；创建者 c
-    // 是交互式非主控成员，默认闸关——其回执唤醒被挡属既有语义，不在本格范围）。
+    // The non-creator lead is read-only task observation, never an extra wake target.
     bindStdioAs('b', 'sess_b');
     let client = await connectClient();
     const idleReport = await call(client, 'xc_report', { taskId, attemptId, status: 'in_progress', result: '半截发现', urgent: true });
     expect(idleReport['isError']).toBeUndefined();
-    expect(spawnCalls.map((entry) => entry.sessionId)).toEqual(['sess_a']);
-    const leadNotice = (await readMailbox(stateRoot, 'default', 'a'))[0];
-    expect(leadNotice?.urgent).toBe(true);
-    expect(leadNotice?.content).toContain('半截发现');
+    expect(spawnCalls.map((entry) => entry.sessionId)).toEqual([]);
+    expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(0);
 
-    // ② 主控 busy：同一通知源只落邮箱（带补醒标记），不再对 lead 发起唤醒。
-    // 先把 t1 报成终态（b 才能认领第二张票），再把主控标成回合进行中。
     await core.xc_report({ taskId, attemptId, status: 'failed', error: '收尾' }, 'conn-b');
     const busyTs = Date.now();
     await writeSession(stateRoot, { sessionId: 'sess_a', cwd: workDir, startedAt: 1, lastSeen: busyTs, liveness: 'running', livenessTs: busyTs });
@@ -495,13 +490,9 @@ describe('v0.10.4 L2：主控通知双态——idle 尝试唤醒 / busy 只落�
     client = await connectClient();
     const busyReport = await call(client, 'xc_report', { taskId: taskId2, attemptId: payloadOf(claimed2)['attemptId'] as string, status: 'in_progress', result: '忙时通知', urgent: true });
     expect(busyReport['isError']).toBeUndefined();
-    const leadWakeCalls = spawnCalls.filter((entry) => entry.sessionId === 'sess_a');
-    expect(leadWakeCalls).toHaveLength(1); // 只有 idle 那次；busy 态零新增
-    const busyNotice = (await readMailbox(stateRoot, 'default', 'a')).find((m) => m.content.includes('忙时通知'));
-    expect(busyNotice?.urgent).toBe(true);
-    expect(busyNotice?.content).toContain('wakeDeferred:"recipient-turn-running"');
-    const deferred = events().filter((e) => e['event'] === 'report-urgent-deferred' && e['target'] === 'lead-notice');
-    expect(deferred.length).toBeGreaterThanOrEqual(1);
+    expect(spawnCalls.filter((entry) => entry.sessionId === 'sess_a')).toHaveLength(0);
+    expect(await readMailbox(stateRoot, 'default', 'a')).toHaveLength(0);
+    expect(events().filter((e) => e['event'] === 'report-urgent-deferred' && e['target'] === 'lead-notice')).toHaveLength(0);
   });
 
   it('client-dispatch-spawn-failure-alarm-wakes-idle-lead-and-defers-when-busy', async () => {

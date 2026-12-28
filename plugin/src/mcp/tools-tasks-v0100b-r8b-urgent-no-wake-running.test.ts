@@ -200,7 +200,7 @@ describe("v0.10.0 R8 补充：紧急回单不拉进行中的主控", () => {
     expect(text).not.toContain("回合进行中");
   });
 
-  it("③ 创建者不是 lead：进行中的 lead 不被唤醒，通知带同一待补醒标记 + to=lead 的 deferred 审计", async () => {
+  it("non-creator lead: a busy lead gets no mailbox notice, wake, or deferred audit", async () => {
     await register("conn-c", "c", "sess-c"); // 派单方（创建者，非 lead）
     attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: true });
     const dispatched = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-c");
@@ -214,26 +214,16 @@ describe("v0.10.0 R8 补充：紧急回单不拉进行中的主控", () => {
 
     const res = await core.xc_report({ taskId, attemptId, status: "in_progress", urgent: true }, "conn-b");
 
-    // 只唤醒创建者 c（lead a 不被唤醒——通知路径本来就不唤醒）。
+    // Even a busy non-creator lead gets no message or deferred wake obligation.
     expect(attemptWakeMock).toHaveBeenCalledTimes(1);
     expect((attemptWakeMock.mock.calls[0]![0] as Record<string, unknown>)["toAgentKey"]).toBe("c");
-    // lead a 的通知消息带同一个待补醒标记。
-    const leadBox = await readMailbox(stateRoot, DEFAULT_TEAM_ID, "a");
-    expect(leadBox.length).toBe(1);
-    expect(leadBox[0]!.urgent).toBe(true);
-    expect(leadBox[0]!.content).toContain(`wakeDeferred:"${RECIPIENT_TURN_RUNNING}"`);
-    // 审计：report-urgent 的 woke=true（创建者唤醒成功）+ leadDeferred 标记；
-    // report-urgent-deferred 落 to=lead 一条（target=lead-notice）。
+    expect(await readMailbox(stateRoot, DEFAULT_TEAM_ID, "a")).toHaveLength(0);
     const events = await engineEvents();
     const urgent = events.find((e) => e["event"] === "report-urgent")!;
     expect(urgent["woke"]).toBe(true);
-    expect(urgent["leadNotified"]).toBe(true);
-    expect(urgent["leadDeferred"]).toBe(true);
-    const leadDeferred = events.find((e) => e["event"] === "report-urgent-deferred" && e["to"] === "a")!;
-    expect(leadDeferred["from"]).toBe("b");
-    expect(leadDeferred["target"]).toBe("lead-notice");
-    expect(leadDeferred["reason"]).toBe(RECIPIENT_TURN_RUNNING);
-    // 调用方回执：创建者唤醒成功 → 不写「回合进行中」。
+    expect(urgent["leadNotified"]).toBeUndefined();
+    expect(urgent["leadDeferred"]).toBeUndefined();
+    expect(events.some((e) => e["event"] === "report-urgent-deferred" && e["to"] === "a")).toBe(false);
     expect(textOf(res)).not.toContain("收方回合进行中");
   });
 
@@ -248,9 +238,7 @@ describe("v0.10.0 R8 补充：紧急回单不拉进行中的主控", () => {
     attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: true });
 
     await core.xc_report({ taskId, attemptId, status: "in_progress", urgent: true }, "conn-b");
-    const leadBox = await readMailbox(stateRoot, DEFAULT_TEAM_ID, "a");
-    expect(leadBox.length).toBe(1);
-    expect(leadBox[0]!.content).not.toContain("wakeDeferred");
+    expect(await readMailbox(stateRoot, DEFAULT_TEAM_ID, "a")).toHaveLength(0);
     const events = await engineEvents();
     expect(events.some((e) => e["event"] === "report-urgent-deferred")).toBe(false);
     expect(events.find((e) => e["event"] === "report-urgent")!["leadDeferred"]).toBeUndefined();

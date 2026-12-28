@@ -654,16 +654,14 @@ describe("v0.10.13：compact 对检查点归属的独立核验", () => {
     {
       ownership: "mismatch",
       oldSessionId: "sess_m1",
-      notice: "最新检查点：磁盘上有检查点，但不属于当前会话，本次 force 未依据它。",
       receipt: "; checkpoint on disk not used (force: ownership mismatch)",
     },
     {
       ownership: "unknown",
       oldSessionId: null,
-      notice: "最新检查点：磁盘上有检查点，但归属无法确认，本次 force 未依据它。",
       receipt: "; checkpoint on disk not used (force: ownership unknown)",
     },
-  ])("force:true 跳过归属闸时如实说明 $ownership 检查点且不引用其路径", async ({ ownership, oldSessionId, notice, receipt }) => {
+  ])("force:true 跳过归属闸时如实说明 $ownership 检查点且不引用其路径", async ({ ownership, oldSessionId, receipt }) => {
     const started = NOW() - 2 * MIN;
     await switchMemberToNewSession("m1", "sess_new_holder", started);
     const oldPath = await seedOwnedCheckpoint("m1", { createdAt: NOW() - MIN, sessionId: oldSessionId });
@@ -677,11 +675,8 @@ describe("v0.10.13：compact 对检查点归属的独立核验", () => {
     expect(resultText).not.toContain(oldPath);
     expect(resultText).not.toContain("no checkpoint on disk (force)");
     const mail = await mailboxOf("m1");
-    expect(mail).toHaveLength(1);
-    expect(mail[0]!.content).toContain(notice);
-    expect(mail[0]!.content).toContain("下一回合先查收邮箱未读并按任务板续作");
-    expect(mail[0]!.content).not.toContain(oldPath);
-    expect(mail[0]!.content).not.toContain("先读该检查点");
+    expect(mail).toHaveLength(0);
+    expect(payload["noticeDelivery"]).toBe("pull");
     const compacted = auditOf(await auditEvents(), "member-compacted");
     expect(compacted).toHaveLength(1);
     expect(compacted[0]).toMatchObject({ checkpointOwnership: ownership, force: true });
@@ -724,15 +719,10 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
       checkpointPath, operationId: "cmp_test1",
     });
     expect(events[0]["force"]).toBeUndefined();
-    // 不唤醒的通知：邮箱恰 1 条、attemptWake 未被调（窗口内无新消息 → 也无补唤醒）
+    // Completion is pull-only: no mailbox write and no wake without new unread mail.
     expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
-    const mail = await mailboxOf("m1");
-    expect(mail).toHaveLength(1);
-    expect(mail[0]!.from).toBe("ldr1");
-    expect(mail[0]!.content).toContain("40000");
-    expect(mail[0]!.content).toContain("9000");
-    expect(mail[0]!.content).toContain(checkpointPath);
-    expect(mail[0]!.content).toContain("先读该检查点");
+    expect(await mailboxOf("m1")).toHaveLength(0);
+    expect(payload["noticeDelivery"]).toBe("pull");
     // 互斥/标记解除：成员行无 compactInProgressAt（评审 F1：字段为置位时刻）
     const team = (await readTeam(stateRoot, "default"))!;
     expect(team.members.find((m) => m.key === "m1")!.compactInProgressAt).toBeUndefined();
@@ -768,7 +758,7 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     const { payload } = await compact("m1");
     expect(payload["error"]).toBeUndefined();
     expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
-    expect(payload["catchUpWake"]).toBeUndefined();
+    expect(payload["catchUpWake"]).toMatchObject({ messageIds: [], delivered: "mailbox", residualMarkClear: "not-needed" });
   });
 
   it.each([
@@ -785,7 +775,7 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     expect(result.isError).toBeFalsy();
     expect(payload["warnings"]).toEqual([expect.stringContaining(expected)]);
     expect(payload["catchUpWake"]).toMatchObject({ delivered: "mailbox" });
-    expect(String(result.content[0]?.text)).toContain("Catch-up wake was not sent after compaction (no automatic retry; see warnings).");
+    expect(String(result.content[0]?.text)).toContain("Catch-up wake (mailbox) for 1 message(s); see warnings.");
   });
 
   it("9. force 成功路径（检查点超龄）→ 协议被调、说明带 force 前缀、审计记 force:true、邮箱收通知且 attemptWake 不被调（F23）", async () => {
@@ -802,12 +792,9 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     const events = auditOf(await auditEvents(), "member-compacted");
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ name: "m1", by: "ldr1", force: true });
-    // F23：通知照投（force 分支文案）、attemptWake 未被调、标记解除
-    const mail = await mailboxOf("m1");
-    expect(mail).toHaveLength(1);
-    expect(mail[0]!.content).toContain("force");
-    expect(mail[0]!.content).toContain("500");
-    expect(mail[0]!.content).toContain("60");
+    // Force completion is also pull-only and leaves the mailbox untouched.
+    expect(await mailboxOf("m1")).toHaveLength(0);
+    expect(payload["noticeDelivery"]).toBe("pull");
     expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
     const team = (await readTeam(stateRoot, "default"))!;
     expect(team.members.find((m) => m.key === "m1")!.compactInProgressAt).toBeUndefined();
@@ -821,11 +808,8 @@ describe("v0.10.1 G-26：成功路径（协议、审计、不唤醒通知、互�
     expect(payload).toMatchObject({ checkpointOwnership: "none", force: true });
     expect(payload["checkpointPath"]).toBeUndefined();
     expect(String(result.content[0]?.text)).toContain("; no checkpoint on disk (force)");
-    const mail = await mailboxOf("m1");
-    expect(mail).toHaveLength(1);
-    expect(mail[0]!.content).toContain("最新检查点：无（本次 force 未依据检查点）。");
-    expect(mail[0]!.content).not.toContain("先读该检查点");
-    expect(mail[0]!.content).toContain("任务板");
+    expect(await mailboxOf("m1")).toHaveLength(0);
+    expect(payload["noticeDelivery"]).toBe("pull");
     expect(vi.mocked(attemptWake)).not.toHaveBeenCalled();
   });
 });
@@ -1014,8 +998,7 @@ describe("v0.10.1 G-26：并发与互斥（评审 F6/F12/F24/F14/F5/F1）", () =
       expect(payload).toMatchObject({ name: "m1", preCompactTokenCount: 7, postCompactTokenCount: 3 });
       expect(payload["error"]).toBeUndefined();
       expect(payload["warnings"]).toEqual([
-        "完成通知没能写进成员邮箱：团队锁被占用；锁释放后不会自动补写，成员不会自动得知，主控需自行告知或等下次唤醒。",
-        "清标记失败，且无法核对对象：未补唤醒；未写完成通知；请主控核对成员行后再处理。",
+        "清标记失败，且无法核对对象：未补唤醒；完成状态由 compact 回执拉取。请主控核对成员行后再处理。",
       ]);
       expect(payload["noticeMessageId"]).toBeUndefined();
       // 失败事实留痕
@@ -1024,8 +1007,7 @@ describe("v0.10.1 G-26：并发与互斥（评审 F6/F12/F24/F14/F5/F1）", () =
       expect(cleared[0]).toMatchObject({ name: "m1", by: "ldr1" });
       const noticeFailures = auditOf(await auditEvents(), "mailbox-notice-append-failed")
         .filter((event) => event["kind"] === "compact-completion-notice");
-      expect(noticeFailures).toHaveLength(1);
-      expect(noticeFailures[0]).toMatchObject({ teamId: "default", to: "m1", kind: "compact-completion-notice" });
+      expect(noticeFailures).toHaveLength(0);
       // 标记残留（诚实披露）：由新鲜窗 fail-open + 下次置位清扫 + 重供给复位兜底
       const team = (await readTeam(stateRoot, "default"))!;
       expect(team.members.find((m) => m.key === "m1")!.compactInProgressAt).toBeDefined();

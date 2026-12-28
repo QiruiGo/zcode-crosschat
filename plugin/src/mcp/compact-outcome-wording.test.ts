@@ -41,17 +41,11 @@ vi.mock("../core/lock.js", async (importOriginal) => {
   return {
     ...actual,
     withTeamLock: async (...args: Parameters<typeof actual.withTeamLock>) => {
-      if (wordingFault.protocolDone) {
+      if (wordingFault.protocolDone && wordingFault.mode !== "none") {
         wordingFault.callsAfterProtocol++;
         if (wordingFault.mode === "clear-notice-busy"
-          && (wordingFault.callsAfterProtocol === 1 || wordingFault.callsAfterProtocol === 3)) {
-          throw new LockBusyError("injected-wording-lock");
-        }
-      }
-      if (wordingFault.mode === "normal-recheck-busy") {
-        const mailbox = await readMailbox(stateRootRef!, "default", "worker");
-        if (mailbox.some((message) => message.content.includes("你的上下文已被主控"))) {
-          wordingFault.normalRecheckFailed = true;
+          || (wordingFault.mode === "normal-recheck-busy" && wordingFault.callsAfterProtocol >= 2)) {
+          if (wordingFault.mode === "normal-recheck-busy") wordingFault.normalRecheckFailed = true;
           throw new LockBusyError("injected-wording-lock");
         }
       }
@@ -110,14 +104,11 @@ describe("compact outcome wording", () => {
     expect(payload["objectChanged"]).toBe(false);
     expect(payload["noticeMessageId"]).toBeUndefined();
     expect(payload["warnings"]).toEqual([
-      "完成通知没能写进成员邮箱：团队锁被占用；锁释放后不会自动补写，成员不会自动得知，主控需自行告知或等下次唤醒。",
-      "压缩已完成，但清标记失败；标记残留在成员 worker 行上，唤醒路径需等陈旧窗才放行。",
-      "Catch-up wake (wake) sent for 1 message(s) that arrived during the compact window (scene compact-resume).",
+      "清标记失败，且无法核对对象：未补唤醒；完成状态由 compact 回执拉取。请主控核对成员行后再处理。",
     ]);
-    expect(text).toContain("完成通知未写入");
-    expect(text).toContain("补醒已发起（wake）");
-    expect(text).not.toContain("已照常写完成通知并补醒");
-    expect(attemptWake).toHaveBeenCalledTimes(1);
+    expect(text).toContain("completion status is pull-only");
+    expect(text).toContain("无法核对对象");
+    expect(attemptWake).not.toHaveBeenCalled();
     expect(await readMailbox(stateRoot, "default", "worker")).toHaveLength(1);
   });
 
@@ -127,13 +118,13 @@ describe("compact outcome wording", () => {
     expect(result.isError).toBeFalsy();
     expect(wordingFault.normalRecheckFailed).toBe(true);
     expect(payload["objectChanged"]).toBe(false);
-    expect(payload["noticeMessageId"]).toBeDefined();
+    expect(payload["noticeDelivery"]).toBe("pull");
     expect(payload["warnings"]).toEqual([
-      "无法核对对象：未补唤醒；完成通知已写入，但无法复核其后对象是否变化；请主控核对成员行后再处理。",
+      "无法核对对象：未补唤醒；完成状态由 compact 回执拉取。请主控核对成员行后再处理。",
     ]);
     expect(text).toContain("无法核对对象");
     expect(text).not.toContain("清标记失败");
     expect(attemptWake).not.toHaveBeenCalled();
-    expect(await readMailbox(stateRoot, "default", "worker")).toHaveLength(2);
+    expect(await readMailbox(stateRoot, "default", "worker")).toHaveLength(1);
   });
 });

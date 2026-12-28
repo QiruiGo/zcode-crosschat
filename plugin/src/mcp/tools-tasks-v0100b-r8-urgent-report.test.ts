@@ -190,7 +190,7 @@ describe("v0.10.0 R8：xc_report 插队回单（urgent）", () => {
     expect(payloadOf(res)["urgent"]).toBe(true);
   });
 
-  it("lead-notice-wake-three-sources：创建者不是 lead → lead 空闲通知尝试唤醒（含要点摘录）", async () => {
+  it("non-creator lead: only the creator receives the urgent receipt and wake", async () => {
     // 第三人 c 当派单方（非 lead：lead 是 founder a）。
     await register("conn-c", "c", "sess-c");
     attemptWakeMock.mockResolvedValue({ delivered: "wake", startConfirmed: true });
@@ -205,16 +205,11 @@ describe("v0.10.0 R8：xc_report 插队回单（urgent）", () => {
       "conn-b",
     );
 
-    // ① 创建者 c 与空闲 lead a 各尝试唤醒一次。
-    expect(attemptWakeMock).toHaveBeenCalledTimes(2);
-    expect(attemptWakeMock.mock.calls.map((call) => (call[0] as Record<string, unknown>)["toAgentKey"])).toEqual(["c", "a"]);
-    // ② lead a 邮箱落一条 urgent 通知，带要点摘录。
+    // The creator still gets the agreed receipt; the lead only has task-observation data.
+    expect(attemptWakeMock).toHaveBeenCalledTimes(1);
+    expect(attemptWakeMock.mock.calls.map((call) => (call[0] as Record<string, unknown>)["toAgentKey"])).toEqual(["c"]);
     const leadBox = await readMailbox(stateRoot, DEFAULT_TEAM_ID, "a");
-    expect(leadBox.length).toBe(1);
-    expect(leadBox[0]!.from).toBe("b");
-    expect(leadBox[0]!.urgent).toBe(true);
-    expect(leadBox[0]!.content).toContain("半截要点：先例在 src/x.ts:42");
-    expect(leadBox[0]!.content).not.toContain("未唤醒 lead");
+    expect(leadBox).toHaveLength(0);
     // ③ 创建者 c 收到 urgent 回执。
     const creatorBox = await readMailbox(stateRoot, DEFAULT_TEAM_ID, "c");
     expect(creatorBox.length).toBe(1);
@@ -222,7 +217,7 @@ describe("v0.10.0 R8：xc_report 插队回单（urgent）", () => {
     // ④ 审计留痕 leadNotified。
     const urgentEvent = (await engineEvents()).find((e) => e["event"] === "report-urgent");
     expect(urgentEvent!["to"]).toBe("c");
-    expect(urgentEvent!["leadNotified"]).toBe(true);
+    expect(urgentEvent!["leadNotified"]).toBeUndefined();
   });
 
   it("urgent blocked（另一种半截态）→ 同样建 urgent 回执 + urgent 唤醒", async () => {
@@ -419,6 +414,6 @@ describe('v0.10.4 lead notice busy regression', () => {
     await core.xc_report({ taskId, attemptId: payloadOf(claimed)['attemptId'] as string, status: 'in_progress', result: 'busy lead', urgent: true }, 'conn-b');
     expect(attemptWakeMock).toHaveBeenCalledTimes(1);
     expect(attemptWakeMock.mock.calls[0]?.[0]).toMatchObject({ toAgentKey: 'c' });
-    expect((await readMailbox(stateRoot, DEFAULT_TEAM_ID, 'a'))[0]?.content).toContain('wakeDeferred:"recipient-turn-running"');
+    expect(await readMailbox(stateRoot, DEFAULT_TEAM_ID, 'a')).toHaveLength(0);
   });
 });

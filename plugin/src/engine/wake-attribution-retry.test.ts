@@ -191,6 +191,63 @@ describe('retry eligibility', () => {
     expect(captured[1]!.sessionId).toBe('sid-b-new');
     expect(captured[1]!.prompt).toContain('sid-b-new');
   });
+  it('a compact retry never rebinds a checkpoint instruction to a replacement session', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members.find((member) => member.key === 'b')!.sessionId = 'sid-b-new';
+    const captured: SpawnResumeOptions[] = [];
+    await attemptWake({ ...req(id, (opts) => {
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+      return spawnLog(captured, 'Error: Session not found: sid-b')(opts);
+    }), reason: 'compact-checkpoint', compactTarget: { key: 'b', sessionId: 'sid-b', joinedAt: team.members[1]!.joinedAt } });
+    await waitForRetryOutcome(captured);
+    expect(captured).toHaveLength(1);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toBe('compact-target-changed');
+  });
+  it('a compact retry never rebinds a resume instruction to a new supply generation', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const captured: SpawnResumeOptions[] = [];
+    await attemptWake({ ...req(id, (opts) => {
+      team.members[1]!.provisionAttemptId = 'replacement-supply';
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+      return spawnLog(captured, 'Error: Session not found: sid-b')(opts);
+    }), reason: 'compact-resume', compactTarget: { key: 'b', sessionId: 'sid-b', joinedAt: team.members[1]!.joinedAt } });
+    await waitForRetryOutcome(captured);
+    expect(captured).toHaveLength(1);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toBe('compact-target-changed');
+  });
+  it('rechecks a steer body after retry capacity sampling before signing a ticket', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    let samples = 0;
+    const sample = { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === 2) mutateSeededMessage(id, (message) => ({ ...message, readAt: Date.now() }));
+      return sample;
+    } });
+    request.reason = 'steer';
+    request.steer = { by: 'lead' };
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    expect(samples).toBeGreaterThanOrEqual(2);
+    expect(captured).toHaveLength(1);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('message-not-deliverable');
+  });
+  it('the primary wake also rejects a same-session replacement supply generation', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members.find((member) => member.key === 'b')!.provisionAttemptId = 'replacement-supply';
+    await writeTeam(root, team);
+    const captured: SpawnResumeOptions[] = [];
+    const result = await attemptWake({ ...req(id, spawnLog(captured, 'host accepted')),
+      reason: 'compact-resume', compactTarget: { key: 'b', sessionId: 'sid-b', joinedAt: team.members[1]!.joinedAt } });
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-skipped')?.['reason']).toBe('compact-target-changed');
+  });
   it.each(['report', 'watchdog-alert'] as const)('%s urgent notification remains source-neutral', async (reason) => {
     const id = await seed();
     const captured: SpawnResumeOptions[] = [];

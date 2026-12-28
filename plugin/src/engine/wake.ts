@@ -4241,6 +4241,14 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
 // ─────────────────────────── attemptWake（fire-and-forget 编排） ───────────────────────────
 
 /** M3 工具面 → M2 引擎的唤醒请求（tools.ts 头部 ASSUMED M1/M2 CONTRACT 的落地形状）。 */
+export interface CompactWakeTarget {
+  key: string;
+  sessionId: string;
+  joinedAt?: number;
+  provisionedAt?: number;
+  provisionAttemptId?: string;
+}
+
 export interface WakeRequest {
   /** 状态根 <workspace>/.crosschat（M3 以 resolveStateRoot(cwd) 解析后传入）。 */
   stateRoot: string;
@@ -4267,6 +4275,8 @@ export interface WakeRequest {
   urgent?: boolean;
   /** v0.10.12-04: optional relay attribution; not persisted or authorized. */
   source?: WakeAttribution;
+  /** Exact compact object captured before checkpoint sampling or compaction. Never rebound. */
+  compactTarget?: CompactWakeTarget;
   /** 进程 env；v0.9 起开关判定=分层闸（core/config.ts：config.json file > 本 env 层
    *  XC_WAKE_ENABLED > 内置默认；引擎供给成员免开关）——判定全在 M2（V7 语义保留于 env 层）。 */
   env: NodeJS.ProcessEnv;
@@ -4429,6 +4439,12 @@ async function retryMessageBodiesDeliverable(req: WakeRequest, team: TeamState |
       && (message.deliveryClaimedAt === undefined || now - message.deliveryClaimedAt >= MAILBOX_DELIVERY_LEASE_MS)
       && isCurrentMail(team, message);
   });
+}
+
+function compactWakeTargetMatches(row: TeamMember | undefined, target: CompactWakeTarget): boolean {
+  return row !== undefined && row.key === target.key && row.sessionId === target.sessionId
+    && row.joinedAt === target.joinedAt && row.provisionedAt === target.provisionedAt
+    && row.provisionAttemptId === target.provisionAttemptId;
 }
 
 async function readWakeTargetMember(stateRoot: string, teamId: string, agentKey: string): Promise<TeamMember | undefined> {
@@ -4598,6 +4614,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   //    注：旧版「不碰磁盘先判」的优化随分层取消——file 层与成员身份都在盘上，
   //    这是 G-6「配置跟工作区走」决策的固有代价（小文件、投递频率级读取）。
   const target = await readWakeTargetMember(stateRoot, req.teamId, toKey);
+  if (req.compactTarget !== undefined && !compactWakeTargetMatches(target, req.compactTarget)) {
+    const reason = "compact-target-changed";
+    await logEngineEvent(stateRoot, {
+      event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
+    });
+    return { delivered: "mailbox", note: mailboxOnlyNote(reason) };
+  }
   const targetReboundAtEntry = target !== undefined && target.sessionId !== "" && target.sessionId !== req.toSessionId;
   const wakeTeam = await readTeam(stateRoot, req.teamId).catch(() => undefined);
   const wakeLeadKey = wakeTeam !== undefined ? leadKeyOf(wakeTeam) : undefined;
@@ -5513,6 +5536,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   const retryOnceAfterSessionNotFound = async (evidence: string): Promise<void> => {
     const retryNow = Date.now();
     const rebound = await readWakeTargetMember(stateRoot, req.teamId, toKey);
+    if (req.compactTarget !== undefined && !compactWakeTargetMatches(rebound, req.compactTarget)) {
+      await logEngineEvent(stateRoot, {
+        event: "wake-retry-skipped", reason: "compact-target-changed", scene: req.reason,
+        teamId: req.teamId, to: toKey, attempt: 1,
+      });
+      return;
+    }
     const sid = rebound?.sessionId !== undefined && rebound.sessionId.trim() !== ""
       ? rebound.sessionId
       : req.toSessionId;
@@ -5602,6 +5632,23 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         ...(retryCapacity !== undefined
           ? { capacityRed: true, retryAfterMs: retryCapacity.retryAfterMs, detail: retryCapacity.detail }
           : {}),
+      });
+      return;
+    }
+    // Capacity sampling and mailbox locking can yield after the first body
+    // recheck. Never let a body consumed in that window enter the retry prompt.
+    if (!(await retryMessageBodiesDeliverable(req, retryTeam, Date.now()))) {
+      await logEngineEvent(stateRoot, {
+        event: "wake-retry-skipped", reason: "message-not-deliverable", teamId: req.teamId,
+        to: toKey, receiptIds: req.receiptIds,
+      });
+      return;
+    }
+    if (req.compactTarget !== undefined
+      && !compactWakeTargetMatches(await readWakeTargetMember(stateRoot, req.teamId, toKey), req.compactTarget)) {
+      await logEngineEvent(stateRoot, {
+        event: "wake-retry-skipped", reason: "compact-target-changed", scene: req.reason,
+        teamId: req.teamId, to: toKey, attempt: 1,
       });
       return;
     }

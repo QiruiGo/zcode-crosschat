@@ -118,10 +118,10 @@ async function events(): Promise<Array<Record<string, unknown>>> {
 
 function expectCurrentAfterClearFailure(payload: Record<string, unknown>, arrivalId: string): void {
   expect(payload["objectChanged"]).toBe(false);
-  expect(payload["noticeMessageId"]).toBeDefined();
+  expect(payload["noticeDelivery"]).toBe("pull");
+  expect(payload["noticeMessageId"]).toBeUndefined();
   expect(payload["warnings"]).toEqual(expect.arrayContaining([
     expect.stringContaining("清标记失败"),
-    expect.stringContaining("标记残留"),
   ]));
   expect(attemptWake).toHaveBeenCalledTimes(1);
   expect(vi.mocked(attemptWake).mock.calls[0]![0]).toMatchObject({ reason: "compact-resume", receiptIds: [arrivalId] });
@@ -143,15 +143,14 @@ describe("compact clear failure outcome", () => {
     expectCurrentAfterClearFailure(payload, arrivalId);
     expect(result.content.map((part) => ("text" in part ? part.text : "")).join("\n")).toContain("清标记失败");
     const mailbox = await readMailbox(stateRoot, "default", "worker");
-    expect(mailbox).toHaveLength(2);
-    expect(mailbox.some((message) => message.id === payload["noticeMessageId"])).toBe(true);
+    expect(mailbox).toHaveLength(1);
     const audit = await events();
     expect(audit.filter((event) => event["event"] === "member-compact-flag-clear-failed")).toHaveLength(1);
     expect(audit.filter((event) => event["event"] === "member-compacted")).toHaveLength(1);
     expect(audit.find((event) => event["event"] === "member-compacted")).toMatchObject({ objectChanged: false });
     const row = (await readTeam(stateRoot, "default"))!.members.find((entry) => entry.key === "worker")!;
-    expect(row.compactInProgressAt).toBeDefined();
-    expect(row.compactOperationId).toBeDefined();
+    expect(row.compactInProgressAt).toBeUndefined();
+    expect(row.compactOperationId).toBeUndefined();
   });
 
   it("reports an uncheckable object conservatively when clear fails and both readonly rechecks cannot read the board", async () => {
