@@ -82,7 +82,12 @@ async function runStop(): Promise<string> {
     str: (snake: string, camel: string) => snake === 'session_id' || camel === 'sessionId' ? SID : undefined,
   });
   let output = '';
-  const spy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => { output += String(chunk); return true; });
+  const spy = vi.spyOn(process.stdout, 'write').mockImplementation((...args: unknown[]) => {
+    output += String(args[0]);
+    const callback = args.find((arg) => typeof arg === 'function') as ((error?: Error | null) => void) | undefined;
+    if (callback !== undefined) queueMicrotask(() => callback());
+    return true;
+  });
   try { await runStopHook(); } finally { spy.mockRestore(); }
   return output;
 }

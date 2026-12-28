@@ -192,7 +192,11 @@ describe('v0.10.4 Stop delivery guard', () => {
       groups: messages.map((m) => ({ key: String(m.id), kind: 'thread', title: String(m.content), messages: [m], mustProcess: 1 })),
       count: messages.length, urgentCount: messages.filter((m) => m.urgent === true).length, mustProcessCount: messages.length,
     }));
-    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((...args: unknown[]) => {
+      const callback = args.find((arg) => typeof arg === 'function') as ((error?: Error | null) => void) | undefined;
+      if (callback !== undefined) queueMicrotask(() => callback());
+      return true;
+    });
     return { stdout };
   }
   function output(stdout: ReturnType<typeof vi.spyOn>): Record<string, unknown> {
@@ -266,7 +270,11 @@ describe('v0.10.4 Stop delivery guard', () => {
     useSession('sess-subagent');
     sharedMocks.boundNamesForSession.mockResolvedValue([]);
     lockMocks.withSessionTurnLock.mockRejectedValueOnce(new lockMocks.SessionTurnBusyError('busy'));
-    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((...args: unknown[]) => {
+      const callback = args.find((arg) => typeof arg === 'function') as ((error?: Error | null) => void) | undefined;
+      if (callback !== undefined) queueMicrotask(() => callback());
+      return true;
+    });
     const { runStopHook } = await importStop();
     await runStopHook();
     expect(lockMocks.withSessionTurnLock).not.toHaveBeenCalled();
@@ -298,7 +306,11 @@ describe('v0.10.4 Stop delivery guard', () => {
     useSession('sess-lead');
     sharedMocks.boundNamesForSession.mockResolvedValue(['lead']);
     sharedMocks.collectBoundUnread.mockRejectedValue(new sharedMocks.MailboxReadError('EACCES'));
-    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((...args: unknown[]) => {
+      const callback = args.find((arg) => typeof arg === 'function') as ((error?: Error | null) => void) | undefined;
+      if (callback !== undefined) queueMicrotask(() => callback());
+      return true;
+    });
     const { runStopHookGuarded } = await importStop();
     await runStopHookGuarded();
     expect(output(stdout)).toMatchObject({ decision: 'block', reason: expect.stringContaining('邮箱读取失败') });

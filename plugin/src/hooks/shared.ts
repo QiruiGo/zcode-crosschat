@@ -38,7 +38,7 @@ import { scanPeers } from '../core/peerregistry.js';
 import { renderMailSummary, type MailSummary } from '../core/mail-summary.js';
 import { withRegistryLock, withRegistryThenTeamLocks, withTeamLock, LockBusyError } from '../core/lock.js';
 import { logEngineEvent, type EngineEvent } from '../core/log.js';
-import { DEFAULT_TEAM_ID, type NameBindings, type SessionRecord, type TeamMessage } from '../core/types.js';
+import { DEFAULT_TEAM_ID, type NameBindings, type SessionRecord, type TeamMember, type TeamMessage } from '../core/types.js';
 import {
   provisionStaleAfterMsFromEnv,
   readTeam,
@@ -263,19 +263,30 @@ export function emitAdditionalContext(
   text: string,
   afterWrite?: () => Promise<void>,
   onWriteError?: (error: Error) => void,
-): void {
+): Promise<void> {
   const line = `${JSON.stringify({ additionalContext: text })}\n`;
   if (afterWrite === undefined) {
     process.stdout.write(line);
-    return;
+    return Promise.resolve();
   }
-  // Confirmation is the first operation after a successful write callback.
-  process.stdout.write(line, (error) => {
-    if (error !== undefined && error !== null) {
+  // A successful write callback confirms stdout handoff, not host display.
+  // Receipts run only afterwards; a failed/interrupted write stays retryable.
+  return new Promise((resolve) => {
+    const failed = (error: Error): void => {
       onWriteError?.(error);
-      return;
+      resolve();
+    };
+    try {
+      process.stdout.write(line, (error) => {
+        if (error !== undefined && error !== null) {
+          failed(error);
+          return;
+        }
+        void afterWrite().catch((ackError: unknown) => failed(ackError instanceof Error ? ackError : new Error(String(ackError)))).finally(resolve);
+      });
+    } catch (error) {
+      failed(error instanceof Error ? error : new Error(String(error)));
     }
-    void afterWrite().catch((ackError: unknown) => onWriteError?.(ackError instanceof Error ? ackError : new Error(String(ackError))));
   });
 }
 
@@ -363,6 +374,12 @@ export async function boundNamesForSession(stateRoot: string, sessionId: string)
   return await boundNameStillOwned(stateRoot, sessionId, session.boundName, names) ? [session.boundName] : [];
 }
 
+/** Shared active-owner predicate: failed and removed members never qualify. */
+export function activeMemberOwnsSession(member: TeamMember, sessionId: string): boolean {
+  return member.state !== 'removed' && member.state !== 'failed'
+    && member.sessionId !== '' && member.sessionId === sessionId;
+}
+
 /** 04/C2：会话记录回退与盖章前共用的归属复验。 */
 export async function boundNameStillOwned(
   stateRoot: string,
@@ -386,7 +403,7 @@ export async function boundNameStillOwned(
   const binding = names[name];
   if (binding !== undefined && binding.sessionId !== sessionId) return false;
   const member = team?.members.find((row) => row.key === name);
-  return member !== undefined && member.state !== 'removed' && member.sessionId !== '' && member.sessionId === sessionId;
+  return member !== undefined && activeMemberOwnsSession(member, sessionId);
 }
 
 export interface UnreadSummary {
@@ -529,9 +546,11 @@ export async function readBoundStoppedMemberFinalMessages(
 }
 
 /**
- * Record the one-time, non-blocking Stop display of authorized final mail.
- * guardAt is only a display receipt here: readAt/consumedAt stay untouched, and
- * the caller never turns these messages into a blocking delivery-guard set.
+ * Record the one-time, non-blocking Stop stdout receipt of authorized final mail.
+ * The caller invokes this only after the stdout write callback succeeds. There is
+ * no host-display acknowledgement, so a crash before that callback may replay the
+ * final mail. guardAt is a write receipt here: readAt/consumedAt stay untouched,
+ * and the caller never turns these messages into a blocking delivery-guard set.
  */
 export async function markStoppedMemberFinalMessagesShown(
   stateRoot: string,
@@ -638,9 +657,7 @@ export async function markInjectedConsumed(
       async () => {
         const team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
         const member = team?.members.find((row) => row.key === agentKey);
-        if (member === undefined || member.sessionId === '') return;
-        if (member.state === 'removed' || member.state === 'failed') return;
-        if (options.sessionId !== undefined && member.sessionId !== options.sessionId) return;
+        if (member === undefined || !activeMemberOwnsSession(member, options.sessionId ?? member.sessionId)) return;
         const expectedSid = options.sessionId ?? member.sessionId;
         const names = await readNames(stateRoot);
         const binding = names[agentKey];

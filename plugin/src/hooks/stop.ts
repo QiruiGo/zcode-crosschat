@@ -40,6 +40,32 @@ async function blockForReadFailure(stateRoot: string, sessionId: string, error: 
   })}\n`);
 }
 
+/** Write one strict hook response; stdout handoff is not a host-display ack. */
+async function writeStopResponse(stateRoot: string, payload: Record<string, unknown>, afterWrite?: () => Promise<void>): Promise<void> {
+  const line = `${JSON.stringify(payload)}\n`;
+  const failed = async (error: Error): Promise<void> => {
+    await auditHookFailure(stateRoot, 'stop-stdout-write', error).catch(() => {});
+  };
+  await new Promise<void>((resolve) => {
+    const complete = (error?: Error | null): void => {
+      if (error !== undefined && error !== null) {
+        void failed(error).finally(resolve);
+        return;
+      }
+      if (afterWrite === undefined) {
+        resolve();
+        return;
+      }
+      void afterWrite().catch((ackError: unknown) => failed(ackError instanceof Error ? ackError : new Error(String(ackError)))).finally(resolve);
+    };
+    try {
+      process.stdout.write(line, complete);
+    } catch (error) {
+      complete(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
+
 async function recordStoppedFinalDisplay(
   stateRoot: string,
   sessionId: string,
@@ -144,11 +170,10 @@ export async function runStopHook(): Promise<void> {
             messages: stopped.messages,
           });
           const displayedIds = new Set(stoppedSummary.renderedLines.map((line) => line.id));
-          await recordStoppedFinalDisplay(ctx.stateRoot, sessionId, {
-            ...stopped,
-            messages: stopped.messages.filter((message) => displayedIds.has(message.id)),
-          });
-          emitAdditionalContext(stoppedSummary.text);
+          const displayed = stopped.messages.filter((message) => displayedIds.has(message.id));
+          await emitAdditionalContext(stoppedSummary.text, async () => {
+            await recordStoppedFinalDisplay(ctx.stateRoot, sessionId, { ...stopped, messages: displayed });
+          }, (error) => { void auditHookFailure(ctx.stateRoot, 'stop-stopped-final-display', error); });
         } else if (collection.messages.length > 0) {
           emitAdditionalContext(summarizeBoundUnread(collection).text);
         }
@@ -185,21 +210,20 @@ export async function runStopHook(): Promise<void> {
       }
       const compact = compactStopReasonWithDisplay(summary.text, summary.renderedLines,
         stopped.messages.map((message) => message.id));
-      if (stopped.messages.length > 0) {
-        const displayedIds = new Set(compact.messageIds);
-        await recordStoppedFinalDisplay(ctx.stateRoot, sessionId, {
-          ...stopped,
-          messages: stopped.messages.filter((message) => displayedIds.has(message.id)),
+      const displayedIds = new Set(compact.messageIds);
+      const displayed = stopped.messages.filter((message) => displayedIds.has(message.id));
+      await writeStopResponse(ctx.stateRoot, { decision: 'block', reason: compact.text }, async () => {
+        if (displayed.length > 0) {
+          await recordStoppedFinalDisplay(ctx.stateRoot, sessionId, { ...stopped, messages: displayed });
+        }
+        await logHookEvent(ctx.stateRoot, {
+          event: 'stop-guard-block',
+          sessionId,
+          messageIds: blocking.map((message) => message.id),
+          threadKeys: summary.groups.map((group) => group.key),
+          guardRecorded,
         });
-      }
-      await logHookEvent(ctx.stateRoot, {
-        event: 'stop-guard-block',
-        sessionId,
-        messageIds: blocking.map((message) => message.id),
-        threadKeys: summary.groups.map((group) => group.key),
-        guardRecorded,
       });
-      process.stdout.write(`${JSON.stringify({ decision: 'block', reason: compact.text })}\n`);
     });
   } catch (error) {
     if (error instanceof MailboxReadError) {

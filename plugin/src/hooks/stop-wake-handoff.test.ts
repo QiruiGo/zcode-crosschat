@@ -58,7 +58,11 @@ describe('Stop/wake handoff', () => {
       return actualFileLock(rootArg, name, fn, options);
     }) as typeof lock.withFileLock);
 
-    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((...args: unknown[]) => {
+      const callback = args.find((arg) => typeof arg === 'function') as ((error?: Error | null) => void) | undefined;
+      if (callback !== undefined) queueMicrotask(() => callback());
+      return true;
+    });
     const { runStopHook } = await import('./stop.js');
     const { attemptWake } = await import('../engine/wake.js');
     vi.mocked(shared.resolveHookContext).mockReturnValue({ workspace: root, stateRoot: root, sessionId: 'sid', event: 'Stop' });
@@ -106,7 +110,11 @@ describe('Stop/wake handoff', () => {
       await resumeStop.promise;
       return collection;
     });
-    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    vi.spyOn(process.stdout, 'write').mockImplementation((...args: unknown[]) => {
+      const callback = args.find((arg) => typeof arg === 'function') as ((error?: Error | null) => void) | undefined;
+      if (callback !== undefined) queueMicrotask(() => callback());
+      return true;
+    });
     const { runStopHook } = await import('./stop.js');
     const { attemptWake } = await import('../engine/wake.js');
     const stopping = runStopHook();
