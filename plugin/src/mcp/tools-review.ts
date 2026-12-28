@@ -14,7 +14,7 @@
  * - `action:"approve"|"deny"` + `axis:"approval"` + `id:<requestId>`：对 tool_request
  *   台账的批准/拒绝。**approve 仅限现任 lead**（not_lead 闸；lead 恰为请求双方时
  *   走文件轨——自批闸）；无有效批准时 deny 不设 lead 门，撤销已有有效批准仅现任 lead。
- *   两者写前都复验请求双方仍在册；是否已回答统一见 isApprovalAnswered（门拒可重开，
+ *   两者写前都复验请求双方仍在册；是否可审批统一见 isToolRequestApprovable（门拒可重开，
  *   无来源 refused 保守按已回答）。
  * - 落地 = 写同一格式审批文件（core/toolapproval.ts）+ 台账迁移 + 审计 +
  *   向请求方回投 approval_result 通知帧（授权效力在审批文件里，帧只做回执）。
@@ -33,13 +33,14 @@ import { acceptHeldMessages, discardHeldMessages, readHeldMessages } from "../co
 import { appendMailboxLocked, createMessage, readMailbox } from "../core/mailbox.js";
 import { leadKeyOf, readTeam } from "../core/teamstate.js";
 import { approvalsFile } from "../core/paths.js";
-import { appendGateReceiptMessageId, commitToolRequest, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, ToolRequestUpdateUnavailableError, updateToolRequest, type ToolRequestLedger, type ToolRequestState, type ToolReviewOperation } from "../core/toolledger.js";
+import { appendGateReceiptMessageId, commitToolRequest, isToolRequestState, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, ToolRequestUpdateUnavailableError, updateToolRequest, type ToolRequestLedger, type ToolRequestState, type ToolReviewOperation } from "../core/toolledger.js";
 import {
   approvalFilePresence,
   buildApprovalFile,
   checkApproval,
   isCanonicalApprovalPath,
-  isToolRequestAnswered,
+  isToolRequestApprovable,
+  TOOL_REQUEST_APPROVABLE_STATES,
   readApprovalFile,
   writeApprovalFile,
   type ApprovalFile,
@@ -93,15 +94,6 @@ export type ReviewArgs = {
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/**
- * Approval-final means isToolRequestAnswered or expired. The shared predicate counts
- * executed/error; for refused it excludes gate provenance, requires a stored result for
- * known non-gate provenance, and fails closed for missing provenance.
- */
-function isApprovalAnswered(ledger: { state: string; decidedBy?: string }): boolean {
-  return isToolRequestAnswered(ledger) || ledger.state === 'expired';
-}
 
 function assertCanonicalApprovalTarget(stateRoot: string, requestId: string, file: string | undefined): void {
   const target = file ?? approvalsFile(stateRoot, requestId);
@@ -194,7 +186,13 @@ async function assertApprovalFileUnchanged(
 }
 
 
-function approvalPlanError(requestId: string, reason: 'approval_window_closed' | 'approval_decision_conflict' | 'approval_window_exceeds_request' | 'request_already_finalized'): ToolError {
+function approvalPlanError(requestId: string, reason: 'approval_window_closed' | 'approval_decision_conflict' | 'approval_window_exceeds_request' | 'request_already_finalized', notificationPending = false): ToolError {
+  if (notificationPending) {
+    return new ToolError({
+      error: 'approval_notification_pending', requestId, decisionCommitted: true, notificationPending: true,
+      message: `the decision for tool-transfer request "${requestId}" is committed, but its approval_result notification is not confirmed; the approval window is closed, so do not renew it`,
+    });
+  }
   if (reason === 'request_already_finalized') {
     return new ToolError({ error: reason, requestId, message: `tool-transfer request "${requestId}" is already final; ask the requester to send a fresh request` });
   }
@@ -330,12 +328,16 @@ async function finishApprovalReceipt(
   if (alreadyConfirmed) return { ledger: previous, receiptId: operation.receiptMessageId, audited: false };
   const receipt = createMessage('engine', previous.from, JSON.stringify(frame), { deliveryClaimedAt: operation.decidedAt });
   receipt.id = operation.receiptMessageId;
+  let receiptLanded = false;
   try {
     const history = await readMailbox(stateRoot, teamId, previous.from);
-    if (!history.some((entry) => entry.id === receipt.id)) {
-      await appendMailboxLocked(stateRoot, teamId, previous.from, receipt);
+    receiptLanded = history.some((entry) => entry.id === receipt.id);
+    if (!receiptLanded && operation.decision === 'approved' && operation.expiresAt <= Date.now()) {
+      throw approvalNotificationPending(requestId, approvalFile, previous, operation);
     }
-  } catch {
+    if (!receiptLanded) await appendMailboxLocked(stateRoot, teamId, previous.from, receipt);
+  } catch (error) {
+    if (error instanceof ToolError) throw error;
     throw approvalNotificationPending(requestId, approvalFile, previous, operation);
   }
   const confirmation = await commitToolRequest(stateRoot, requestId, {
@@ -373,10 +375,10 @@ function approvalClosedAfterWrite(requestId: string, approvalFile: string, ledge
  * deny：请求尚无有效批准时任何成员可拒；撤销已有有效批准仅现任 lead。
  *
  * 状态迁移口径（§3.1 同一套枚举）：approve 可从 pending/refused/denied/approved
- * 转入（后者写者胜，§10.3-4）；deny 从 pending/approved/refused 转入；isApprovalAnswered
+ * 转入（后者写者胜，§10.3-4）；deny 从 pending/approved/refused 转入；isToolRequestApprovable
  * 为真的请求不被审批动作改写（已回答口径见该函数，expired 亦为真）。
  *
- * v0.7.2（C7-B6 修复）：isApprovalAnswered 为真（含 expired）在**写审批文件之前**就显式
+ * v0.7.2（C7-B6 修复）：不可审批请求在**写审批文件之前**就显式
  * 拒绝。旧实现在 mutate 里静默放弃台账迁移，却仍然落盘审批文件、照发
  * approval_result 回执并回报 ok（`ledgerState:"executed"`）——对已执行完的请求
  * 「再批准一次」在语义与通知上都造成混乱（裁决日志 c7b6.jsonl）。
@@ -406,9 +408,14 @@ async function handleApprovalDecision(
         message: `no tool_request ledger for "${requestId}" — the request may have expired and been cleaned up`,
       });
     }
-    // 终态闸（§3.1；v0.7.2 C7-B6）：isApprovalAnswered 为真的请求不再接受任何审批动作
+    const knownApprovalState = isToolRequestState(ledger.state);
+    const pendingOperation = ledger.reviewOperation;
+    if (knownApprovalState && !isToolRequestApprovable(ledger) && pendingOperation !== undefined && !pendingOperation.receiptConfirmed) {
+      throw approvalNotificationPending(requestId, ledger.approvalFile ?? approvalsFile(stateRoot, requestId), ledger, pendingOperation);
+    }
+    // 终态闸（§3.1；v0.7.2 C7-B6）：不可审批请求不再接受任何审批动作
     // ——不写审批文件、不发回执、不改台账。无来源 refused 保守按已回答；门拒即使带结果也可重开。
-    if (isApprovalAnswered(ledger)) {
+    if (knownApprovalState && !isToolRequestApprovable(ledger)) {
       throw new ToolError({
         error: "request_already_finalized",
         requestId,
@@ -421,9 +428,7 @@ async function handleApprovalDecision(
 
     // 纵深防御：正常读取已由 toolledger.ts 的 isLedgerShape 拒绝非法状态；
     // 若调用方绕过该读取校验，写文件前仍须拦住非本动作可迁移状态。
-    const allowedStates: readonly ToolRequestState[] = action === "approve"
-      ? ["pending", "refused", "denied", "approved"]
-      : ["pending", "approved", "refused", "denied"];
+    const allowedStates: readonly ToolRequestState[] = TOOL_REQUEST_APPROVABLE_STATES;
     if (!allowedStates.includes(ledger.state)) {
       throw new ToolError({
         error: "approval_state_not_allowed",
@@ -526,7 +531,7 @@ async function handleApprovalDecision(
         ttlMs: requestedTtl,
         now: checkedAt,
       });
-      if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason);
+      if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true);
       let ttlMs: number;
       let expiresAt: number;
       let clamped: boolean;
@@ -560,7 +565,7 @@ async function handleApprovalDecision(
       const file = existing === undefined
         ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
         : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
-      await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, true);
+      await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, existing === undefined);
       if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, ledger, false);
       const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, operation);
       if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, committed.ledger, true);
@@ -649,7 +654,7 @@ async function handleApprovalDecision(
     const file = existing === undefined
       ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
       : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
-    await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, true);
+    await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, existing === undefined);
     const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, operation);
     const finished = await finishApprovalReceipt(
       stateRoot, me.teamId, requestId, file, ledger, committed.committed, operation,

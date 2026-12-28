@@ -20,6 +20,7 @@ import {
   checkApproval,
   isToolRequestAnswered,
   isToolRequestApprovable,
+  isToolRequestApprovalClosureCandidate,
   isToolRequestFirstRefusable,
   isToolRequestSweepable,
   isWithinStateRoot,
@@ -86,6 +87,7 @@ describe('approval lifecycle predicates', () => {
     expect(isToolRequestAnswered(ledger)).toBe(answered);
     expect(isToolRequestFirstRefusable(ledger)).toBe(firstRefusable);
     expect(isToolRequestSweepable(ledger)).toBe(sweepable);
+    expect(isToolRequestApprovalClosureCandidate(ledger)).toBe(ledger.state === 'denied' || ledger.state === 'refused');
   });
 });
 
@@ -185,6 +187,7 @@ describe('toolapproval v0.7: 校验全矩阵', () => {
       [{ status: 'ok', approval: approval({ approvedBy: 'aye' }) }, 'self-approval refused'],
       [{ status: 'ok', approval: approval({ tool: 'mcp__other__x' }) }, 'approval tool mismatch'],
       [{ status: 'ok', approval: approval({ expiresAt: NOW }) }, 'approval expired'],
+      [{ status: 'ok', approval: approval({ decidedAt: NOW, expiresAt: NOW - 1 }) }, 'approval expired'],
       [{ status: 'ok', approval: approval({ expiresAt: NOW - 1 }) }, 'approval expired'],
       [{ status: 'ok', approval: approval({ expiresAt: request.expiresAt + 1 }) }, 'approval window exceeds request ttl'],
     ];
@@ -273,7 +276,7 @@ describe('planApprovalDecision', () => {
 
   it.each([
     { decidedAt: NOW + 1 },
-    { expiresAt: NOW - 1_001 },
+    { decidedAt: NOW + 1_001, expiresAt: NOW + 500 },
   ])('conflicts on impossible disk times (%j)', (times) => {
     expect(plan({ status: 'ok', approval: approval(times) })).toMatchObject({ kind: 'conflict', reason: 'approval_decision_conflict' });
   });
@@ -311,6 +314,19 @@ describe('planApprovalDecision', () => {
       state: 'refused', decisionSource: 'executor', decidedBy: 'b', resultMessageId: 'result',
     })).toMatchObject({ kind: 'closed', reason: 'request_already_finalized' });
     expect(plan({ status: 'missing' }, { state: 'expired' })).toMatchObject({ kind: 'closed', reason: 'request_already_finalized' });
+  });
+
+  it('discloses a committed pending notification when an expired ledger is replanned', () => {
+    const existing = approval({ expiresAt: NOW });
+    const operation = {
+      operationId: '11111111-1111-4111-8111-111111111111',
+      receiptMessageId: '22222222-2222-4222-8222-222222222222',
+      decision: 'approved' as const, approvedBy: existing.approvedBy,
+      decidedAt: existing.decidedAt, expiresAt: existing.expiresAt, receiptConfirmed: false,
+    };
+    expect(plan({ status: 'ok', approval: existing }, { state: 'expired', reviewOperation: operation })).toMatchObject({
+      kind: 'closed', reason: 'request_already_finalized', decisionCommitted: true, notificationPending: true,
+    });
   });
 
   it('creates a new bounded window and clamps an oversized requested TTL', () => {

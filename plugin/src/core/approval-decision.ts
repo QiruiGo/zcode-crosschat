@@ -13,6 +13,16 @@ export interface ApprovalDecisionLedger {
   decisionSource?: string;
   resultMessageId?: string;
   gateReceiptPendingMessageId?: string;
+  reviewOperation?: {
+    operationId: string;
+    receiptMessageId: string;
+    decision: 'approved' | 'denied';
+    approvedBy: string;
+    decidedAt: number;
+    expiresAt: number;
+    note?: string;
+    receiptConfirmed: boolean;
+  };
 }
 
 export type ApprovalDecisionFailure =
@@ -27,7 +37,7 @@ export type PlannedApprovalDecision =
   | { kind: 'recover'; approval: ApprovalFile }
   | { kind: 'replay'; approval: ApprovalFile }
   | { kind: 'conflict'; reason: ApprovalDecisionFailure }
-  | { kind: 'closed'; reason: ApprovalDecisionFailure };
+  | { kind: 'closed'; reason: ApprovalDecisionFailure; decisionCommitted?: boolean; notificationPending?: boolean };
 
 export interface ApprovalDecisionInput {
   request: ApprovalRequestView;
@@ -46,6 +56,16 @@ function sameDecision(approval: ApprovalFile, input: ApprovalDecisionInput): boo
     && approval.approvedBy === input.approvedBy
     && approval.tool === input.request.tool
     && approval.note === input.note;
+}
+
+function hasPendingNotification(approval: ApprovalFile, ledger: ApprovalDecisionLedger): boolean {
+  const operation = ledger.reviewOperation;
+  return operation !== undefined && !operation.receiptConfirmed
+    && operation.decision === approval.decision
+    && operation.approvedBy === approval.approvedBy
+    && operation.decidedAt === approval.decidedAt
+    && operation.expiresAt === approval.expiresAt
+    && operation.note === approval.note;
 }
 
 type NewApprovalDecision = Extract<PlannedApprovalDecision, { kind: 'create' | 'replace' | 'closed' }>;
@@ -71,6 +91,9 @@ function newWindow(input: ApprovalDecisionInput): NewApprovalDecision {
 export function planApprovalDecision(input: ApprovalDecisionInput): PlannedApprovalDecision {
   const { ledger, read, request } = input;
   if (isToolRequestAnswered(ledger) || ledger.state === 'expired') {
+    if (ledger.state === 'expired' && read.status === 'ok' && sameDecision(read.approval, input) && hasPendingNotification(read.approval, ledger)) {
+      return { kind: 'closed', reason: 'request_already_finalized', decisionCommitted: true, notificationPending: true };
+    }
     return { kind: 'closed', reason: 'request_already_finalized' };
   }
   if (read.status === 'unreadable') return { kind: 'conflict', reason: 'approval_decision_conflict' };
@@ -89,7 +112,11 @@ export function planApprovalDecision(input: ApprovalDecisionInput): PlannedAppro
   // Recoverability and the request bound precede caller TTL interpretation. In particular,
   // an expired approval must never fall through to a fresh approval window.
   const timeFailure = approvalTimeFailure(approval, request, input.now);
-  if (timeFailure === 'approval_expired') return { kind: 'closed', reason: 'approval_window_closed' };
+  if (timeFailure === 'approval_expired') {
+    return hasPendingNotification(approval, ledger)
+      ? { kind: 'closed', reason: 'approval_window_closed', decisionCommitted: true, notificationPending: true }
+      : { kind: 'closed', reason: 'approval_window_closed' };
+  }
   if (timeFailure !== undefined) return { kind: 'conflict', reason: timeFailure };
   const originalTtl = approval.expiresAt - approval.decidedAt;
   if (approval.decision === 'approved' && input.ttlMs !== undefined && input.ttlMs !== originalTtl

@@ -184,6 +184,88 @@ describe('approval operation recovery', () => {
     expect(await successAudits()).toHaveLength(1);
   });
 
+  it('authorizes a short tool-track approval at the gate without replaying review TTL policy', async () => {
+    await seed();
+    const approved = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 5_000,
+    });
+    expect(approved.result.isError, JSON.stringify(toolPayload(approved.result))).not.toBe(true);
+    const gated = await callToolWithWire(clients[1]!, 'xc_read', { scope: 'inbox' });
+    expect(gated.result.isError).not.toBe(true);
+    expect(toolPayload(gated.result)['toolRequests']).toMatchObject({ gatedPassed: 1, gatedRefused: 0 });
+  });
+
+  it('lets a valid file-track approver replace the ledger decision at the gate', async () => {
+    await seed();
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'guest', decidedAt: NOW,
+      expiresAt: NOW + 5_000, tool: TOOL,
+    });
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({
+      ...ledger, state: 'approved', decidedAt: NOW, decidedBy: 'c', decisionSource: 'review',
+    }));
+    const gated = await callToolWithWire(clients[1]!, 'xc_read', { scope: 'inbox' });
+    expect(gated.result.isError).not.toBe(true);
+    expect(toolPayload(gated.result)['toolRequests']).toMatchObject({ gatedPassed: 1, gatedRefused: 0 });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', decidedBy: 'c' });
+  });
+
+  it('rechecks expiry after the receipt mailbox read and leaves notification pending', async () => {
+    await seed();
+    const originalRead = mailbox.readMailbox;
+    vi.spyOn(mailbox, 'readMailbox').mockImplementation(async (...args) => {
+      const result = await originalRead(...args);
+      if ((await readToolRequest(stateRoot, REQUEST))?.state === 'approved') {
+        vi.mocked(Date.now).mockReturnValue(NOW + 1_001);
+      }
+      return result;
+    });
+    const response = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 1_000,
+    });
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'approval_notification_pending', decisionCommitted: true, notificationPending: true,
+    });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', reviewOperation: { receiptConfirmed: false } });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+
+  it('discloses committed pending notification when recovery happens after the approval window closed', async () => {
+    await seed();
+    vi.spyOn(mailbox, 'appendMailboxLocked').mockRejectedValueOnce(new Error('receipt storage unavailable'));
+    const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 1_000 };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(toolPayload(first.result)).toMatchObject({ error: 'approval_notification_pending', decisionCommitted: true });
+    vi.mocked(Date.now).mockReturnValue(NOW + 1_001);
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(recovered.result.isError).toBe(true);
+    expect(toolPayload(recovered.result)).toMatchObject({
+      error: 'approval_notification_pending', decisionCommitted: true, notificationPending: true,
+    });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+
+  it('does not claim the current call wrote an existing file when post-write verification fails', async () => {
+    await seed();
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW + 5_000, tool: TOOL,
+    });
+    const originalRead = approval.readApprovalFile;
+    let approvalReads = 0;
+    vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...args) => {
+      approvalReads += 1;
+      if (approvalReads === 3) return { status: 'unreadable', reason: 'approval file unreadable' };
+      return await originalRead(...args);
+    });
+    const response = await callToolWithWire(clients[2]!, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
+    expect(toolPayload(response.result)).toMatchObject({ error: 'approval_file_conflict' });
+    expect(toolPayload(response.result)).not.toHaveProperty('approvalFileWritten');
+  });
+
   it('rechecks approval expiry after the final file verification and does not send a success receipt', async () => {
     await seed();
     const originalRead = approval.readApprovalFile;

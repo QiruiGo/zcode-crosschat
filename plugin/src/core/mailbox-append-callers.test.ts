@@ -41,7 +41,7 @@ const CALLERS: CallerRule[] = [
   { file: 'core/teamstate.ts', form: 'locked', fn: 'repoolUnclaimedTasksLocked', count: 1 },
   { file: 'core/policy.ts', form: 'locked', fn: 'acceptHeldMessages', count: 1 },
   { file: 'mcp/tools-identify.ts', form: 'locked', fn: 'handleIdentify', count: 1 },
-  { file: 'mcp/tools-review.ts', form: 'locked', fn: 'handleApprovalDecision', count: 2 },
+  { file: 'mcp/tools-review.ts', form: 'locked', fn: 'finishApprovalReceipt', count: 1 },
   { file: 'mcp/guards.ts', form: 'locked', fn: 'guardedMessage', count: 1 },
   { file: 'core/toolgate.ts', form: 'locked', fn: 'replyRefusal', count: 1 },
   { file: 'core/toolgate.ts', form: 'locked', fn: 'notifyLeadApprovalRequest', count: 1 },
@@ -87,7 +87,7 @@ function callName(node: ts.CallExpression): string | undefined {
 }
 
 describe('v0.10.10-03：邮箱写入调用点登记', () => {
-  it('34 个业务调用点的形态、函数与次数逐点匹配；未登记调用必须红', () => {
+  it('33 个业务调用点的形态、函数与次数逐点匹配；未登记调用必须红', () => {
     const actual: CallerRule[] = [];
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');
@@ -120,7 +120,7 @@ describe('v0.10.10-03：邮箱写入调用点登记', () => {
     });
     const sort = (rows: CallerRule[]) => rows.sort((a, b) => `${a.file}|${a.form}|${a.fn}`.localeCompare(`${b.file}|${b.form}|${b.fn}`));
     expect(sort(observed)).toEqual(sort(CALLERS.map((row) => ({ ...row }))));
-    expect(observed.reduce((sum, row) => sum + row.count, 0)).toBe(34);
+    expect(observed.reduce((sum, row) => sum + row.count, 0)).toBe(33);
     const malformedReferences: string[] = [];
     for (const path of sourceFiles(SRC)) {
       const rel = relative(SRC, path).replaceAll('\\', '/');

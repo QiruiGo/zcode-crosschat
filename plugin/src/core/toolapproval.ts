@@ -43,13 +43,15 @@ export interface ToolRequestLifecycleView {
   resultMessageId?: string;
 }
 
+export const TOOL_REQUEST_APPROVABLE_STATES = ['pending', 'approved', 'denied', 'refused'] as const;
+
 /**
  * Approval actions may reconsider pending/approved/denied and reopenable refusals, but never
  * an executor answer, a refusal with unknown provenance, or an expired request. This is not the
  * gate's first-refusal predicate and not the cleanup terminal-state predicate.
  */
 export function isToolRequestApprovable(ledger: ToolRequestLifecycleView): boolean {
-  return (ledger.state === 'pending' || ledger.state === 'approved' || ledger.state === 'denied' || ledger.state === 'refused')
+  return (TOOL_REQUEST_APPROVABLE_STATES as readonly string[]).includes(ledger.state)
     && !isToolRequestAnswered(ledger);
 }
 
@@ -63,6 +65,11 @@ export const TOOL_REQUEST_SWEEP_STATES = ['executed', 'error', 'refused', 'denie
 /** Cleanup eligibility is independent of whether a refusal can still be approved. */
 export function isToolRequestSweepable(ledger: ToolRequestLifecycleView): boolean {
   return (TOOL_REQUEST_SWEEP_STATES as readonly string[]).includes(ledger.state);
+}
+
+/** Lead notification closure applies only to explicit denial and gate refusal states. */
+export function isToolRequestApprovalClosureCandidate(ledger: ToolRequestLifecycleView): boolean {
+  return isToolRequestSweepable(ledger) && (ledger.state === 'refused' || ledger.state === 'denied');
 }
 
 /** 审批文件格式（E4 §5 原型形态，v0.7 落地同款）。 */
@@ -270,9 +277,9 @@ export function approvalTimeFailure(
   request: ApprovalRequestView,
   now: number,
 ): 'approval_expired' | 'approval_window_exceeds_request' | 'approval_decision_conflict' | undefined {
-  if (approval.decidedAt > now || approval.expiresAt < approval.decidedAt) return 'approval_decision_conflict';
   if (approval.expiresAt > request.expiresAt || approval.decidedAt > request.expiresAt) return 'approval_window_exceeds_request';
   if (approval.decision === 'approved' && approval.expiresAt <= now) return 'approval_expired';
+  if (approval.decidedAt > now || approval.expiresAt < approval.decidedAt) return 'approval_decision_conflict';
   return undefined;
 }
 

@@ -53,7 +53,6 @@ import {
   safeToolIdentifier,
   type ToolRequestFrame,
 } from './toolrelay.js';
-import { planApprovalDecision } from './approval-decision.js';
 import { approvalsFile } from './paths.js';
 import { sanitizeKey, scanTextSecrets } from './sanitize.js';
 import type { TeamMessage } from './types.js';
@@ -516,21 +515,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     { requestId: ledger.requestId, tool: ledger.tool, from: ledger.from, to: ledger.to, expiresAt: ledger.expiresAt },
     Date.now(),
   );
-  if (verdict.ok && read.status === 'ok') {
-    const plan = planApprovalDecision({
-      request: { requestId: ledger.requestId, tool: ledger.tool, from: ledger.from, to: ledger.to, expiresAt: ledger.expiresAt },
-      ledger,
-      read,
-      action: 'approve',
-      approvedBy: read.approval.approvedBy,
-      now: Date.now(),
-    });
-    // A different valid file-track approval still wins; only closed or unidentifiable
-    // recovery is blocked by the shared decision plan.
-    if (plan.kind !== 'recover' && plan.kind !== 'replay' && plan.kind !== 'replace') {
-      const reason = plan.kind === 'closed' || plan.kind === 'conflict' ? plan.reason : 'approval decision unavailable';
-      return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
-    }
+  if (verdict.ok) {
     // 放行：pending → approved（门放行≥1 次，§2.5）；approved 保持；
     //      refused/denied → approved（F-01 写者胜：合法批准文件复活拒绝态台账）。
     let transitioned = false;

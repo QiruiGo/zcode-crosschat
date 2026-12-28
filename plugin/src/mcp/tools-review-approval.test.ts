@@ -392,6 +392,9 @@ describe('xc_review v0.10.13: request binding at approval entry', () => {
     expect(JSON.parse(readFileSync(approvalsFile(stateRoot, REQUEST_ID), 'utf8')).expiresAt).toBe(NOW + 1_000);
     const denied = await review({ action: 'deny', axis: 'approval', id: REQUEST_ID }, 'conn-bee');
     expect(readSpy).toHaveBeenCalled();
+    const observed = await Promise.all(readSpy.mock.results.map((result) => result.value));
+    expect(observed[0]).toMatchObject({ status: 'ok', approval: { decision: 'approved' } });
+    expect(observed.at(-1)).toMatchObject({ status: 'ok', approval: { decision: 'denied' } });
     expect(denied.isError, JSON.stringify(payloadOf(denied))).not.toBe(true);
     expect(await readToolRequest(stateRoot, REQUEST_ID)).toMatchObject({ state: 'denied', decidedBy: 'bee' });
     expect(await readApprovalFile(stateRoot, REQUEST_ID)).toMatchObject({ status: 'ok', approval: { decision: 'denied' } });
