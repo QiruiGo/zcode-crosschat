@@ -16,7 +16,7 @@ import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { renderMailSummary } from '../core/mail-summary.js';
 import { deleteMailboxMessagesLocked } from '../core/mailbox.js';
 import { LockBusyError, withRegistryLock, withTeamLock } from '../core/lock.js';
-import { newWakeNonce, createWakeNonce, findInflightWakeNonce, consumeWakeTicketForSession, readWakeNonce } from '../core/registry.js';
+import { newWakeNonce, createWakeNonce, findInflightWakeNonce, consumeWakeTicketForSession, readWakeNonce, restoreWakeNonce } from '../core/registry.js';
 import { engineLogFile, lockFile, registryLockNames, sessionFile, teamBackupFile, teamFile, teamLockNames, wakeDir, wakeFile, wakeLifecycleFile } from '../core/paths.js';
 import { attemptWake, buildWakePrompt, findLiveInflightWakeNonce, readDeliveryAttemptLedger, URGENT_WAKE_BANNER, wakeNonceDigest, type WakeRequest } from './wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
@@ -536,8 +536,17 @@ describe('retry eligibility', () => {
     const captured: SpawnResumeOptions[] = [];
     const livePids = new Set<number>();
     let otherToken = '';
+    let claimed: Awaited<ReturnType<typeof consumeWakeTicketForSession>>;
+    let claimPromise: Promise<Awaited<ReturnType<typeof consumeWakeTicketForSession>>> | undefined;
+    let awaitClaim = false;
     let killCalls = 0;
     let samples = 0;
+    const teamstate = await import('../core/teamstate.js');
+    const realObserve = teamstate.readTeamObservation;
+    vi.spyOn(teamstate, 'readTeamObservation').mockImplementation(async (...args) => {
+      if (awaitClaim && claimPromise !== undefined) await claimPromise;
+      return realObserve(...args);
+    });
     const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
     request.reason = 'steer';
     request.steer = {
@@ -559,9 +568,8 @@ describe('retry eligibility', () => {
     Object.defineProperty(request, 'capacitySample', { get: () => {
       samples++;
       if (samples === 2) {
-        const file = wakeFile(root, otherToken);
-        const nonce = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-        writeFileSync(file, JSON.stringify({ ...nonce, used: true }));
+        awaitClaim = true;
+        claimPromise = consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' });
       }
       return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
     } });
@@ -571,6 +579,11 @@ describe('retry eligibility', () => {
       await waitFor(() => events().some((event) => event['event'] === 'wake-retry'));
     }
     expect(otherToken).not.toBe('');
+    claimed = await claimPromise;
+    expect(claimed?.token).toBe(otherToken);
+    expect(await readWakeNonce(root, otherToken)).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(await restoreWakeNonce(root, claimed!)).toBe(false);
+    expect((await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' }))?.token).not.toBe(otherToken);
     expect(killCalls).toBe(1);
     expect(livePids.has(5252)).toBe(false);
     expect(captured).toHaveLength(2);
@@ -1869,6 +1882,8 @@ describe('signing regressions', () => {
     const captured: SpawnResumeOptions[] = [];
     const livePids = new Set([5252]);
     let stops = 0;
+    let oldToken = path === 'primary' ? createOtherTicket() : '';
+    let claimed: Awaited<ReturnType<typeof consumeWakeTicketForSession>>;
     const request = req(id, (opts) => {
       const spawned = spawnLog(captured, 'Error: Session not found: sid-b')(opts);
       livePids.add(5252);
@@ -1879,12 +1894,14 @@ describe('signing regressions', () => {
       stops++;
       livePids.delete(5252);
       if (stops === (path === 'primary' ? 1 : 2)) {
+        claimed = await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' });
         const stopped = (await readTeam(root, 'default'))!;
         stopped.members[1]!.state = 'removed';
         await writeTeam(root, stopped);
       }
     } };
     request.pidAliveProbe = (pid) => livePids.has(pid);
+    if (path === 'retry') request.failureSettledProbe = () => { oldToken = createOtherTicket(); };
     const result = await attemptWake(request);
     if (path === 'retry') await waitForRetryOutcome(captured);
     expect(stops, JSON.stringify({ result, events: events() })).toBe(path === 'primary' ? 1 : 2);
@@ -1900,6 +1917,9 @@ describe('signing regressions', () => {
     expect(result.delivered).toBe(path === 'primary' ? 'mailbox' : 'wake');
     expect(result.receiptIds).toEqual([id]);
     expect(result.steer).toMatchObject({ stopped: { pid: 5252 } });
+    expect(claimed?.token).toBe(oldToken);
+    expect(await readWakeNonce(root, oldToken)).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(await restoreWakeNonce(root, claimed!)).toBe(false);
     if (path === 'primary') expect(result.steer).toMatchObject({ result: 'deferred-next-turn' });
     await waitForAsync(async () =>
       (await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt === undefined);

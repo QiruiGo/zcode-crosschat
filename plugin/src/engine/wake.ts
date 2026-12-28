@@ -5841,6 +5841,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       ...(stop.tree !== undefined ? { treePids: stop.tree, treeCount: stop.tree.length } : {}),
       ...(stop.treeSurvivors !== undefined ? { treeSurvivors: stop.treeSurvivors } : {}),
     });
+    // The old turn has been stopped: cancel its ticket before any membership
+    // revalidation can take an early return.
+    if (inflight !== undefined) {
+      await voidWakeNonce(stateRoot, inflight.token, {
+        teamId: inflight.nonce.teamId, agentKey: inflight.nonce.agentKey, sid: inflight.nonce.sid,
+      }, now).catch(() => undefined);
+    }
     if (nonceIssue.steerSnapshot === undefined || !(await steerMemberStillCurrent(
       stateRoot, req.teamId, nonceIssue.steerSnapshot,
     ))) {
@@ -5854,14 +5861,6 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         { delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: ids },
         { result: "deferred-next-turn", reason, stopped: steerStopped },
       );
-    }
-    // 旧回合的票据随之作废——它的回合已被终止。不消费则 15min 在途标记会挡住下一轮
-    // 唤醒/重试（findLiveInflightWakeNonce 只认「有 start 证据且无 exit 尾行」的票据；
-    // 强杀可能导致 exit 尾行缺失，见 wakeTicketHasLiveEvidence 的边界声明）。
-    if (inflight !== undefined) {
-      await voidWakeNonce(stateRoot, inflight.token, {
-        teamId: inflight.nonce.teamId, agentKey: inflight.nonce.agentKey, sid: inflight.nonce.sid,
-      }, now).catch(() => undefined);
     }
   }
 
@@ -6418,6 +6417,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         ...(stop.tree !== undefined ? { treePids: stop.tree, treeCount: stop.tree.length } : {}),
         ...(stop.treeSurvivors !== undefined ? { treeSurvivors: stop.treeSurvivors } : {}),
       });
+      // Termination is already committed; cancel the matching old ticket before
+      // membership revalidation can return early.
+      if (candidate !== undefined) {
+        await voidWakeNonce(stateRoot, candidate.token, {
+          teamId: candidate.nonce.teamId, agentKey: candidate.nonce.agentKey, sid: candidate.nonce.sid,
+        }, at).catch(() => undefined);
+      }
       if (!(await steerMemberStillCurrent(stateRoot, req.teamId, snapshot))) {
         const reason = "steer-target-unconfirmed: 终止后成员已停员、换人或供给代次变化，未发起替代回合";
         await logEngineEvent(stateRoot, {
@@ -6426,21 +6432,22 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         });
         return false;
       }
-      if (candidate !== undefined) {
-        await voidWakeNonce(stateRoot, candidate.token, {
-          teamId: candidate.nonce.teamId, agentKey: candidate.nonce.agentKey, sid: candidate.nonce.sid,
-        }, at).catch(() => undefined);
-      }
       return true;
     };
     type RetrySteerTarget = { candidate?: StoredWakeNonce; member: TeamMember | undefined; snapshot: SteerTargetSnapshot };
     let retrySteerQualified = false;
     let retryExpectedSnapshot: SteerTargetSnapshot | undefined;
+    let earlyRetryTicket: StoredWakeNonce | undefined;
+    let earlyRetrySnapshot: SteerTargetSnapshot | undefined;
     const steerInflight = req.steer !== undefined
       ? await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now: retryNow })
       : undefined;
     if (steerInflight !== undefined) {
-      if (await classifyRetryInflight(steerInflight, rebound, retryNow, (target) => { retryExpectedSnapshot = target; }) === undefined) return;
+      earlyRetryTicket = steerInflight;
+      if (await classifyRetryInflight(steerInflight, rebound, retryNow, (target) => {
+        retryExpectedSnapshot = target;
+        earlyRetrySnapshot = target;
+      }) === undefined) return;
       retrySteerQualified = true;
     } else if (primarySteerSnapshot !== undefined) {
       retryExpectedSnapshot = primarySteerSnapshot;
@@ -6678,7 +6685,18 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
             });
             return;
           }
-          if (currentSteer.result === "preempted" && steerSnapshot !== undefined) steerTarget = { member: holder, snapshot: steerSnapshot };
+          if (currentSteer.result === "preempted" && steerSnapshot !== undefined) {
+            const retainedCandidate = earlyRetryTicket !== undefined && earlyRetrySnapshot !== undefined
+              && sameMemberSupply(req.teamId, holder, earlyRetrySnapshot)
+              && earlyRetrySnapshot.pid === steerSnapshot.pid
+              && earlyRetrySnapshot.startedAt === steerSnapshot.startedAt
+              && earlyRetryTicket.nonce.teamId === req.teamId
+              && earlyRetryTicket.nonce.agentKey === toKey
+              && earlyRetryTicket.nonce.sid === sid
+              ? earlyRetryTicket : undefined;
+            steerTarget = { ...(retainedCandidate !== undefined ? { candidate: retainedCandidate } : {}),
+              member: holder, snapshot: steerSnapshot };
+          }
         }
         const retryAttempt = createWakeAttempt({
           kind: 'retry', request: req, memberSnapshot, messageIds: retryIds,
