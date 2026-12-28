@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as mailboxModule from '../core/mailbox.js';
+import * as logModule from '../core/log.js';
+import * as jsonlModule from '../core/jsonl.js';
 import { acknowledgeMailbox, appendMailbox, createMessage, readMailbox, readPendingMailbox } from '../core/mailbox.js';
 import type { TeamMessage, TeamState } from '../core/types.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
@@ -167,9 +169,13 @@ async function createPendingPreemption(ticketAgeMs = 0): Promise<{ token: string
     voiceOwner: 'sid-b', issuedToSid: 'sid-b', name: 'b',
   });
   const file = wakeFile(root, `${created.token}.steer-preempting`);
+  const expiresAt = Date.now() - ticketAgeMs + 120_000;
+  const ticketFile = wakeFile(root, created.token);
+  const stored = JSON.parse(readFileSync(ticketFile, 'utf8')) as Record<string, unknown>;
+  writeFileSync(ticketFile, JSON.stringify({ ...stored, steerPreemptionExpiresAt: expiresAt }));
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify({
-    teamId: 'default', to: 'b', sid: 'sid-b', expiresAt: Date.now() + 120_000,
+    teamId: 'default', to: 'b', sid: 'sid-b', expiresAt,
   }));
   return { token: created.token, file };
 }
@@ -1716,6 +1722,281 @@ describe('signing regressions', () => {
     expect(result.delivered).toBe('wake');
     expect(captured).toHaveLength(1);
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('keeps another member live nonce behind a corrupt preemption marker', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    team.members.push({ key: 'c', sessionId: 'sid-c', role: 'worker', joinedAt: Date.now(), lastSeen: Date.now() });
+    await writeTeam(root, team);
+    writeLiveSession();
+    const pending = await createPendingPreemption();
+    writeFileSync(pending.file, 'null');
+    const captured: SpawnResumeOptions[] = [];
+    const other = createMessage('a', 'c', 'unrelated work');
+    await appendMailbox(root, 'default', 'c', other);
+    const ordinary = await attemptWake({ ...req(other.id, spawnLog(captured, 'host accepted')),
+      toAgentKey: 'c', toSessionId: 'sid-c', ticket: other.content });
+    expect(ordinary.delivered).toBe('wake');
+    expect(existsSync(pending.file)).toBe(true);
+    const kills: number[] = [];
+    const livePids = new Set([5252]);
+    const second = createMessage('a', 'b', 'second correction');
+    await appendMailbox(root, 'default', 'b', second);
+    const result = await attemptWake({ ...req(second.id, spawnLog(captured, 'host accepted')),
+      ticket: second.content, reason: 'steer',
+      steer: { by: 'lead', kill: (pid) => { kills.push(pid); livePids.delete(pid); return { ok: true }; }, sleep: async () => {} },
+      pidAliveProbe: (pid) => livePids.has(pid) });
+    expect(result.delivered).toBe('mailbox');
+    expect(kills).toEqual([]);
+    expect(captured).toHaveLength(1);
+    expect(existsSync(pending.file)).toBe(true);
+    expect(JSON.parse(readFileSync(wakeFile(root, pending.token), 'utf8'))['used']).not.toBe(true);
+  });
+
+  it('uses the issuer deadline when another process reads only a corrupt marker', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const second = createMessage('a', 'b', 'later correction');
+    await appendMailbox(root, 'default', 'b', second);
+    const captured: SpawnResumeOptions[] = [];
+    const kills: number[] = [];
+    const livePids = new Set([5252]);
+    let releaseSleep!: () => void;
+    const sleeping = new Promise<void>((resolve) => { releaseSleep = resolve; });
+    let signalSleeping!: () => void;
+    const enteredSleep = new Promise<void>((resolve) => { signalSleeping = resolve; });
+    const first = attemptWake({ ...req(id, spawnLog(captured, 'host accepted')), reason: 'steer',
+      env: { ...req(id, spawnLog(captured, 'host accepted')).env, XC_STEER_GRACE_MS: '180000' },
+      steer: { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => {
+        signalSleeping(); await sleeping; livePids.delete(5252);
+      } }, pidAliveProbe: (pid) => livePids.has(pid) });
+    await enteredSleep;
+    const token = readdirSync(wakeDir(root)).find((entry) => entry.endsWith('.steer-preempting.json'))!.slice(0, -'.steer-preempting.json'.length);
+    const marker = wakeFile(root, `${token}.steer-preempting`);
+    preemptionReadFault.path = marker;
+    clock += 129_000;
+    const result = await attemptWake({ ...req(second.id, spawnLog(captured, 'host accepted')),
+      ticket: second.content, reason: 'steer', now: clock,
+      steer: { by: 'lead', kill: (pid) => { kills.push(pid); livePids.delete(pid); return { ok: true }; }, sleep: async () => {} },
+      pidAliveProbe: (pid) => livePids.has(pid) });
+    expect(result.delivered).toBe('mailbox');
+    expect(kills).toEqual([5252]);
+    expect(captured).toHaveLength(0);
+    expect(existsSync(marker)).toBe(true);
+    releaseSleep();
+    expect((await first).delivered).toBe('wake');
+  });
+
+  it.each(['primary', 'retry'] as const)('%s spawn is ordered after a late member removal', async (path) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    const request = req(id, (opts) => {
+      const spawned = spawnLog(captured, path === 'retry' ? 'Error: Session not found: sid-b' : 'host accepted')(opts);
+      livePids.add(5252);
+      return spawned;
+    });
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => { livePids.delete(5252); } };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    const pause = async (): Promise<void> => {
+      if (captured.length !== (path === 'retry' ? 1 : 0)) return;
+      await withTeamLock(root, 'default', async () => {
+        const stopped = (await readTeam(root, 'default'))!;
+        stopped.members[1]!.state = 'removed';
+        await writeTeam(root, stopped);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+    if (path === 'primary') {
+      const realLog = logModule.logEngineEvent;
+      vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+        if (args[1].event === 'zcode-locate') await pause();
+        return realLog(...args);
+      });
+    } else {
+      const realRead = jsonlModule.readJsonl;
+      vi.spyOn(jsonlModule, 'readJsonl').mockImplementation(async (...args) => {
+        const result = await realRead(...args);
+        if (String(args[0]).endsWith('b.jsonl')) await pause();
+        return result;
+      });
+    }
+    await attemptWake(request);
+    if (path === 'retry') await waitForRetryOutcome(captured);
+    expect(captured).toHaveLength(path === 'retry' ? 1 : 0);
+    expect((await readTeam(root, 'default'))!.members[1]!.state).toBe('removed');
+    await waitForAsync(async () => {
+      const entries = readdirSync(wakeDir(root)).filter((entry) => entry.endsWith('.json'));
+      return entries.length > 0 && entries.every((entry) =>
+        (JSON.parse(readFileSync(join(wakeDir(root), entry), 'utf8')) as Record<string, unknown>)['used'] === true);
+    });
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
+  });
+
+  it('redacts real unconsumed ticket read failures from shared audit', async () => {
+    const pending = await createPendingPreemption();
+    preemptionReadFault.path = wakeFile(root, pending.token);
+    const originalError = Object.assign(new Error(`EIO: open '${wakeFile(root, pending.token)}'`), { code: 'EIO' });
+    const realRead = (await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')).readFile;
+    vi.spyOn((await import('node:fs/promises')), 'readFile').mockImplementation(async (...args) => {
+      if (String(args[0]) === preemptionReadFault.path) throw originalError;
+      return realRead(...args);
+    });
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    await attemptWake(req(id, spawnLog(captured, 'host accepted')));
+    const corrupt = events().filter((event) => event['event'] === 'wake-ticket-corrupt');
+    expect(corrupt).toHaveLength(1);
+    expect(corrupt[0]).toMatchObject({ reason: 'read-failed', error: 'EIO', nonce: wakeNonceDigest(pending.token) });
+    expect(JSON.stringify(corrupt)).not.toContain(pending.token);
+    expect(JSON.stringify(corrupt)).not.toContain(root);
+    expect(JSON.stringify(corrupt)).not.toContain(originalError.message);
+    expect(JSON.parse(readFileSync(wakeFile(root, pending.token), 'utf8'))['used']).not.toBe(true);
+  });
+
+  it('redacts lead-alert mailbox lock contention without absolute paths', async () => {
+    const id = await seed();
+    const lock = `team:${root}:default`;
+    vi.spyOn(mailboxModule, 'appendMailbox').mockRejectedValueOnce(
+      new LockBusyError(lock, `process lock "${lock}" is busy`));
+    const result = await attemptWake(req(id, () => { throw new Error('spawn failed'); }));
+    expect(result.delivered).toBe('mailbox');
+    const failed = events().find((event) => event['event'] === 'mailbox-notice-append-failed');
+    expect(failed).toBeDefined();
+    expect(failed?.['error']).toBe('team lock is busy');
+    expect(JSON.stringify(failed)).not.toContain(root);
+  });
+
+  it('reclaims an expired corrupt marker belonging to another target', async () => {
+    await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members.push({ key: 'c', sessionId: 'sid-c', role: 'worker', joinedAt: Date.now(), lastSeen: Date.now() });
+    await writeTeam(root, team);
+    let clock = Date.now();
+    const legacy = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'b', sid: 'sid-b', now: clock,
+      voiceOwner: 'sid-b', issuedToSid: 'sid-b', name: 'b',
+    });
+    const marker = wakeFile(root, `${legacy.token}.steer-preempting`);
+    writeFileSync(marker, 'null');
+    clock += 30 * 60_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const captured: SpawnResumeOptions[] = [];
+    const result = await attemptWake({ ...req('unused', spawnLog(captured, 'host accepted')),
+      toAgentKey: 'c', toSessionId: 'sid-c', receiptIds: [], now: clock });
+    expect(result.delivered).toBe('wake');
+    expect(captured).toHaveLength(1);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('keeps a legacy ticket with a corrupt marker exclusive inside the ticket TTL', async () => {
+    const id = await seed();
+    writeLiveSession();
+    let clock = Date.now();
+    const legacy = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'b', sid: 'sid-b', now: clock,
+      voiceOwner: 'sid-b', issuedToSid: 'sid-b', name: 'b',
+    });
+    const marker = wakeFile(root, `${legacy.token}.steer-preempting`);
+    writeFileSync(marker, 'null');
+    clock += 5 * 60_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const captured: SpawnResumeOptions[] = [];
+    const kills: number[] = [];
+    const result = await attemptWake({ ...req(id, spawnLog(captured, 'host accepted')),
+      reason: 'steer', now: clock,
+      steer: { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => {} },
+      pidAliveProbe: () => true });
+    expect(result.delivered).toBe('mailbox');
+    expect(result.note).toContain('上一张纠偏票正在抢占');
+    expect(kills).toEqual([]);
+    expect(captured).toHaveLength(0);
+    expect(existsSync(marker)).toBe(true);
+    expect(JSON.parse(readFileSync(wakeFile(root, legacy.token), 'utf8'))['used']).not.toBe(true);
+  });
+
+  it('expires a legacy ticket with a corrupt marker after its bounded fallback window', async () => {
+    const id = await seed();
+    writeLiveSession();
+    let clock = Date.now();
+    const legacy = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'b', sid: 'sid-b', now: clock,
+      voiceOwner: 'sid-b', issuedToSid: 'sid-b', name: 'b',
+    });
+    const marker = wakeFile(root, `${legacy.token}.steer-preempting`);
+    writeFileSync(marker, 'null');
+    clock += 30 * 60_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const captured: SpawnResumeOptions[] = [];
+    const result = await attemptWake({ ...req(id, spawnLog(captured, 'host accepted')),
+      reason: 'steer', now: clock, steer: { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {} },
+      pidAliveProbe: () => false });
+    expect(result.delivered).toBe('wake');
+    expect(captured).toHaveLength(1);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('primary ordinary spawn rechecks a member missing at signing', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members = team.members.filter((member) => member.key !== 'b');
+    await writeTeam(root, team);
+    const now = Date.now();
+    const captured: SpawnResumeOptions[] = [];
+    const result = await attemptWake({ ...req(id, spawnLog(captured, 'host accepted')), now, receiptIds: [] });
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    const token = readdirSync(wakeDir(root)).find((entry) => entry.endsWith('.json') && !entry.endsWith('.steer-preempting.json'))!.slice(0, -5);
+    expect(JSON.parse(readFileSync(wakeFile(root, token), 'utf8'))['used']).toBe(true);
+  });
+
+  it('spawn team-lock contention writes no orphan exit and redacts lock paths', async () => {
+    const id = await seed();
+    const now = Date.now();
+    const captured: SpawnResumeOptions[] = [];
+    let locked!: () => void;
+    const holding = new Promise<void>((resolve) => { locked = resolve; });
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    let holder: Promise<void> | undefined;
+    const realLog = logModule.logEngineEvent;
+    vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+      if (args[1].event === 'zcode-locate' && holder === undefined) {
+        holder = withTeamLock(root, 'default', async () => { locked(); await hold; });
+        await holding;
+      }
+      return realLog(...args);
+    });
+    const pending = attemptWake({ ...req(id, spawnLog(captured, 'host accepted')), now });
+    await holding;
+    await new Promise((resolve) => setTimeout(resolve, 2_200));
+    release();
+    const result = await pending;
+    await holder;
+    expect(result.delivered).toBe('mailbox');
+    expect(captured.filter((opts) => opts.sessionId === 'sid-b')).toHaveLength(0);
+    const lifecycle = wakeLifecycleFile(root, 'b', now);
+    const lines = existsSync(lifecycle)
+      ? readFileSync(lifecycle, 'utf8').split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line))
+      : [];
+    expect(lines.filter((line) => line['event'] === 'wake-child-exit')).toEqual([]);
+    const failed = events().find((event) => event['event'] === 'wake-failed');
+    expect(failed).toBeDefined();
+    expect(failed?.['error']).toContain('team lock is busy');
+    expect(JSON.stringify(events())).not.toContain(root);
+    expect(JSON.stringify(result)).not.toContain(root);
   });
 
   it('a preemption marker write error preserves mailbox delivery without kill or spawn', async () => {

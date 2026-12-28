@@ -200,7 +200,7 @@ describe('v0.10.4 wake delivery', () => {
 
   it('A2 lead-alert 追加遇 LockBusyError：落审计并按 mailbox 收场', async () => {
     await team();
-    const fault = new LockBusyError('test-team-lock');
+    const fault = new LockBusyError('team:test-root:default');
     const append = vi.spyOn(mailboxModule, 'appendMailbox').mockRejectedValueOnce(fault);
     try {
       const result = await attemptWake(req({
@@ -209,7 +209,7 @@ describe('v0.10.4 wake delivery', () => {
       }));
       expect(result.delivered).toBe('mailbox');
       expect(events().some((event) => event['event'] === 'mailbox-notice-append-failed'
-        && event['kind'] === 'lead-alert' && String(event['error']).includes('test-team-lock'))).toBe(true);
+        && event['kind'] === 'lead-alert' && event['error'] === 'team lock is busy')).toBe(true);
     } finally {
       append.mockRestore();
     }

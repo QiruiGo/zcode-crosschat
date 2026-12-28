@@ -10,9 +10,9 @@
  *
  * 本文件覆盖：
  * 1. 票据路径是**目录**（EISDIR，真实可造）→ undefined + 审计
- *    `wake-ticket-corrupt{path,error}`（error 带 errno 与原文），不再上抛；
+ *    `wake-ticket-corrupt{nonce,error}`（稳定 errno，不含路径或底层错误原文），不再上抛；
  * 2. 三个扫描点同口径：目录票在场 → 不抛，好票照常参与判定/回收；
- * 3. attemptWake 端到端：目录票在场 → 唤醒判定照常（不 internal）+ 审计指向文件；
+ * 3. attemptWake 端到端：目录票在场 → 唤醒判定照常（不 internal）+ 审计不含路径；
  * 4. ENOENT 语义不变（真缺席无审计）；
  * 5. 坏 JSON（v0.9.7 W4 既有行为）不回退：仍 undefined + 审计。
  */
@@ -145,15 +145,16 @@ function baseReq() {
 }
 
 describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整单 internal）", () => {
-  it("【D4 锚点】票据路径是目录（EISDIR）→ undefined（不抛）+ 审计 wake-ticket-corrupt{path,error}", async () => {
-    const file = plantDirectoryTicket("wake-dir-ticket");
+  it("【D4 锚点】票据路径是目录（EISDIR）→ undefined（不抛）+ 审计仅含摘要与稳定 errno", async () => {
+    plantDirectoryTicket("wake-dir-ticket");
     // 旧实现在此原样上抛 EISDIR → 三个扫描点整单 internal。
     await expect(readWakeNonce(root, "wake-dir-ticket")).resolves.toBeUndefined();
     const events = readEngineEvents().filter((e) => e["event"] === "wake-ticket-corrupt");
     expect(events).toHaveLength(1);
-    expect(events[0]!["path"]).toBe(file); // 指向问题文件本体（运维可直读定位）
-    expect(String(events[0]!["error"])).toContain("EISDIR"); // errno 与原文都在
-    expect(events[0]!["reason"]).toBe("read-failed"); // 与坏 JSON（parse-failed）可分辨
+    expect(events[0]).toMatchObject({ error: "EISDIR", reason: "read-failed" });
+    expect(events[0]!["nonce"]).toBe(wakeNonceDigest("wake-dir-ticket"));
+    expect(events[0]!["path"]).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain("wake-dir-ticket");
   });
 
   it("【D4 锚点】consumeWakeTicketForSession（钩子面扫描点）：目录票跳过，好票照常一次性消费", async () => {
@@ -164,7 +165,7 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     expect(await consumeWakeTicketForSession(root, { sid: "sess_hook", now: Date.now() })).toBeUndefined();
     const events = readEngineEvents().filter((e) => e["event"] === "wake-ticket-corrupt");
     expect(events.length).toBeGreaterThanOrEqual(1);
-    expect(events.every((e) => e["path"] === wakeFile(root, "wake-dir-ticket"))).toBe(true);
+    expect(events.every((e) => e["nonce"] === wakeNonceDigest("wake-dir-ticket") && e["path"] === undefined)).toBe(true);
   });
 
   it("【D4 锚点】findLiveInflightWakeNonce：目录票在场 → 不抛，好票在途判据照常", async () => {
@@ -188,7 +189,7 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     // 读取面）已按坏票审计，见上方锚点例。
   });
 
-  it("【D4 锚点】attemptWake 端到端：目录票在场 → 唤醒判定照常（不 internal）+ 审计指向文件", async () => {
+  it("【D4 锚点】attemptWake 端到端：目录票在场 → 唤醒判定照常（不 internal）+ 审计不含路径", async () => {
     await seedTeam();
     plantDirectoryTicket("wake-dir-ticket");
     const res = await attemptWake(baseReq());
@@ -196,7 +197,7 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     expect(res.startConfirmed).toBe(true);
     const events = readEngineEvents().filter((e) => e["event"] === "wake-ticket-corrupt");
     expect(events.length).toBeGreaterThanOrEqual(1);
-    expect(events.every((e) => e["path"] === wakeFile(root, "wake-dir-ticket"))).toBe(true);
+    expect(events.every((e) => e["nonce"] === wakeNonceDigest("wake-dir-ticket") && e["path"] === undefined)).toBe(true);
   });
 
   it("【硬回归】ENOENT 语义不变：票据真缺席 → undefined，无审计", async () => {
@@ -205,12 +206,12 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
   });
 
   it("【硬回归】坏 JSON（v0.9.7 W4 既有行为）不回退：undefined + 审计 parse-failed", async () => {
-    const file = plantCorruptTicket("wake-broken");
+    plantCorruptTicket("wake-broken");
     expect(await readWakeNonce(root, "wake-broken")).toBeUndefined();
     const events = readEngineEvents().filter((e) => e["event"] === "wake-ticket-corrupt");
     expect(events).toHaveLength(1);
-    expect(events[0]!["path"]).toBe(file);
-    expect(events[0]!["reason"]).toBe("parse-failed");
+    expect(events[0]).toMatchObject({ nonce: wakeNonceDigest("wake-broken"), error: "EINVAL", reason: "parse-failed" });
+    expect(events[0]!["path"]).toBeUndefined();
   });
 
   it("【硬回归】目录票不掩盖好票（同目录好票照常可读、在途判定不受扰）", async () => {

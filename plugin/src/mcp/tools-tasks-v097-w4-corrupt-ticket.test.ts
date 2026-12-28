@@ -7,7 +7,7 @@
  * 不知道是哪个票据文件坏）。
  *
  * 本文件覆盖（工具面端到端，磁盘真源）：
- * 1. 坏票在场 → dispatch 正常走完（mailbox 降级，非 internal）+ 审计指向坏文件；
+ * 1. 坏票在场 → dispatch 正常走完（mailbox 降级，非 internal）+ 审计仅含摘要与稳定 errno；
  * 2. 坏票 + 正常在途票 → 去重语义保持（不放松、不误放）；
  * 3. 坏票 + failed 成员 → 派单面先被成员状态门控拒（W2 闸序不减）。
  *
@@ -32,7 +32,7 @@ let core: ToolCore;
 const TICKET = {
   title: "修复 V096-02 坏票守卫",
   prompt: "一个坏 JSON 票据不得让 dispatch/relay 整单 internal",
-  acceptance: "dispatch 正常完成 + 审计 wake-ticket-corrupt 指向坏文件",
+  acceptance: "dispatch 正常完成 + 审计 wake-ticket-corrupt 不含原 token 或路径",
 } as const;
 
 /** 不存在的 zcode 路径：attemptWake 在在途扫描之后的 spawn 配置闸降级 mailbox。 */
@@ -74,12 +74,11 @@ afterEach(async () => {
 });
 
 /** 放一个坏 JSON 票（半行截断）。 */
-async function plantCorruptTicket(token: string): Promise<string> {
+async function plantCorruptTicket(token: string): Promise<void> {
   const { mkdir } = await import("node:fs/promises");
   await mkdir(wakeDir(stateRoot), { recursive: true });
   const file = join(wakeDir(stateRoot), `${token}.json`);
   await writeFile(file, '{"token":"wake-broken","teamId":"default","agentKe');
-  return file;
 }
 
 async function engineEvents(): Promise<Array<Record<string, unknown>>> {
@@ -95,8 +94,8 @@ async function engineEvents(): Promise<Array<Record<string, unknown>>> {
 }
 
 describe("v0.9.7 W4：坏票不阻断派单（工具面）", () => {
-  it("【W4 锚点】坏票在场 → dispatch 正常完成（非 internal）+ 审计指向坏文件", async () => {
-    const badFile = await plantCorruptTicket("wake-broken");
+  it("【W4 锚点】坏票在场 → dispatch 正常完成（非 internal）+ 审计不含原路径", async () => {
+    await plantCorruptTicket("wake-broken");
     const res: ToolResult = await core.xc_dispatch({ to: "b", ...TICKET }, "conn-a");
     expect(res.isError).toBeFalsy();
     const payload = payloadOf(res);
@@ -106,11 +105,12 @@ describe("v0.9.7 W4：坏票不阻断派单（工具面）", () => {
     expect(typeof payload["taskId"]).toBe("string");
     const corrupt = (await engineEvents()).filter((e) => e["event"] === "wake-ticket-corrupt");
     expect(corrupt.length).toBeGreaterThanOrEqual(1);
-    expect(corrupt.every((e) => e["path"] === badFile)).toBe(true);
+    expect(corrupt.every((e) => e["path"] === undefined && e["error"] === "EINVAL")).toBe(true);
+    expect(JSON.stringify(corrupt)).not.toContain("wake-broken");
   });
 
   it("【W4 锚点】坏票 + 正常在途票 → 去重语义保持（不放松、不误放）", async () => {
-    const badFile = await plantCorruptTicket("wake-broken");
+    await plantCorruptTicket("wake-broken");
     // 刚签发的正常票（宽限窗内）→ 在途，dispatch 应被 inflight-nonce 挡成 mailbox。
     await createWakeNonce(stateRoot, {
       teamId: "default", agentKey: "b", sid: "sess-b", now: Date.now(), issuedToSid: "sess-b", name: "b",
@@ -120,6 +120,7 @@ describe("v0.9.7 W4：坏票不阻断派单（工具面）", () => {
     expect(payload["delivered"]).toBe("mailbox");
     expect(String(payload["note"])).toContain("inflight-nonce");
     const corrupt = (await engineEvents()).filter((e) => e["event"] === "wake-ticket-corrupt");
-    expect(corrupt.every((e) => e["path"] === badFile)).toBe(true);
+    expect(corrupt.every((e) => e["path"] === undefined && e["error"] === "EINVAL")).toBe(true);
+    expect(JSON.stringify(corrupt)).not.toContain("wake-broken");
   });
 });

@@ -10,8 +10,8 @@
  * - §2.3-4  wake nonce：registry/wake/<token>.json {teamId, agentKey, sid, ts, used?}；
  *         唤醒 prompt 显式携带目标 sid 与 wakeToken（不依赖钩子注入）
  * - §2.5/§4.2  派发唤醒 prompt 内嵌成员守则摘要（claim→执行→report→结束回合，不 busy-poll）
- * - §2.7-4  慢操作（spawn）一律锁外；本模块对邮箱的补盖章（claim/delivered/release）按 dsh
- *         tools.js:2140-2156 的做法各自短暂重取 team 锁
+ * - §2.7-4  慢准备在锁外；最终成员资格复验与同步 spawn 提交在团队锁内，和 member-stop 排序；
+ *         本模块对邮箱的补盖章（claim/delivered/release）按 dsh tools.js:2140-2156 各自短暂重取 team 锁
  *
  * v0.2 增量（DESIGN-V0.2.md，文件所有权表 §9.1 wake.ts 归 W3 task-flow）：
  * - §3.4  MEMBER_RULES 升级为 **守则 v2**（MEMBER_RULES_V2，多任务自驱版：回合内多单循环/
@@ -250,7 +250,11 @@ export type DeliveredMode = "wake" | "mailbox" | "duplicate";
 
 /** 所有错误文本出口共用：先按凭据形状脱敏，再按需截断。 */
 function safeErrorText(error: unknown, maxChars?: number): string {
-  const masked = maskTextSecrets(error instanceof Error ? error.message : String(error));
+  // 锁键包含状态根绝对路径；共享审计只保留逻辑锁名，不泄露用户名或目录。
+  const text = error instanceof LockBusyError
+    ? `${error.lock.startsWith('team') ? 'team' : error.lock.startsWith('registry') ? 'registry' : 'shared'} lock is busy`
+    : error instanceof Error ? error.message : String(error);
+  const masked = maskTextSecrets(text);
   return maxChars === undefined ? masked : masked.slice(0, maxChars);
 }
 
@@ -1259,8 +1263,8 @@ export async function revokeWakeNonceForProvisionFailure(
     // 票据扫描点之一，坏票要在 engine.jsonl 里指向文件（否则「回收没发生」无诊断）。
     await logEngineEvent(stateRoot, {
       event: "wake-ticket-corrupt",
-      path: file,
       nonce: digest,
+      error: "EINVAL",
       note: "provision-failure 回收面读到不可解析票据：跳过该票（不回收、不阻断）",
     });
     return { revoked: false, alreadyUsed: false, digest };
@@ -3120,12 +3124,12 @@ async function notifyLeadUrgent(
       const lead = team.members.find((member) => member.key === leadKey);
       const message = createMessage("engine", leadKey, text, { urgent: true, deliveryClaimedAt: Date.now() });
       try {
-        // 任何追加失败都落审计并降级（错误原文进 error 字段）。
+        // 任何追加失败都落审计并降级（错误文本统一脱敏后进 error 字段）。
         await appendMailbox(stateRoot, teamId, leadKey, message, { waitMs: LOCK_WAIT_MS });
       } catch (error) {
         await logEngineEvent(stateRoot, {
           event: 'mailbox-notice-append-failed', teamId, to: leadKey, kind: 'lead-alert',
-          error: safeErrorText(error instanceof Error ? error.message : error),
+          error: safeErrorText(error),
         });
         return;
       }
@@ -4579,6 +4583,8 @@ async function retryMessageBodiesDeliverable(
 }
 
 const STEER_PREEMPTION_EXPIRY_MARGIN_MS = 120_000;
+/** Legacy tickets have no issuer deadline; cap their fallback at the verifiable ticket TTL. */
+const LEGACY_STEER_PREEMPTION_EXPIRY_MS = WAKE_INFLIGHT_MS;
 
 /** A signed steer ticket owns preemption until its replacement has started or failed. */
 function steerPreemptionFile(stateRoot: string, token: string): string {
@@ -4586,8 +4592,10 @@ function steerPreemptionFile(stateRoot: string, token: string): string {
 }
 
 type SteerPreemptionNonceRead =
-  | { kind: 'nonce'; nonce: WakeNonce }
-  | { kind: 'missing' | 'invalid' | 'error' };
+  | { kind: 'nonce'; nonce: WakeNonce; expiresAt?: number }
+  | { kind: 'missing' }
+  | { kind: 'invalid' }
+  | { kind: 'error' };
 
 /** Unlike the tolerant ticket scanner, preserve the distinction between absent and unreadable. */
 async function readSteerPreemptionNonce(stateRoot: string, token: string): Promise<SteerPreemptionNonceRead> {
@@ -4598,34 +4606,42 @@ async function readSteerPreemptionNonce(stateRoot: string, token: string): Promi
     return { kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'error' };
   }
   try {
-    const parsed = coerceWakeNonce(JSON.parse(raw));
-    return parsed.ok ? { kind: 'nonce', nonce: parsed.nonce } : { kind: 'invalid' };
+    const value: unknown = JSON.parse(raw);
+    const parsed = coerceWakeNonce(value);
+    if (!parsed.ok) return { kind: 'invalid' };
+    const expiresAt = typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)['steerPreemptionExpiresAt'] : undefined;
+    return { kind: 'nonce', nonce: parsed.nonce,
+      ...(typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? { expiresAt } : {}) };
   } catch {
     return { kind: 'invalid' };
   }
 }
 
-/** A readable nonce can prove ownership even when its sidecar cannot be read. */
+type PreemptionOwnership = 'active' | 'other-target' | 'orphan' | 'unknown';
+
+/** A readable ticket proves ownership; a corrupt sidecar never proves that it is disposable. */
 async function pendingPreemptionNonce(
-  stateRoot: string, token: string, teamId: string, toKey: string, now: number, fallbackWindowMs: number,
-): Promise<boolean> {
+  stateRoot: string, token: string, teamId: string, toKey: string, now: number,
+): Promise<PreemptionOwnership> {
   const nonceRead = await readSteerPreemptionNonce(stateRoot, token);
-  if (nonceRead.kind !== 'nonce') return false;
+  if (nonceRead.kind === 'missing') return 'orphan';
+  if (nonceRead.kind === 'invalid' || nonceRead.kind === 'error') return 'unknown';
   const nonce = nonceRead.nonce;
-  if (nonce.used === true
-    || nonce.teamId !== teamId || nonce.agentKey !== toKey) return false;
-  // 不可读标记没有可信 expiresAt；用 nonce 签发时刻 + 正常宽限窗与余量封顶。
-  if (now >= nonce.ts + fallbackWindowMs) {
-    await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
-    return false;
-  }
+  if (nonce.used === true) return 'orphan';
+  // 先按可读期限回收，再判断归属：其他目标的过期坏标记也应被无关扫描清理。
+  // 新格式信任票据内原期限；旧格式没有该事实时用票据 TTL 封顶，避免永久互斥。
+  const expiresAt = nonceRead.expiresAt ?? nonce.ts + LEGACY_STEER_PREEMPTION_EXPIRY_MS;
+  if (expiresAt <= now) return 'orphan';
+  if (nonce.teamId !== teamId || nonce.agentKey !== toKey) return 'other-target';
   const lines = await readTicketLifecycleLines(stateRoot, nonce.agentKey, nonce.ts);
-  return !wakeTicketHasStartEvidence(lines, wakeNonceDigest(token));
+  if (wakeTicketHasStartEvidence(lines, wakeNonceDigest(token))) return 'orphan';
+  return 'active';
 }
 
 /** Scan the sidecars directly: a long graceful stop can outlive the ticket grace window. */
 async function findPendingSteerPreemption(
-  stateRoot: string, teamId: string, toKey: string, fallbackWindowMs: number,
+  stateRoot: string, teamId: string, toKey: string,
 ): Promise<string | undefined> {
   let entries: string[];
   try {
@@ -4646,8 +4662,10 @@ async function findPendingSteerPreemption(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
       // 标记身份不可读：只按可读 nonce 证明同目标且尚未启动，不能扩大成全队互斥。
-      if (await pendingPreemptionNonce(stateRoot, token, teamId, toKey, now, fallbackWindowMs)) return token;
-      if (error instanceof SyntaxError) await rmAsync(file, { force: true }).catch(() => undefined);
+      const pending = await pendingPreemptionNonce(stateRoot, token, teamId, toKey, now);
+      if (pending === 'orphan') await rmAsync(file, { force: true }).catch(() => undefined);
+      // other-target/unknown 都保留；active 是否阻断由 nonce 归属判断。
+      if (pending === 'active') return token;
       continue;
     }
     const marker = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
@@ -4660,9 +4678,10 @@ async function findPendingSteerPreemption(
       && typeof marker['sid'] === 'string' && marker['sid'] !== ''
       && typeof markerExpiresAt === 'number' && Number.isFinite(markerExpiresAt);
     if (!valid || marker === undefined || typeof markerExpiresAt !== 'number') {
-      // 坏标记不阻断目录；仍有同目标未启动 nonce 时保守互斥，否则清掉孤儿。
-      if (await pendingPreemptionNonce(stateRoot, token, teamId, toKey, now, fallbackWindowMs)) return token;
-      await rmAsync(file, { force: true }).catch(() => undefined);
+      // 坏标记不阻断目录；同目标未启动 nonce 保守互斥，仅确定孤儿才删除。
+      const pending = await pendingPreemptionNonce(stateRoot, token, teamId, toKey, now);
+      if (pending === 'orphan') await rmAsync(file, { force: true }).catch(() => undefined);
+      if (pending === 'active') return token;
       continue;
     }
     if (marker['teamId'] !== teamId || marker['to'] !== toKey) continue;
@@ -4714,7 +4733,7 @@ interface SteerTargetSnapshot {
 }
 
 /** After the old process exits, only membership identity remains a spawn prerequisite. */
-async function steerMemberStillCurrent(stateRoot: string, teamId: string, target: SteerTargetSnapshot): Promise<boolean> {
+async function steerMemberStillCurrent(stateRoot: string, teamId: string, target: Omit<SteerTargetSnapshot, 'pid' | 'startedAt'>): Promise<boolean> {
   let member: TeamMember | undefined;
   try {
     member = (await readTeam(stateRoot, teamId))?.members.find((row) => row.key === target.key);
@@ -4725,6 +4744,30 @@ async function steerMemberStillCurrent(stateRoot: string, teamId: string, target
     && member.joinedAt === target.joinedAt && member.provisionedAt === target.provisionedAt
     && member.provisionAttemptId === target.provisionAttemptId
     && memberIdentity(member) === target.identity;
+}
+
+class WakeMemberRemovedError extends Error {
+  constructor() { super('member removed before spawn'); }
+}
+
+function steerSnapshotOf(member: TeamMember): Omit<SteerTargetSnapshot, 'pid' | 'startedAt'> {
+  return {
+    sid: member.sessionId, key: member.key, joinedAt: member.joinedAt,
+    provisionedAt: member.provisionedAt, provisionAttemptId: member.provisionAttemptId,
+    identity: memberIdentity(member),
+  };
+}
+
+/** The last membership read and the synchronous spawn commit share member-stop's lock order. */
+async function assertSpawnMemberCurrent(
+  stateRoot: string, teamId: string, toKey: string, sid: string, snapshot?: Omit<SteerTargetSnapshot, 'pid' | 'startedAt'>,
+): Promise<void> {
+  if (snapshot !== undefined) {
+    if (!(await steerMemberStillCurrent(stateRoot, teamId, snapshot))) throw new WakeMemberRemovedError();
+    return;
+  }
+  const member = (await readTeam(stateRoot, teamId))?.members.find((row) => row.key === toKey && row.sessionId === sid && memberState(row) === 'ready');
+  if (member === undefined) throw new WakeMemberRemovedError();
 }
 
 /** Re-read the exact signed object after both locks have been released. */
@@ -4827,8 +4870,9 @@ export function mailboxOnlyNote(reason: string): string {
 }
 
 /**
- * 推送唤醒编排（DESIGN §2.5；**必须在团队锁外调用**——慢操作 spawn 不持锁，§2.7-4；
- * 本函数内部对邮箱的补盖章会各自短暂重取锁，调用方持锁时调用会死锁）：
+ * 推送唤醒编排（DESIGN §2.5；**必须在团队锁外调用**——本函数会自行获取团队锁，
+ * 调用方持锁时调用会死锁）。慢准备在锁外完成；最终成员资格复验、start 头行与同步
+ * spawn 提交在团队锁内完成，和 member-stop 的 removed 提交排序：
  *
  * 0. v0.9（G-4/G-6）目标成员读取（一次读盘）+ 分层唤醒闸（core/config.ts）：
  *    引擎供给成员（identity=engine）免开关恒可唤醒；其余目标 file（config.json，
@@ -5350,7 +5394,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
 
   // 4. 写一次性 nonce（兼在途标记）+ 盖投递租约（尽力而为）。
   // v0.10.13：目标复验、签票与租约盖章共用 registry→team 临界区，停员写板不能
-  // 穿过最终读板与签票之间。容量闸与 spawn 仍留在锁外。
+  // 穿过最终读板与签票之间。容量闸留在锁外；最终 spawn 在后续团队临界区提交。
   // **必须在注册表锁外调用**：同 key 的进程锁重入会排队死锁。
   // v0.9.1（G-11）：nonce 显式记录 voiceOwner=原会话（= 目标 sid）——无头 --resume
   // 回合与桌面原会话共享 sid，xc_identify 消费本 nonce 时把 voiceOwner 转记到连接
@@ -5394,10 +5438,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       throw error;
     }
     if (preempting) {
+      const expiresAt = at + steerGraceMsFromEnv(req.env) + STEER_PREEMPTION_EXPIRY_MARGIN_MS;
       try {
+        // 期限与票据同源：其他进程只读到损坏标记时，也能核对原抢占方的确定截止时间。
+        await writeFileAtomic(wakeFile(stateRoot, created.token), JSON.stringify({
+          ...created.nonce, steerPreemptionExpiresAt: expiresAt,
+        }, null, 2));
         await writeFileAtomic(steerPreemptionFile(stateRoot, created.token), JSON.stringify({
-          teamId: req.teamId, to: toKey, sid, pid: steerClass?.pid, at,
-          expiresAt: Date.now() + steerGraceMsFromEnv(req.env) + STEER_PREEMPTION_EXPIRY_MARGIN_MS,
+          teamId: req.teamId, to: toKey, sid, pid: steerClass?.pid, at, expiresAt,
         }));
       } catch {
         await releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]).catch(() => undefined);
@@ -5466,7 +5514,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       const lockedInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
         teamId: req.teamId, now, auditCorrupt: false,
       });
-      const pendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey, steerGraceMsFromEnv(req.env) + STEER_PREEMPTION_EXPIRY_MARGIN_MS);
+      const pendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey);
       if (pendingPreemption !== undefined) {
         const reason = req.steer !== undefined
           ? "steer-target-unconfirmed: 上一张纠偏票正在抢占，本次保留邮箱、不重复终止或启动"
@@ -5535,7 +5583,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           const lockedInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
             teamId: req.teamId, now, auditCorrupt: false,
           });
-          const pendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey, steerGraceMsFromEnv(req.env) + STEER_PREEMPTION_EXPIRY_MARGIN_MS);
+          const pendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey);
           if (pendingPreemption !== undefined) {
             const reason = "steer-target-unconfirmed: 上一张纠偏票正在抢占，本次保留邮箱、不重复终止或启动";
             await logEngineEvent(stateRoot, {
@@ -5783,6 +5831,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   const logFile = wakeLogFile(stateRoot, toKey, now);
   // v0.9.1（G-12v3）：wake-child 生命周期日志文件（start 头行/exit 尾行/limbo 行）。
   const lifecycleFile = wakeLifecycleFile(stateRoot, toKey, now);
+  let startHeaderWritten = false;
   /**
    * 失败善后（释放投递租约 + 消费 nonce + 审计）。v0.9（G-8）参数化：原始尝试与
    * sessionNotFound 重试共用一份释放逻辑，事件名与恢复动作由调用方给定——
@@ -5823,10 +5872,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       ...(reason !== undefined ? { reason } : {}),
       ...(recovery !== undefined ? { recovery } : {}),
     });
-    // 同步 spawn 失败：子进程从未存在——生命周期账补 exit 尾行（start 头行已写）。
+    // 只有实际写过 start 头行的 spawn 尝试才补 exit；锁竞争发生在头行之前时不写孤立尾行。
     // v0.9.4（A2）：「是否确认」= false（子进程从未被拉起，启动确认无从成立——如实记
     // false，不与「确认未结算」的 null 混写）。
-    if (where === "spawn" || where === "retry-spawn") {
+    if ((where === "spawn" || where === "retry-spawn") && startHeaderWritten) {
       appendWakeLifecycle(lifecycleFile, {
         event: "wake-child-exit",
         pid: null,
@@ -5856,33 +5905,16 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     );
     runFailureSettledProbe(req.failureSettledProbe);
   };
-  // v0.9.1（G-12v3）：spawn 即写 start 头行（nonce 摘要/sid/ts）——在任何 spawn 尝试
-  // 之前，使「文件存在但没有任何行」的旧观测形态不再可能出现（0 字节日志依旧不是失败
-  // 判据，现在连 0 字节都不会有：至少有头行）。
+  // start 头行在最终资格复验通过后的团队锁内、同步 spawn 之前写入。
   // v0.9.1 打回第 1 轮（V091-01）：头行只记 nonce 摘要——真值仅存于唤醒 prompt 与
   // registry/wake/ 真源；同状态根读者拿不到可消费的令牌（adv-1 TC-1 实锤的收割面）。
-  appendWakeLifecycle(lifecycleFile, {
-    event: "wake-child-start",
-    nonce: wakeNonceDigest(token),
-    sid: req.toSessionId,
-    to: toKey,
-    scene: req.reason,
-    teamId: req.teamId,
-  });
   // 唤醒子 pid（helper 汇报后才拿得到）——生命周期监视的退出观察经此 ref 读取。
   const childPidRef: { pid: number | undefined } = { pid: undefined };
-  // v0.9.4（A2）：启动确认结算值（下方 startLatch.confirm 落账后置位）——生命周期
-  // 监视的 exit 尾行经 getStartConfirmed 读它；未置位 = 确认尚未结算（记 null）。
   const startConfirmedRef: { value: boolean | undefined } = { value: undefined };
-  // v0.9.2（A1）：启动证据闩——helper 汇报的唤醒子 pid 即「wake-child 起来了」的
-  // 机器可分辨证据（spawn 返回的 pid 只是 helper 的 pid，只证明「已发起」）。
   const startLatch = createWakeStartLatch();
   let pid: number | undefined;
-  // v0.9.4（A4）：spawn 时刻——try 内赋真值（调 spawnResume 前）；spawn 同步失败时
-  // 保持 stampedAt（该轮没有发起，两个窗口同起点，差值 0，不虚构 spawn 开销）。
   let spawnedAt = now;
-  // v0.4（DESIGN-V0.4 §2.4）：spawn 配置解析改为「env → 自动探测」，结果落审计。
-  // req.cfg 测试注入优先级不变：注入时零探测（不触发任何子进程），审计行 source 记 test_injected。
+  // spawn 配置解析与审计均在临界区外；锁内只做最终资格读取和同步 spawn 提交。
   const resolvedCfg = req.cfg ?? resolveZcodeSpawnConfig(req.env);
   await logEngineEvent(stateRoot, {
     event: "zcode-locate",
@@ -5891,10 +5923,22 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     exe: resolvedCfg.zcodeExe, cjs: resolvedCfg.zcodeCjs, to: toKey, scene: req.reason,
   });
   try {
-    // v0.9.4（A4）：spawn 时刻——在调用 spawnResume **之前**取（提交发起的瞬间）。
-    // 与 stampedAt（盖章时刻）之差 = spawn 前开销，wake-consumed 的双窗口据此拆分。
-    spawnedAt = Date.now();
-    const spawned = (req.spawn ?? spawnResume)({
+    // 所有慢准备已在锁外完成；停员提交与最终资格读取 + spawn 发起按同一锁序排序。
+    const spawned = await withTeamLock(stateRoot, req.teamId, async () => {
+      await assertSpawnMemberCurrent(stateRoot, req.teamId, toKey, req.toSessionId, nonceIssue.steerSnapshot);
+      appendWakeLifecycle(lifecycleFile, {
+        event: "wake-child-start",
+        nonce: wakeNonceDigest(token),
+        sid: req.toSessionId,
+        to: toKey,
+        scene: req.reason,
+        teamId: req.teamId,
+      });
+      startHeaderWritten = true;
+      // v0.9.4（A4）：spawn 时刻——在调用 spawnResume **之前**取（提交发起的瞬间）。
+      // 与 stampedAt（盖章时刻）之差 = spawn 前开销，wake-consumed 的双窗口据此拆分。
+      spawnedAt = Date.now();
+      return (req.spawn ?? spawnResume)({
       cfg: isResolvedSpawnConfig(resolvedCfg)
         ? { zcodeExe: resolvedCfg.zcodeExe, zcodeCjs: resolvedCfg.zcodeCjs }
         : resolvedCfg,
@@ -5924,8 +5968,22 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         });
       },
     });
+    }, { waitMs: 2_000 });
     pid = spawned.pid;
   } catch (err) {
+    if (err instanceof WakeMemberRemovedError) {
+      const reason = "steer-target-unconfirmed: 启动前最终复验命中成员已停员、换人或供给代次变化，未发起替代回合";
+      await withLockBestEffort(stateRoot, req.teamId, () =>
+        releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...ids]));
+      await consumeWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
+      await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
+      const unsupported = steerClass?.result === 'unsupported' ? steerClass : undefined;
+      const steerReason = unsupported?.reason ?? reason;
+      await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey });
+      return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: ids },
+        { result: unsupported !== undefined ? "unsupported" : "deferred-next-turn", reason: steerReason,
+          ...(steerStopped !== undefined ? { stopped: steerStopped } : {}) });
+    }
     await releaseOnFailure("spawn", err);
     // v0.9.8（S5）：steer 的 spawn 失败——若旧回合已被终止（steerStopped 在场），
     // 回执必须同时说清「终止已发生」与「新回合未起来」：result 显式降为
@@ -6313,7 +6371,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     }
     // v0.9.6（R1①）：重试前复检的在途闸同用活体证据版——孤儿票不触发 wake-retry-skipped。
     const retryInflight = await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now: retryNow });
-    const retryPendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey, steerGraceMsFromEnv(req.env) + STEER_PREEMPTION_EXPIRY_MARGIN_MS);
+    const retryPendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey);
     if (retryInflight !== undefined && req.steer !== undefined) {
       const currentRetryMember = await readWakeTargetMember(stateRoot, req.teamId, toKey);
       if (await classifyRetryInflight(retryInflight, currentRetryMember, retryNow) === undefined) return;
@@ -6370,6 +6428,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     type RetrySigning = {
       token: string;
       steerTarget?: RetrySteerTarget;
+      memberSnapshot: Omit<SteerTargetSnapshot, 'pid' | 'startedAt'>;
     };
     let signedRetry: RetrySigning | undefined;
     try {
@@ -6431,7 +6490,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         let steerTarget: RetrySteerTarget | undefined;
         let steerSnapshot: SteerTargetSnapshot | undefined;
         const captureSteerTarget = (target: SteerTargetSnapshot): void => { steerSnapshot = target; };
-        const pendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey, steerGraceMsFromEnv(req.env) + STEER_PREEMPTION_EXPIRY_MARGIN_MS);
+        const pendingPreemption = await findPendingSteerPreemption(stateRoot, req.teamId, toKey);
         if (pendingPreemption !== undefined) {
           const reason = req.steer !== undefined
             ? "steer-target-unconfirmed: 上一张纠偏票正在抢占，本次保留邮箱"
@@ -6470,7 +6529,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         }
         const signed = await signWithLease(retryNow, retryIds, sid, "wake-retry-skipped", steerTarget !== undefined);
         if (signed.kind === "abandoned") return;
-        return { ...signed, ...(steerTarget !== undefined ? { steerTarget } : {}) };
+        return { ...signed, memberSnapshot: steerSnapshotOf(holder), ...(steerTarget !== undefined ? { steerTarget } : {}) };
       }, { waitMs: 2_000 });
     } catch (error) {
       if (!(error instanceof LockBusyError)) throw error;
@@ -6551,9 +6610,12 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     const retryStartLatch = createWakeStartLatch();
     let retryPid: number | undefined;
     try {
-      // v0.9.4（A4）：spawn 时刻（调 spawnResume 前取；审计面披露重试自身的发起时刻）。
-      retrySpawnedAt = Date.now();
-      const spawned = (req.spawn ?? spawnResume)({
+      // 与首次启动相同：最终成员资格和 spawn 提交在 member-stop 之后串行化。
+      const spawned = await withTeamLock(stateRoot, req.teamId, async () => {
+        await assertSpawnMemberCurrent(stateRoot, req.teamId, toKey, sid, signedRetry.memberSnapshot);
+        // v0.9.4（A4）：spawn 时刻（调 spawnResume 前取；审计面披露重试自身的发起时刻）。
+        retrySpawnedAt = Date.now();
+        return (req.spawn ?? spawnResume)({
         cfg: isResolvedSpawnConfig(resolvedCfg)
           ? { zcodeExe: resolvedCfg.zcodeExe, zcodeCjs: resolvedCfg.zcodeCjs }
           : resolvedCfg,
@@ -6582,6 +6644,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           });
         },
       });
+      }, { waitMs: 2_000 });
       retryPid = spawned.pid;
       // v0.9.5（A5/V094-08）：重试轮已接管本批 receiptIds 的投递——原轮监视器此后
       // 只保留 ① exit 尾行；②③④（假成功/consumed 计数/limbo）归重试轮监视器，
@@ -6603,6 +6666,16 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         retryStartConfirmedRef.value = outcome.confirmed;
       })().catch(() => undefined);
     } catch (err) {
+      if (err instanceof WakeMemberRemovedError) {
+        const reason = "steer-target-unconfirmed: 重试启动前最终复验命中成员已停员、换人或供给代次变化，未发起替代回合";
+        await withLockBestEffort(stateRoot, req.teamId, () =>
+          releaseMailboxDelivery(stateRoot, req.teamId, toKey, retryIds));
+        await consumeWakeNonce(stateRoot, retryToken, { teamId: req.teamId, agentKey: toKey, sid }, retryNow).catch(() => undefined);
+        await rmAsync(steerPreemptionFile(stateRoot, retryToken), { force: true }).catch(() => undefined);
+        await logEngineEvent(stateRoot, { event: "wake-retry-skipped", reason, scene: req.reason,
+          teamId: req.teamId, to: toKey, attempt: 1, trigger: "session-not-found" });
+        return;
+      }
       await releaseOnFailure("retry-spawn", err,
         { nonce: retryToken, sid, ids: retryIds, now: retryNow },
         "wake-retry-failed", SESSION_NOT_FOUND_RECOVERY);

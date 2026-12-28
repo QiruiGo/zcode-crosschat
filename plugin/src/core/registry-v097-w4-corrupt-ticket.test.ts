@@ -8,12 +8,12 @@
  * 整单报 opaque internal（无自愈、无诊断、不知是哪个文件坏）。
  *
  * 本文件覆盖：
- * 1. readWakeNonce：坏票 → undefined（跳过）+ 审计 `wake-ticket-corrupt{path}` 指向坏文件；
+ * 1. readWakeNonce：坏票 → undefined（跳过）+ 审计 `wake-ticket-corrupt{nonce,error}` 不泄露原路径；
  * 2. 好票不受影响（坏票不掩盖真票；其余票据照常参与判定）；
  * 3. findLiveInflightWakeNonce：坏票在场 + 好票在途 → 仍正确去重（不抛）；
  * 4. consumeWakeTicketForSession（钩子面扫描点）：坏票 → 跳过，好票照常消费；
  * 5. revokeWakeNonceForProvisionFailure（供给失败回收面）：坏票 → 不回收 + 同口径审计；
- * 6. dispatch 端到端：坏票在场 → dispatch 正常（不 internal）+ 审计指向坏文件。
+ * 6. dispatch 端到端：坏票在场 → dispatch 正常（不 internal）+ 审计仅含票据摘要。
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -144,13 +144,15 @@ function baseReq() {
 }
 
 describe("v0.9.7 W4：坏票守卫（readWakeNonce）", () => {
-  it("【W4 锚点】坏 JSON 票 → 跳过（undefined）+ 审计 wake-ticket-corrupt{path} 指向坏文件", async () => {
-    const file = plantCorruptTicket("wake-broken");
+  it("【W4 锚点】坏 JSON 票 → 跳过（undefined）+ 审计仅含票据摘要与稳定 errno", async () => {
+    plantCorruptTicket("wake-broken");
     expect(await readWakeNonce(root, "wake-broken")).toBeUndefined();
     const events = readEngineEvents().filter((e) => e["event"] === "wake-ticket-corrupt");
     expect(events).toHaveLength(1);
-    expect(events[0]!["path"]).toBe(file); // 指向坏文件本体（运维可直读定位）
-    expect(String(events[0]!["error"]).length).toBeGreaterThan(0);
+    expect(events[0]).toMatchObject({ reason: "parse-failed", error: "EINVAL" });
+    expect(events[0]!["nonce"]).toMatch(/^[0-9a-f]{12}$/);
+    expect(events[0]!["path"]).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain("wake-broken");
   });
 
   it("【W4 锚点】坏票不掩盖好票（同目录好票照常可读）", async () => {
@@ -189,10 +191,11 @@ describe("v0.9.7 W4：三个扫描点同口径（坏票不整单 internal）", (
     expect(consumed?.token).toBe(good);
     // 一次性：第二次无命中。
     expect(await consumeWakeTicketForSession(root, { sid: "sess_hook", now: Date.now() })).toBeUndefined();
-    // 每次扫描读到坏票都记一条（两次调用 = 两条），全部指向同一个坏文件。
+    // 每次扫描读到坏票都记一条（两次调用 = 两条），全部只含同一票据摘要。
     const events = readEngineEvents().filter((e) => e["event"] === "wake-ticket-corrupt");
     expect(events.length).toBeGreaterThanOrEqual(1);
-    expect(events.every((e) => e["path"] === wakeFile(root, "wake-broken"))).toBe(true);
+    expect(new Set(events.map((e) => e["nonce"])).size).toBe(1);
+    expect(events.every((e) => e["path"] === undefined && e["error"] === "EINVAL")).toBe(true);
   });
 
   it("【W4 锚点】revokeWakeNonceForProvisionFailure（回收面）：坏票 → 不回收 + 同口径审计", async () => {
@@ -203,7 +206,8 @@ describe("v0.9.7 W4：三个扫描点同口径（坏票不整单 internal）", (
     expect(outcome).toEqual({ revoked: false, alreadyUsed: false, digest: wakeNonceDigest("wake-broken") });
     const events = readEngineEvents().filter((e) => e["event"] === "wake-ticket-corrupt");
     expect(events).toHaveLength(1);
-    expect(events[0]!["path"]).toBe(wakeFile(root, "wake-broken"));
+    expect(events[0]).toMatchObject({ nonce: wakeNonceDigest("wake-broken"), error: "EINVAL" });
+    expect(events[0]!["path"]).toBeUndefined();
   });
 
   it("【W4 锚点】attemptWake 端到端：坏票在场 → 唤醒判定照常（不 internal）", async () => {

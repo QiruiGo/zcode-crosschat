@@ -33,9 +33,16 @@ import {
 const dirs: string[] = [];
 let root: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), "xc-wake-"));
   dirs.push(root);
+  const now = Date.now();
+  const team = newTeamState({ teamId: "default", founderKey: "lead", now });
+  team.members.push(
+    { key: "lead", sessionId: "", role: "worker", joinedAt: now, lastSeen: now },
+    { key: "b", sessionId: "sess_b", role: "worker", joinedAt: now, lastSeen: now },
+  );
+  await writeTeam(root, team);
 });
 afterAll(() => {
   for (const d of dirs) {
@@ -752,12 +759,13 @@ describe("attemptWake: 成员状态门控（provisioning/failed/removed 只入�
     }
   });
 
-  it("团队不存在 → 放行（v0.1.0 行为不变；现有用例同证）", async () => {
+  it("团队不存在 → 最终成员资格不可确认，降级邮箱且不 spawn", async () => {
     await seedMailbox();
+    rmSync(join(root, "teams", "default", "team.json"));
     const captured: CapturedSpawn[] = [];
     const res = await attemptWake(baseReq({ spawn: fakeSpawn(4, captured) }));
-    expect(res.delivered).toBe("wake");
-    expect(captured).toHaveLength(1);
+    expect(res.delivered).toBe("mailbox");
+    expect(captured).toHaveLength(0);
   });
 });
 

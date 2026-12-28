@@ -16,7 +16,7 @@
  *
  * @module core/registry
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { readdirSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -694,14 +694,14 @@ export function isWakeTicketEntry(entry: string): boolean {
  * Read one wake nonce by token; undefined when absent.
  *
  * v0.9.7（W4/V096-02）：**坏票守卫**——`JSON.parse` 失败（票据文件被写坏/截断/手改）
- * 不再向上抛 SyntaxError，改为**跳过该票** + 审计 `wake-ticket-corrupt{path}`（指向
- * 坏文件本身，运维可直读定位）后返回 undefined。
+ * 不再向上抛 SyntaxError，改为**跳过该票** + 审计 `wake-ticket-corrupt{nonce,error}`（只记
+ * 票据摘要与稳定 errno，不泄露完整 token 或本机路径）后返回 undefined。
  *
  * 缺陷形态（adv-1 F-2 实测）：registry/wake/ 里一个不可解析的 JSON 文件令
  * {@link consumeWakeTicketForSession} / {@link findLiveInflightWakeNonce} /
  * {@link revokeWakeNonceForProvisionFailure} 三个扫描点全部抛错 → 所有 dispatch 与
  * relay 整单报 opaque internal（无自愈、无诊断、不知是哪个文件坏）。本守卫把
- * 「一张坏票」降级成「一张被跳过的票」：其余票据照常参与判定，审计指向坏文件。
+ * 「一张坏票」降级成「一张被跳过的票」：其余票据照常参与判定，审计只含票据摘要。
  * 与 {@link coerceWakeNonce} 的宽容读取同族（形状不合法早已按 undefined 跳过），
  * 差别只在 JSON 语法层——此前它走的是 throw 分支。
  *
@@ -709,8 +709,8 @@ export function isWakeTicketEntry(entry: string): boolean {
  * ENOENT，其余 errno（票据路径被换成**目录**的 EISDIR、权限被收的 EACCES/EPERM 等）
  * 原样上抛 → 同样把三个扫描点整单选成 internal（形态与 F-2 同族：一张问题票拖垮
  * 所有 dispatch/relay，且回执不知指向哪个文件）。现在非 ENOENT 读取失败与坏 JSON
- * 同口径：跳过该票 + 审计 `wake-ticket-corrupt{path,error}`（error 带 errno 与原文，
- * 运维可分辨「写坏了」与「读不了」），返回 undefined。ENOENT（真缺席）语义不变。
+ * 同口径：跳过该票 + 审计 `wake-ticket-corrupt{nonce,error}`（稳定 errno，不含原文），
+ * 返回 undefined。ENOENT（真缺席）语义不变。
  */
 export async function readWakeNonce(
   stateRoot: string,
@@ -723,13 +723,16 @@ export async function readWakeNonce(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     // v0.9.8（D4/V097-12）：ENOENT = 票据真缺席（语义不变、无审计）；其余读取错误
-    // （EISDIR/EACCES/EPERM…）= 问题票：跳过 + 审计指向文件，不再整单 internal。
+    // （EISDIR/EACCES/EPERM…）= 问题票：跳过 + 只审计摘要与稳定 errno，不再整单 internal。
     if (code === 'ENOENT') return undefined;
     if (options.auditCorrupt !== false) {
+      const stableCode = code === 'EACCES' || code === 'EPERM' ? 'EACCES'
+        : code === 'ENOENT' || code === 'EIO' || code === 'EISDIR' || code === 'ENOTDIR'
+          || code === 'EMFILE' || code === 'ENFILE' || code === 'ELOOP' ? code : 'EIO';
       await logEngineEvent(stateRoot, {
         event: 'wake-ticket-corrupt',
-        path: wakeFile(stateRoot, token),
-        error: `${code ?? 'unknown'}: ${error instanceof Error ? error.message : String(error)}`,
+        nonce: createHash('sha256').update(token).digest('hex').slice(0, 12),
+        error: stableCode,
         reason: 'read-failed',
       });
     }
@@ -738,13 +741,13 @@ export async function readWakeNonce(
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw);
-  } catch (error) {
-    // 坏票：跳过 + 审计指向文件（不阻断其他票据；logEngineEvent 自身吞写失败）。
+  } catch {
+    // 坏票：跳过 + 审计仅含票据摘要与稳定 errno（不阻断其他票据；logEngineEvent 自身吞写失败）。
     if (options.auditCorrupt !== false) {
       await logEngineEvent(stateRoot, {
         event: 'wake-ticket-corrupt',
-        path: wakeFile(stateRoot, token),
-        error: `${error instanceof Error ? error.message : String(error)}`,
+        nonce: createHash('sha256').update(token).digest('hex').slice(0, 12),
+        error: 'EINVAL',
         reason: 'parse-failed',
       });
     }
