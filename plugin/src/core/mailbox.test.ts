@@ -25,6 +25,7 @@ import {
   readPendingMailbox,
   readUnreadMailbox,
   releaseMailboxDelivery,
+  restoreMailboxDelivery,
 } from './mailbox.js';
 import { makeTask, newTeamState, beginTaskAttempt, readTeam, writeTeam } from './teamstate.js';
 import type { TeamMessage, TeamState } from './types.js';
@@ -72,6 +73,25 @@ describe('mailbox JSONL lifecycle', () => {
       .toEqual([m3.id]);
     await releaseMailboxDelivery(dir, 'default', 'b', [m3.id]);
     expect((await readPendingMailbox(dir, 'default', 'b')).map((m) => m.id)).toEqual([m3.id]);
+  });
+
+  it('restores prior leases and removes new leases after a partial claim', async () => {
+    const now = 100_000;
+    const leased = { ...createMessage('a', 'b', 'leased'), deliveryClaimedAt: now - 1000 };
+    const expired = { ...createMessage('a', 'b', 'expired'), deliveryClaimedAt: now - MAILBOX_DELIVERY_LEASE_MS };
+    const fresh = createMessage('a', 'b', 'fresh');
+    for (const message of [leased, expired, fresh]) await appendMailbox(dir, 'default', 'b', message);
+    const previous = new Map<string, number | undefined>();
+    const claimed = await claimMailboxDelivery(dir, 'default', 'b', [leased.id, expired.id, fresh.id, 'missing'], now, previous);
+    expect([...claimed].sort()).toEqual([leased.id, expired.id, fresh.id].sort());
+    expect(previous.get(leased.id)).toBe(leased.deliveryClaimedAt);
+    expect(previous.get(expired.id)).toBe(expired.deliveryClaimedAt);
+    expect(previous.get(fresh.id)).toBeUndefined();
+    await restoreMailboxDelivery(dir, 'default', 'b', previous);
+    const stored = await readMailbox(dir, 'default', 'b');
+    expect(stored.find((message) => message.id === leased.id)?.deliveryClaimedAt).toBe(leased.deliveryClaimedAt);
+    expect(stored.find((message) => message.id === expired.id)?.deliveryClaimedAt).toBe(expired.deliveryClaimedAt);
+    expect(stored.find((message) => message.id === fresh.id)?.deliveryClaimedAt).toBeUndefined();
   });
 
   it('ack stamps deliveredAt AND readAt, and never resurrects an older deliveredAt', async () => {

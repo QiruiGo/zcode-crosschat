@@ -675,8 +675,23 @@ export async function mutateMailbox(
 /** Lease selected messages to one delivery path (state.js:481-487). */
 export async function claimMailboxDelivery(
   stateRoot: string, teamId: string, agentKey: string, ids: readonly string[], now: number = Date.now(),
+  previousClaims?: Map<string, number | undefined>,
 ): Promise<Set<string>> {
-  return mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => ({ ...message, deliveryClaimedAt: now }));
+  return mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => {
+    previousClaims?.set(message.id, message.deliveryClaimedAt);
+    return { ...message, deliveryClaimedAt: now };
+  });
+}
+
+/** Restore the leases captured before a partial claim, removing newly acquired ones. */
+export async function restoreMailboxDelivery(
+  stateRoot: string, teamId: string, agentKey: string, previousClaims: ReadonlyMap<string, number | undefined>,
+): Promise<void> {
+  await mutateMailbox(stateRoot, teamId, agentKey, [...previousClaims.keys()], (message) => {
+    const claimedAt = previousClaims.get(message.id);
+    const { deliveryClaimedAt: _claimed, ...rest } = message;
+    return claimedAt === undefined ? rest : { ...rest, deliveryClaimedAt: claimedAt };
+  });
 }
 
 /** Release a failed delivery lease so delivery can retry later (state.js:489-494). */

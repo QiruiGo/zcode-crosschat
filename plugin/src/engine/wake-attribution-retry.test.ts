@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as mailboxModule from '../core/mailbox.js';
-import { acknowledgeMailbox, appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
+import { acknowledgeMailbox, appendMailbox, createMessage, readMailbox, readPendingMailbox } from '../core/mailbox.js';
 import type { TeamMessage, TeamState } from '../core/types.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { renderMailSummary } from '../core/mail-summary.js';
@@ -1202,6 +1202,33 @@ describe('signing regressions', () => {
     expect(create).not.toHaveBeenCalled();
     expect(captured).toHaveLength(0);
     expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBeUndefined();
+  });
+
+  it('partial dispatch claim preserves an existing valid lease and stops signing', async () => {
+    const now = Date.now();
+    const id = await seed();
+    const originalClaimedAt = now - 1000;
+    const first = { ...(await readMailbox(root, 'default', 'b')).find((message) => message.id === id)!, deliveryClaimedAt: originalClaimedAt };
+    await withTeamLock(root, 'default', () => deleteMailboxMessagesLocked(root, 'default', 'b', [id]));
+    await appendMailbox(root, 'default', 'b', first);
+    const second = createMessage('a', 'b', 'second dispatch');
+    await appendMailbox(root, 'default', 'b', second);
+    const captured: SpawnResumeOptions[] = [];
+    const registry = await import('../core/registry.js');
+    const create = vi.spyOn(registry, 'createWakeNonce');
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'dispatch-resume';
+    request.receiptIds = [id, second.id];
+    request.beforeNonceCreate = async () => {
+      await withTeamLock(root, 'default', () => deleteMailboxMessagesLocked(root, 'default', 'b', [second.id]));
+    };
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(create).not.toHaveBeenCalled();
+    expect(captured).toHaveLength(0);
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveryClaimedAt).toBe(originalClaimedAt);
+    expect((await readPendingMailbox(root, 'default', 'b', now)).map((message) => message.id)).toEqual([]);
   });
 
   it('primary steer stops after member removal between signing and the locked recheck', async () => {

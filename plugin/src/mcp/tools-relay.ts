@@ -162,6 +162,7 @@ function resultSubmissionError(errorClass: string, message: string, requestId: s
  */
 interface WakeReceipt extends WakeReceiptState {
   delivered: "wake" | "mailbox";
+  receiptIds?: string[];
   wakeLog?: string;
   note?: string;
   wakeDeferred?: WakeDeferral;
@@ -751,6 +752,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
     });
     return {
       delivered: res.delivered,
+      ...(res.receiptIds !== undefined ? { receiptIds: [...res.receiptIds] } : {}),
       wakeLog: res.wakeLog,
       note: res.note,
       ...(res.wakeDeferred !== undefined ? { wakeDeferred: res.wakeDeferred } : {}),
@@ -1597,7 +1599,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
         // 整体丢弃，调用方只见 "delivered via mailbox" 一行谎话。
         let sentNote: string | undefined;
         // v0.9.7（W3/V096-24）：wake 回执的三态快照（45b 补正立项的 relay 残面）。
-        let wakeReceipt: WakeReceiptState | undefined;
+        let wakeReceipt: WakeReceipt | undefined;
         // v0.9.8（S5）：steer 三态回执（steer 请求且真的走了投递路径才有）。
         let steerOutcome: SteerOutcome | undefined;
         if (out.delivered === "duplicate") {
@@ -1748,6 +1750,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             delivered,
             ...(args.delivery === "mailbox" && out.delivered !== "duplicate" ? { delivery: "mailbox" as const } : {}),
             ...(sentNote !== undefined && sentNote.trim() !== "" ? { note: sentNote } : {}),
+            ...(delivered === "mailbox" && wakeReceipt?.receiptIds !== undefined ? { receiptIds: [...wakeReceipt.receiptIds] } : {}),
             ...(wakeReceipt?.startConfirmed !== undefined ? { startConfirmed: wakeReceipt.startConfirmed } : {}),
             ...(wakeReceipt?.wakeTiers !== undefined ? { wakeTiers: wakeReceipt.wakeTiers } : {}),
             ...(wakeReceipt?.wakeFailureSeen === true ? { wakeFailureSeen: true } : {}),

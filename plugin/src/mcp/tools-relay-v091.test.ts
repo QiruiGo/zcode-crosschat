@@ -936,6 +936,7 @@ describe('post-append verification receipt', () => {
     const payload = payloadOf_(result);
     expect(payload['delivered']).toBe('mailbox');
     expect(payload['messageId']).toEqual(expect.any(String));
+    expect(payload['receiptIds']).toEqual([payload['messageId']]);
     expect(payload['note']).toContain('message-reverification-failed');
     expect(payload['note']).toContain('EIO');
     expect((await realRead(stateRoot, 'default', 'a')).some((row) => row.id === payload['messageId'])).toBe(true);

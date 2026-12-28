@@ -140,6 +140,7 @@ import {
   markMailboxDelivered,
   readMailbox,
   releaseMailboxDelivery,
+  restoreMailboxDelivery,
   appendMailbox,
   createMessage,
   mutateMailbox,
@@ -5321,9 +5322,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     { kind: "issued"; token: string } | { kind: "abandoned"; reason: string }> => {
     try {
       // Claim first: a failed lease must never leave a signed nonce behind.
-      const claimed = await claimMailboxDelivery(stateRoot, req.teamId, toKey, ids, at);
+      const previousClaims = new Map<string, number | undefined>();
+      const claimed = await claimMailboxDelivery(stateRoot, req.teamId, toKey, ids, at, previousClaims);
       if (ids.some((id) => !claimed.has(id))) {
-        await releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...claimed]);
+        await restoreMailboxDelivery(stateRoot, req.teamId, toKey, previousClaims);
         const reason = `message-not-deliverable: 签票前部分或全部消息未命中租约（${[...claimed].join(",")}/${ids.join(",")}）`;
         await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
         return { kind: "abandoned", reason };
