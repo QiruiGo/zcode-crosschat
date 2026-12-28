@@ -64,6 +64,7 @@ import {
   messageStatusStamps,
   readCurrentMailboxLocked,
   readMailbox,
+  readMailboxQuiet,
   readUnreadMailbox,
   refusalReceiptEvidence,
   type MailboxReadDiagnostics,
@@ -73,7 +74,7 @@ import {
 // J4 的隔离区读取：held 队列的属主是 core/policy.ts（W5），本模块只读不写
 // （不 import 其写面，避免把入站策略的写入能力带进状态查询）。
 import { readHeldMessages } from "../core/policy.js";
-import { gateToolRequestRender, type ToolGateContext, type ToolGateRenderResult } from "../core/toolgate.js";
+import { gateToolRequestRender, maskedToolRequestText, type ToolGateContext, type ToolGateRenderResult } from "../core/toolgate.js";
 import { parseToolFrameType } from "../core/toolrelay.js";
 import type { TeamMessage, TeamState } from "../core/types.js";
 import { logEngineEvent } from "../core/log.js";
@@ -540,9 +541,20 @@ export function createMailboxReadCore(deps: ToolDeps): MailboxReadCore {
             const team = await readTeam(stateRoot, me.teamId);
             if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
             await requireCurrentMember(stateRoot, team, me, connectionKey, "team-axis");
-            const gated = await gateToolRequestRender(message, { stateRoot, teamId: me.teamId, readerKey: me.agentKey, now: Date.now(), teamLockHeld: true });
-            if (message.consumedAt === undefined && message.discardedAt === undefined) {
-              await markMailboxConsumed(stateRoot, me.teamId, me.agentKey, [message.id]);
+            const currentMessage = (await readMailbox(stateRoot, me.teamId, me.agentKey))
+              .find((m) => m.id === args.messageId);
+            if (currentMessage === undefined) {
+              return {
+                gate: 'refuse' as const,
+                state: 'unknown' as const,
+                reason: 'request_binding_mismatch',
+                text: maskedToolRequestText(undefined, 'unknown', 'request_binding_mismatch'),
+                transitioned: false,
+              };
+            }
+            const gated = await gateToolRequestRender(currentMessage, { stateRoot, teamId: me.teamId, readerKey: me.agentKey, now: Date.now(), teamLockHeld: true });
+            if (currentMessage.consumedAt === undefined && currentMessage.discardedAt === undefined) {
+              await markMailboxConsumed(stateRoot, me.teamId, me.agentKey, [currentMessage.id]);
             }
             return gated;
           });
@@ -634,6 +646,11 @@ export interface MessageStatusHit {
   milestones: { delivered: boolean; injected: boolean; read: boolean; consumed: boolean };
 }
 
+interface MessageStatusDiagnostics {
+  malformedLines: number;
+  rejectedFrames: number;
+}
+
 function statusHitOf(message: TeamMessage, location: string | null, held: boolean, refusalEvidence = false): MessageStatusHit {
   return {
     messageId: message.id,
@@ -670,13 +687,18 @@ export async function findMessageStatus(
   stateRoot: string,
   teamId: string,
   messageId: string,
+  diagnostics?: MessageStatusDiagnostics,
 ): Promise<MessageStatusHit | undefined> {
   for (const key of await listMailboxKeys(stateRoot, teamId)) {
     const held = await readHeldMessages(stateRoot, teamId, key);
     const heldHit = held.find((m) => m.id === messageId);
     if (heldHit !== undefined) return statusHitOf(heldHit, `held:${key}`, true);
-    const box = await readMailbox(stateRoot, teamId, key);
-    const hit = box.find((m) => m.id === messageId);
+    const box = await readMailboxQuiet(stateRoot, teamId, key);
+    if (diagnostics !== undefined) {
+      diagnostics.malformedLines += box.malformed.length;
+      diagnostics.rejectedFrames += box.rejected.length;
+    }
+    const hit = box.messages.find((m) => m.id === messageId);
     if (hit !== undefined) {
       const refusalEvidence = isDeliveryRefusedReceipt(hit)
         ? await refusalReceiptEvidence(stateRoot, teamId, messageId)
@@ -724,12 +746,17 @@ async function messageStatusResult(
   const team = await readTeam(deps.stateRoot, me.teamId);
   if (team === undefined) throw new ToolError({ error: "no_team", message: "no team on disk yet" });
   requireCurrentMemberRead(team, me, "team-axis");
-  const hit = await findMessageStatus(deps.stateRoot, me.teamId, messageId);
+  const diagnostics: MessageStatusDiagnostics = { malformedLines: 0, rejectedFrames: 0 };
+  const hit = await findMessageStatus(deps.stateRoot, me.teamId, messageId, diagnostics);
+  const diagnosticFields = {
+    ...(diagnostics.malformedLines > 0 ? { mailboxMalformedLines: diagnostics.malformedLines } : {}),
+    ...(diagnostics.rejectedFrames > 0 ? { mailboxRejectedFrames: diagnostics.rejectedFrames } : {}),
+  };
   if (hit === undefined) {
     // 拒绝对未知 id 猜态：unknown 不是 8 态之一，是「本队邮箱里没有这条」的如实回答。
     return okResult(
       `消息 ${messageId} 状态：unknown（本队任何邮箱——主箱与 hold 隔离区——都没有这条 id；它不是 8 个状态之一，不猜）`,
-      { messageId, status: "unknown" as MessageStatus, location: null },
+      { messageId, status: "unknown" as MessageStatus, location: null, ...diagnosticFields },
     );
   }
   const isLead = me.agentKey === (leadKeyOf(team) ?? team.founderKey);
@@ -764,6 +791,7 @@ async function messageStatusResult(
     location: hit.location,
     stamps: hit.stamps,
     milestones: hit.milestones,
+    ...diagnosticFields,
   });
 }
 
@@ -1096,7 +1124,7 @@ async function absentStateHolders(
   team: TeamState,
   meKey: string,
   now: number,
-): Promise<AbsentStateHolder[]> {
+): Promise<{ holders: AbsentStateHolder[]; malformedLines: number; rejectedFrames: number }> {
   let liveSids: Set<string> | null = null;
   let liveNames: Set<string> | null = null;
   try {
@@ -1108,13 +1136,17 @@ async function absentStateHolders(
     liveNames = null;
   }
   const holders: AbsentStateHolder[] = [];
+  let malformedLines = 0;
+  let rejectedFrames = 0;
   for (const m of team.members) {
     if (m.key === meKey) continue;
     const openTasks = memberOpenTasks(team.tasks, m.key).length;
-    const box = await readMailbox(deps.stateRoot, team.teamId, m.key);
+    const box = await readMailboxQuiet(deps.stateRoot, team.teamId, m.key);
+    malformedLines += box.malformed.length;
+    rejectedFrames += box.rejected.length;
     const unread = countUnread(
       team,
-      box.filter((msg) => msg.readAt === undefined && msg.discardedAt === undefined),
+      box.messages.filter((msg) => msg.readAt === undefined && msg.discardedAt === undefined),
     );
     const hasCheckpoint = (await latestCheckpointSafe(deps.stateRoot, m.key, now, [])) !== null;
     if (openTasks === 0 && unread === 0 && !hasCheckpoint) continue; // 无状态可继承
@@ -1125,7 +1157,7 @@ async function absentStateHolders(
   }
   // 确定性排序：开放任务多者优先，其次未读，最后花名（跨调用稳定）。
   holders.sort((a, b) => b.openTasks - a.openTasks || b.unread - a.unread || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-  return holders;
+  return { holders, malformedLines, rejectedFrames };
 }
 
 /**
@@ -1213,8 +1245,10 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
 
   // 4. 未读（分视角；freshness 裁决与 overview 板面同口径：未读 ∧ 未丢弃 ∧ isCurrentMail）
   const unreadBoxKey = filter.kind === "member" ? sanitizeKey(filter.id) : me.agentKey;
-  const boxMessages = await readMailbox(deps.stateRoot, me.teamId, unreadBoxKey);
-  const current = boxMessages.filter(
+  const boxRead = await readMailboxQuiet(deps.stateRoot, me.teamId, unreadBoxKey);
+  let mailboxMalformedLines = boxRead.malformed.length;
+  let mailboxRejectedFrames = boxRead.rejected.length;
+  const current = boxRead.messages.filter(
     (m) => m.readAt === undefined && m.discardedAt === undefined && isCurrentMail(team, m),
   );
   const unread = handoffUnreadView(filter, current);
@@ -1299,7 +1333,10 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     && unread.count === 0
     && checkpoint === null
   ) {
-    const holders = await absentStateHolders(deps, team, me.agentKey, now);
+    const absent = await absentStateHolders(deps, team, me.agentKey, now);
+    const holders = absent.holders;
+    mailboxMalformedLines += absent.malformedLines;
+    mailboxRejectedFrames += absent.rejectedFrames;
     if (holders.length > 0) {
       const shown = holders.slice(0, HANDOFF_CONTINUITY_HOLDERS_MAX);
       const more = holders.length - shown.length;
@@ -1361,6 +1398,8 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
     ...(requeueNote === undefined
       ? assembled.payload
       : { ...assembled.payload, requeuePending: requeueShown }),
+    ...(mailboxMalformedLines > 0 ? { mailboxMalformedLines } : {}),
+    ...(mailboxRejectedFrames > 0 ? { mailboxRejectedFrames } : {}),
     ...(recovery !== undefined ? { stateRecovery: {
       at: recovery.at, defect: recovery.defect, backup: recovery.backup, rolledBackTaskIds: recovery.rolledBackTaskIds,
     } } : {}),

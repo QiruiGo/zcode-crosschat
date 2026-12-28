@@ -11,9 +11,9 @@
  * - ≤3 步彩排：handoff 的 suggestions 指向的 claim 真实可达（identify→handoff→claim）。
  */
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { payloadOf } from "./protocol.js";
@@ -23,7 +23,7 @@ import { createToolCore, type ToolDeps } from "./core.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
 import { appendMailbox, createMessage } from "../core/mailbox.js";
 import { newTeamState, readTeam, writeTeam } from "../core/teamstate.js";
-import { teamBackupFile, teamCorruptFile, teamFile, engineLogFile } from "../core/paths.js";
+import { teamBackupFile, teamCorruptFile, teamFile, engineLogFile, inboxFile } from "../core/paths.js";
 import type { Task, TeamMember, TeamState } from "../core/types.js";
 import type { ToolResult } from "./protocol.js";
 
@@ -155,6 +155,18 @@ describe("xc_read scope=handoff：路由与前置闸", () => {
     await expect(readFile(teamCorruptFile(stateRoot, "default"))).rejects.toMatchObject({ code: "ENOENT" });
     await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(teamBackupFile(stateRoot, "default"), "utf8")).toBe(before);
+  });
+
+  it("does not audit malformed mailbox lines while assembling a handoff", async () => {
+    await seedTeam();
+    bind("alice", "conn-alice");
+    const mailbox = inboxFile(stateRoot, "default", "alice");
+    await mkdir(dirname(mailbox), { recursive: true });
+    await appendFile(mailbox, "fixture damaged\n");
+    const res = await handoff({}, "conn-alice");
+    expect(res.isError).toBeUndefined();
+    expect(payloadOf(res)).toMatchObject({ mailboxMalformedLines: 1 });
+    await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("shape 接受 handoff（含 id 收窄）；路由到接手包", async () => {

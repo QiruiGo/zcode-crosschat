@@ -323,6 +323,38 @@ describe('tool result retry after stopped requester', () => {
     expect(await readMailbox(stateRoot, 'default', 'b')).toEqual(before);
   });
 
+  it('rejects the first result after the approved request envelope is withdrawn', async () => {
+    await approve();
+    const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    const withdrawn = await callToolWithWire(clients[0]!, 'xc_relay', {
+      to: 'b', withdrawMessageIds: [requestMessage.id],
+    });
+    expect(withdrawn.result.isError, JSON.stringify(toolPayload(withdrawn.result))).not.toBe(true);
+    const before = await snapshot();
+    const response = await relay(clients[1]!, result());
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'tool_result_rejected', errorClass: 'request_binding_mismatch', submission: 'not_committed',
+    });
+    await expectNoWrites(before);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved' });
+  });
+
+  it('keeps confirmed-result idempotency independent of a later request withdrawal', async () => {
+    await approve();
+    const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    const first = await relay(clients[1]!, result());
+    const messageId = toolPayload(first.result)['messageId'];
+    const withdrawn = await callToolWithWire(clients[0]!, 'xc_relay', {
+      to: 'b', withdrawMessageIds: [requestMessage.id],
+    });
+    expect(withdrawn.result.isError).not.toBe(true);
+    const second = await relay(clients[1]!, result({ ts: 456 }));
+    expect(second.result.isError).not.toBe(true);
+    expect(toolPayload(second.result)).toMatchObject({ delivered: 'duplicate', messageId });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'tool_result')).toHaveLength(1);
+  });
+
   it('keeps duplicate semantics for a registered requester', async () => {
     await approve();
     const first = await relay(clients[1]!, result());

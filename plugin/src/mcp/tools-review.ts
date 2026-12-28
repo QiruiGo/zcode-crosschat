@@ -406,7 +406,12 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
       lapsed += 1;
       continue;
     }
-    const binding = await checkToolRequestBinding(deps.stateRoot, teamId, l);
+    let binding: Awaited<ReturnType<typeof checkToolRequestBinding>>;
+    try {
+      binding = await checkToolRequestBinding(deps.stateRoot, teamId, l, { quiet: true });
+    } catch {
+      binding = { ok: false, reason: 'request_binding_mismatch' };
+    }
     const bindingReason = !isSafeToolIdentifier(l.tool)
       ? 'unsafe_tool_identifier'
       : binding.ok ? undefined : binding.reason;

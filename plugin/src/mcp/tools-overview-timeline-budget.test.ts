@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -7,7 +7,7 @@ import { okResult, payloadOf, type ToolResult } from "./protocol.js";
 import type { ToolDeps } from "./core.js";
 import { TAIL_READ_MAX_BYTES } from "../core/timeline.js";
 import { renderWakeSummary, type WakeSummary } from "../core/wake-summary.js";
-import { teamBackupFile, teamCorruptFile, teamFile } from "../core/paths.js";
+import { teamBackupFile, teamCorruptFile, teamFile, inboxFile } from "../core/paths.js";
 import { newTeamState } from "../core/teamstate.js";
 
 let workDir: string;
@@ -104,6 +104,20 @@ describe("timeline read-only observation", () => {
     await writeFile(teamFile(stateRoot, "default"), JSON.stringify(newTeamState({ teamId: "default", founderKey: "lead", now: 1 })));
     const result = await view({ view: viewName });
     expect(result.isError).toBeUndefined();
+    await expect(readFile(join(stateRoot, "logs", "engine.jsonl"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("team observation does not audit malformed member mailbox lines", async () => {
+    const team = newTeamState({ teamId: "default", founderKey: "lead", now: 1 });
+    team.members.push({ key: "alice", sessionId: "sess-alice", role: "worker", joinedAt: 1, lastSeen: 1 });
+    await mkdir(dirname(teamFile(stateRoot, "default")), { recursive: true });
+    await writeFile(teamFile(stateRoot, "default"), JSON.stringify(team));
+    const mailbox = inboxFile(stateRoot, "default", "alice");
+    await mkdir(dirname(mailbox), { recursive: true });
+    await appendFile(mailbox, "fixture damaged\n");
+    const result = await view({ view: "team" });
+    expect(result.isError).toBeUndefined();
+    expect(payloadOf(result)).toMatchObject({ mailboxMalformedLines: 1 });
     await expect(readFile(join(stateRoot, "logs", "engine.jsonl"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 

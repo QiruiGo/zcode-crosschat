@@ -71,10 +71,12 @@ function result(overrides: Record<string, unknown> = {}): string {
 }
 async function seed(state = 'approved', approval?: 'approved' | 'denied'): Promise<void> {
   const now = Date.now();
+  const message = createMessage('a', 'b', request(), { deliveryClaimedAt: now });
+  await appendMailboxLocked(stateRoot, 'default', 'b', message);
   await createToolRequest(stateRoot, {
     requestId: REQUEST, from: 'a', to: 'b', tool: TOOL, reason: 'probe', ttlMs: 60_000,
     maxResultChars: 10_000, state: state as 'approved', createdAt: now, expiresAt: now + 60_000,
-    requestMessageId: 'fixture-request', requestFingerprint: '0'.repeat(64),
+    requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(message.content),
   });
   if (approval !== undefined) {
     await mkdir(join(stateRoot, 'approvals'), { recursive: true });
@@ -329,11 +331,6 @@ describe('locked result recipient and consistency', () => {
 
   it('approval file success followed by ledger failure leaves no receipt or false approval audit', async () => {
     await seed('pending');
-    const message = createMessage('a', 'b', request(), { deliveryClaimedAt: Date.now() });
-    await appendMailboxLocked(stateRoot, 'default', 'b', message);
-    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({
-      ...ledger, requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(message.content),
-    }));
     const team = (await readTeam(stateRoot, 'default'))!;
     team.leadKey = 'c';
     await writeTeam(stateRoot, team);

@@ -53,11 +53,16 @@ export const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** wake 投递禁令的 payload 标注（§2.2：tool_request 一律不唤醒投递）。 */
 export const TOOL_REQUEST_WAKE_SUPPRESSION_NOTE = 'suppressed (approval-gate bypass guard)';
 
+/** 工具标识内的凭据形状按命名空间分段识别；下划线不是单词边界。 */
+const TOOL_IDENTIFIER_SECRET_RE = /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/;
+
 /** 工具标识只允许单段名称；控制字符、路径与凭据形状均不得进入可信输出。 */
 export function isSafeToolIdentifier(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_TOOL_NAME_CHARS
     && !/^[A-Za-z]:/.test(value)
-    && /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/.test(value) && scanTextSecrets(value).length === 0;
+    && /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/.test(value)
+    && scanTextSecrets(value).length === 0
+    && !TOOL_IDENTIFIER_SECRET_RE.test(value);
 }
 
 /** 历史台账的显示值：不安全工具名用固定占位，原始值仍留在请求正文与台账。 */

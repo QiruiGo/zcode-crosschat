@@ -54,7 +54,7 @@ import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
 import { readWatchdogState, residualAuditCounts } from "../engine/watchdog-state.js";
 import { computeWriteOverlaps, hasWriteDeclarations as hasActiveWriteDeclarations, type WriteOverlapGroup } from "../core/write-overlap.js";
 import { headlessTurnMembers, orderedExecutingTasks, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
-import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
+import { orphanTaskIds, readMailboxQuiet, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
 import { receiverInjectBudget, contextCharsFromEnv, batchWindowCount, truncateField } from "../core/budget.js";
 import { sha256Of } from "../core/msgstore.js";
 import { stalledTasks, stallThresholdMs, stallSuggestion, type StallFlag } from "../core/stall.js";
@@ -561,12 +561,17 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
           unread: {},
         };
 
+        let mailboxMalformedLines = 0;
+        let mailboxRejectedFrames = 0;
         if (team !== undefined) {
           // 读路径无锁（§2.7-5）：孤儿引用 + 回执矛盾检测（故障注-1/2 修复口径不变）。
           const orphanTasks: Record<string, string[]> = {};
           const staleReceipts: Record<string, string[]> = {};
           for (const m of team.members) {
-            const msgs = await readMailbox(stateRoot, teamId, m.key);
+            const box = await readMailboxQuiet(stateRoot, teamId, m.key);
+            mailboxMalformedLines += box.malformed.length;
+            mailboxRejectedFrames += box.rejected.length;
+            const msgs = box.messages;
             snapshot.unread[m.key] = countUnreadFor(team, msgs);
             const orphans = orphanTaskIds(team, msgs);
             if (orphans.length > 0) orphanTasks[m.key] = orphans;
@@ -703,6 +708,8 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
         const rollbackWarnings: string[] = [];
         const payload = {
           ...snapshot,
+          ...(mailboxMalformedLines > 0 ? { mailboxMalformedLines } : {}),
+          ...(mailboxRejectedFrames > 0 ? { mailboxRejectedFrames } : {}),
           // r4（V090-01 观测）：豁免期数进任务板行（机器可读；仅被豁免的超阈任务带）。
           // v0.9.6（A8/V095-21）：死亡成员名下的未回池任务 → 板面行统一「待回池 + 回池
           // 时刻」（requeuePending/requeueAtMs）——与 Offline 行 / handoff 待回池面 /

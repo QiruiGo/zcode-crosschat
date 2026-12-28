@@ -15,7 +15,7 @@
  * 全部驱动真邮箱文件（append/mark 原语）与真团队状态——「与 mailbox 真值一致」
  * 不是 mock 能证明的。
  */
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -34,6 +34,7 @@ import {
 } from "../core/mailbox.js";
 import { appendHeldMessage } from "../core/policy.js";
 import { logEngineEvent } from "../core/log.js";
+import { engineLogFile, inboxFile } from "../core/paths.js";
 import type { ToolDeps } from "./core.js";
 import type { TeamMember } from "../core/types.js";
 
@@ -229,6 +230,31 @@ describe("v0.9.8 J4：一行消息状态（发送方视角，与 mailbox 真值�
     expect(res.isError).toBe(true);
     const errText = (res.content ?? []).map((c) => (c as { text?: string }).text ?? "").join("\n");
     expect(errText).toContain("permission_denied");
+  });
+
+  it("statusOnly observation keeps malformed and rejected mailbox rows out of the audit log", async () => {
+    const id = await send();
+    await appendFile(inboxFile(stateRoot, "default", "bob"), "fixture damaged\n");
+    await appendMailbox(stateRoot, "default", "bob", createMessage(
+      "alice",
+      "bob",
+      JSON.stringify({ type: "fixture-rejected" }),
+    ));
+
+    const observed = await status("conn-alice", id);
+    expect(observed.isError).toBe(false);
+    expect(observed.payload).toMatchObject({
+      status: "queued",
+      mailboxMalformedLines: 1,
+      mailboxRejectedFrames: 1,
+    });
+    await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    const consumed = await handleRead(deps, { scope: "inbox" }, "conn-bob");
+    expect(consumed.isError).toBeFalsy();
+    const audit = await readFile(engineLogFile(stateRoot), "utf8");
+    expect(audit).toContain('"event":"malformed-lines"');
+    expect(audit).toContain('"event":"frame-rejected"');
   });
 
   it("statusOnly 不影响普通 mail 分页面（不传时行为不变）", async () => {

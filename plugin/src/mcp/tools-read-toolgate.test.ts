@@ -14,14 +14,21 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { payloadOf } from './protocol.js';
 import { identityStore } from './identity.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
-import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
+import { appendMailbox, createMessage, deleteMailboxMessagesLocked, readMailbox } from '../core/mailbox.js';
 import { createToolRequest, readToolRequest, toolRequestFingerprint } from '../core/toolledger.js';
 import { writeApprovalFile } from '../core/toolapproval.js';
 import { createMailboxReadCore } from './tools-read.js';
+
+const lockHarness = vi.hoisted(() => ({ actual: undefined as undefined | typeof import('../core/lock.js').withTeamLock }));
+vi.mock('../core/lock.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../core/lock.js')>();
+  lockHarness.actual = actual.withTeamLock;
+  return { ...actual, withTeamLock: vi.fn(actual.withTeamLock) };
+});
 
 let stateRoot: string;
 let read: ReturnType<typeof createMailboxReadCore>;
@@ -52,6 +59,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(join(stateRoot, '..'), { recursive: true, force: true });
 });
 
@@ -174,6 +182,34 @@ describe('xc_read v0.7: mail 路审批门（原文旁路修复）', () => {
     expect(String(payload['text'])).toContain('APPROVAL VERIFIED');
     expect(String(payload['text'])).toContain(SECRET_ARG);
     expect(payload['toolGate']).toMatchObject({ gate: 'pass' });
+  });
+
+  it('revalidates the request envelope inside the team lock before rendering approval', async () => {
+    await seedRequest('pending');
+    await approveViaFile();
+    const messageId = (await readMailbox(stateRoot, 'default', 'aye'))[0]!.id;
+    const actual = lockHarness.actual!;
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const lockEntered = new Promise<void>((resolve) => { entered = resolve; });
+    const holding = actual(stateRoot, 'default', async () => { entered(); await held; });
+    await lockEntered;
+    let waiting!: () => void;
+    const lockWaiting = new Promise<void>((resolve) => { waiting = resolve; });
+    vi.mocked((await import('../core/lock.js')).withTeamLock).mockImplementationOnce(async (rootArg, teamArg, fn, options) => {
+      waiting();
+      return actual(rootArg, teamArg, fn, options);
+    });
+    const pending = read.xc_mail_read({ messageId }, 'conn-aye');
+    await lockWaiting;
+    await deleteMailboxMessagesLocked(stateRoot, 'default', 'aye', [messageId]);
+    release();
+    await holding;
+    const result = await pending;
+    expect(payloadOf(result)['toolGate']).toMatchObject({ gate: 'refuse', reason: 'request_binding_mismatch' });
+    expect(String(payloadOf(result)['text'])).not.toContain('APPROVAL VERIFIED');
+    expect(String(payloadOf(result)['text'])).not.toContain(SECRET_ARG);
   });
 
   it('普通消息零影响（回归：mail 路原文照旧）', async () => {

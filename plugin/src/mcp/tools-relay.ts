@@ -1304,7 +1304,10 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             // predicate, but they use the same undelivered terminal receipt path.
             const undelivered = isUndeliveredToolResult(ledger);
             const approval = await validateToolResultSubmission(stateRoot,
-              undelivered ? { ...ledger, state: 'approved' } : ledger, lockedNow);
+              undelivered ? { ...ledger, state: 'approved' } : ledger, lockedNow, {
+                teamId: me.teamId,
+                requireRequestEnvelope: !answered && !undelivered,
+              });
             if (!approval.ok) {
               const errorClass = approval.reason.startsWith('approval file malformed')
                 ? 'approval_file_malformed'
@@ -1686,7 +1689,7 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             requestId: (frame as { requestId?: unknown }).requestId ?? null,
             from: me.agentKey,
             to: toKey,
-            tool: (frame as { tool?: unknown }).tool ?? null,
+            tool: safeToolIdentifier(typeof (frame as { tool?: unknown }).tool === 'string' ? (frame as { tool: string }).tool : ''),
             status: (frame as { status?: unknown }).status ?? null,
             ...((frame as { status?: unknown }).status === "ok"
               ? { resultChars: toolResultPayloadChars((frame as { result?: unknown }).result ?? null) }

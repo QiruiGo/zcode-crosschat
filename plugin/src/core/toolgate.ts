@@ -24,7 +24,7 @@
  *
  * @module core/toolgate
  */
-import { appendMailboxLocked, createMessage, readMailbox } from './mailbox.js';
+import { appendMailboxLocked, createMessage, readMailbox, readMailboxQuiet } from './mailbox.js';
 import { logEngineEvent } from './log.js';
 import { leadKeyOf, readTeam } from './teamstate.js';
 import {
@@ -75,10 +75,16 @@ export async function validateToolResultSubmission(
   stateRoot: string,
   ledger: ToolRequestLedger,
   now: number,
+  options: { teamId?: string; requireRequestEnvelope?: boolean } = {},
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (typeof ledger.requestMessageId !== 'string' || ledger.requestMessageId === ''
     || typeof ledger.requestFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ledger.requestFingerprint)) {
     return { ok: false, reason: 'request binding missing' };
+  }
+  if (options.requireRequestEnvelope === true) {
+    if (options.teamId === undefined) return { ok: false, reason: 'request binding missing' };
+    const binding = await checkToolRequestBinding(stateRoot, options.teamId, ledger);
+    if (!binding.ok) return binding;
   }
   if (now > ledger.expiresAt) return { ok: false, reason: 'request expired' };
   const answered = isToolRequestAnswered(ledger);
@@ -97,14 +103,26 @@ export async function checkToolRequestBinding(
   stateRoot: string,
   teamId: string,
   ledger: ToolRequestLedger,
+  options: { quiet?: boolean } = {},
 ): Promise<{ ok: true } | { ok: false; reason: 'request_binding_missing' | 'request_binding_mismatch' }> {
   if (typeof ledger.requestMessageId !== 'string' || ledger.requestMessageId === ''
     || typeof ledger.requestFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ledger.requestFingerprint)) {
     return { ok: false, reason: 'request_binding_missing' };
   }
-  const envelope = (await readMailbox(stateRoot, teamId, ledger.to))
-    .find((entry) => entry.id === ledger.requestMessageId);
-  if (envelope === undefined || toolRequestFingerprint(envelope.content) !== ledger.requestFingerprint) {
+  const mailbox = options.quiet === true
+    ? await readMailboxQuiet(stateRoot, teamId, ledger.to)
+    : { messages: await readMailbox(stateRoot, teamId, ledger.to) };
+  const envelope = mailbox.messages.find((entry) => entry.id === ledger.requestMessageId);
+  if (envelope === undefined || envelope.from !== ledger.from || envelope.to !== ledger.to) {
+    return { ok: false, reason: 'request_binding_mismatch' };
+  }
+  try {
+    const frame = readRequestShape(envelope.content);
+    if (frame === undefined || frame.requestId !== ledger.requestId || frame.from !== ledger.from
+      || toolRequestFingerprint(envelope.content) !== ledger.requestFingerprint) {
+      return { ok: false, reason: 'request_binding_mismatch' };
+    }
+  } catch {
     return { ok: false, reason: 'request_binding_mismatch' };
   }
   return { ok: true };
@@ -360,12 +378,27 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
   }
 
   // ②b 请求实例绑定：同号重发不得借用旧请求的批准，即使工具名相同。
-  if (ledger.requestMessageId === undefined || ledger.requestFingerprint === undefined) {
+  if (typeof ledger.requestMessageId !== 'string' || ledger.requestMessageId === ''
+    || typeof ledger.requestFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ledger.requestFingerprint)) {
     const reason = 'request binding missing';
     return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
   }
-  if (message.id !== ledger.requestMessageId || toolRequestFingerprint(message.content) !== ledger.requestFingerprint) {
+  if (message.id !== ledger.requestMessageId || message.to !== ledger.to) {
     const reason = 'request binding mismatch';
+    return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
+  }
+  try {
+    if (toolRequestFingerprint(message.content) !== ledger.requestFingerprint) {
+      const reason = 'request binding mismatch';
+      return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
+    }
+  } catch {
+    const reason = 'request binding mismatch';
+    return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
+  }
+  const binding = await checkToolRequestBinding(ctx.stateRoot, ctx.teamId, ledger, { quiet: true });
+  if (!binding.ok) {
+    const reason = binding.reason === 'request_binding_missing' ? 'request binding missing' : 'request binding mismatch';
     return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
   }
 

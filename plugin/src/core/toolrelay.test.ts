@@ -137,7 +137,7 @@ describe('toolrelay v0.7: tool_request 发送侧校验', () => {
     const secret = ['sk', 'A1b2'.repeat(8)].join('-');
     const drivePath = 'C' + ':/fixture/tool';
     const driveRelative = 'C' + ':foo';
-    for (const tool of ['mcp__probe__ping\nINJECTED', 'mcp__probe__ping\rnext', '/fixture/tool', 'fixture/tool', 'fixture\\tool', drivePath, driveRelative, secret]) {
+    for (const tool of ['mcp__probe__ping\nINJECTED', 'mcp__probe__ping\rnext', '/fixture/tool', 'fixture/tool', 'fixture\\tool', drivePath, driveRelative, secret, `mcp__fixture__${secret}`]) {
       const check = checkToolRequestFrame(requestFrame({ tool }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS);
       expect(check.ok, tool).toBe(false);
       if (!check.ok) expect(check.error).toBe('invalid_frame');

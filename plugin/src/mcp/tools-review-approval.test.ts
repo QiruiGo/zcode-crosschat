@@ -12,7 +12,7 @@
  * - axis:"approval" + accept/discard → invalid_params（轴用错显式拒）；
  * - 旧 list/accept/discard 路径零影响（回归抽查）。
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -22,6 +22,7 @@ import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { readMailbox, appendMailboxLocked, createMessage } from '../core/mailbox.js';
 import { readToolRequest, toolRequestFingerprint } from '../core/toolledger.js';
 import { readApprovalFile } from '../core/toolapproval.js';
+import { engineLogFile, inboxFile } from '../core/paths.js';
 import { handleReview, mapReviewError } from './tools-review.js';
 
 let stateRoot: string;
@@ -239,6 +240,39 @@ describe('xc_review v0.10.13: request binding at approval entry', () => {
     expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
   });
 
+  it('returns request_binding_missing when approval binding evidence is absent', async () => {
+    await seedRequest();
+    const { updateToolRequest } = await import('../core/toolledger.js');
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => {
+      const next = { ...ledger };
+      delete next.requestMessageId;
+      delete next.requestFingerprint;
+      return next;
+    });
+    const result = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(result.isError).toBe(true);
+    expect(payloadOf(result)).toMatchObject({ error: 'request_binding_missing', requestId: REQUEST_ID });
+    expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+    expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
+  });
+
+  it('returns request_binding_mismatch for a changed fingerprint or missing bound envelope', async () => {
+    await seedRequest();
+    const { updateToolRequest } = await import('../core/toolledger.js');
+    const original = (await readToolRequest(stateRoot, REQUEST_ID))!;
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, requestFingerprint: '0'.repeat(64) }));
+    const mismatched = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(mismatched.isError).toBe(true);
+    expect(payloadOf(mismatched)).toMatchObject({ error: 'request_binding_mismatch', requestId: REQUEST_ID });
+
+    await updateToolRequest(stateRoot, REQUEST_ID, () => ({ ...original, requestMessageId: 'missing-envelope' }));
+    const missing = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(missing.isError).toBe(true);
+    expect(payloadOf(missing)).toMatchObject({ error: 'request_binding_mismatch', requestId: REQUEST_ID });
+    expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+    expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
+  });
+
   it('rejects unsafe legacy tool identifiers in list, approve, and deny without writes', async () => {
     await seedRequest();
     const { updateToolRequest } = await import('../core/toolledger.js');
@@ -283,18 +317,66 @@ describe('xc_review v0.10.13: request binding at approval entry', () => {
     expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
   });
 
-  it('rejects approval when the bound request envelope is missing or its fingerprint changed', async () => {
+  it('isolates a damaged request envelope while keeping healthy requests approvable', async () => {
     await seedRequest();
-    const { updateToolRequest } = await import('../core/toolledger.js');
-    const original = (await readToolRequest(stateRoot, REQUEST_ID))!;
-    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, requestFingerprint: '0'.repeat(64) }));
-    const mismatched = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
-    expect(payloadOf(mismatched)).toMatchObject({ error: 'request_binding_mismatch' });
-    await updateToolRequest(stateRoot, REQUEST_ID, () => ({ ...original, requestMessageId: 'missing-envelope' }));
-    const missing = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
-    expect(payloadOf(missing)).toMatchObject({ error: 'request_binding_mismatch' });
+    const { createToolRequest } = await import('../core/toolledger.js');
+    const secondId = 'review-0002';
+    const secondContent = JSON.stringify({
+      type: 'tool_request', requestId: secondId, from: 'bee', to: 'aye', tool: 'mcp__probe__pong',
+      args: {}, reason: 'healthy request', approval: { required: true },
+    });
+    const secondMessage = createMessage('bee', 'aye', secondContent, { deliveryClaimedAt: NOW });
+    await appendMailboxLocked(stateRoot, 'default', 'aye', secondMessage);
+    await createToolRequest(stateRoot, {
+      requestId: secondId, from: 'bee', to: 'aye', tool: 'mcp__probe__pong', reason: 'healthy request',
+      ttlMs: 3_600_000, maxResultChars: 64_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
+      requestMessageId: secondMessage.id, requestFingerprint: toolRequestFingerprint(secondContent),
+    });
+    const path = inboxFile(stateRoot, 'default', 'aye');
+    const damaged = readFileSync(path, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    damaged[0].content = 'fixture damaged';
+    writeFileSync(path, damaged.map((line) => JSON.stringify(line)).join('\n') + '\n');
+
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(listed.isError).not.toBe(true);
+    expect(payloadOf(listed)['rows']).toEqual(expect.arrayContaining([
+      expect.objectContaining({ requestId: REQUEST_ID, approvable: false, bindingReason: 'request_binding_mismatch' }),
+      expect.objectContaining({ requestId: secondId, approvable: true }),
+    ]));
+    const approved = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(approved.isError).toBe(true);
+    expect(payloadOf(approved)).toMatchObject({ error: 'request_binding_mismatch', requestId: REQUEST_ID });
     expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
-    expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
+  });
+
+  it('keeps approval-list mailbox reads quiet while approval mutations still audit malformed lines', async () => {
+    await seedRequest();
+    appendFileSync(inboxFile(stateRoot, 'default', 'aye'), 'fixture damaged\n');
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(listed.isError).not.toBe(true);
+    expect(payloadOf(listed)['rows']).toEqual([expect.objectContaining({ requestId: REQUEST_ID, approvable: true })]);
+    expect(existsSync(engineLogFile(stateRoot))).toBe(false);
+
+    const approved = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(approved.isError).not.toBe(true);
+    expect(readFileSync(engineLogFile(stateRoot), 'utf8')).toContain('"event":"malformed-lines"');
+  });
+
+  it('rejects credential-shaped tool identifiers behind an MCP namespace', async () => {
+    await seedRequest();
+    const secret = ['sk', 'A1b2'.repeat(8)].join('-');
+    const tool = `mcp__fixture__${secret}`;
+    const { updateToolRequest } = await import('../core/toolledger.js');
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, tool }));
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(payloadOf(listed)['rows']).toEqual([expect.objectContaining({
+      requestId: REQUEST_ID, tool: '(unsafe tool identifier)', approvable: false, bindingReason: 'unsafe_tool_identifier',
+    })]);
+    expect(JSON.stringify(listed)).not.toContain(secret);
+    const approved = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(approved.isError).toBe(true);
+    expect(payloadOf(approved)).toMatchObject({ error: 'unsafe_tool_identifier', requestId: REQUEST_ID });
+    expect(JSON.stringify(approved)).not.toContain(secret);
   });
 });
 
