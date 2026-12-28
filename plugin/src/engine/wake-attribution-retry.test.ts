@@ -11,6 +11,7 @@ import type { TeamMessage, TeamState } from '../core/types.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { deleteMailboxMessagesLocked } from '../core/mailbox.js';
 import { withTeamLock } from '../core/lock.js';
+import { findInflightWakeNonce } from '../core/registry.js';
 import { engineLogFile, teamFile } from '../core/paths.js';
 import { attemptWake, buildWakePrompt, URGENT_WAKE_BANNER, type WakeRequest } from './wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
@@ -216,6 +217,29 @@ describe('retry eligibility', () => {
     await waitForRetryOutcome(captured);
     expect(captured).toHaveLength(1);
     expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toBe('compact-target-changed');
+  });
+  it('a compact retry rejects a member removed during capacity sampling without a ticket', async () => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    const target = { key: 'b', sessionId: 'sid-b', joinedAt: team.members[1]!.joinedAt };
+    const captured: SpawnResumeOptions[] = [];
+    let samples = 0;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    Object.defineProperty(request, 'capacitySample', { get: () => {
+      samples++;
+      if (samples === 2) team.members[1]!.state = 'removed';
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(team));
+      return { sampledAt: Date.now(), totalBytes: 1000, freeBytes: 900, watermark: 0.9, steadyTreeBytes: null, headlessTurnCount: 0, headlessTurnMaxRssBytes: null, degraded: null } as const;
+    } });
+    request.reason = 'compact-checkpoint';
+    request.compactTarget = target;
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    expect(samples).toBeGreaterThanOrEqual(2);
+    expect(captured).toHaveLength(1);
+    expect(events().filter((event) => event['event'] === 'wake-retry')).toHaveLength(0);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toBe('compact-target-changed');
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
   });
   it('rechecks a steer body after retry capacity sampling before signing a ticket', async () => {
     const id = await seed();

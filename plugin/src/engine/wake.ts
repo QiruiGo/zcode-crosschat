@@ -527,6 +527,14 @@ export function findProviderRateLimitEvidence(logText: string): string | undefin
 export type ProviderTransportReason = "provider-http-502" | "provider-timeout" | "provider-connect";
 export type ProviderFailureReason = ProviderTransportReason | "provider-auth" | "provider-quota" | "provider-rate-limit";
 
+/** 完整中性对象与普通日志行一样遵守时间戳事件边界；无 ts 的状态对象仍是续行。 */
+function isNeutralEventBoundary(value: unknown, text: string): boolean {
+  return (typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.prototype.hasOwnProperty.call(value, 'ts'))
+    || /^(?:INFO|DEBUG|TRACE|WARN|WARNING)\b/i.test(text)
+    || /^(?:\d{4}-\d{2}-\d{2}[T ]|\[\d{4}-\d{2}-\d{2})/.test(text);
+}
+
 /** 失败块：先排除成功响应，再跳过完整成功 JSON 块，最后判失败行与普通日志边界。 */
 function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): WakeFailureBlock[] {
   const blocks: WakeFailureBlock[] = [];
@@ -580,9 +588,10 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
             flush();
             continue;
           }
-          // 中性对象保留在既有失败块中供 provider 分类，但自身不产生通用失败证据。
+          // 带 ts 的完整中性对象是独立事件，不得污染前一失败块。
           nextJsonCandidate = index + 1;
-          if (current.length > 0) {
+          if (isNeutralEventBoundary(parsed, line)) flush();
+          else if (current.length > 0) {
             current.push(line);
             currentNeutralObjects.push(JSON.stringify(parsed));
             currentEnd = index;
@@ -634,9 +643,10 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
                 }
                 continue;
               }
-              // 中性对象不产生通用失败证据，但保留原文供既有失败块的 provider 分类。
+              // 中性对象不产生通用失败证据；带 ts 的独立事件同样先切断失败块。
               nextJsonCandidate = end + 1;
-              if (current.length > 0) {
+              if (isNeutralEventBoundary(parsed, blockLines[0]!.trim())) flush();
+              else if (current.length > 0) {
                 current.push(...blockLines.map((entry) => entry.trim()));
                 currentNeutralObjects.push(JSON.stringify(parsed));
                 currentEnd = end;
@@ -728,7 +738,7 @@ const PROVIDER_HTTP_STATUS_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?(401|4
 const PROVIDER_HTTP_402_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?402\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?402"?\b|\b402\s+(?:Payment Required|Quota)\b/i;
 const PROVIDER_HTTP_5XX_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?5\d\d\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?5\d\d"?\b/i;
 const PROVIDER_TRANSPORT_HTTP_RE = new RegExp(`${PROVIDER_HTTP_5XX_RE.source}|bad gateway|service unavailable`, "i");
-const PROVIDER_TRANSPORT_TEXT_RE = /(?<![\/\\.:-])50[23]\b(?!\.[A-Za-z0-9])|bad gateway|service unavailable/i;
+const PROVIDER_TRANSPORT_TEXT_RE = /(?<![A-Za-z0-9_\/\\.:-])50[23]\b(?![A-Za-z0-9_]|\.[A-Za-z0-9])|bad gateway|service unavailable/i;
 const PROVIDER_TRANSPORT_RES = [
   PROVIDER_TRANSPORT_TEXT_RE,
   /\bETIMEDOUT\b|\btimed out\b|\b\w*Timeout ?Error\b|\bUND_ERR_\w*TIMEOUT\b/i,
@@ -800,6 +810,14 @@ function providerStructuredFailureReason(block: WakeFailureBlock): ProviderFailu
   return undefined;
 }
 
+/** 显式 429/status 状态优先于裸数字与文字提示，避免追踪号后缀改写限流状态。 */
+function providerExplicitRateLimitReason(block: WakeFailureBlock): ProviderFailureReason | undefined {
+  const structured = providerStructuredFailureReason(block);
+  if (structured !== undefined) return structured === "provider-rate-limit" ? structured : undefined;
+  const texts = block.compactFailure === undefined ? block.lines : [block.compactFailure];
+  return texts.some((text) => PROVIDER_HTTP_429_RE.test(text)) ? "provider-rate-limit" : undefined;
+}
+
 /** 只在失败块中分类；失败行用完整词表，续行只用 HTTP 状态或结构化供应商标记。 */
 export function findProviderFailureEvidence(logText: string): { reason: ProviderFailureReason; evidence: string } | undefined {
   const blocks = providerFailureBlocks(logText);
@@ -807,25 +825,30 @@ export function findProviderFailureEvidence(logText: string): { reason: Provider
   const result = (block: WakeFailureBlock, reason: ProviderFailureReason) =>
     ({ reason, evidence: safeErrorText(block.lines.join("\n"), 200) });
   const transportReasons: ProviderTransportReason[] = ["provider-http-502", "provider-timeout", "provider-connect"];
+  const matchesTransport = (candidate: WakeFailureBlock, index: number): boolean => {
+    const structured = providerStructuredFailureReason(candidate);
+    if (structured !== undefined) return structured === transportReasons[index];
+    return candidate.compactFailure !== undefined
+      ? (index === 0
+        ? providerTransportHttpMatches(providerBlockText(candidate), true)
+        : PROVIDER_TRANSPORT_RES[index]!.test(providerBlockText(candidate)))
+      : candidate.lines.some((line, lineIndex) =>
+        lineIndex === 0
+          ? /APICallError/i.test(firstText(candidate))
+            && (index === 0
+              ? providerTransportHttpMatches(firstText(candidate), isCompleteJsonObject(firstText(candidate)))
+              : PROVIDER_TRANSPORT_RES[index]!.test(firstText(candidate)))
+          : (index === 0 && PROVIDER_HTTP_5XX_RE.test(line))
+            || (index === 1 && (/\bETIMEDOUT\b/.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Timeout/.test(line))))
+            || (index === 2 && (PROVIDER_ERRNO_RE.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Connect|Connection|Network/.test(line)))));
+  };
   for (let index = 0; index < PROVIDER_TRANSPORT_RES.length; index += 1) {
-    const block = blocks.find((candidate) => {
-      const structured = providerStructuredFailureReason(candidate);
-      if (structured !== undefined) return structured === transportReasons[index];
-      return candidate.compactFailure !== undefined
-        ? (index === 0
-          ? providerTransportHttpMatches(providerBlockText(candidate), true)
-          : PROVIDER_TRANSPORT_RES[index]!.test(providerBlockText(candidate)))
-        : candidate.lines.some((line, lineIndex) =>
-          lineIndex === 0
-            ? /APICallError/i.test(firstText(candidate))
-              && (index === 0
-                ? providerTransportHttpMatches(firstText(candidate), isCompleteJsonObject(firstText(candidate)))
-                : PROVIDER_TRANSPORT_RES[index]!.test(firstText(candidate)))
-            : (index === 0 && PROVIDER_HTTP_5XX_RE.test(line))
-              || (index === 1 && (/\bETIMEDOUT\b/.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Timeout/.test(line))))
-              || (index === 2 && (PROVIDER_ERRNO_RE.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Connect|Connection|Network/.test(line)))));
-    });
-    if (block !== undefined) return result(block, transportReasons[index]!);
+    // 429 只覆盖本块原本会命中的传输证据；不得压过后续独立失败块。
+    const block = blocks.find((candidate) => matchesTransport(candidate, index));
+    if (block !== undefined) {
+      const explicitRateLimit = providerExplicitRateLimitReason(block);
+      return result(block, explicitRateLimit ?? transportReasons[index]!);
+    }
   }
   const auth = blocks.find((block) => {
     const structured = providerStructuredFailureReason(block);
@@ -4535,7 +4558,7 @@ async function retryMessageBodiesDeliverable(req: WakeRequest, team: TeamState |
 }
 
 function compactWakeTargetMatches(row: TeamMember | undefined, target: CompactWakeTarget): boolean {
-  return row !== undefined && row.key === target.key && row.sessionId === target.sessionId
+  return row !== undefined && memberState(row) === "ready" && row.key === target.key && row.sessionId === target.sessionId
     && row.joinedAt === target.joinedAt && row.provisionedAt === target.provisionedAt
     && row.provisionAttemptId === target.provisionAttemptId;
 }
@@ -5122,9 +5145,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       }
       const currentTeam = await readTeam(stateRoot, req.teamId);
       const holder = currentTeam?.members.find((member) => member.key === toKey);
-      if (req.compactTarget !== undefined
-        && (!compactWakeTargetMatches(holder, req.compactTarget)
-          || (holder?.state !== undefined && holder.state !== "ready"))) {
+      if (req.compactTarget !== undefined && !compactWakeTargetMatches(holder, req.compactTarget)) {
         await logEngineEvent(stateRoot, {
           event: "wake-skipped", reason: "compact-target-changed",
           scene: req.reason, teamId: req.teamId, to: toKey,
@@ -5369,12 +5390,16 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       return;
     }
     // v0.9.1（G-12v3）：wake-failed 告警通道——urgent 告知 lead（邮箱复用，不新增工具）。
+    // 已有 provider reason 时只外发稳定分类与固定恢复指引，原始日志证据仅留本地源日志。
+    const alertText = reason === undefined
+      ? `[zcode-crosschat 引擎信号] ${event}：唤醒 "${toKey}" 失败（${where}）：${safeErrorText(err, 300)}`
+      : `[zcode-crosschat 引擎信号] ${event}：唤醒 "${toKey}" 失败（${where}）：${reason}`;
     await notifyLeadUrgent(
       stateRoot,
       req.teamId,
-      `[zcode-crosschat 引擎信号] ${event}：唤醒 "${toKey}" 失败（${where}）：${safeErrorText(err, 300)}`
-      + `（场景 ${req.reason}）。消息仍在邮箱（pull 兜底不丢，租约到期可重试）`
-      + `——可重发，或让成员 xc_read({scope:"inbox"}) 直接消费。`,
+      alertText
+        + `（场景 ${req.reason}）。消息仍在邮箱（pull 兜底不丢，租约到期可重试）`
+        + `——可重发，或让成员 xc_read({scope:"inbox"}) 直接消费。`,
       req.env,
       req.spawn,
     );
@@ -5746,25 +5771,30 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       return;
     }
-    if (req.compactTarget !== undefined
-      && !compactWakeTargetMatches(await readWakeTargetMember(stateRoot, req.teamId, toKey), req.compactTarget)) {
-      await logEngineEvent(stateRoot, {
-        event: "wake-retry-skipped", reason: "compact-target-changed", scene: req.reason,
-        teamId: req.teamId, to: toKey, attempt: 1,
-      });
-      return;
-    }
-    const { token: retryToken } = await createWakeNonce(stateRoot, {
-      teamId: req.teamId, agentKey: toKey, sid, now: retryNow,
-      // v0.9.1（G-11）：重试同样记录 voiceOwner=重绑后的原会话（sid）。
-      // v0.9.5（A6/V094-05）：重试签发点同补 issuedToSid/name（与主路径同口径）。
-      voiceOwner: sid,
-      issuedToSid: sid,
-      name: toKey,
-    });
+    // 最终目标复验与租约盖章、票据签发共用团队锁；状态只读变化不得漏过签票点。
     const retryIds = [...ids];
-    await withLockBestEffort(stateRoot, req.teamId, () =>
-      claimMailboxDelivery(stateRoot, req.teamId, toKey, retryIds, retryNow));
+    const signedRetryToken = await withLockBestEffort(stateRoot, req.teamId, async (): Promise<string | undefined> => {
+      if (req.compactTarget !== undefined
+        && !compactWakeTargetMatches(await readWakeTargetMember(stateRoot, req.teamId, toKey), req.compactTarget)) {
+        await logEngineEvent(stateRoot, {
+          event: "wake-retry-skipped", reason: "compact-target-changed", scene: req.reason,
+          teamId: req.teamId, to: toKey, attempt: 1,
+        });
+        return;
+      }
+      const created = await createWakeNonce(stateRoot, {
+        teamId: req.teamId, agentKey: toKey, sid, now: retryNow,
+        // v0.9.1（G-11）：重试同样记录 voiceOwner=重绑后的原会话（sid）。
+        // v0.9.5（A6/V094-05）：签发点同补 issuedToSid/name（与主路径同口径）。
+        voiceOwner: sid,
+        issuedToSid: sid,
+        name: toKey,
+      });
+      await claimMailboxDelivery(stateRoot, req.teamId, toKey, retryIds, retryNow).catch(() => undefined);
+      return created.token;
+    });
+    if (signedRetryToken === undefined) return;
+    const retryToken = signedRetryToken;
     // v0.9.4（A6）：重试轮次同样解析 taskId（幂等：同一批消息，taskId 不变）。
     // v0.9.5（A1）：重试 prompt 的身份行同样按 ppid 采纳档分流。
     // v0.9.8（S1/R1）：steer 重试轮同样带 steer 信封（aborted 沿用首轮终止实况）与队友名单。

@@ -10,7 +10,7 @@ import { findInflightWakeNonce, writeSession } from '../core/registry.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
 import type { CapacitySample } from '../core/capacity.js';
 import { attemptWake, findProviderFailureEvidence, findProviderTransportEvidence, startWakeLifecycleWatch, type WakeLifecycleWatchConfig, type WakeRequest } from './wake.js';
-import { summarizeWakeTail } from '../core/wake-summary.js';
+import { renderWakeSummary, summarizeWakeTail } from '../core/wake-summary.js';
 
 const dirs: string[] = [];
 let root: string;
@@ -281,6 +281,13 @@ describe('v0.10.13 provider reason classification', () => {
   });
 
   it.each([
+    ['separate failures', 'Error: APICallError: HTTP 429 Too Many Requests\nError: APICallError: HTTP 503 Service Unavailable\n', 'provider-http-502'],
+    ['one failure block', 'Error: APICallError: HTTP 429 Too Many Requests\nHTTP 503 Service Unavailable\n', 'provider-rate-limit'],
+  ])('limits explicit rate-limit priority to a transport-matching block: %s', (_name, text, reason) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe(reason);
+  });
+
+  it.each([
     'Error: APICallError: status code 502',
     'Error: APICallError [AI_APICallError]: f3 stub forced 502',
     'Error: APICallError: HTTP 503 Service Unavailable',
@@ -295,6 +302,63 @@ describe('v0.10.13 provider reason classification', () => {
     'APICallError: HTTP 429 Too Many Requests at /fixture/503.txt',
   ])('does not treat a numeric path segment as transport evidence in ordinary text: %s', (text) => {
     expect(findProviderFailureEvidence(text)?.reason).toBe('provider-rate-limit');
+  });
+
+  it.each([
+    'Error: APICallError: HTTP 429 Too Many Requests trace=req1503',
+    'Error: APICallError: HTTP 429 Too Many Requests trace=req_503',
+    'Error: APICallError: HTTP 429 Too Many Requests trace=req-502',
+  ])('prioritizes explicit rate-limit status over identifier suffixes: %s', (text) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe('provider-rate-limit');
+  });
+
+  it.each([
+    'Error: APICallError: HTTP 429 Too Many Requests trace=req1503',
+    'Error: APICallError: HTTP 429 Too Many Requests trace=req_503',
+    'Error: APICallError: HTTP 429 Too Many Requests trace=req-502',
+  ])('keeps identifier-suffixed rate limits silent at the attemptWake boundary: %s', async (text) => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'identifier suffix', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest(text + '\n', () => {});
+    request.pidAliveProbe = () => false;
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(events('wake-failed')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+  });
+
+  it.each([
+    ['Error: APICallError: HTTP 429 Too Many Requests trace=req1503', 'provider-rate-limit'],
+    ['Error: APICallError: HTTP 429 Too Many Requests trace=req2502', 'provider-rate-limit'],
+    ['Error: APICallError: HTTP 429 Too Many Requests trace=req-503', 'provider-rate-limit'],
+    ['Error: APICallError: status code 502', 'provider-http-502'],
+    ['Error: APICallError: forced 502', 'provider-http-502'],
+    ['Error: APICallError: {"status":502}', 'provider-http-502'],
+    ['Error: APICallError: HTTP 503', 'provider-http-502'],
+    ['Error: APICallError: /fixture/503.txt', undefined],
+  ])('requires standalone bare transport numbers while retaining explicit status: %s', (text, reason) => {
+    expect(findProviderFailureEvidence(text)?.reason).toBe(reason);
+  });
+
+  it.each([
+    ['compact event', '{"ts":1,"statusCode":503,"event":"other"}\n'],
+    ['pretty event', JSON.stringify({ ts: 1, statusCode: 503, event: 'other' }, null, 2) + '\n'],
+    ['removed event', ''],
+  ])('keeps a timestamped neutral event out of the prior rate-limit block: %s', async (_name, suffix) => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'event boundary', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest('Error: APICallError: HTTP 429 Too Many Requests\n' + suffix, () => {});
+    request.pidAliveProbe = () => false;
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(events('wake-failed')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
   });
 
   it.each([
@@ -609,6 +673,36 @@ describe('v0.10.13 provider reason classification', () => {
       expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === expectedMail)).toBe(true);
     }
     expect(await readMailbox(root, 'default', 'lead')).toHaveLength(expectedMail);
+  });
+
+  it('keeps raw transport evidence out of lead mail, alert tickets and the timeline summary', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const privatePath = '/fixture/private.txt';
+    const message = createMessage('lead', 'bob', 'transport alert', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest(JSON.stringify({ error: `HTTP 503 Service Unavailable at ${privatePath}` }) + '\n', () => {});
+    request.pidAliveProbe = () => false;
+    const prompts: string[] = [];
+    const spawn = request.spawn!;
+    request.spawn = (opts) => { prompts.push(opts.prompt); return spawn(opts); };
+    await attemptWake(request);
+    expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === 1
+      && events('wake-failed').length === 1)).toBe(true);
+    const alert = (await readMailbox(root, 'default', 'lead'))[0]!;
+    expect(alert.urgent).toBe(true);
+    expect(alert.content).toContain('provider-http-502');
+    expect(alert.content).not.toContain(privatePath);
+    expect(prompts.join('\n')).not.toContain(privatePath);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-http-502' });
+    const records = readFileSync(engineLogFile(root), 'utf8').split('\n').filter((line) => line.trim())
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const summary = renderWakeSummary(summarizeWakeTail({
+      events: [], records, skippedEvents: 0, olderEventsOmitted: false,
+    }));
+    expect(summary).toContain('provider-http-502');
+    expect(summary).toContain('请检查 provider 服务状态后重发');
+    expect(summary).not.toContain(privatePath);
   });
 
   it.each([
