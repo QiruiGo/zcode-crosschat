@@ -16,6 +16,7 @@ import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { approvalsDir, approvalsFile } from './paths.js';
 import { sanitizeKey, scanTextSecrets } from './sanitize.js';
+import { isSafeToolIdentifier } from './toolrelay.js';
 
 /**
  * A request is answered only by a terminal execution/error, by an executor's refusal that
@@ -99,7 +100,7 @@ const APPROVAL_FIELDS: ReadonlyArray<{ key: string; ok: (v: unknown) => boolean;
   { key: 'approvedBy', ok: (v) => typeof v === 'string' && v !== '', want: 'non-empty string' },
   { key: 'decidedAt', ok: (v) => typeof v === 'number' && Number.isFinite(v), want: 'number' },
   { key: 'expiresAt', ok: (v) => typeof v === 'number' && Number.isFinite(v), want: 'number' },
-  { key: 'tool', ok: (v) => typeof v === 'string' && v !== '', want: 'non-empty string' },
+  { key: 'tool', ok: isSafeToolIdentifier, want: 'a safe single tool identifier' },
 ];
 
 function invalidApprovalFields(value: Record<string, unknown>): string[] {

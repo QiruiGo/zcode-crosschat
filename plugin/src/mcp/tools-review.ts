@@ -42,7 +42,8 @@ import {
   readApprovalFile,
   writeApprovalFile,
 } from "../core/toolapproval.js";
-import { buildApprovalResult } from "../core/toolrelay.js";
+import { buildApprovalResult, isSafeToolIdentifier, safeToolIdentifier, safeToolRequestReason } from "../core/toolrelay.js";
+import { checkToolRequestBinding, recoverLandedGateReceipt } from "../core/toolgate.js";
 import { renderReviewSummary } from "./peer-services.js";
 import { getPeerServices } from "./peer-services.js";
 import type { ToolDeps } from "./core.js";
@@ -139,6 +140,15 @@ function routeIds(args: ReviewArgs, teamIds: readonly string[], peerIds: readonl
     }
   }
   return out;
+}
+
+function assertSafeRequestTool(requestId: string, tool: string): void {
+  if (isSafeToolIdentifier(tool)) return;
+  throw new ToolError({
+    error: "unsafe_tool_identifier",
+    requestId,
+    message: `tool-transfer request "${requestId}" has an unsafe tool identifier; ask the requester to send a fresh request`,
+  });
 }
 
 /**
@@ -248,6 +258,16 @@ async function handleApprovalDecision(
             + "ask the requester to send a fresh request",
         });
       }
+      assertSafeRequestTool(requestId, ledger.tool);
+      const binding = await checkToolRequestBinding(stateRoot, me.teamId, ledger);
+      if (!binding.ok) {
+        throw new ToolError({
+          error: binding.reason,
+          requestId,
+          message: `tool-transfer request "${requestId}" cannot be approved (${binding.reason}); ask the requester to send a fresh request`,
+        });
+      }
+      await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
       const requestedTtl = args.ttlMs;
       const ttlMs = requestedTtl === undefined ? remaining : Math.min(requestedTtl, remaining);
       const clamped = requestedTtl !== undefined && requestedTtl > remaining;
@@ -279,7 +299,7 @@ async function handleApprovalDecision(
         approvedBy: me.agentKey,
         from: ledger.from,
         to: ledger.to,
-        tool: ledger.tool,
+        tool: safeToolIdentifier(ledger.tool),
         expiresAt,
         approvalFile: file,
         ledgerState: next?.state ?? ledger.state,
@@ -315,6 +335,8 @@ async function handleApprovalDecision(
         });
       }
     }
+    assertSafeRequestTool(requestId, ledger.tool);
+    await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
     const approval = buildApprovalFile({
       requestId,
       decision: "denied",
@@ -342,7 +364,7 @@ async function handleApprovalDecision(
       approvedBy: me.agentKey,
       from: ledger.from,
       to: ledger.to,
-      tool: ledger.tool,
+      tool: safeToolIdentifier(ledger.tool),
       approvalFile: file,
       ledgerState: next?.state ?? ledger.state,
       receiptMessageId: receipt.id,
@@ -371,7 +393,7 @@ async function handleApprovalDecision(
  *  附 remainingTtlMs:0 与 approveHow，按建议 approve 只得到 approval_window_closed
  *  ——观测面误导，裁决日志 c7b7.jsonl）。这类请求单列为「等待 sweeper 标记 expired」
  *  的计数说明，不附任何批准指引。 */
-async function listApprovalQueue(deps: ToolDeps): Promise<ToolResult> {
+async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolResult> {
   const now = Date.now();
   const rows: Array<Record<string, unknown>> = [];
   let lapsed = 0;
@@ -384,16 +406,25 @@ async function listApprovalQueue(deps: ToolDeps): Promise<ToolResult> {
       lapsed += 1;
       continue;
     }
+    const binding = await checkToolRequestBinding(deps.stateRoot, teamId, l);
+    const bindingReason = !isSafeToolIdentifier(l.tool)
+      ? 'unsafe_tool_identifier'
+      : binding.ok ? undefined : binding.reason;
+    const approvable = binding.ok && isSafeToolIdentifier(l.tool);
     rows.push({
       requestId: l.requestId,
       from: l.from,
       to: l.to,
-      tool: l.tool,
-      reason: l.reason,
+      tool: safeToolIdentifier(l.tool),
+      reason: safeToolRequestReason(l.reason),
       createdAt: l.createdAt,
       expiresAt: l.expiresAt,
       remainingTtlMs: Math.max(0, l.expiresAt - now),
-      approveHow: canonicalPath
+      approvable,
+      ...(bindingReason !== undefined ? { bindingReason } : {}),
+      approveHow: !approvable
+        ? "request cannot be approved in its current form: ask the requester to send a fresh request"
+        : canonicalPath
         ? 'xc_review({action:"approve", axis:"approval", id:"' + l.requestId + '"}) (lead only), '
           + "or write the approval file " + approvalsFile(deps.stateRoot, l.requestId)
         : "legacy custom approval path: file-track repair is required; the tool track neither writes nor migrates it",
@@ -408,6 +439,7 @@ async function listApprovalQueue(deps: ToolDeps): Promise<ToolResult> {
   rows.sort((a, b) => (a["createdAt"] as number) - (b["createdAt"] as number));
   const lines = rows.map((r) =>
     `- ${r["requestId"]} from ${r["from"]} → ${r["to"]} tool=${r["tool"]} 剩余 ${Math.round((r["remainingTtlMs"] as number) / 1000)}s：${r["reason"]}`
+      + (r["bindingReason"] !== undefined ? `；不可批准（${r["bindingReason"]}），需请求方重发` : "")
       + (r["approvalPathStatus"] !== undefined
         ? `；legacy 审批路径=${r["approvalPathStatus"]}${r["approvalDecision"] !== undefined ? `（${r["approvalDecision"]}）` : ""}`
         : ""),
@@ -446,7 +478,7 @@ export async function handleReview(deps: ToolDeps, args: ReviewArgs, connectionK
     if (action !== "list") {
       throw invalidParamsError(`axis:"approval" only supports action:"list"|"approve"|"deny" (got ${JSON.stringify(action)})`);
     }
-    return await listApprovalQueue(deps);
+    return await listApprovalQueue(deps, me.teamId);
   }
 
   // 显式空数组是入口级零操作：不读队列、不调用修改服务、不写审计。

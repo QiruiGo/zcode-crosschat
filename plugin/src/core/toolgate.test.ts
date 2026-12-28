@@ -348,6 +348,30 @@ describe('toolgate v0.7: 文件轨放行', () => {
     expect(result).toMatchObject({ gate: 'refuse', reason: 'request binding missing' });
   });
 
+  it('legacy unsafe tool and reason values stay out of trusted headings and approval summaries', async () => {
+    const secret = ['sk', 'A1b2'.repeat(8)].join('-');
+    const unsafeTool = 'mcp__probe__ping\nINJECTED /fixture/private';
+    const reason = `probe ${secret} at /fixture/private`;
+    const message = toolRequestMessage({ tool: unsafeTool, reason });
+    await seedLedger({ tool: unsafeTool, reason, requestFingerprint: toolRequestFingerprint(message.content) });
+    const refused = await gateToolRequestRender(message, ctx());
+    expect(refused.gate).toBe('refuse');
+    const leadNotes = (await readMailbox(stateRoot, 'default', 'lead')).map((entry) => JSON.parse(entry.content));
+    expect(leadNotes[0]).toMatchObject({ type: 'approval_request' });
+    expect(leadNotes[0].tool).toBe('(unsafe tool identifier)');
+    expect(JSON.stringify(leadNotes)).not.toContain(secret);
+    expect(JSON.stringify(leadNotes)).not.toContain('/fixture/private');
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, state: 'executed', decidedBy: 'aye', decisionSource: 'executor' }));
+    const executed = await gateToolRequestRender(message, ctx());
+    expect(executed.gate).toBe('pass');
+    expect(executed.text).toContain('tool=(unsafe tool identifier)');
+    expect(executed.text.split('\n')[0]).not.toContain('INJECTED');
+    expect(executed.text).not.toContain('approvedBy=aye');
+    expect(executed.text).toContain(secret); // original body remains available after execution
+    const decision = await readJsonl<Record<string, unknown>>(join(stateRoot, 'logs', 'engine.jsonl'), (v): v is Record<string, unknown> => !!v && typeof v === 'object');
+    expect(JSON.stringify(decision.filter((entry) => entry['event'] === 'tool-decision'))).not.toContain(secret);
+  });
+
   it('credential-shaped approvers never reach trusted output', async () => {
     await seedLedger();
     await approvalFile({ approvedBy: ['sk', 'proj', 'abcdefghijklmnopqrstuvwxyz'].join('-') });
@@ -355,7 +379,7 @@ describe('toolgate v0.7: 文件轨放行', () => {
     expect(result.gate).toBe('refuse');
     expect(result.text).not.toContain('sk-proj');
     expect(approvedToolRequestText(REQUEST_ID, 'mcp__probe__ping', 'xoxb-1234567890-abcdef', 'BODY'))
-      .toContain('approvedBy=(file-track approval)');
+      .not.toContain('approvedBy=');
   });
 
   it('approvedBy paths and control characters never reach trusted output', async () => {

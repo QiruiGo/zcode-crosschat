@@ -27,6 +27,7 @@ import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { writeFileAtomic } from './atomic.js';
 import { logEngineEvent } from './log.js';
 import { approvalsDir, approvalsFile, toolRequestFile, toolRequestsDir } from './paths.js';
+import { readMailbox } from './mailbox.js';
 
 /** 台账状态枚举（§2.5；approval 文件侧只有 approved/denied 两词——denied=显式拒绝，
  *  refused=门自动拒，executed/error=回投终态，expired=ttl 超期）。 */
@@ -190,6 +191,23 @@ export async function createToolRequest(stateRoot: string, entry: ToolRequestLed
     }
     throw err;
   }
+}
+
+/** 请求号复用前检查请求方邮箱中的历史结果；清扫台账不会删除这些邮箱凭据。 */
+export async function hasToolResultHistory(
+  stateRoot: string,
+  teamId: string,
+  requesterKey: string,
+  requestId: string,
+): Promise<boolean> {
+  return (await readMailbox(stateRoot, teamId, requesterKey)).some((entry) => {
+    try {
+      const frame = JSON.parse(entry.content) as Record<string, unknown>;
+      return frame['type'] === 'tool_result' && frame['requestId'] === requestId;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**

@@ -47,6 +47,7 @@ import {
   buildRefusedToolResult,
   parseToolFrameType,
   REQUEST_ID_RE,
+  safeToolIdentifier,
   type ToolRequestFrame,
 } from './toolrelay.js';
 import { approvalsFile } from './paths.js';
@@ -91,6 +92,42 @@ export async function validateToolResultSubmission(
   return verdict.ok ? { ok: true } : { ok: false, reason: verdict.reason };
 }
 
+/** 审批/读取/回投共用请求实例绑定核对；信封缺失或摘要不同均不放行。 */
+export async function checkToolRequestBinding(
+  stateRoot: string,
+  teamId: string,
+  ledger: ToolRequestLedger,
+): Promise<{ ok: true } | { ok: false; reason: 'request_binding_missing' | 'request_binding_mismatch' }> {
+  if (typeof ledger.requestMessageId !== 'string' || ledger.requestMessageId === ''
+    || typeof ledger.requestFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(ledger.requestFingerprint)) {
+    return { ok: false, reason: 'request_binding_missing' };
+  }
+  const envelope = (await readMailbox(stateRoot, teamId, ledger.to))
+    .find((entry) => entry.id === ledger.requestMessageId);
+  if (envelope === undefined || toolRequestFingerprint(envelope.content) !== ledger.requestFingerprint) {
+    return { ok: false, reason: 'request_binding_mismatch' };
+  }
+  return { ok: true };
+}
+
+/**
+ * v0.10.13: 团队锁内核对首拒回执的半提交。预分配号本身不是送达证明，
+ * 只有实际信封存在时才迁入正式集合并清除 pending。
+ */
+export async function recoverLandedGateReceipt(stateRoot: string, teamId: string, requestId: string): Promise<string | undefined> {
+  const ledger = await readToolRequest(stateRoot, requestId);
+  const pending = ledger?.gateReceiptPendingMessageId;
+  if (ledger === undefined || pending === undefined) return undefined;
+  const history = await readMailbox(stateRoot, teamId, ledger.from);
+  if (!history.some((entry) => entry.id === pending)) return undefined;
+  await updateToolRequest(stateRoot, requestId, (current) => current.gateReceiptPendingMessageId !== pending ? undefined : ({
+    ...current,
+    gateReceiptPendingMessageId: undefined,
+    gateReceiptMessageIds: appendGateReceiptMessageId(current, pending),
+  }));
+  return pending;
+}
+
 export interface ToolGateRenderResult {
   gate: ToolGateOutcome;
   requestId?: string;
@@ -119,9 +156,9 @@ export function approvedToolRequestText(requestId: string, tool: string, approve
   const by = normalized !== '' && normalized.length <= 48 && normalized === approvedBy?.trim().toLowerCase()
     && scanTextSecrets(approvedBy ?? '').length === 0
     && /^[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*$/u.test(normalized)
-    ? normalized : '(file-track approval)';
+    ? normalized : undefined;
   return [
-    `[CrossChat APPROVAL VERIFIED requestId=${requestId} tool=${tool} approvedBy=${by} —— 以下为已放行的转办请求全文]`,
+    `[CrossChat APPROVAL VERIFIED requestId=${requestId} tool=${safeToolIdentifier(tool)}${by === undefined ? '' : ` approvedBy=${by}`} —— 以下为已放行的转办请求全文]`,
     content,
   ].join('\n');
 }
@@ -249,7 +286,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     if (existing) {
       await logEngineEvent(ctx.stateRoot, {
         event: 'tool-decision', teamId: ctx.teamId, requestId: frame.requestId,
-        decision: 'refused', reason, from: message.from, to: message.to, tool: frame.tool, duplicateReceipt: true,
+        decision: 'refused', reason, from: message.from, to: message.to, tool: safeToolIdentifier(frame.tool), duplicateReceipt: true,
       });
       return { gate: 'refuse', requestId: frame.requestId, state: 'unknown', reason, text: maskedToolRequestText(frame.requestId, 'unknown', reason), transitioned: false };
     }
@@ -275,7 +312,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
       reason,
       from: message.from,
       to: message.to,
-      tool: frame.tool,
+      tool: safeToolIdentifier(frame.tool),
       receiptMessageId: receipt.id,
     });
     return {
@@ -300,7 +337,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
       from: ledger.from,
       to: ledger.to,
       reader: ctx.readerKey,
-      tool: ledger.tool,
+      tool: safeToolIdentifier(ledger.tool),
     });
     return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
   }
@@ -317,7 +354,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
       from: ledger.from,
       frameFrom: frame.from,
       to: ledger.to,
-      tool: ledger.tool,
+      tool: safeToolIdentifier(ledger.tool),
     });
     return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
   }
@@ -351,7 +388,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     await logEngineEvent(ctx.stateRoot, {
       event: 'tool-decision', teamId: ctx.teamId, requestId: ledger.requestId,
       decision: 'refused', reason: ledger.decisionReason ?? 'approval refused',
-      from: ledger.from, to: ledger.to, tool: ledger.tool,
+      from: ledger.from, to: ledger.to, tool: safeToolIdentifier(ledger.tool),
       receiptMessageId: receipt.id, recoveredPendingReceipt: true,
       ...(notified !== undefined ? { leadNotified: true } : {}),
     });
@@ -387,7 +424,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
           reason,
           from: ledger.from,
           to: ledger.to,
-          tool: ledger.tool,
+          tool: safeToolIdentifier(ledger.tool),
           receiptMessageId: receiptId,
         });
       }
@@ -402,7 +439,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
       gate: 'pass',
       requestId: ledger.requestId,
       state: ledger.state,
-      text: approvedToolRequestText(ledger.requestId, ledger.tool, ledger.decidedBy, message.content),
+      text: approvedToolRequestText(ledger.requestId, ledger.tool, undefined, message.content),
       transitioned: false,
     };
   }
@@ -419,7 +456,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
       reason,
       from: ledger.from,
       to: ledger.to,
-      tool: ledger.tool,
+      tool: safeToolIdentifier(ledger.tool),
       answered: true,
     });
     return { gate: 'refuse', requestId: ledger.requestId, state: 'refused', reason, text: maskedToolRequestText(ledger.requestId, 'refused', reason), transitioned: false };
@@ -466,7 +503,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
       decision: 'approved',
       from: ledger.from,
       to: ledger.to,
-      tool: ledger.tool,
+      tool: safeToolIdentifier(ledger.tool),
       ...(transitioned ? { firstPass: true, revivedFrom: ledger.state } : {}),
     });
     const approvedBy = current.decidedBy ?? (read.status === 'ok' ? read.approval.approvedBy : undefined);
@@ -518,7 +555,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
         reason,
         from: ledger.from,
         to: ledger.to,
-        tool: ledger.tool,
+        tool: safeToolIdentifier(ledger.tool),
         receiptMessageId: receiptId,
         ...(notified !== undefined ? { leadNotified: true } : {}),
       });
@@ -545,7 +582,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
     reason: renderReason,
     from: ledger.from,
     to: ledger.to,
-    tool: ledger.tool,
+    tool: safeToolIdentifier(ledger.tool),
   });
   return {
     gate: 'refuse',

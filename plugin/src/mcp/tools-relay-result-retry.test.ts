@@ -5,7 +5,7 @@ import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, toolPa
 import { identityStore } from './identity.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { readMailbox } from '../core/mailbox.js';
-import { readToolRequest, updateToolRequest } from '../core/toolledger.js';
+import { cleanupToolArtifacts, readToolRequest, updateToolRequest } from '../core/toolledger.js';
 import { approvalsFile, engineLogFile, inboxFile, toolRequestFile } from '../core/paths.js';
 import { readJsonl } from '../core/jsonl.js';
 
@@ -272,6 +272,24 @@ describe('tool result retry after stopped requester', () => {
     expect(response.result.isError).toBe(true);
     expect(toolPayload(response.result)).toMatchObject({ error: 'tool_result_rejected', errorClass: 'request_not_approved' });
     await expectNoLedgerOrInboxWrites(before);
+  });
+
+  it('rejects request id reuse after cleanup while a historical result remains', async () => {
+    await approve();
+    const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    await callToolWithWire(clients[1]!, 'xc_read', { scope: 'inbox', id: requestMessage.id });
+    const first = await relay(clients[1]!, result());
+    expect(first.result.isError).not.toBe(true);
+    await callToolWithWire(clients[0]!, 'xc_read', { scope: 'inbox' });
+    expect((await cleanupToolArtifacts(stateRoot, Date.now(), 0)).ledgers).toContain(REQUEST);
+    const before = await readMailbox(stateRoot, 'default', 'b');
+    const reused = await callToolWithWire(clients[0]!, 'xc_relay', {
+      to: 'b', msg: request().replace('"args":{}', '"args":{"n":2}'), delivery: 'mailbox',
+    });
+    expect(reused.result.isError).toBe(true);
+    expect(toolPayload(reused.result)).toMatchObject({ error: 'request_result_conflict', requestId: REQUEST });
+    expect(await readToolRequest(stateRoot, REQUEST)).toBeUndefined();
+    expect(await readMailbox(stateRoot, 'default', 'b')).toEqual(before);
   });
 
   it('keeps duplicate semantics for a registered requester', async () => {

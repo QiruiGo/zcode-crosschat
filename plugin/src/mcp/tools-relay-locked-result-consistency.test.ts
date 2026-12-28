@@ -6,8 +6,8 @@ import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, toolPa
 import { identityStore } from './identity.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import type { TeamState } from '../core/types.js';
-import { readMailbox } from '../core/mailbox.js';
-import { createToolRequest, readToolRequest, updateToolRequest } from '../core/toolledger.js';
+import { readMailbox, appendMailboxLocked, createMessage } from '../core/mailbox.js';
+import { createToolRequest, readToolRequest, toolRequestFingerprint, updateToolRequest } from '../core/toolledger.js';
 import { approvalsFile, engineLogFile, toolRequestFile } from '../core/paths.js';
 import * as ledgerModule from '../core/toolledger.js';
 import * as mailboxModule from '../core/mailbox.js';
@@ -329,6 +329,11 @@ describe('locked result recipient and consistency', () => {
 
   it('approval file success followed by ledger failure leaves no receipt or false approval audit', async () => {
     await seed('pending');
+    const message = createMessage('a', 'b', request(), { deliveryClaimedAt: Date.now() });
+    await appendMailboxLocked(stateRoot, 'default', 'b', message);
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({
+      ...ledger, requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(message.content),
+    }));
     const team = (await readTeam(stateRoot, 'default'))!;
     team.leadKey = 'c';
     await writeTeam(stateRoot, team);

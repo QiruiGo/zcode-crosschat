@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { callToolWithWire, connectToolClient, createTemporaryFixtureRoot, toolPayload } from '../test-setup/mcp-client.js';
 import { identityStore } from './identity.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
-import { readMailbox } from '../core/mailbox.js';
+import { readMailbox, appendMailboxLocked, createMessage } from '../core/mailbox.js';
 import { readHeldMessages } from '../core/policy.js';
 import { createToolRequest, readToolRequest, toolRequestFingerprint, updateToolRequest } from '../core/toolledger.js';
 import { readApprovalFile, writeApprovalFile } from '../core/toolapproval.js';
@@ -66,8 +66,15 @@ async function registerPeer(): Promise<void> {
 }
 async function seedRequest(id: string, state: 'pending' | 'refused' | 'approved' = 'pending') {
   const now = Date.now();
+  const content = JSON.stringify({
+    type: 'tool_request', requestId: id, from: 'alice', to: 'bob', tool: 'mcp__probe__ping',
+    args: {}, reason: 'fixture request', approval: { required: true },
+  });
+  const message = createMessage('alice', 'bob', content, { deliveryClaimedAt: now });
+  await appendMailboxLocked(stateRoot, 'default', 'bob', message);
   await createToolRequest(stateRoot, {
     requestId: id, from: 'alice', to: 'bob', tool: 'mcp__probe__ping', reason: 'fixture request',
+    requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(content),
     ttlMs: 60_000, maxResultChars: 1_000, state, createdAt: now, expiresAt: now + 60_000,
   });
 }

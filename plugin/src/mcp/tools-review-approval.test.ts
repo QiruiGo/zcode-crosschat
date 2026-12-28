@@ -19,8 +19,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { payloadOf } from './protocol.js';
 import { identityStore } from './identity.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
-import { readMailbox } from '../core/mailbox.js';
-import { readToolRequest } from '../core/toolledger.js';
+import { readMailbox, appendMailboxLocked, createMessage } from '../core/mailbox.js';
+import { readToolRequest, toolRequestFingerprint } from '../core/toolledger.js';
 import { readApprovalFile } from '../core/toolapproval.js';
 import { handleReview, mapReviewError } from './tools-review.js';
 
@@ -61,11 +61,18 @@ async function review(args: Parameters<typeof handleReview>[1], conn: string): P
   }
 }
 
-async function seedRequest(state: 'pending' | 'refused' = 'pending', ttlMs = 3_600_000): Promise<void> {
+async function seedRequest(state: 'pending' | 'refused' = 'pending', ttlMs = 3_600_000, bound = true): Promise<void> {
   const { createToolRequest } = await import('../core/toolledger.js');
+  const content = JSON.stringify({
+    type: 'tool_request', requestId: REQUEST_ID, from: 'bee', to: 'aye', tool: 'mcp__probe__ping',
+    args: {}, reason: '宿主注入类工具', approval: { required: true },
+  });
+  const message = createMessage('bee', 'aye', content, { deliveryClaimedAt: NOW });
+  if (bound) await appendMailboxLocked(stateRoot, 'default', 'aye', message);
   await createToolRequest(stateRoot, {
     requestId: REQUEST_ID, from: 'bee', to: 'aye', tool: 'mcp__probe__ping', reason: '宿主注入类工具',
     ttlMs, maxResultChars: 64_000, state, createdAt: NOW - 1000, expiresAt: NOW + ttlMs,
+    ...(bound ? { requestMessageId: message.id, requestFingerprint: toolRequestFingerprint(content) } : {}),
     ...(state === 'refused' ? { decidedBy: 'gate', decisionReason: 'approval missing' } : {}),
   });
 }
@@ -85,6 +92,10 @@ describe('xc_review v0.7: axis approval 待批清单', () => {
       requestId: 'with-file', from: 'bee', to: 'aye', tool: 't2', reason: 'r2',
       ttlMs: 3_600_000, maxResultChars: 64_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
     });
+    await createToolRequest(stateRoot, {
+      requestId: 'unbound-one', from: 'bee', to: 'aye', tool: 't2', reason: 'r2',
+      ttlMs: 3_600_000, maxResultChars: 64_000, state: 'pending', createdAt: NOW, expiresAt: NOW + 3_600_000,
+    });
     const { writeApprovalFile } = await import('../core/toolapproval.js');
     await writeApprovalFile(stateRoot, {
       requestId: 'with-file', decision: 'approved', approvedBy: 'lead', decidedAt: NOW, expiresAt: NOW + 60_000, tool: 't2',
@@ -95,10 +106,14 @@ describe('xc_review v0.7: axis approval 待批清单', () => {
     });
     const result = await review( { action: 'list', axis: 'approval' }, 'conn-bee');
     const payload = payloadOf(result);
-    expect(payload['count']).toBe(1);
+    expect(payload['count']).toBe(2);
     const rows = payload['rows'] as Array<Record<string, unknown>>;
-    expect(rows[0]).toMatchObject({ requestId: REQUEST_ID, from: 'bee', to: 'aye', tool: 'mcp__probe__ping' });
-    expect(typeof rows[0]!['remainingTtlMs']).toBe('number');
+    expect(rows.find((row) => row['requestId'] === REQUEST_ID)).toMatchObject({
+      requestId: REQUEST_ID, from: 'bee', to: 'aye', tool: 'mcp__probe__ping', approvable: true,
+    });
+    expect(rows.find((row) => row['requestId'] === 'unbound-one')).toMatchObject({ approvable: false, bindingReason: 'request_binding_missing' });
+    expect(rows.find((row) => row['requestId'] === 'refused-one')).toBeUndefined();
+    expect(typeof rows.find((row) => row['requestId'] === REQUEST_ID)!['remainingTtlMs']).toBe('number');
   });
 
   it('空清单 → 零行（不缺省炸）', async () => {
@@ -204,6 +219,82 @@ describe('xc_review v0.7: approve（lead 轨）', () => {
     );
     expect(noId.isError).toBe(true);
     expect(payloadOf(noId)).toMatchObject({ error: 'invalid_params' });
+  });
+});
+
+describe('xc_review v0.10.13: request binding at approval entry', () => {
+  it('lists an unbound legacy request as not approvable and rejects approval before any write', async () => {
+    await seedRequest('pending', 3_600_000, false);
+    const before = await readToolRequest(stateRoot, REQUEST_ID);
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(payloadOf(listed)['rows']).toEqual([expect.objectContaining({
+      requestId: REQUEST_ID, approvable: false, bindingReason: 'request_binding_missing',
+    })]);
+    expect(String(listed.content[0]?.text)).toContain('request_binding_missing');
+    const result = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(result.isError).toBe(true);
+    expect(payloadOf(result)).toMatchObject({ error: 'request_binding_missing', requestId: REQUEST_ID });
+    expect(await readToolRequest(stateRoot, REQUEST_ID)).toEqual(before);
+    expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+    expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
+  });
+
+  it('rejects unsafe legacy tool identifiers in list, approve, and deny without writes', async () => {
+    await seedRequest();
+    const { updateToolRequest } = await import('../core/toolledger.js');
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, tool: 'mcp__probe__ping\nINJECTED' }));
+    const before = await readToolRequest(stateRoot, REQUEST_ID);
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(payloadOf(listed)['rows']).toEqual([expect.objectContaining({
+      requestId: REQUEST_ID, approvable: false, bindingReason: 'unsafe_tool_identifier',
+    })]);
+    for (const action of ['approve', 'deny'] as const) {
+      const result = await review({ action, axis: 'approval', id: REQUEST_ID }, action === 'approve' ? 'conn-lead' : 'conn-aye');
+      expect(result.isError).toBe(true);
+      expect(payloadOf(result)).toMatchObject({ error: 'unsafe_tool_identifier', requestId: REQUEST_ID });
+      expect(await readToolRequest(stateRoot, REQUEST_ID)).toEqual(before);
+      expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+      expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
+    }
+  });
+
+  it('keeps authorization and window errors ahead of binding and receipt recovery', async () => {
+    await seedRequest('pending', 3_600_000, false);
+    const { updateToolRequest } = await import('../core/toolledger.js');
+    const { createMessage } = await import('../core/mailbox.js');
+    const { appendMailboxLocked } = await import('../core/mailbox.js');
+    const receipt = createMessage('aye', 'bee', JSON.stringify({
+      type: 'tool_result', requestId: REQUEST_ID, from: 'aye', tool: 'mcp__probe__ping', status: 'refused', reason: 'approval missing',
+    }));
+    await appendMailboxLocked(stateRoot, 'default', 'bee', receipt);
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({
+      ...ledger, state: 'refused', decidedBy: 'gate', decisionReason: 'approval missing',
+      gateReceiptPendingMessageId: receipt.id,
+    }));
+    const before = await readToolRequest(stateRoot, REQUEST_ID);
+    const nonLead = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-aye');
+    expect(payloadOf(nonLead)).toMatchObject({ error: 'not_lead' });
+    expect(await readToolRequest(stateRoot, REQUEST_ID)).toEqual(before);
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, expiresAt: Date.now() - 1 }));
+    const expired = await readToolRequest(stateRoot, REQUEST_ID);
+    const closed = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(payloadOf(closed)).toMatchObject({ error: 'approval_window_closed' });
+    expect(await readToolRequest(stateRoot, REQUEST_ID)).toEqual(expired);
+    expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+  });
+
+  it('rejects approval when the bound request envelope is missing or its fingerprint changed', async () => {
+    await seedRequest();
+    const { updateToolRequest } = await import('../core/toolledger.js');
+    const original = (await readToolRequest(stateRoot, REQUEST_ID))!;
+    await updateToolRequest(stateRoot, REQUEST_ID, (ledger) => ({ ...ledger, requestFingerprint: '0'.repeat(64) }));
+    const mismatched = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(payloadOf(mismatched)).toMatchObject({ error: 'request_binding_mismatch' });
+    await updateToolRequest(stateRoot, REQUEST_ID, () => ({ ...original, requestMessageId: 'missing-envelope' }));
+    const missing = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(payloadOf(missing)).toMatchObject({ error: 'request_binding_mismatch' });
+    expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+    expect(await readMailbox(stateRoot, 'default', 'bee')).toEqual([]);
   });
 });
 

@@ -144,6 +144,25 @@ describe('xc_relay v0.7 C6: tool_request 发送侧', () => {
     expect(log.some((e) => e['event'] === 'uservoice-hit')).toBe(false);
   });
 
+  it('keeps request reason secrets and paths out of tool-request audit', async () => {
+    await seedTeam();
+    bindIdentity();
+    const secret = ['sk', 'A1b2'.repeat(8)].join('-');
+    const reason = `probe ${secret} at /fixture/private and foo\\bar and ${'C' + ':relative'}`;
+    const core = createTeamRelayCore({ stateRoot, workspace: stateRoot, env: {} });
+    const result = await core.xc_message(relayArgs({ msg: toolRequestMsg({ reason }) }), 'conn-a');
+    expect(result.isError).not.toBe(true);
+    const audit = (await events()).find((entry) => entry['event'] === 'tool-request')!;
+    expect(audit).toBeDefined();
+    expect(JSON.stringify(audit)).not.toContain(secret);
+    expect(JSON.stringify(audit)).not.toContain('/fixture/private');
+    expect(JSON.stringify(audit)).not.toContain('foo\\bar');
+    expect(JSON.stringify(audit)).not.toContain('foo');
+    expect(JSON.stringify(audit)).not.toContain('relative');
+    expect((await readToolRequest(stateRoot, REQUEST_ID))?.reason).toBe(reason);
+    expect((await readMailbox(stateRoot, 'default', 'b'))[0]?.content).toContain(secret);
+  });
+
   it('urgent tool_request：仅排序不回醒（attemptWake 仍零调用，消息带 urgent）', async () => {
     await seedTeam();
     bindIdentity();

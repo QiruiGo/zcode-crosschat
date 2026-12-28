@@ -12,6 +12,8 @@
  * @module core/toolrelay
  */
 
+import { maskTextSecrets, scanTextSecrets } from './sanitize.js';
+
 /** v0.7 新增帧型（mailbox.ts FRAME_TYPES 同步扩 4 值；E4 §7.1：不加白=静默剔除）。 */
 export const TOOL_FRAME_TYPES = ['tool_request', 'tool_result', 'approval_request', 'approval_result'] as const;
 export type ToolFrameType = (typeof TOOL_FRAME_TYPES)[number];
@@ -50,6 +52,30 @@ export const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** wake 投递禁令的 payload 标注（§2.2：tool_request 一律不唤醒投递）。 */
 export const TOOL_REQUEST_WAKE_SUPPRESSION_NOTE = 'suppressed (approval-gate bypass guard)';
+
+/** 工具标识只允许单段名称；控制字符、路径与凭据形状均不得进入可信输出。 */
+export function isSafeToolIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_TOOL_NAME_CHARS
+    && !/^[A-Za-z]:/.test(value)
+    && /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/.test(value) && scanTextSecrets(value).length === 0;
+}
+
+/** 历史台账的显示值：不安全工具名用固定占位，原始值仍留在请求正文与台账。 */
+export function safeToolIdentifier(value: string): string {
+  return isSafeToolIdentifier(value) ? value : '(unsafe tool identifier)';
+}
+
+/** 审计/审批摘要用的理由显示值：遮蔽凭据、控制字符与路径，并限制长度。 */
+export function safeToolRequestReason(value: string): string {
+  const safe = maskTextSecrets(value)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+    .replace(/\b[\w.-]+(?:[\\/][\w.-]+)+\b/g, '[path]')
+    .replace(/(?:[A-Za-z]:)?[\\/][^\s\\/]+(?:[\\/][^\s\\/]+)*/g, '[path]')
+    .replace(/\b[A-Za-z]:[\w.-]+\b/g, '[path]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return safe.length > 200 ? `${safe.slice(0, 197)}...` : safe;
+}
 
 // ---------------------------------------------------------------------------
 // 帧类型（type 键，与既有协议帧一致）
@@ -209,8 +235,8 @@ export function checkToolRequestFrame(
       message: `tool_request.from must be your own member key ("${senderKey}"); got ${JSON.stringify(from)}`,
     };
   }
-  if (!nonEmptyString(value['tool'], MAX_TOOL_NAME_CHARS)) {
-    return { ok: false, error: 'invalid_frame', message: 'tool_request.tool must be a non-empty string (full MCP tool name)' };
+  if (!isSafeToolIdentifier(value['tool'])) {
+    return { ok: false, error: 'invalid_frame', message: 'tool_request.tool must be a safe single tool identifier without control characters, paths, or credentials' };
   }
   const args = value['args'];
   if (!isRecord(args)) {
@@ -455,7 +481,7 @@ export function buildApprovalRequest(
   expiresAt: number,
   approveHow: string,
 ): ApprovalRequestFrame {
-  return { type: 'approval_request', requestId, from, tool, reason, expiresAt, approveHow };
+  return { type: 'approval_request', requestId, from, tool: safeToolIdentifier(tool), reason: safeToolRequestReason(reason), expiresAt, approveHow };
 }
 
 /** xc_review approve/deny 或 sweeper 过期收尾时写给请求方的回执（§3.1/§3.3）。 */

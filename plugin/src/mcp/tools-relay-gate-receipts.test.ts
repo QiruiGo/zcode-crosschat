@@ -175,6 +175,45 @@ describe('tool relay gate receipts and approval validation', () => {
     expect(ledger?.resultMessageId).not.toBe(gateReceiptId);
   });
 
+  it('approval reconciles a landed pending gate receipt before a normal result', async () => {
+    const sent = await callToolWithWire(clients[0]!, 'xc_relay', { to: 'b', msg: request(), delivery: 'mailbox' });
+    expect(sent.result.isError).not.toBe(true);
+    const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
+    await callToolWithWire(clients[1]!, 'xc_read', { scope: 'inbox', id: requestMessage.id });
+    const receipt = (await readMailbox(stateRoot, 'default', 'a'))[0]!;
+    // Simulate interruption after append and before the formal receipt-set commit.
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({
+      ...ledger, gateReceiptPendingMessageId: receipt.id, gateReceiptMessageIds: undefined,
+    }));
+    const approval = await callToolWithWire(clients[2]!, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
+    expect(approval.result.isError, JSON.stringify(toolPayload(approval.result))).not.toBe(true);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({
+      state: 'approved', gateReceiptMessageIds: [receipt.id],
+    });
+    expect((await readToolRequest(stateRoot, REQUEST))?.gateReceiptPendingMessageId).toBeUndefined();
+    await callToolWithWire(clients[1]!, 'xc_read', { scope: 'mail', id: requestMessage.id });
+    const response = await callToolWithWire(clients[1]!, 'xc_relay', { to: 'a', msg: result(), delivery: 'mailbox' });
+    expect(response.result.isError, JSON.stringify(toolPayload(response.result))).not.toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ delivered: 'mailbox' });
+    expect((await readToolRequest(stateRoot, REQUEST))?.resultMessageId).not.toBe(receipt.id);
+  });
+
+  it('result scanning excludes a pending gate receipt id even before reconciliation', async () => {
+    await seedApproved();
+    const receipt = {
+      ...JSON.parse(result()), status: 'refused', reason: 'approval missing', result: undefined,
+    };
+    const { createMessage } = await import('../core/mailbox.js');
+    const { appendMailboxLocked } = await import('../core/mailbox.js');
+    const entry = createMessage('b', 'a', JSON.stringify(receipt), { deliveryClaimedAt: Date.now() });
+    await appendMailboxLocked(stateRoot, 'default', 'a', entry);
+    await updateToolRequest(stateRoot, REQUEST, (ledger) => ({ ...ledger, gateReceiptPendingMessageId: entry.id }));
+    const response = await callToolWithWire(clients[1]!, 'xc_relay', { to: 'a', msg: result(), delivery: 'mailbox' });
+    expect(response.result.isError, JSON.stringify(toolPayload(response.result))).not.toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ delivered: 'mailbox' });
+    expect((await readToolRequest(stateRoot, REQUEST))?.resultMessageId).not.toBe(entry.id);
+  });
+
   it('an unwritable audit path does not block gate refusal, revival, or result submission', async () => {
     await rm(engineLogFile(stateRoot), { force: true });
     await mkdir(engineLogFile(stateRoot), { recursive: true });

@@ -133,6 +133,17 @@ describe('toolrelay v0.7: tool_request 发送侧校验', () => {
     }
   });
 
+  it('rejects control characters, path shapes, and credentials in tool identifiers', () => {
+    const secret = ['sk', 'A1b2'.repeat(8)].join('-');
+    const drivePath = 'C' + ':/fixture/tool';
+    const driveRelative = 'C' + ':foo';
+    for (const tool of ['mcp__probe__ping\nINJECTED', 'mcp__probe__ping\rnext', '/fixture/tool', 'fixture/tool', 'fixture\\tool', drivePath, driveRelative, secret]) {
+      const check = checkToolRequestFrame(requestFrame({ tool }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS);
+      expect(check.ok, tool).toBe(false);
+      if (!check.ok) expect(check.error).toBe('invalid_frame');
+    }
+  });
+
   it('非 JSON / 非 tool_request type → invalid_frame', () => {
     expect(checkToolRequestFrame('{oops', 'bee', DEFAULT_TOOL_REQUEST_TTL_MS).ok).toBe(false);
     const wrongType = checkToolRequestFrame(JSON.stringify({ type: 'tool_result', requestId: 'x' }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS);
