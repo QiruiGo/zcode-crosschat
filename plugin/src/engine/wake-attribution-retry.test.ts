@@ -6,14 +6,14 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
+import { acknowledgeMailbox, appendMailbox, createMessage, readMailbox } from '../core/mailbox.js';
 import type { TeamMessage, TeamState } from '../core/types.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { deleteMailboxMessagesLocked } from '../core/mailbox.js';
 import { withTeamLock } from '../core/lock.js';
-import { findInflightWakeNonce } from '../core/registry.js';
-import { engineLogFile, teamFile } from '../core/paths.js';
-import { attemptWake, buildWakePrompt, URGENT_WAKE_BANNER, type WakeRequest } from './wake.js';
+import { newWakeNonce, findInflightWakeNonce } from '../core/registry.js';
+import { engineLogFile, teamFile, wakeDir, wakeFile } from '../core/paths.js';
+import { attemptWake, buildWakePrompt, URGENT_WAKE_BANNER, wakeNonceDigest, type WakeRequest } from './wake.js';
 import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 
 let root: string;
@@ -157,6 +157,80 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 describe('retry eligibility', () => {
+  it('does not sign or spawn after inbox consumption between the final body check and ticket issuance', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    let consumed = false;
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    request.failureSettledProbe = () => {
+      void (async () => {
+        await withTeamLock(root, 'default', async () => {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          await acknowledgeMailbox(root, 'default', 'b', [id]);
+          consumed = true;
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        });
+      })();
+    };
+    await attemptWake(request);
+    await waitForRetryOutcome(captured);
+    expect(consumed).toBe(true);
+    expect(captured).toHaveLength(1);
+    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('message-not-deliverable');
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+  it('keeps another live ticket out of the serialized retry-skipped event', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    const marker = 'fixture-private-path';
+    let otherToken = '';
+    await attemptWake(req(id, (opts) => {
+      otherToken = createOtherTicket();
+      return spawnLog(captured, `Error: Session not found: sid-b /${marker}`)(opts);
+    }));
+    await waitForRetryOutcome(captured);
+    const skipped = events().find((event) => event['event'] === 'wake-retry-skipped');
+    expect(otherToken).not.toBe('');
+    expect(skipped).toMatchObject({ inflightNonce: wakeNonceDigest(otherToken), trigger: 'session-not-found' });
+    expect(JSON.stringify(skipped)).not.toContain(otherToken);
+    expect(JSON.stringify(skipped)).not.toContain(marker);
+    expect(captured).toHaveLength(1);
+  });
+  it('audits a corrupt ticket once rather than again inside the final signing locks', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    await attemptWake(req(id, (opts) => {
+      writeFileSync(join(wakeDir(root), 'corrupt.json'), '{bad');
+      return spawnLog(captured, 'Error: Session not found: sid-b')(opts);
+    }));
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-failed'));
+    expect(captured).toHaveLength(2);
+    expect(events().filter((event) => event['event'] === 'wake-ticket-corrupt')).toHaveLength(1);
+  });
+  function createOtherTicket(): string {
+    const now = Date.now();
+    const { token, nonce } = newWakeNonce({ teamId: 'default', agentKey: 'b', sid: 'sid-b', now });
+    writeFileSync(wakeFile(root, token), JSON.stringify(nonce));
+    return token;
+  }
+  it('uses a stable retry audit reason while retaining the diagnostic in the input log', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    const marker = 'fixture-private-path';
+    await attemptWake(req(id, (opts) => {
+      captured.push(opts);
+      mkdirSync(dirname(opts.logFile), { recursive: true });
+      writeFileSync(opts.logFile, opts.sessionId === 'sid-b'
+        ? `Error: Session not found: sid-b /${marker}\n` : 'host accepted\n');
+      return { pid: 4242, logFile: opts.logFile };
+    }));
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry'));
+    expect(captured).toHaveLength(2);
+    const retry = events().find((event) => event['event'] === 'wake-retry');
+    expect(retry).toMatchObject({ reason: 'session-not-found' });
+    expect(JSON.stringify(retry)).not.toContain(marker);
+    expect(readFileSync(captured[0]!.logFile, 'utf8')).toContain(marker);
+  });
   it('a second sessionNotFound remains a qualified single retry and never reappends mail', async () => {
     const id = await seed();
     const captured: SpawnResumeOptions[] = [];
@@ -315,14 +389,17 @@ describe('retry eligibility', () => {
   it('a missing message is not replayed by sessionNotFound retry', async () => {
     const id = await seed();
     const captured: SpawnResumeOptions[] = [];
+    const marker = 'fixture-private-path';
     await attemptWake(req(id, (opts) => {
-      const result = spawnLog(captured, 'Error: Session not found: sid-b')(opts);
+      const result = spawnLog(captured, `Error: Session not found: sid-b /${marker}`)(opts);
       void withTeamLock(root, 'default', () => deleteMailboxMessagesLocked(root, 'default', 'b', [id]));
       return result;
     }));
     await waitForRetryOutcome(captured);
     expect(captured).toHaveLength(1);
-    expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('message-not-deliverable');
+    const skipped = events().find((event) => event['event'] === 'wake-retry-skipped');
+    expect(skipped).toMatchObject({ reason: 'message-not-deliverable', trigger: 'session-not-found' });
+    expect(JSON.stringify(skipped)).not.toContain(marker);
   });
   it('a same-id message already read is not replayed by sessionNotFound retry', async () => {
     const id = await seed();

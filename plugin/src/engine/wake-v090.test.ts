@@ -310,7 +310,7 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
     expect(retry["attempt"]).toBe(1);
     expect(retry["fromSessionId"]).toBe("sess_b");
     expect(retry["sid"]).toBe("sess_b2");
-    expect(String(retry["reason"])).toContain("Session not found");
+    expect(retry["reason"]).toBe("session-not-found");
 
     // 幂等：邮箱仍单份（不重投），消息留箱可 pull；首投 deliveredAt 已盖、无二次改写
     const box = await readMailbox(root, "default", "b");

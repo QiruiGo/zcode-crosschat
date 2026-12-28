@@ -159,7 +159,7 @@ import { mkdir, readFile, rm as rmAsync, open, readdir } from "node:fs/promises"
 import { readJsonl } from "../core/jsonl";
 import { inboxFile } from "../core/paths";
 import { logEngineEvent } from "../core/log";
-import { LOCK_WAIT_MS, LockBusyError, pidAlive, readLockHolder, sessionTurnLockName, withFileLock, withRegistryLock, withTeamLock } from "../core/lock";
+import { LOCK_WAIT_MS, LockBusyError, pidAlive, readLockHolder, sessionTurnLockName, withFileLock, withRegistryLock, withRegistryThenTeamLocks, withTeamLock } from "../core/lock";
 import { wakeLifecycleFile, wakeLogFile, engineLogFile, wakeDir, wakeFile, logsDir } from "../core/paths";
 import { dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "../core/atomic.js";
@@ -842,47 +842,45 @@ export function findProviderFailureEvidence(logText: string): { reason: Provider
             || (index === 1 && (/\bETIMEDOUT\b/.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Timeout/.test(line))))
             || (index === 2 && (PROVIDER_ERRNO_RE.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Connect|Connection|Network/.test(line)))));
   };
-  for (let index = 0; index < PROVIDER_TRANSPORT_RES.length; index += 1) {
-    // 429 只覆盖本块原本会命中的传输证据；不得压过后续独立失败块。
-    const block = blocks.find((candidate) => matchesTransport(candidate, index));
-    if (block !== undefined) {
-      const explicitRateLimit = providerExplicitRateLimitReason(block);
-      return result(block, explicitRateLimit ?? transportReasons[index]!);
+  // 每块先独立裁决：显式 429 只压过本块传输证据，不得吞掉后续独立失败块。
+  const classified = blocks.map((block) => {
+    for (let index = 0; index < transportReasons.length; index += 1) {
+      if (matchesTransport(block, index)) {
+        return { block, reason: providerExplicitRateLimitReason(block) ?? transportReasons[index]! };
+      }
     }
-  }
-  const auth = blocks.find((block) => {
     const structured = providerStructuredFailureReason(block);
-    if (structured !== undefined) return structured === "provider-auth";
+    if (structured !== undefined) return { block, reason: structured };
     const first = firstText(block);
     if (PROVIDER_HTTP_STATUS_RE.test(first) || /AuthenticationError|invalid api key/i.test(first)
-      || (/unauthorized/i.test(first) && !isFileUnauthorizedText(first))) return true;
-    return block.lines.slice(1).some((line) => PROVIDER_HTTP_STATUS_RE.test(line)
-      || /AuthenticationError|invalid api key/i.test(line)
-      || (/APICallError/i.test(line) && /unauthorized/i.test(line) && !isFileUnauthorizedText(line)));
-  });
-  if (auth !== undefined) return result(auth, "provider-auth");
-  const quota = blocks.find((block) => {
-    const structured = providerStructuredFailureReason(block);
-    if (structured !== undefined) return structured === "provider-quota";
-    const first = firstText(block);
+      || (/unauthorized/i.test(first) && !isFileUnauthorizedText(first))
+      || block.lines.slice(1).some((line) => PROVIDER_HTTP_STATUS_RE.test(line)
+        || /AuthenticationError|invalid api key/i.test(line)
+        || (/APICallError/i.test(line) && /unauthorized/i.test(line) && !isFileUnauthorizedText(line)))) {
+      return { block, reason: "provider-auth" as const };
+    }
     if (PROVIDER_HTTP_402_RE.test(first) || /insufficient_quota|\bquota\b|余额|额度不足/i.test(first)
       || (/billing/i.test(first) && (/APICallError|provider/i.test(first)
-        || /\bbilling\s+(?:error|failed|failure|exhausted|balance|quota|payment|limit)\b/i.test(first)))) return true;
-    return block.lines.slice(1).some((line) => PROVIDER_HTTP_402_RE.test(line)
-      || /insufficient_quota/i.test(line)
-      || (/APICallError/i.test(line) && /\bquota\b|billing|余额|额度不足/i.test(line)));
+        || /\bbilling\s+(?:error|failed|failure|exhausted|balance|quota|payment|limit)\b/i.test(first)))
+      || block.lines.slice(1).some((line) => PROVIDER_HTTP_402_RE.test(line)
+        || /insufficient_quota/i.test(line)
+        || (/APICallError/i.test(line) && /\bquota\b|billing|余额|额度不足/i.test(line)))) {
+      return { block, reason: "provider-quota" as const };
+    }
+    if (/rate\s*limit|ratelimit|too many requests/i.test(first) || PROVIDER_HTTP_429_RE.test(first)
+      || block.lines.slice(1).some((line) => PROVIDER_HTTP_429_RE.test(line)
+        || /RateLimitError/i.test(line)
+        || (/APICallError/i.test(line) && /rate\s*limit|too many requests/i.test(line)))) {
+      return { block, reason: "provider-rate-limit" as const };
+    }
+    return undefined;
   });
-  if (quota !== undefined) return result(quota, "provider-quota");
-  const rateLimited = blocks.find((block) => {
-    const structured = providerStructuredFailureReason(block);
-    if (structured !== undefined) return structured === "provider-rate-limit";
-    const first = firstText(block);
-    if (/rate\s*limit|ratelimit|too many requests/i.test(first) || PROVIDER_HTTP_429_RE.test(first)) return true;
-    return block.lines.slice(1).some((line) => PROVIDER_HTTP_429_RE.test(line)
-      || /RateLimitError/i.test(line)
-      || (/APICallError/i.test(line) && /rate\s*limit|too many requests/i.test(line)));
-  });
-  return rateLimited === undefined ? undefined : result(rateLimited, "provider-rate-limit");
+  const priority: ProviderFailureReason[] = [...transportReasons, "provider-auth", "provider-quota", "provider-rate-limit"];
+  for (const reason of priority) {
+    const match = classified.find((candidate) => candidate?.reason === reason);
+    if (match?.block !== undefined) return result(match.block, reason);
+  }
+  return undefined;
 }
 
 /** v0.10.8-05：APICallError 的 502/timeout/connect 证据（纯函数）；timeout 兼容宿主客户端（undici）的 `Timeout Error` 措辞、同名错误与 `UND_ERR_*TIMEOUT` 错误码，连接超时归 provider-timeout。 */
@@ -5721,7 +5719,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     if (!(await retryMessageBodiesDeliverable(req, retryTeam, retryNow))) {
       await logEngineEvent(stateRoot, {
         event: "wake-retry-skipped", reason: "message-not-deliverable", teamId: req.teamId,
-        to: toKey, receiptIds: req.receiptIds, trigger: safeErrorText(evidence, 200),
+        to: toKey, receiptIds: req.receiptIds, trigger: "session-not-found",
       });
       return;
     }
@@ -5743,7 +5741,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       const reason = retryGateState !== undefined
         ? `member-state:${retryGateState}: 重试前复检命中成员状态门，不再唤醒（V090-06：removed 成员不被重试唤醒）`
         : retryInflight !== undefined
-          ? `inflight-nonce: 重试前复检发现已有在途唤醒（${retryInflight.token}），不重复 --resume（§2.5-3）`
+          ? `inflight-nonce: 重试前复检发现已有在途唤醒，不重复 --resume（§2.5-3）`
           : retryCapacity !== undefined
             ? `capacity-red: 重试前复检命中容量闸（${retryCapacity.detail.join("；")}），不再 spawn（G-12-b；${Math.round(retryCapacity.retryAfterMs / 1000)}s 后重新判定）`
             : `wake-disabled(重试前复检): ${wakeDisabledReason(retryGate)}`;
@@ -5751,7 +5749,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         event: "wake-retry-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
         attempt: 1, fromSessionId: req.toSessionId, sid,
         // v0.9.1 打回第 1 轮（V091-01）：重试跳过事件只记 nonce/在途令牌摘要。
-        nonce: wakeNonceDigest(token), trigger: safeErrorText(evidence, 200),
+        nonce: wakeNonceDigest(token), trigger: "session-not-found",
         ...(retryGateState !== undefined ? { memberState: retryGateState } : {}),
         wakeGateSource: retryGate.source,
         ...(retryGate.takenOver === true ? { takenOver: true } : {}),
@@ -5771,28 +5769,65 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       return;
     }
-    // 最终目标复验与租约盖章、票据签发共用团队锁；状态只读变化不得漏过签票点。
+    // 最终目标、实际正文复验与租约盖章、票据签发共用注册表锁 → 团队锁。
     const retryIds = [...ids];
-    const signedRetryToken = await withLockBestEffort(stateRoot, req.teamId, async (): Promise<string | undefined> => {
-      if (req.compactTarget !== undefined
-        && !compactWakeTargetMatches(await readWakeTargetMember(stateRoot, req.teamId, toKey), req.compactTarget)) {
-        await logEngineEvent(stateRoot, {
-          event: "wake-retry-skipped", reason: "compact-target-changed", scene: req.reason,
-          teamId: req.teamId, to: toKey, attempt: 1,
+    let signedRetryToken: string | undefined;
+    try {
+      signedRetryToken = await withRegistryThenTeamLocks(stateRoot, req.teamId, async (): Promise<string | undefined> => {
+        const finalTeam = await readTeam(stateRoot, req.teamId);
+        const holder = finalTeam?.members.find((member) => member.key === toKey);
+        if (req.compactTarget !== undefined && !compactWakeTargetMatches(holder, req.compactTarget)) {
+          await logEngineEvent(stateRoot, {
+            event: "wake-retry-skipped", reason: "compact-target-changed", scene: req.reason,
+            teamId: req.teamId, to: toKey, attempt: 1,
+          });
+          return;
+        }
+        if (holder === undefined || holder.sessionId !== sid) {
+          await logEngineEvent(stateRoot, {
+            event: "wake-retry-skipped", reason: "target-member-changed", scene: req.reason,
+            teamId: req.teamId, to: toKey, attempt: 1,
+          });
+          return;
+        }
+        // steer 仍可抢占在途回合；普通重试必须在签票点复验在途票据。
+        const finalInflight = await findLiveInflightWakeNonce(stateRoot, toKey, {
+          teamId: req.teamId, now: retryNow, auditCorrupt: false,
         });
-        return;
-      }
-      const created = await createWakeNonce(stateRoot, {
-        teamId: req.teamId, agentKey: toKey, sid, now: retryNow,
-        // v0.9.1（G-11）：重试同样记录 voiceOwner=重绑后的原会话（sid）。
-        // v0.9.5（A6/V094-05）：签发点同补 issuedToSid/name（与主路径同口径）。
-        voiceOwner: sid,
-        issuedToSid: sid,
-        name: toKey,
+        if (finalInflight !== undefined && req.steer === undefined) {
+          await logEngineEvent(stateRoot, {
+            event: "wake-retry-skipped", reason: "inflight-nonce: 签票前复检发现已有在途唤醒，不重复 --resume",
+            scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
+            inflightNonce: wakeNonceDigest(finalInflight.token),
+          });
+          return;
+        }
+        if (!(await retryMessageBodiesDeliverable(req, finalTeam, Date.now()))) {
+          await logEngineEvent(stateRoot, {
+            event: "wake-retry-skipped", reason: "message-not-deliverable", teamId: req.teamId,
+            to: toKey, receiptIds: req.receiptIds,
+          });
+          return;
+        }
+        const created = await createWakeNonce(stateRoot, {
+          teamId: req.teamId, agentKey: toKey, sid, now: retryNow,
+          // v0.9.1（G-11）：重试同样记录 voiceOwner=重绑后的原会话（sid）。
+          // v0.9.5（A6）：签发点同补 issuedToSid/name（与主路径同口径）。
+          voiceOwner: sid,
+          issuedToSid: sid,
+          name: toKey,
+        });
+        await claimMailboxDelivery(stateRoot, req.teamId, toKey, retryIds, retryNow).catch(() => undefined);
+        return created.token;
+      }, { waitMs: 2_000 });
+    } catch (error) {
+      if (!(error instanceof LockBusyError)) throw error;
+      await logEngineEvent(stateRoot, {
+        event: "wake-retry-skipped", reason: "inflight-nonce: 签票锁竞争，不重复 --resume",
+        scene: req.reason, teamId: req.teamId, to: toKey, attempt: 1,
       });
-      await claimMailboxDelivery(stateRoot, req.teamId, toKey, retryIds, retryNow).catch(() => undefined);
-      return created.token;
-    });
+      return;
+    }
     if (signedRetryToken === undefined) return;
     const retryToken = signedRetryToken;
     // v0.9.4（A6）：重试轮次同样解析 taskId（幂等：同一批消息，taskId 不变）。
@@ -5906,7 +5941,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       fromSessionId: req.toSessionId, sid, pid: retryPid,
       // v0.9.1 打回第 1 轮（V091-01）：只记 nonce 摘要。
       nonce: wakeNonceDigest(retryToken),
-      wakeLog: retryLogFile, receiptIds: retryIds, reason: evidence,
+      wakeLog: retryLogFile, receiptIds: retryIds, reason: "session-not-found",
       // v0.9.6（V095-15）：重试自身的发起时刻（审计面；双窗口锚仍是首轮 spawn）。
       retrySpawnedAt,
       retryStampedAt: retryNow,
@@ -6013,10 +6048,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       if (settled) return;
       settled = true;
       clearTimers();
-      // v0.9.3（A2）：限流致死的根因已由 wake-degraded 披露 ⇒ wake-failed 不再叠加 urgent。
-      const suppressLeadUrgent = rateLimitDisclosed
+      // 结算按本次最终供应商分类决定告警资格，早先轮询的限流静默不得覆盖后续传输失败。
+      const suppressLeadUrgent = providerReason === "provider-rate-limit"
         || providerReason === "provider-auth" || providerReason === "provider-quota";
-      if (!retried && isSessionNotFoundEvidence(evidence)) {
+      if (!retried && providerReason === undefined && isSessionNotFoundEvidence(evidence)) {
         void (async () => {
           await releaseOnFailure("wake-child", evidence, undefined, "wake-failed", undefined, suppressLeadUrgent, providerReason);
           await retryOnceAfterSessionNotFound(evidence);
@@ -6086,7 +6121,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         return;
       }
       // sessionNotFound 保持既有立即结算语义；其余失败先挂起，等回合收尾或子退。
-      if (!pendingFailure && !retried && isSessionNotFoundEvidence(evidence)) {
+      if (!pendingFailure && !retried && providerReason === undefined && isSessionNotFoundEvidence(evidence)) {
         settleFailure(evidence);
         return;
       }

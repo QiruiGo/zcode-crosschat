@@ -283,8 +283,25 @@ describe('v0.10.13 provider reason classification', () => {
   it.each([
     ['separate failures', 'Error: APICallError: HTTP 429 Too Many Requests\nError: APICallError: HTTP 503 Service Unavailable\n', 'provider-http-502'],
     ['one failure block', 'Error: APICallError: HTTP 429 Too Many Requests\nHTTP 503 Service Unavailable\n', 'provider-rate-limit'],
+    ['bare 502 then separate 503', 'Error: APICallError: HTTP 429 Too Many Requests trace 502\nError: APICallError: HTTP 503 Service Unavailable\n', 'provider-http-502'],
   ])('limits explicit rate-limit priority to a transport-matching block: %s', (_name, text, reason) => {
     expect(findProviderFailureEvidence(text)?.reason).toBe(reason);
+  });
+
+  it('settles a separate 503 after a bare-502 rate-limit block as transport with a lead alert', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'cross-block transport', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest('Error: APICallError: HTTP 429 Too Many Requests trace 502\n'
+      + 'Error: APICallError: HTTP 503 Service Unavailable\n', () => {});
+    request.pidAliveProbe = () => false;
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-http-502' });
+    expect(events('wake-failed')[0]).toMatchObject({ reason: 'provider-http-502' });
+    expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === 1)).toBe(true);
+    expect((await readMailbox(root, 'default', 'lead'))[0]).toMatchObject({ urgent: true });
   });
 
   it.each([
@@ -673,6 +690,57 @@ describe('v0.10.13 provider reason classification', () => {
       expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === expectedMail)).toBe(true);
     }
     expect(await readMailbox(root, 'default', 'lead')).toHaveLength(expectedMail);
+  });
+
+  it('does not let an earlier rate-limit poll suppress a later transport alert', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'poll-order transport');
+    await appendMailbox(root, 'default', 'bob', message);
+    const request = wakeRequest('Error: APICallError: HTTP 429 Too Many Requests trace 502\n', () => {});
+    request.ticket = message.content;
+    request.receiptIds = [message.id];
+    request.pidAliveProbe = () => false;
+    let logFile = '';
+    let ticks = 0;
+    request.watchTickProbe = () => {
+      ticks++;
+      if (ticks === 2) appendFileSync(logFile, 'Error: APICallError: HTTP 503 Service Unavailable\n');
+    };
+    const realSpawn = request.spawn!;
+    request.spawn = (opts) => {
+      logFile = opts.logFile;
+      return realSpawn(opts);
+    };
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-failed').length === 1)).toBe(true);
+    expect(events('wake-failed')[0], JSON.stringify(events('wake-failed'))).toMatchObject({ reason: 'provider-http-502' });
+    expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === 1)).toBe(true);
+    expect((await readMailbox(root, 'default', 'lead'))[0]).toMatchObject({ urgent: true });
+  });
+
+  it('does not retry a provider failure whose diagnostic contains session-not-found text', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'provider diagnostic');
+    await appendMailbox(root, 'default', 'bob', message);
+    const marker = 'fixture-private-path';
+    const request = wakeRequest(JSON.stringify({
+      statusCode: 429, error: `Session not found: sess-bob /${marker}`,
+    }) + '\n', () => {});
+    request.ticket = message.content;
+    request.receiptIds = [message.id];
+    request.pidAliveProbe = () => false;
+    let spawns = 0;
+    const realSpawn = request.spawn!;
+    request.spawn = (opts) => { spawns++; return realSpawn(opts); };
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(spawns).toBe(1);
+    expect(events('wake-retry')).toEqual([]);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-rate-limit' });
+    expect(JSON.stringify(events('wake-failed'))).not.toContain(marker);
   });
 
   it('keeps raw transport evidence out of lead mail, alert tickets and the timeline summary', async () => {
