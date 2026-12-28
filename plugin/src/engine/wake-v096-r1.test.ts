@@ -243,12 +243,14 @@ describe("v0.9.6 R1②：供给失败票据的显式回收", () => {
     expect(res.delivered).toBe("wake");
   });
 
-  it("幂等：已消费的票不回收（alreadyUsed）；重入回收不改盘；票不存在返回 revoked=false", async () => {
+  it("幂等：已领取的票补写取消事实；重入不改盘；票不存在返回 revoked=false", async () => {
     await seedTeam();
     const { token } = await createWakeNonce(root, { teamId: "default", agentKey: "b", sid: "sess_b", now: Date.now() });
     await consumeWakeNonce(root, token, { teamId: "default", agentKey: "b", sid: "sess_b" });
     const used = await revokeWakeNonceForProvisionFailure(root, token, { teamId: "default", agentKey: "b", sid: "sess_b" });
-    expect(used).toEqual({ revoked: false, alreadyUsed: true, digest: wakeNonceDigest(token) });
+    expect(used).toEqual({ revoked: true, alreadyUsed: true, digest: wakeNonceDigest(token) });
+    const repeated = await revokeWakeNonceForProvisionFailure(root, token, { teamId: "default", agentKey: "b", sid: "sess_b" });
+    expect(repeated).toEqual({ revoked: false, alreadyUsed: true, digest: wakeNonceDigest(token) });
     const missing = await revokeWakeNonceForProvisionFailure(root, "no-such-token", { teamId: "default", agentKey: "b", sid: "sess_b" });
     expect(missing.revoked).toBe(false);
   });

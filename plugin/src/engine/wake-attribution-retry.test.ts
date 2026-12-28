@@ -966,6 +966,10 @@ describe('final signing revalidation', () => {
     const tokens = readdirSync(wakeDir(root)).filter((entry) => entry.endsWith('.json'));
     expect(tokens.every((entry) => JSON.parse(readFileSync(join(wakeDir(root), entry), 'utf8'))['used'] === true)).toBe(true);
     expect(tokens.some((entry) => entry.endsWith('.steer-preempting.json'))).toBe(false);
+    const leadMail = await readMailbox(root, 'default', 'lead');
+    expect(leadMail).toHaveLength(1);
+    expect(leadMail[0]?.content).toContain('wake-child');
+    expect(leadMail[0]?.content).not.toContain('retry-prompt');
   });
 
   it('reports the completed stop when steer prompt preparation fails', async () => {

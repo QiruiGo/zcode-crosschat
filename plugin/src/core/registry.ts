@@ -780,6 +780,16 @@ export async function consumeWakeNonce(
   match: { teamId: string; agentKey: string; sid: string },
   now: number = Date.now(),
 ): Promise<WakeNonce | undefined> {
+  return consumeWakeNonceLocked(stateRoot, token, match, now);
+}
+
+/** Caller holds the registry lock on the explicit registration path. */
+async function consumeWakeNonceLocked(
+  stateRoot: string,
+  token: string,
+  match: { teamId: string; agentKey: string; sid: string },
+  now: number,
+): Promise<WakeNonce | undefined> {
   const existing = await readWakeNonce(stateRoot, token);
   if (existing === undefined || existing.cancelledAt !== undefined) return undefined;
   if (existing.steerPreemptionStage === 'prepared') return undefined;
@@ -802,6 +812,15 @@ export async function consumePreparedWakeNonce(
   match: { teamId: string; agentKey: string; sid: string },
   now: number = Date.now(),
 ): Promise<WakeNonce | undefined> {
+  return withRegistryLock(stateRoot, () => consumePreparedWakeNonceLocked(stateRoot, token, match, now));
+}
+
+async function consumePreparedWakeNonceLocked(
+  stateRoot: string,
+  token: string,
+  match: { teamId: string; agentKey: string; sid: string },
+  now: number,
+): Promise<WakeNonce | undefined> {
   const existing = await readWakeNonce(stateRoot, token);
   if (existing === undefined || existing.cancelledAt !== undefined || existing.steerPreemptionStage !== 'prepared' || existing.used === true) return undefined;
   if (!isWakeNonceFresh(existing, now)) return undefined;
@@ -812,12 +831,22 @@ export async function consumePreparedWakeNonce(
   return used;
 }
 
-/** Cancel an uncommitted attempt ticket, accepting ordinary and prepared stages only. */
+/** Atomically cancel a matching ticket, including already claimed or committed tickets. */
 export async function voidWakeNonce(
   stateRoot: string,
   token: string,
   match: { teamId: string; agentKey: string; sid: string },
   now: number = Date.now(),
+): Promise<WakeNonce | undefined> {
+  return withRegistryLock(stateRoot, () => voidWakeNonceUnderLock(stateRoot, token, match, now));
+}
+
+/** Caller must hold the registry lock; cancellation wins concurrent claims and rollback. */
+export async function voidWakeNonceUnderLock(
+  stateRoot: string,
+  token: string,
+  match: { teamId: string; agentKey: string; sid: string },
+  now: number,
 ): Promise<WakeNonce | undefined> {
   const existing = await readWakeNonce(stateRoot, token);
   if (existing === undefined || existing.cancelledAt !== undefined) return undefined;
@@ -1060,6 +1089,11 @@ export function probePidResumeClaim(
  * 回滚不续命，过期票回滚后仍然过期（一次性语义不放松）。原子整文件写。
  */
 export async function restoreWakeNonce(stateRoot: string, stored: StoredWakeNonce): Promise<boolean> {
+  return withRegistryLock(stateRoot, () => restoreWakeNonceUnderLock(stateRoot, stored));
+}
+
+/** Caller must hold the registry lock; cancellation wins this conditional update. */
+export async function restoreWakeNonceUnderLock(stateRoot: string, stored: StoredWakeNonce): Promise<boolean> {
   const current = await readWakeNonce(stateRoot, stored.token);
   if (current === undefined || current.cancelledAt !== undefined || current.used !== true) return false;
   if (stored.nonce.claimId !== undefined && current.claimId !== stored.nonce.claimId) return false;

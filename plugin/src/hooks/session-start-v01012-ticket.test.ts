@@ -57,10 +57,29 @@ beforeAll(async () => {
       return result;
     }
   `);
+  const atomicPath = fileURLToPath(new URL('../core/atomic.ts', import.meta.url));
+  const atomicStub = join(bundleRoot, 'atomic-observer.mjs');
+  await writeFile(atomicStub, `
+    export * from ${JSON.stringify(atomicPath)};
+    import { writeFileAtomic as write } from ${JSON.stringify(atomicPath)};
+    const counts = new Map();
+    export async function writeFileAtomic(...args) {
+      const path = String(args[0]);
+      if (process.env.XC_TEST_ATOMIC_FAIL_PATH === path) {
+        const count = (counts.get(path) ?? 0) + 1;
+        counts.set(path, count);
+        if (count === Number(process.env.XC_TEST_ATOMIC_FAIL_AFTER ?? '1')) {
+          throw new Error('EIO: atomic write ' + path);
+        }
+      }
+      return write(...args);
+    }
+  `);
   await build({ entryPoints: [fileURLToPath(new URL('./session-start.ts', import.meta.url))], outfile: bundle,
     bundle: true, platform: 'node', target: 'node22', format: 'esm', logLevel: 'silent',
     plugins: [{ name: 'observe-real-ticket-consumption', setup(build) {
       build.onResolve({ filter: /^\.\.\/core\/registry\.js$/ }, () => ({ path: registryStub }));
+      build.onResolve({ filter: /^\.\/atomic\.js$/ }, () => ({ path: atomicStub }));
     } }],
     alias: { 'node:child_process': stub } });
 });
@@ -95,11 +114,11 @@ async function memberAddWelcome(): Promise<string> {
   return provisioned.tokens[0]!;
 }
 
-function runHook(): { status: number | null; stdout: string; stderr: string } {
+function runHook(extraEnv: NodeJS.ProcessEnv = {}): { status: number | null; stdout: string; stderr: string } {
   const child = spawnSync(process.execPath, [bundle], { cwd: root, encoding: 'utf8', timeout: 20_000, windowsHide: true,
     input: JSON.stringify({ session_id: 'sid-current', source: 'startup' }),
     env: { ...process.env, ZCODE_PROJECT_DIR: root, XC_MESSAGING_DIR: join(root, 'peers'),
-      XC_ADOPT_BY_PPID: '1', XC_WAKE_ENABLED: 'false', XC_WATCHDOG_MS: '0' } });
+      XC_ADOPT_BY_PPID: '1', XC_WAKE_ENABLED: 'false', XC_WATCHDOG_MS: '0', ...extraEnv } });
   return { status: child.status, stdout: child.stdout, stderr: child.stderr };
 }
 
@@ -176,6 +195,37 @@ function expectBindingSnapshotUnchanged(before: Awaited<ReturnType<typeof bindin
 }
 
 describe('SessionStart ticket authorization', () => {
+  it('projects rollback write failures without leaking the ticket path', async () => {
+    const stateRoot = await seed({ sessionId: 'sid-current' });
+    const ticket = await createWakeNonce(stateRoot, {
+      teamId: 'default', agentKey: 'm', sid: 'sid-current', issuedToSid: 'sid-current', name: 'm',
+    });
+    await writeNames(stateRoot, { m: { sessionId: 'sid-other', role: 'worker', registeredAt: Date.now() } });
+    const result = runHook({ XC_TEST_ATOMIC_FAIL_PATH: join(stateRoot, 'registry/wake', `${ticket.token}.json`), XC_TEST_ATOMIC_FAIL_AFTER: '2' });
+    expect(result.status, result.stderr).toBe(0);
+    const events = (await readFile(join(stateRoot, 'logs/engine.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    const failure = events.find((event) => event.event === 'wake-ticket-rollback-failed');
+    expect(failure, JSON.stringify(events)).toMatchObject({ error: 'file-error (EIO): check file permissions and retry' });
+    expect(JSON.stringify(failure)).not.toContain(stateRoot);
+    expect(JSON.stringify(failure)).not.toContain(ticket.token);
+  });
+
+  it('projects binding lock callback failures without leaking the state root', async () => {
+    const stateRoot = await seed({ sessionId: 'sid-current' });
+    await createWakeNonce(stateRoot, {
+      teamId: 'default', agentKey: 'm', sid: 'sid-current', issuedToSid: 'sid-current', name: 'm',
+    });
+    const namesFile = join(stateRoot, 'registry/names.json');
+    await rm(namesFile);
+    await mkdir(namesFile);
+    const result = runHook();
+    expect(result.status, result.stderr).toBe(0);
+    const events = (await readFile(join(stateRoot, 'logs/engine.jsonl'), 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    const failure = events.find((event) => event.event === 'wake-ticket-binding-skipped' && event.reason === 'lock-busy');
+    expect(failure).toMatchObject({ error: expect.stringContaining('file-error') });
+    expect(JSON.stringify(failure)).not.toContain(stateRoot);
+  });
+
   it('does not revive a ticket cancelled after SessionStart claimed it', async () => {
     const stateRoot = await seed({ sessionId: 'sid-current' });
     const ticket = await createWakeNonce(stateRoot, {

@@ -193,6 +193,7 @@ import {
   adoptByPpidEnabledFromEnv,
   consumeWakeNonce,
   voidWakeNonce,
+  voidWakeNonceUnderLock,
   createWakeNonce,
   isWakeNonceFresh,
   isWakeTicketEntry,
@@ -1243,9 +1244,10 @@ export const WAKE_NONCE_REVOKE_PROVISION_FAILED = "provision-failed";
  * v0.9.6（R1②）：**显式回收一张未消费的唤醒票据**（成员供给失败时，本 attempt 签发的
  * 票据不能继续充当在途唤醒标记）。
  *
- * 写入形态：票据 JSON 增 `used:true` + `revoked:{reason,at}`——
+ * 写入形态：票据 JSON 增 `used:true` + `cancelledAt` + `revoked:{reason,at}`——
  * - `used:true` 让 `isWakeNonceFresh` 两面（MCP/钩子）都立即排除它：不再计入在途去重，
  *   也不能再被 xc_identify/钩子消费绑定身份（回收=作废，不是消费）；
+ * - `cancelledAt` 是取消事实，优先于 SessionStart 的暂时领取回滚；已领取票据同样补写；
  * - `revoked{reason:"provision-failed"}` 是回收证据：coerceWakeNonce 会剥离未知字段，
  *   故本证据以原始 JSON 形态持久在盘（法证面直读），并以 `wake-nonce-revoked` 事件
  *   双通道留痕（摘要进共享日志，真值不出状态根）。
@@ -1262,45 +1264,51 @@ export async function revokeWakeNonceForProvisionFailure(
   const digest = wakeNonceDigest(token);
   const file = wakeFile(stateRoot, token);
   const now = opts.now ?? Date.now();
-  let raw: string | undefined;
+  let result: { revoked: boolean; alreadyUsed: boolean; digest: string };
   try {
-    raw = await readFile(file, "utf8");
-  } catch {
-    return { revoked: false, alreadyUsed: false, digest }; // 票据不存在：无可回收
-  }
-  let stored: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return { revoked: false, alreadyUsed: false, digest };
-    }
-    stored = parsed as Record<string, unknown>;
-  } catch {
-    // 坏票不猜（readWakeNonce 面同口径）；v0.9.7（W4）：同口径补审计——回收面也是
-    // 票据扫描点之一，坏票要在 engine.jsonl 里指向文件（否则「回收没发生」无诊断）。
-    await logEngineEvent(stateRoot, {
-      event: "wake-ticket-corrupt",
-      nonce: digest,
-      error: "EINVAL",
-      note: "provision-failure 回收面读到不可解析票据：跳过该票（不回收、不阻断）",
+    result = await withRegistryLock(stateRoot, async () => {
+      let raw: string;
+      try {
+        raw = await readFile(file, "utf8");
+      } catch {
+        return { revoked: false, alreadyUsed: false, digest };
+      }
+      let stored: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          return { revoked: false, alreadyUsed: false, digest };
+        }
+        stored = parsed as Record<string, unknown>;
+      } catch {
+        await logEngineEvent(stateRoot, {
+          event: "wake-ticket-corrupt",
+          nonce: digest,
+          error: "EINVAL",
+          note: "provision-failure 回收面读到不可解析票据：跳过该票（不回收、不阻断）",
+        });
+        return { revoked: false, alreadyUsed: false, digest };
+      }
+      const alreadyUsed = stored["used"] === true;
+      if (stored["cancelledAt"] !== undefined) {
+        return { revoked: false, alreadyUsed, digest };
+      }
+      try {
+        await writeFileAtomic(file, JSON.stringify({
+          ...stored,
+          used: true,
+          cancelledAt: now,
+          revoked: { reason: WAKE_NONCE_REVOKE_PROVISION_FAILED, at: now },
+        }, null, 2));
+      } catch {
+        return { revoked: false, alreadyUsed, digest };
+      }
+      return { revoked: true, alreadyUsed, digest };
     });
+  } catch {
     return { revoked: false, alreadyUsed: false, digest };
   }
-  if (stored["used"] === true) {
-    return { revoked: false, alreadyUsed: true, digest }; // 已消费：无需回收
-  }
-  if (stored["revoked"] !== undefined) {
-    return { revoked: false, alreadyUsed: false, digest }; // 已回收：幂等重入
-  }
-  try {
-    await writeFileAtomic(file, JSON.stringify({
-      ...stored,
-      used: true,
-      revoked: { reason: WAKE_NONCE_REVOKE_PROVISION_FAILED, at: now },
-    }, null, 2));
-  } catch {
-    return { revoked: false, alreadyUsed: false, digest }; // 回收失败如实回报（不掩盖原错误）
-  }
+  if (!result.revoked) return result;
   await logEngineEvent(stateRoot, {
     event: "wake-nonce-revoked",
     reason: WAKE_NONCE_REVOKE_PROVISION_FAILED,
@@ -1311,7 +1319,7 @@ export async function revokeWakeNonceForProvisionFailure(
     nonce: digest,
     note: "成员供给失败：本 attempt 签发的唤醒票据已显式回收（used+revoked 落盘），不留 15min 在途标记压制派单（v0.9.6 R1②）",
   });
-  return { revoked: true, alreadyUsed: false, digest };
+  return result;
 }
 
 /** 单张票据的 lifecycle 账行集（读失败/缺文件 → 空账；与 readDeliveryAttemptLedger 同口径）。 */
@@ -4826,12 +4834,14 @@ async function commitSteerPreemption(
 }
 
 /** Record explicit failure without allowing prepared-ticket consumption. */
-async function failSteerPreemption(stateRoot: string, token: string): Promise<void> {
+async function failSteerPreemption(stateRoot: string, token: string, registryLockHeld = false): Promise<void> {
   const existing = await readSteerPreemptionNonce(stateRoot, token);
   if (existing.kind === 'nonce') {
-    await voidWakeNonce(stateRoot, token, {
+    const match = {
       teamId: existing.nonce.teamId, agentKey: existing.nonce.agentKey, sid: existing.nonce.sid,
-    }).catch(() => undefined);
+    };
+    if (registryLockHeld) await voidWakeNonceUnderLock(stateRoot, token, match, Date.now()).catch(() => undefined);
+    else await voidWakeNonce(stateRoot, token, match).catch(() => undefined);
   }
   await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
 }
@@ -5561,7 +5571,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         }));
       } catch {
         await restoreMailboxDelivery(stateRoot, req.teamId, toKey, attempt.previousClaims, leaseOptions, attempt.previousOwners).catch(() => undefined);
-        await failSteerPreemption(stateRoot, created.token).catch(() => undefined);
+        await failSteerPreemption(stateRoot, created.token, true).catch(() => undefined);
         const reason = "steer-target-unconfirmed: preemption-marker-write-failed（抢占标记未落盘，本次不终止或启动，消息留邮箱）";
         await logEngineEvent(stateRoot, { event, reason, scene: req.reason, teamId: req.teamId, to: toKey });
         return { kind: "abandoned", reason };
@@ -6754,7 +6764,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     } catch (error) {
       await releaseOnFailure('retry-prompt', error,
         { nonce: retryToken, sid, ids: retryIds, now: retryNow, owner: retryLeaseOptions.owner },
-        'wake-retry-failed', SESSION_NOT_FOUND_RECOVERY, false, undefined, signedRetry.attempt);
+        'wake-retry-failed', SESSION_NOT_FOUND_RECOVERY, true, undefined, signedRetry.attempt);
       return;
     }
     const retryLogFile = wakeLogFile(stateRoot, toKey, retryNow);

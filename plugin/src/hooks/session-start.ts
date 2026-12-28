@@ -87,7 +87,7 @@ import {
   readNames,
   readSession,
   readWakeNonce,
-  restoreWakeNonce,
+  restoreWakeNonceUnderLock,
   writeAdoptAnchor,
   writeNames,
   writeSession,
@@ -356,7 +356,7 @@ async function bindWakeTicketIdentity(input: {
 
   const restoreOnlyCurrentTicket = async (): Promise<boolean> =>
     await withRegistryLock(input.stateRoot, async () =>
-      await restoreWakeNonce(input.stateRoot, consumed), { waitMs: 2_000 });
+      await restoreWakeNonceUnderLock(input.stateRoot, consumed), { waitMs: 2_000 });
 
   /**
    * v0.9.5（A6/V094-03）：绑定失败的善后——**回滚票据**（恢复未用）+ 审计留痕。
@@ -470,7 +470,7 @@ async function bindWakeTicketIdentity(input: {
       name,
       sessionId: input.sessionId,
       ticketRolledBack: rolledBack,
-      error: error instanceof Error ? error.message : String(error),
+      error: projectErrorText(error, 'file', { stage: 'ticket-binding' }),
       note: rolledBack
         ? '绑定落盘遇锁忙/IO——票据已回滚未用，wakeToken 兜底路径可用（首回合 xc_identify 即自证）'
         : '绑定落盘遇锁忙/IO 且票据回滚失败——首回合可走 hook 路径显式 xc_identify（兜底将撞 already used）',

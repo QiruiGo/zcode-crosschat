@@ -30,6 +30,7 @@ import {
   writeSession,
 } from "../core/registry.js";
 import { newTeamState, writeTeam } from "../core/teamstate.js";
+import { withRegistryLock } from "../core/lock.js";
 import { engineLogFile, wakeDir, wakeFile } from "../core/paths.js";
 import {
   attemptWake,
@@ -238,6 +239,39 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now))
       .toMatchObject({ used: true, cancelledAt: now });
     expect(await restoreWakeNonce(root, claimed!)).toBe(false);
+    expect(await readWakeNonce(root, created.token)).toMatchObject({ used: true, cancelledAt: now });
+  });
+
+  it('provision failure cancellation dominates an earlier SessionStart claim', async () => {
+    const now = Date.now();
+    const created = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'b', sid: 'sess_b', now, issuedToSid: 'sess_b',
+    });
+    const claimed = await consumeWakeTicketForSession(root, { sid: 'sess_b', now });
+    expect(claimed).toBeDefined();
+    expect(await revokeWakeNonceForProvisionFailure(root, created.token, {
+      teamId: 'default', agentKey: 'b', sid: 'sess_b', now,
+    })).toEqual({ revoked: true, alreadyUsed: true, digest: wakeNonceDigest(created.token) });
+    expect(await restoreWakeNonce(root, claimed!)).toBe(false);
+    expect(await consumeWakeTicketForSession(root, { sid: 'sess_b', now })).toBeUndefined();
+    expect(await readWakeNonce(root, created.token)).toMatchObject({ used: true, cancelledAt: now });
+  });
+
+  it('serializes cancellation before a concurrent claim under the registry lock', async () => {
+    const now = Date.now();
+    const created = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'b', sid: 'sess_b', now, issuedToSid: 'sess_b',
+    });
+    let consuming: Promise<unknown> | undefined;
+    let cancelling: Promise<unknown> | undefined;
+    await withRegistryLock(root, async () => {
+      cancelling = voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now);
+      consuming = consumeWakeTicketForSession(root, { sid: 'sess_b', now });
+      await Promise.resolve();
+      expect((await readWakeNonce(root, created.token))?.cancelledAt).toBeUndefined();
+    });
+    await cancelling;
+    expect(await consuming).toBeUndefined();
     expect(await readWakeNonce(root, created.token)).toMatchObject({ used: true, cancelledAt: now });
   });
 
