@@ -19,6 +19,9 @@ import {
   buildApprovalFile,
   checkApproval,
   isToolRequestAnswered,
+  isToolRequestApprovable,
+  isToolRequestFirstRefusable,
+  isToolRequestSweepable,
   isWithinStateRoot,
   readApprovalFile,
   writeApprovalFile,
@@ -62,6 +65,27 @@ describe('isToolRequestAnswered', () => {
     [{ state: 'approved', resultMessageId: 'm1' }, false],
   ] as const)('%j => %s', (ledger, expected) => {
     expect(isToolRequestAnswered(ledger)).toBe(expected);
+  });
+});
+
+describe('approval lifecycle predicates', () => {
+  it.each([
+    [{ state: 'pending' }, true, false, true, false],
+    [{ state: 'approved' }, true, false, false, false],
+    [{ state: 'denied' }, true, false, false, true],
+    [{ state: 'refused', decisionSource: 'gate', decidedBy: 'gate' }, true, false, false, true],
+    [{ state: 'refused', decisionSource: 'gate', decidedBy: 'gate', resultMessageId: 'gate-result' }, true, false, false, true],
+    [{ state: 'refused', decisionSource: 'executor', decidedBy: 'worker' }, true, false, false, true],
+    [{ state: 'refused', decisionSource: 'executor', decidedBy: 'worker', resultMessageId: 'result' }, false, true, false, true],
+    [{ state: 'refused', decidedBy: 'worker' }, true, false, false, true],
+    [{ state: 'executed' }, false, true, false, true],
+    [{ state: 'error' }, false, true, false, true],
+    [{ state: 'expired' }, false, false, false, true],
+  ] as const)('%j has distinct approval, answer, first-refusal, and sweep semantics', (ledger, approvable, answered, firstRefusable, sweepable) => {
+    expect(isToolRequestApprovable(ledger)).toBe(approvable);
+    expect(isToolRequestAnswered(ledger)).toBe(answered);
+    expect(isToolRequestFirstRefusable(ledger)).toBe(firstRefusable);
+    expect(isToolRequestSweepable(ledger)).toBe(sweepable);
   });
 });
 

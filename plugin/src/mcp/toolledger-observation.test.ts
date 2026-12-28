@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as fs from 'node:fs/promises';
@@ -111,6 +111,19 @@ describe('approval queue storage failures', () => {
     expect(listed.isError).not.toBe(true);
     expect(payloadOf(listed)).toMatchObject({ count: 0 });
     expect(payloadOf(listed)['unreadableLedgers']).toBeUndefined();
+    expect(existsSync(engineLogFile(stateRoot))).toBe(false);
+  });
+
+  it('retains a damaged approval path as an isolated observation row', async () => {
+    const current = JSON.parse(readFileSync(toolRequestFile(stateRoot, REQUEST_ID), 'utf8')) as Record<string, unknown>;
+    current['approvalFile'] = 123;
+    writeFileSync(toolRequestFile(stateRoot, REQUEST_ID), JSON.stringify(current));
+    const listed = await list();
+    expect(listed.isError).not.toBe(true);
+    expect(payloadOf(listed)).toMatchObject({ count: 1 });
+    expect((payloadOf(listed)['rows'] as Array<Record<string, unknown>>)[0]).toMatchObject({
+      requestId: REQUEST_ID, approvable: false, bindingReason: 'invalid_approval_path', approvalPathStatus: 'malformed',
+    });
     expect(existsSync(engineLogFile(stateRoot))).toBe(false);
   });
 

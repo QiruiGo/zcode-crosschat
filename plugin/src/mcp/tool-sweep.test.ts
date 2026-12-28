@@ -117,6 +117,20 @@ describe('sweepToolRequestsOnce v0.7: 过期', () => {
 });
 
 describe('sweepToolRequestsOnce v0.7: 终态清理', () => {
+  it('does not delete approvals when a damaged path prevents proving ownership', async () => {
+    await createToolRequest(stateRoot, ledger({
+      requestId: 'r-damaged', state: 'executed', decidedAt: NOW - TOOL_APPROVAL_KEEP_MS - 1,
+      approvalFile: 123 as unknown as string,
+    }));
+    mkdirSync(approvalsDir(stateRoot), { recursive: true });
+    writeFileSync(approvalsFile(stateRoot, 'r-damaged'), '{}');
+    writeFileSync(approvalsFile(stateRoot, 'orphan'), '{}');
+
+    expect(await sweepToolRequestsOnce(deps(), NOW)).toMatchObject({ cleanedLedgers: 0, cleanedApprovals: 0 });
+    expect(existsSync(toolRequestFile(stateRoot, 'r-damaged'))).toBe(true);
+    expect(existsSync(approvalsFile(stateRoot, 'r-damaged'))).toBe(true);
+    expect(existsSync(approvalsFile(stateRoot, 'orphan'))).toBe(true);
+  });
   it('终态超 7 天删台账+审批文件并审计；窗口内不动', async () => {
     const old = NOW - TOOL_APPROVAL_KEEP_MS - 1;
     await createToolRequest(stateRoot, ledger({ requestId: 'r-old', state: 'executed', decidedAt: old }));

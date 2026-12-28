@@ -29,7 +29,7 @@ import { writeFileAtomic } from './atomic.js';
 import { logEngineEvent } from './log.js';
 import { approvalsDir, approvalsFile, toolRequestFile, toolRequestsDir } from './paths.js';
 import { readMailbox } from './mailbox.js';
-import { isUsableApprovalPath } from './toolapproval.js';
+import { isToolRequestSweepable, isUsableApprovalPath, TOOL_REQUEST_SWEEP_STATES } from './toolapproval.js';
 
 /** 台账状态枚举（§2.5；approval 文件侧只有 approved/denied 两词——denied=显式拒绝，
  *  refused=门自动拒，executed/error=回投终态，expired=ttl 超期）。 */
@@ -50,10 +50,10 @@ export function isToolRequestState(state: unknown): state is ToolRequestState {
 
 /** 终态集合（§3.3 清理域；error 与 executed 同为回投终态——设计 §3.3 列举四项时
  *  未含 error，实现按状态机语义并入，避免 error 台账永驻）。 */
-export const TERMINAL_TOOL_STATES: readonly ToolRequestState[] = ['executed', 'error', 'refused', 'denied', 'expired'];
+export const TERMINAL_TOOL_STATES: readonly ToolRequestState[] = TOOL_REQUEST_SWEEP_STATES;
 
 export function isTerminalToolState(state: ToolRequestState): boolean {
-  return TERMINAL_TOOL_STATES.includes(state);
+  return isToolRequestSweepable({ state });
 }
 
 /** 门放行态（§2.7：state ∈ approved/executed/error 出全文）。 */
@@ -476,6 +476,9 @@ export async function cleanupToolArtifacts(
 ): Promise<ToolArtifactCleanupResult> {
   const result: ToolArtifactCleanupResult = { ledgers: [], approvals: [] };
   for (const ledger of await listToolRequests(stateRoot)) {
+    // A damaged path is the only evidence of where its approval may live; retain the ledger
+    // until ownership can be repaired instead of deleting that evidence.
+    if (ledger.approvalFileInvalid === true) continue;
     if (!isTerminalToolState(ledger.state)) continue;
     if (!hasRetentionElapsed(ledger, now, keepMs)) continue;
     try {
@@ -501,8 +504,8 @@ export async function cleanupToolArtifacts(
     if (error instanceof ToolRequestListUnavailableError) return result;
     throw error;
   }
-  // 坏台账可能通过 approvalFile 引用任意旧路径；扫描不完整时不能证明任何孤儿。
-  if (unreadable.size > 0) return result;
+  // 坏台账可能通过 approvalFile 引用任意旧路径；扫描不完整或路径损坏时不能证明任何孤儿。
+  if (unreadable.size > 0 || [...liveLedgers.values()].some((ledger) => ledger.approvalFileInvalid === true)) return result;
   const referencedApprovals = new Set<string>();
   const liveApprovals = new Set<string>();
   const terminalApprovals = new Map<string, ToolRequestLedger>();

@@ -106,6 +106,7 @@ import {
   type ToolRequestLedger,
 } from "../core/toolledger.js";
 import { buildApprovalResult, buildRefusedToolResult } from "../core/toolrelay.js";
+import { isToolRequestSweepable } from "../core/toolapproval.js";
 
 // ─────────────────────────── 配置解析（V18 同款防御） ───────────────────────────
 
@@ -1099,6 +1100,7 @@ export async function sweepToolRequestsOnce(deps: ToolDeps, now: number = Date.n
       const closed: ToolRequestLedger[] = [];
       for (const ledger of await listToolRequests(stateRoot)) {
         if (ledger.approvalNotifiedAt === undefined || ledger.approvalClosedAt !== undefined) continue;
+        if (!isToolRequestSweepable(ledger)) continue;
         if (ledger.state !== "refused" && ledger.state !== "denied") continue;
         if (now < ledger.expiresAt) continue;
         const next = await transitionToolRequest(stateRoot, ledger.requestId, ["refused", "denied"], (l) => ({

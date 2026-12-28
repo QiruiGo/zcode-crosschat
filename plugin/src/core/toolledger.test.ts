@@ -232,6 +232,58 @@ describe('toolledger v0.7: 终态清理（7 天）', () => {
     expect(existsSync(approvalsFile(stateRoot, 'r-orphan'))).toBe(false);
   });
 
+  it('keeps every approval when a damaged path coexists with a live legacy reference', async () => {
+    const now = 10_000_000;
+    await createToolRequest(stateRoot, ledger({
+      state: 'executed', decidedAt: now - TOOL_APPROVAL_KEEP_MS - 1,
+      approvalFile: 123 as unknown as string,
+    }));
+    const legacy = join(stateRoot, 'approvals', 'legacy-custom.json');
+    await createToolRequest(stateRoot, ledger({ requestId: 'r-live', approvalFile: legacy }));
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    writeFileSync(legacy, '{}');
+    writeFileSync(approvalsFile(stateRoot, 'r-001'), '{}');
+    writeFileSync(approvalsFile(stateRoot, 'orphan'), '{}');
+
+    expect(await cleanupToolArtifacts(stateRoot, now)).toEqual({ ledgers: [], approvals: [] });
+    expect(existsSync(toolRequestFile(stateRoot, 'r-001'))).toBe(true);
+    expect(existsSync(legacy)).toBe(true);
+    expect(existsSync(approvalsFile(stateRoot, 'orphan'))).toBe(true);
+  });
+
+  it('protects a terminal canonical approval while another live ledger references it', async () => {
+    const now = 10_000_000;
+    const shared = approvalsFile(stateRoot, 'r-terminal');
+    await createToolRequest(stateRoot, ledger({ requestId: 'r-terminal', state: 'executed', decidedAt: now - TOOL_APPROVAL_KEEP_MS - 1 }));
+    await createToolRequest(stateRoot, ledger({ requestId: 'r-live', approvalFile: shared }));
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    writeFileSync(shared, '{}');
+
+    const cleaned = await cleanupToolArtifacts(stateRoot, now);
+    expect(cleaned.ledgers).toEqual(['r-terminal']);
+    expect(cleaned.approvals).toEqual([]);
+    expect(existsSync(shared)).toBe(true);
+  });
+
+  it('skips approval deletion after an unreadable scan and protects the repaired reference on the next sweep', async () => {
+    const now = 10_000_000;
+    const legacy = join(stateRoot, 'approvals', 'legacy-custom.json');
+    await createToolRequest(stateRoot, ledger({ requestId: 'r-live', approvalFile: legacy }));
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    writeFileSync(legacy, '{}');
+    writeFileSync(approvalsFile(stateRoot, 'orphan'), '{}');
+    writeFileSync(toolRequestFile(stateRoot, 'r-broken'), '{truncated');
+
+    expect(await cleanupToolArtifacts(stateRoot, now)).toEqual({ ledgers: [], approvals: [] });
+    expect(existsSync(legacy)).toBe(true);
+    expect(existsSync(approvalsFile(stateRoot, 'orphan'))).toBe(true);
+
+    writeFileSync(toolRequestFile(stateRoot, 'r-broken'), JSON.stringify(ledger({ requestId: 'r-broken' })));
+    expect(await cleanupToolArtifacts(stateRoot, now)).toEqual({ ledgers: [], approvals: ['orphan'] });
+    expect(existsSync(legacy)).toBe(true);
+    expect(existsSync(approvalsFile(stateRoot, 'orphan'))).toBe(false);
+  });
+
   it.skipIf(process.platform !== 'win32')('keeps a live legacy approval whose actual filename casing differs on Windows', async () => {
     const now = Date.now();
     mkdirSync(join(stateRoot, 'approvals'), { recursive: true });

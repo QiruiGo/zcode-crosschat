@@ -36,6 +36,35 @@ export function isToolRequestAnswered(ledger: { state: string; decisionSource?: 
   return false;
 }
 
+export interface ToolRequestLifecycleView {
+  state: string;
+  decisionSource?: string;
+  decidedBy?: string;
+  resultMessageId?: string;
+}
+
+/**
+ * Approval actions may reconsider pending/approved/denied and reopenable refusals, but never
+ * an executor answer, a refusal with unknown provenance, or an expired request. This is not the
+ * gate's first-refusal predicate and not the cleanup terminal-state predicate.
+ */
+export function isToolRequestApprovable(ledger: ToolRequestLifecycleView): boolean {
+  return (ledger.state === 'pending' || ledger.state === 'approved' || ledger.state === 'denied' || ledger.state === 'refused')
+    && !isToolRequestAnswered(ledger);
+}
+
+/** Only a pending request can receive the gate's first automatic refusal receipt. */
+export function isToolRequestFirstRefusable(ledger: ToolRequestLifecycleView): boolean {
+  return ledger.state === 'pending';
+}
+
+export const TOOL_REQUEST_SWEEP_STATES = ['executed', 'error', 'refused', 'denied', 'expired'] as const;
+
+/** Cleanup eligibility is independent of whether a refusal can still be approved. */
+export function isToolRequestSweepable(ledger: ToolRequestLifecycleView): boolean {
+  return (TOOL_REQUEST_SWEEP_STATES as readonly string[]).includes(ledger.state);
+}
+
 /** 审批文件格式（E4 §5 原型形态，v0.7 落地同款）。 */
 export interface ApprovalFile {
   requestId: string;

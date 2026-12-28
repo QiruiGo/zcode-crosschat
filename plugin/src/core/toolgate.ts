@@ -42,6 +42,7 @@ import {
 import {
   checkApproval,
   isToolRequestAnswered,
+  isToolRequestFirstRefusable,
   readApprovalFile,
 } from './toolapproval.js';
 import {
@@ -580,7 +581,7 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
 
   // 拒绝：仅 pending → refused 的首次迁移带侧效应（回投 + lead 待批通知 + 审计）。
   const reason = verdict.ok ? 'approval decision unavailable' : verdict.reason;
-  if (ledger.state === 'pending') {
+  if (isToolRequestFirstRefusable(ledger)) {
     const notifyLead = reason === 'approval missing' && ledger.approvalNotifiedAt === undefined;
     const receipt = createRefusalReceipt(ctx, ledger, reason);
     const next = await transitionToolRequest(ctx.stateRoot, ledger.requestId, ['pending'], (l) => ({
