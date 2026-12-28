@@ -167,6 +167,37 @@ describe('approval operation recovery', () => {
     expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
     expect(await successAudits()).toEqual([]);
   });
+  it('preserves committed pending notification disclosure when deny replay crosses the request deadline', async () => {
+    await seed();
+    const args = { action: 'deny' as const, axis: 'approval' as const, id: REQUEST, note: 'pending denial' };
+    vi.spyOn(mailbox, 'appendMailboxLocked').mockRejectedValueOnce(new Error('receipt storage unavailable'));
+    const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(toolPayload(first.result)).toMatchObject({
+      error: 'approval_notification_pending', decisionCommitted: true, notificationPending: true, ledgerState: 'denied',
+    });
+    const beforeFile = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const originalRead = approval.readApprovalFile;
+    let approvalReads = 0;
+    vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...readArgs) => {
+      approvalReads += 1;
+      const result = await originalRead(...readArgs);
+      if (approvalReads === 2) vi.mocked(Date.now).mockReturnValue(NOW + 10_001);
+      return result;
+    });
+    vi.mocked(Date.now).mockReturnValue(NOW + 9_999);
+
+    const replay = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(replay.result.isError).toBe(true);
+    expect(toolPayload(replay.result)).toMatchObject({
+      error: 'approval_notification_pending', decisionCommitted: true, notificationPending: true,
+    });
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(beforeFile);
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+
   it('closes deny half-commit recovery when final file verification crosses the request deadline', async () => {
     await seed();
     const originalWrite = approval.writeApprovalFile;

@@ -789,7 +789,7 @@ async function handleApprovalDecision(
       note: args.note,
       now: decidedAt,
     });
-    if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason);
+    if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason, plan.kind === 'closed' && plan.notificationPending === true);
     const existing = plan.kind === 'recover' || plan.kind === 'replay' ? plan.approval : undefined;
     if (existing !== undefined) decidedAt = existing.decidedAt;
     const initialApproval = existing ?? buildApprovalFile({
