@@ -116,6 +116,17 @@ describe('toolapproval v0.7: 读取三态', () => {
     if (read.status === 'ok') expect(read.approval.approvedBy).toBe('lead');
   });
 
+  it('preserves a valid tool-track operation marker and rejects an invalid marker', async () => {
+    await writeRaw(JSON.stringify(approval({ reviewOperation: 'xc_review-v1' })));
+    expect(await readApprovalFile(stateRoot, 'r-001')).toMatchObject({
+      status: 'ok', approval: { reviewOperation: 'xc_review-v1' },
+    });
+    await writeRaw(JSON.stringify({ ...approval(), reviewOperation: 'unknown-track' }));
+    expect(await readApprovalFile(stateRoot, 'r-001')).toMatchObject({
+      status: 'malformed', reason: 'approval file malformed (invalid fields: reviewOperation must be "xc_review-v1" when present)',
+    });
+  });
+
   it('override 路径逃出状态根 → malformed（fail-closed；授予理由见词表）', async () => {
     const outside = join(stateRoot, '..', 'evil.json');
     writeFileSync(outside, JSON.stringify(approval()));

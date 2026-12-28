@@ -152,7 +152,41 @@ function assertSafeRequestTool(requestId: string, tool: string): void {
   });
 }
 
-/** 同一动作、裁决人、批注与工具才可按半提交恢复；窗口另按请求窗和原始参数复验。 */
+/** File identity may change without changing the decision; the operation marker is metadata. */
+function approvalDecisionSemantics(approval: ApprovalFile): string {
+  return JSON.stringify([
+    approval.requestId,
+    approval.decision,
+    approval.approvedBy,
+    approval.tool,
+    approval.decidedAt,
+    approval.expiresAt,
+    approval.note,
+  ]);
+}
+
+/** A file-track replacement must not be committed under an earlier tool-track read. */
+async function assertApprovalFileUnchanged(
+  stateRoot: string,
+  requestId: string,
+  approvalFile: string | undefined,
+  expected: Awaited<ReturnType<typeof readApprovalFile>>,
+): Promise<void> {
+  const current = await readApprovalFile(stateRoot, requestId, approvalFile);
+  if (expected.status === 'missing' && current.status === 'missing') return;
+  if (expected.status === 'malformed' && current.status === 'malformed' && expected.reason === current.reason) return;
+  if (current.status !== 'ok' || expected.status !== 'ok'
+    || approvalDecisionSemantics(current.approval) !== approvalDecisionSemantics(expected.approval)) {
+    throw new ToolError({
+      error: 'approval_file_conflict',
+      requestId,
+      approvalFile: approvalFile ?? approvalsFile(stateRoot, requestId),
+      message: `the approval file for tool-transfer request "${requestId}" changed before the decision could be committed; `
+        + 'no ledger, receipt, or success audit was written for the earlier decision — inspect the current file and retry',
+    });
+  }
+}
+
 function isSameApprovalDecision(
   approval: ApprovalFile,
   requestId: string,
@@ -359,12 +393,26 @@ async function handleApprovalDecision(
         });
       }
       const landedGateReceiptId = await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
+      await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, approvalRead);
       let checkedAt = Date.now();
       const requestedTtl = args.ttlMs;
-      const candidate = approvalRead.status === "ok" && (ledger.state !== "approved" || ledger.gateReceiptPendingMessageId !== undefined)
-        && isSameApprovalDecision(approvalRead.approval, requestId, action, me.agentKey, ledger.tool, args.note)
+      const sameDecision = approvalRead.status === 'ok'
+        && isSameApprovalDecision(approvalRead.approval, requestId, action, me.agentKey, ledger.tool, args.note);
+      const candidate = sameDecision
+        && (approvalRead.status === 'ok' && approvalRead.approval.reviewOperation === 'xc_review-v1'
+          || ledger.state !== 'approved' || ledger.gateReceiptPendingMessageId !== undefined)
         ? approvalRead.approval
         : undefined;
+      const expectedWindow = candidate === undefined ? undefined
+        : Math.min(requestedTtl ?? ledger.expiresAt - candidate.decidedAt, ledger.expiresAt - candidate.decidedAt);
+      if (candidate !== undefined && candidate.reviewOperation === 'xc_review-v1'
+        && candidate.expiresAt - candidate.decidedAt !== expectedWindow) {
+        throw new ToolError({
+          error: 'approval_decision_conflict',
+          requestId,
+          message: `the original tool-track approval for request "${requestId}" used a different window; recovery cannot renew or replace it`,
+        });
+      }
       if (candidate !== undefined && candidate.expiresAt > ledger.expiresAt) {
         throw new ToolError({
           error: "approval_window_exceeds_request",
@@ -374,8 +422,7 @@ async function handleApprovalDecision(
           message: `the existing approval for request "${requestId}" expires after its request window; storage recovery cannot adopt this conflicting decision`,
         });
       }
-      const existing = candidate !== undefined
-        && (requestedTtl === undefined || candidate.expiresAt - candidate.decidedAt === Math.min(requestedTtl, ledger.expiresAt - candidate.decidedAt))
+      const existing = candidate !== undefined && candidate.expiresAt - candidate.decidedAt === expectedWindow
         ? candidate
         : undefined;
       if (existing !== undefined && existing.expiresAt <= checkedAt) {
@@ -418,10 +465,12 @@ async function handleApprovalDecision(
         expiresAt,
         tool: ledger.tool,
         ...(args.note !== undefined ? { note: args.note } : {}),
+        reviewOperation: 'xc_review-v1',
       });
       const file = existing === undefined
         ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
         : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
+      await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval });
       const next = await commitApprovalDecision(
         stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, (l) =>
         !isApprovalAnswered(l)
@@ -491,7 +540,9 @@ async function handleApprovalDecision(
     }
     assertSafeRequestTool(requestId, ledger.tool);
     const landedGateReceiptId = await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
-    const candidate = approvalRead.status === "ok" && (ledger.state !== "denied" || ledger.gateReceiptPendingMessageId !== undefined)
+    await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, approvalRead);
+    const candidate = approvalRead.status === "ok"
+      && (approvalRead.approval.reviewOperation === 'xc_review-v1' || ledger.state !== "denied" || ledger.gateReceiptPendingMessageId !== undefined)
       && isSameApprovalDecision(approvalRead.approval, requestId, action, me.agentKey, ledger.tool, args.note)
       ? approvalRead.approval
       : undefined;
@@ -513,10 +564,12 @@ async function handleApprovalDecision(
       expiresAt: candidate?.expiresAt ?? decidedAt,
       tool: ledger.tool,
       ...(args.note !== undefined ? { note: args.note } : {}),
+      reviewOperation: 'xc_review-v1',
     });
     const file = candidate === undefined
       ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
       : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
+    await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval });
     const next = await commitApprovalDecision(
       stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, (l) =>
         !isApprovalAnswered(l)

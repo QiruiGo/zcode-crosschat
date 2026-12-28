@@ -48,6 +48,8 @@ export interface ApprovalFile {
   /** 与请求 tool 逐字节相等（逐请求绑定，§2.3）。 */
   tool: string;
   note?: string;
+  /** Durable tool-track operation marker; recovery adopts this file's original deadline. */
+  reviewOperation?: 'xc_review-v1';
 }
 
 /** 审批文件读取结果（missing/malformed/ok/unreadable；malformed 含不可解析与形状不符）。 */
@@ -103,12 +105,14 @@ const APPROVAL_FIELDS: ReadonlyArray<{ key: string; ok: (v: unknown) => boolean;
   { key: 'decidedAt', ok: (v) => typeof v === 'number' && Number.isFinite(v), want: 'number' },
   { key: 'expiresAt', ok: (v) => typeof v === 'number' && Number.isFinite(v), want: 'number' },
   { key: 'tool', ok: isSafeToolIdentifier, want: 'a safe single tool identifier' },
+  { key: 'reviewOperation', ok: (v) => v === undefined || v === 'xc_review-v1', want: '"xc_review-v1" when present' },
 ];
 
 function invalidApprovalFields(value: Record<string, unknown>): string[] {
   const bad: string[] = [];
   for (const f of APPROVAL_FIELDS) {
     const v = value[f.key];
+    if (f.key === 'reviewOperation' && v === undefined) continue;
     if (v === undefined) bad.push(`${f.key} missing`);
     else if (!f.ok(v)) bad.push(`${f.key} must be ${f.want}`);
   }
@@ -278,6 +282,7 @@ export function buildApprovalFile(params: {
   expiresAt: number;
   tool: string;
   note?: string;
+  reviewOperation?: 'xc_review-v1';
 }): ApprovalFile {
   return {
     requestId: params.requestId,
@@ -287,5 +292,6 @@ export function buildApprovalFile(params: {
     expiresAt: params.expiresAt,
     tool: params.tool,
     ...(params.note !== undefined ? { note: params.note } : {}),
+    ...(params.reviewOperation !== undefined ? { reviewOperation: params.reviewOperation } : {}),
   };
 }
