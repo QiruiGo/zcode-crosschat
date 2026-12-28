@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -340,8 +340,12 @@ it('a mailbox read failure cannot restore a replaced name during confirmation', 
   vi.resetModules();
   const mailbox = await import('../core/mailbox.js');
   const actualRead = mailbox.readMailboxStrict;
+  let leadReadFailed = false;
   vi.spyOn(mailbox, 'readMailboxStrict').mockImplementation(async (...args) => {
-    if (args[2] === 'lead') throw new Error('mailbox read failed');
+    if (args[2] === 'lead' && !leadReadFailed) {
+      leadReadFailed = true;
+      throw new Error('mailbox read failed');
+    }
     return actualRead(...args);
   });
   const shared = await import('./shared.js');
@@ -349,6 +353,111 @@ it('a mailbox read failure cannot restore a replaced name during confirmation', 
   expect(confirmed.names).toEqual(['lead']);
   expect(confirmed.messages.map((message) => message.id)).toEqual([leadMail.id]);
   expect(confirmed.history.map((message) => message.id)).toEqual([leadMail.id]);
+});
+
+it('a later mailbox read failure cannot restore mail read from an earlier mailbox', async () => {
+  const team = (await readTeam(stateRoot, 'default'))!;
+  team.members.find((row) => row.key === 'lead')!.sessionId = SID;
+  await writeTeam(stateRoot, team);
+  await writeNames(stateRoot, {
+    lead: { sessionId: SID, role: 'peer', registeredAt: 1 },
+    b: { sessionId: SID, role: 'worker', registeredAt: 1 },
+  });
+  const leadMail = createMessage('b', 'lead', 'already read first mailbox', { urgent: true });
+  const workerMail = createMessage('lead', 'b', 'still unread second mailbox', { urgent: true });
+  await appendMailbox(stateRoot, 'default', 'lead', leadMail);
+  await appendMailbox(stateRoot, 'default', 'b', workerMail);
+  const collection = await collectBoundUnread(stateRoot, SID);
+  vi.resetModules();
+  const mailbox = await import('../core/mailbox.js');
+  const actualRead = mailbox.readMailboxStrict;
+  let firstMailboxRead = false;
+  let secondMailboxReadFailed = false;
+  vi.spyOn(mailbox, 'readMailboxStrict').mockImplementation(async (...args) => {
+    if (args[2] === 'lead') {
+      const history = await actualRead(...args);
+      if (!firstMailboxRead) {
+        firstMailboxRead = true;
+        await mailbox.mutateMailbox(stateRoot, 'default', 'lead', [leadMail.id], (message) => ({ ...message, readAt: Date.now() }));
+      }
+      return history;
+    }
+    if (args[2] === 'b' && !secondMailboxReadFailed) {
+      secondMailboxReadFailed = true;
+      throw new Error('second mailbox read failed');
+    }
+    return actualRead(...args);
+  });
+  const shared = await import('./shared.js');
+  const confirmed = await shared.confirmBoundUnread(stateRoot, SID, collection, Date.now(), { consume: false });
+  expect(confirmed.names).toEqual(['lead', 'b']);
+  expect(confirmed.messages.map((message) => message.id)).toEqual([workerMail.id]);
+  expect(confirmed.history.map((message) => message.id)).toEqual([workerMail.id]);
+  const summary = shared.summarizeBoundUnread(confirmed);
+  expect(summary.text).not.toContain('already read first mailbox');
+  expect(summary.text).toContain('still unread second mailbox');
+});
+
+it('Stop does not block on first-mailbox mail read before a later mailbox failure', async () => {
+  const team = (await readTeam(stateRoot, 'default'))!;
+  team.members.find((row) => row.key === 'lead')!.sessionId = SID;
+  await writeTeam(stateRoot, team);
+  await writeNames(stateRoot, {
+    lead: { sessionId: SID, role: 'peer', registeredAt: 1 },
+    b: { sessionId: SID, role: 'worker', registeredAt: 1 },
+  });
+  const leadMail = createMessage('b', 'lead', 'read first mailbox before failure', { urgent: true });
+  const workerMail = createMessage('lead', 'b', 'unread second mailbox after failure', { urgent: true });
+  await appendMailbox(stateRoot, 'default', 'lead', leadMail);
+  await appendMailbox(stateRoot, 'default', 'b', workerMail);
+  const output = await runHook('Stop', async () => {
+    const mailbox = await import('../core/mailbox.js');
+    const actualRead = mailbox.readMailboxStrict;
+    let firstMailboxRead = false;
+    let secondMailboxReadFailed = false;
+    vi.spyOn(mailbox, 'readMailboxStrict').mockImplementation(async (...args) => {
+      if (args[2] === 'lead') {
+        const history = await actualRead(...args);
+        if (!firstMailboxRead) {
+          firstMailboxRead = true;
+          await mailbox.mutateMailbox(stateRoot, 'default', 'lead', [leadMail.id], (message) => ({ ...message, readAt: Date.now() }));
+        }
+        return history;
+      }
+      if (args[2] === 'b' && !secondMailboxReadFailed) {
+        secondMailboxReadFailed = true;
+        throw new Error('second mailbox read failed');
+      }
+      return actualRead(...args);
+    });
+  });
+  const payload = JSON.parse(output) as { decision: string; reason: string };
+  expect(payload).toMatchObject({ decision: 'block' });
+  expect(payload.reason).not.toContain('read first mailbox before failure');
+  expect(payload.reason).toContain('unread second mailbox after failure');
+});
+
+it('lock-busy confirmation observes a backup without preserving or auditing corruption', async () => {
+  const ordinary = createMessage('lead', 'b', 'ordinary mail with corrupt board');
+  await appendMailbox(stateRoot, 'default', 'b', ordinary);
+  const collection = await collectBoundUnread(stateRoot, SID);
+  await writeFile(join(stateRoot, 'teams', 'default', 'team.json'), '{broken', 'utf8');
+  vi.resetModules();
+  const teamstate = await import('../core/teamstate.js');
+  const lock = await import('../core/lock.js');
+  vi.spyOn(lock, 'withRegistryThenTeamLocks').mockRejectedValue(new lock.LockBusyError('default'));
+  const shared = await import('./shared.js');
+  const confirmed = await shared.confirmBoundUnread(stateRoot, SID, collection, Date.now(), { consume: false });
+  expect(confirmed.names).toEqual(['b']);
+  expect(confirmed.messages.map((message) => message.id)).toEqual([ordinary.id]);
+  expect(await readdir(join(stateRoot, 'teams', 'default'))).not.toContain('team.json.corrupt');
+  const engine = await readFile(join(stateRoot, 'logs', 'engine.jsonl'), 'utf8').catch(() => '');
+  expect(engine).not.toContain('team-state-recovered');
+  expect(teamstate.teamRecoveryWarning(stateRoot, 'default')).toBeUndefined();
+  const normalTeam = (await teamstate.readTeam(stateRoot, 'default'))!;
+  expect(normalTeam.members.find((row) => row.key === 'b')?.sessionId).toBe(SID);
+  expect(teamstate.teamRecoveryWarning(stateRoot, 'default')).toBeDefined();
+  expect(await readdir(join(stateRoot, 'teams', 'default'))).toContain('team.json.corrupt');
 });
 
 it.each(['UserPromptSubmit', 'Stop'] as const)('%s rejects unread mail when names become unreadable after collection', async (event) => {

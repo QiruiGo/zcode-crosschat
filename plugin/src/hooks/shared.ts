@@ -42,6 +42,7 @@ import { DEFAULT_TEAM_ID, type NameBindings, type SessionRecord, type TeamMember
 import {
   provisionStaleAfterMsFromEnv,
   readTeam,
+  readTeamForObservation,
   sweepStaleProvisioningLocked,
   writeTeam,
 } from '../core/teamstate.js';
@@ -396,7 +397,7 @@ export async function boundNameStillOwned(
   }
   let team;
   try {
-    team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+    team = await readTeamForObservation(stateRoot, DEFAULT_TEAM_ID);
   } catch {
     return false;
   }
@@ -631,28 +632,37 @@ export async function confirmBoundUnread(
     }
     return { ...collection, names, messages: [], history: collection.history.filter((message) => names.includes(message.to)) };
   }
-  const withoutControls = async (): Promise<BoundUnreadCollection> => {
-    const ownedNames: string[] = [];
-    for (const name of collection.names) {
-      if (await boundNameStillOwned(stateRoot, sessionId, name)) ownedNames.push(name);
-    }
-    return {
-      ...collection,
-      team: undefined,
-      names: ownedNames,
-      messages: collection.messages.filter((message) => message.compactTarget === undefined
-        && ownedNames.includes(message.to)),
-      history: collection.history.filter((message) => message.compactTarget === undefined
-        && ownedNames.includes(message.to)),
-    };
-  };
-  let team: BoundUnreadCollection['team'];
-  let names: string[] = [];
-  let stateUnreadable = false;
-  let bindings: NameBindings;
   const current = new Map<string, TeamMessage>();
   const currentHistory = new Map<string, TeamMessage[]>();
   const toConsume = new Map<string, TeamMessage[]>();
+  const withoutControls = async (): Promise<BoundUnreadCollection> => {
+    const ownedNames: string[] = [];
+    const messages: TeamMessage[] = [];
+    const history: TeamMessage[] = [];
+    for (const name of collection.names) {
+      if (!await boundNameStillOwned(stateRoot, sessionId, name)) continue;
+      ownedNames.push(name);
+      // Re-read each still-readable mailbox. If that also fails, only the
+      // already successful locked snapshot can be used; never revive the
+      // original collection or a mailbox that has not been verified at all.
+      let rows: TeamMessage[];
+      try {
+        rows = await readMailboxStrict(stateRoot, DEFAULT_TEAM_ID, name);
+      } catch {
+        rows = currentHistory.get(name) ?? [];
+      }
+      const eligible = rows.filter((message) => message.to === name
+        && message.readAt === undefined && message.discardedAt === undefined
+        && message.compactTarget === undefined);
+      messages.push(...eligible.filter((message) => requestedIds.has(message.id)));
+      history.push(...eligible);
+    }
+    return { ...collection, team: undefined, names: ownedNames, messages, history };
+  };
+  let bindings: NameBindings;
+  let team: BoundUnreadCollection['team'];
+  let names: string[] = [];
+  let stateUnreadable = false;
   try {
     await withRegistryThenTeamLocks(stateRoot, DEFAULT_TEAM_ID, async () => {
       try {
