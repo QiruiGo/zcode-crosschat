@@ -30,11 +30,12 @@ vi.mock("../core/teamstate.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../core/teamstate.js")>();
   return {
     ...actual,
-    readTeam: async (...args: Parameters<typeof actual.readTeam>) => {
+    readTeamObservation: async (...args: Parameters<typeof actual.readTeam>) => {
+      const read = async (): Promise<TeamState | undefined> => actual.readTeam(...args);
       if (fault.armed && fault.mode === "uncheckable" && fault.remaining === 0) {
         throw new Error("injected board read failure");
       }
-      return actual.readTeam(...args);
+      return { state: await read() };
     },
     writeTeam: async (...args: Parameters<typeof actual.writeTeam>) => {
       if ((fault.mode === "write" || fault.mode === "lock" || fault.mode === "uncheckable") && fault.remaining > 0) {

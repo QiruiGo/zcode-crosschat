@@ -893,7 +893,8 @@ describe('v0.10.13 provider reason classification', () => {
     const request = wakeRequest('', () => {});
     request.spawn = () => { throw new Error(`spawn failed ${credentialShape()}`); };
     const result = await attemptWake(request);
-    expect(result.note).toContain('spawn failed');
+    expect(result.note).toContain('operation-error');
+    expect(result.note).not.toContain('spawn failed');
     expect(result.note).not.toContain('sk-PROB');
     expect(JSON.stringify(events('wake-failed'))).not.toContain('sk-PROB');
     expect(JSON.stringify(await readMailbox(root, 'default', 'lead'))).not.toContain('sk-PROB');

@@ -227,9 +227,7 @@ describe("v0.10.10-02：唤醒提示行动行按任务状态分流", () => {
               const team = (await readTeam(root, "default"))!;
               const task = team.tasks.find((t) => t.id === taskId)!;
               revokeAttempt(task, { by: "engine", now: Date.now(), event: "stale-swept" });
-              team.members.find((m) => m.key === "b")!.sessionId = "sess_b2";
               await writeTeam(root, team);
-              await writeSession(root, { sessionId: "sess_b2", cwd: root, startedAt: 1, lastSeen: 1, boundName: "b" });
               mkdirSync(dirname(opts.logFile), { recursive: true });
               appendFileSync(opts.logFile, "Error: Session not found: sess_b\n");
             } catch (error) {
@@ -244,12 +242,12 @@ describe("v0.10.10-02：唤醒提示行动行按任务状态分流", () => {
     expect(await until(() => captured.length === 2)).toBe(true);
     expect(mutationError).toBeUndefined();
     expect(captured).toHaveLength(2);
-    expect(captured[1]!.sessionId).toBe("sess_b2");
+    expect(captured[1]!.sessionId).toBe("sess_b");
     expect(captured[1]!.prompt).toContain(CLAIM_HINT);
     expect(captured[1]!.prompt).not.toContain(RESUME_HINT);
     // 重试轮启动确认是异步落账；等它写完再让用例收尾。
     expect(await until(() => readEngineEvents().some((e) =>
-      e["event"] === "wake-start-confirm" && e["sid"] === "sess_b2"))).toBe(true);
+      e["event"] === "wake-start-confirm" && e["sid"] === "sess_b"))).toBe(true);
   }, 10_000);
 
   it("W8 看门狗补醒：未读 unblock-notice + 空闲成员 → spawn 的 prompt 不含「直接 xc_claim」", async () => {

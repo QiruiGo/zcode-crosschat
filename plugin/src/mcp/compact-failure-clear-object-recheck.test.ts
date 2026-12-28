@@ -47,7 +47,8 @@ vi.mock('../core/teamstate.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../core/teamstate.js')>();
   return {
     ...actual,
-    readTeam: async (...args: Parameters<typeof actual.readTeam>) => {
+    readTeamObservation: async (...args: Parameters<typeof actual.readTeam>) => {
+      const read = async (): Promise<TeamState | undefined> => actual.readTeam(...args);
       if (fault.failPreMarkRead) {
         fault.failPreMarkRead = false;
         await appendMailboxLocked(args[0], args[1], 'member', {
@@ -65,17 +66,17 @@ vi.mock('../core/teamstate.js', async (importOriginal) => {
         fault.retryReadCount++;
         if (fault.retryReadCount === 2) {
           fault.replaceBeforeRetry = false;
-          const current = await actual.readTeam(...args);
+          const current = await read();
           const row = current?.members.find((entry) => entry.key === 'member');
           if (current !== undefined && row !== undefined) {
             row.compactOperationId = 'another-operation';
             row.compactInProgressAt = Date.now();
             await actual.writeTeam(args[0], current);
           }
-          return current;
+          return { state: current };
         }
       }
-      return actual.readTeam(...args);
+      return { state: await read() };
     },
     writeTeam: async (...args: Parameters<typeof actual.writeTeam>) => {
       if (fault.failMark) {
@@ -376,14 +377,14 @@ describe('compact failure clear object recheck', () => {
       const current = (await readTeam(stateRoot, 'default'))!;
       current.members.find((row) => row.key === 'member')!.sessionId = 'sid-replacement';
       await writeTeam(stateRoot, current);
-      // The pending audit reads the board once; fail the following clear read.
-      fault.failClearRead = 2;
+      // The clear path reads through readTeamObservation; fail that read directly.
+      fault.failClearRead = 1;
       throw new Error('protocol failed');
     });
     const { result, payload } = await runCompact();
     expect(result.isError).toBe(true);
     expect(payload).toMatchObject({ error: 'compact_failed', objectChanged: true });
-    expect(payload['message']).toEqual(expect.stringContaining('清标记失败'));
+    expect(payload['message'], JSON.stringify(payload)).toEqual(expect.stringContaining('清标记失败'));
     expect(payload['message']).not.toEqual(expect.stringContaining('核对确认对象未变'));
     expect(effects.wake).not.toHaveBeenCalled();
     expect(await readMailbox(stateRoot, 'default', 'member')).toHaveLength(1);

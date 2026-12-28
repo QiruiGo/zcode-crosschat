@@ -868,6 +868,45 @@ describe('final signing revalidation', () => {
     expect(await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' })).toBeUndefined();
   });
 
+  it.each(['ordinary', 'idle-steer'] as const)('%s prompt failure voids the ordinary ticket', async (kind) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    let failPrompt = false;
+    let token = '';
+    Object.defineProperty(request, 'ticket', { get: () => {
+      if (failPrompt) throw new Error('prompt preparation failed');
+      return 'retry body';
+    } });
+    if (kind === 'idle-steer') {
+      request.reason = 'steer';
+      request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {} };
+      request.pidAliveProbe = () => false;
+    }
+    const registry = await import('../core/registry.js');
+    const realCreate = (await vi.importActual<typeof registry>('../core/registry.js')).createWakeNonce;
+    vi.spyOn(registry, 'createWakeNonce').mockImplementation(async (...args) => {
+      const created = await realCreate(...args);
+      token = created.token;
+      return created;
+    });
+    const realLog = logModule.logEngineEvent;
+    vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+      if (args[1].event === 'zcode-locate') failPrompt = true;
+      return realLog(...args);
+    });
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    expect(await readWakeNonce(root, token)).toMatchObject({ used: true });
+    expect((await readWakeNonce(root, token))?.steerPreemptionStage).toBeUndefined();
+    expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+    expect(await consumeWakeTicketForSession(root, { sid: 'sid-b', teamId: 'default' })).toBeUndefined();
+  });
+
   it.each(['message', 'steer', 'compact-checkpoint'] as const)('%s rejects a body changed after ticket signing', async (scene) => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;

@@ -211,7 +211,8 @@ describe("v0.9.4 A2：wake-child exit 尾行（时长/是否确认/可观测信�
     expect(exit["durationMs"]).toBe(0);
     expect(exit["exitCode"]).toBe(null);
     expect(exit["startConfirmed"]).toBe(false); // 子进程从未被拉起：确认无从成立
-    expect(String(exit["spawnError"])).toContain("ENOENT");
+    expect(String(exit["spawnError"])).toContain("operation-error");
+    expect(String(exit["spawnError"])).not.toContain("ENOENT");
   });
 
   it("wake 日志含失败证据 → exit 尾行带 evidence 快照（退出时可观测信息）", async () => {

@@ -812,6 +812,23 @@ export async function consumePreparedWakeNonce(
   return used;
 }
 
+/** Cancel an uncommitted attempt ticket, accepting ordinary and prepared stages only. */
+export async function voidWakeNonce(
+  stateRoot: string,
+  token: string,
+  match: { teamId: string; agentKey: string; sid: string },
+  now: number = Date.now(),
+): Promise<WakeNonce | undefined> {
+  const existing = await readWakeNonce(stateRoot, token);
+  if (existing === undefined || existing.used === true || existing.steerPreemptionStage === 'committed') return undefined;
+  if (!isWakeNonceFresh(existing, now)) return undefined;
+  if (existing.teamId !== match.teamId || existing.agentKey !== match.agentKey || existing.sid !== match.sid) return undefined;
+  if ((existing.issuedToSid ?? existing.sid) !== match.sid) return undefined;
+  const used: WakeNonce = { ...existing, used: true };
+  await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify(used, null, 2));
+  return used;
+}
+
 /** Whether a nonce is unused and inside its TTL window. */
 export function isWakeNonceFresh(nonce: WakeNonce, now: number = Date.now()): boolean {
   return nonce.used !== true && now - nonce.ts <= WAKE_INFLIGHT_MS;

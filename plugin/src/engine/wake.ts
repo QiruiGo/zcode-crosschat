@@ -192,7 +192,7 @@ import { memberAllowsWake, memberSnapshotOf, readMemberSnapshot, sameMemberSuppl
 import {
   adoptByPpidEnabledFromEnv,
   consumeWakeNonce,
-  consumePreparedWakeNonce,
+  voidWakeNonce,
   createWakeNonce,
   isWakeNonceFresh,
   isWakeTicketEntry,
@@ -3576,7 +3576,7 @@ export async function stopTurnForSteer(
   absorbTree(graceful);
   // 优雅信号被 OS 拒绝的原文（Windows 无头进程常态）——两条返回路径都要带（审计要能
   // 解释「为何 graceful=false 而 waitedMs 远小于宽限窗」）。
-  const gracefulRefusal = graceful.ok ? undefined : projectErrorText(graceful.error, 'operation', { stage: 'process-stop' });
+  const gracefulRefusal = graceful.ok ? undefined : safeErrorText(graceful.error);
   if (graceful.ok) {
     while (now() - startedAt < graceMs) {
       if (!alive(pid)) return withTree({ pid, graceful: true, waitedMs: now() - startedAt, stopped: true });
@@ -3595,7 +3595,7 @@ export async function stopTurnForSteer(
       waitedMs: now() - startedAt,
       stopped: !stillAlive,
       ...(gracefulRefusal !== undefined ? { gracefulRefusal } : {}),
-      ...(stillAlive ? { error: projectErrorText(forced.error, 'operation', { stage: 'process-stop' }) } : {}),
+      ...(stillAlive ? { error: safeErrorText(forced.error) } : {}),
     });
   }
   const forceDeadline = now() + STEER_FORCE_CONFIRM_MS;
@@ -5730,12 +5730,12 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       ...(req.steerNow !== undefined ? { now: req.steerNow } : {}),
     });
     if (!stop.stopped) {
-      const reason = `steer 终止失败（pid ${stop.pid} 仍在存活：${projectErrorText(stop.error ?? 'unknown', 'operation', { stage: 'process-stop' })}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
+      const reason = `steer 终止失败（pid ${stop.pid} 仍在存活：${safeErrorText(stop.error ?? 'unknown')}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
       await logEngineEvent(stateRoot, {
         event: "steer-stop-failed",
         pid: stop.pid,
         waitedMs: stop.waitedMs,
-        error: projectErrorText(stop.error ?? 'still alive', 'operation', { stage: 'process-stop' }),
+        error: safeErrorText(stop.error ?? 'still alive'),
         gracefulRefusal: stop.gracefulRefusal ?? null,
         scene: req.reason,
         teamId: req.teamId,
@@ -5865,7 +5865,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     });
   } catch (error) {
     await releaseAttemptLease(attempt);
-    await consumePreparedWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
+    await voidWakeNonce(stateRoot, token, { teamId: req.teamId, agentKey: toKey, sid: req.toSessionId }, now).catch(() => undefined);
     await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
     await logEngineEvent(stateRoot, {
       event: "wake-failed", where: "prompt", scene: req.reason, teamId: req.teamId, to: toKey,
@@ -6328,10 +6328,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         ...(req.steerNow !== undefined ? { now: req.steerNow } : {}),
       });
       if (!stop.stopped) {
-        const reason = `inflight-nonce: steer 终止失败（pid ${stop.pid} 仍在存活：${projectErrorText(stop.error ?? 'unknown', 'operation', { stage: 'process-stop' })}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
+        const reason = `inflight-nonce: steer 终止失败（pid ${stop.pid} 仍在存活：${safeErrorText(stop.error ?? 'unknown')}）——未发起新回合（避免同会话并发 --resume），纠偏留在邮箱`;
         await logEngineEvent(stateRoot, {
           event: "steer-stop-failed", pid: stop.pid, waitedMs: stop.waitedMs,
-          error: projectErrorText(stop.error ?? 'still alive', 'operation', { stage: 'process-stop' }),
+          error: safeErrorText(stop.error ?? 'still alive'),
           gracefulRefusal: stop.gracefulRefusal ?? null,
           scene: req.reason, teamId: req.teamId, to: toKey, by: steer.by,
           ...(steer.viaUser === true ? { viaUser: true } : {}),

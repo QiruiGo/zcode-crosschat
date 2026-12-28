@@ -541,7 +541,8 @@ describe("v0.9.1 组A：wake-child 生命周期日志与引擎信号", () => {
     const lines = readLifecycleLines("b");
     expect(lines.filter((l) => l["event"] === "wake-child-start")).toHaveLength(1);
     const exit = lines.find((l) => l["event"] === "wake-child-exit")!;
-    expect(exit["spawnError"]).toContain("boom");
+    expect(exit["spawnError"]).toContain("operation-error");
+    expect(exit["spawnError"]).not.toContain("boom");
     // 告警通道：lead 收到 urgent（此前只写 engine.jsonl，lead 不巡检不知情）
     const leadBox = await readMailbox(root, "default", "a");
     expect(leadBox).toHaveLength(1);

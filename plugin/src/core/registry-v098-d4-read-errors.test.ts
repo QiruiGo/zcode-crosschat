@@ -26,6 +26,7 @@ import {
   createWakeNonce,
   readWakeNonce,
   restoreWakeNonce,
+  voidWakeNonce,
   writeSession,
 } from "../core/registry.js";
 import { newTeamState, writeTeam } from "../core/teamstate.js";
@@ -214,6 +215,27 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ nonce: wakeNonceDigest("wake-broken"), error: "EINVAL", reason: "parse-failed" });
     expect(events[0]!["path"]).toBeUndefined();
+  });
+
+  it.each([undefined, 'prepared'] as const)('voids an uncommitted %s ticket by stage', async (stage) => {
+    const now = Date.now();
+    const created = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'b', sid: 'sess_b', now,
+      ...(stage !== undefined ? { steerPreemptionExpiresAt: now + 120_000, steerPreemptionStage: stage } : {}),
+    });
+    expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now))
+      .toMatchObject({ used: true });
+    expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now)).toBeUndefined();
+  });
+
+  it('does not void a committed ticket', async () => {
+    const now = Date.now();
+    const created = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'b', sid: 'sess_b', now,
+      steerPreemptionExpiresAt: now + 120_000, steerPreemptionStage: 'committed',
+    });
+    expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now)).toBeUndefined();
+    expect((await readWakeNonce(root, created.token))?.used).toBeUndefined();
   });
 
   it("voids only an unused prepared ticket with the exact target", async () => {

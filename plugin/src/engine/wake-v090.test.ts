@@ -270,9 +270,9 @@ describe("G-6 畸形 config.json：回落次层 + WARNING 披露（事件与原�
 // ─────────────────────── 锚点 4：sessionNotFound 重试单投（G-8） ───────────────────────
 
 describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、事件留痕）", () => {
-  it("【锚点 4】首次 --resume 命中 sessionNotFound → 重绑到花名册新 sid 重试恰一次；邮箱仍单份（不双投）", async () => {
-    await seedTeamWithMember("engine", "sess_b"); // 全局 false 也不挡引擎成员（分层）
-    await seedSessionRecord("sess_b", "b"); // 当前持有者=引擎供给的无头会话
+  it("【锚点 4】首次 --resume 命中 sessionNotFound 后拒绝重绑到新供给，邮箱仍单份", async () => {
+    await seedTeamWithMember("engine", "sess_b");
+    await seedSessionRecord("sess_b", "b");
     const messageId = await seedMailbox();
     const captured: CapturedSpawn[] = [];
     const res = await attemptWake(baseReq({
@@ -284,44 +284,18 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
       spawn: spawnThenLog(captured, 100, "Error: Session not found: sess_b"),
     }));
     expect(res.delivered).toBe("wake");
-    expect(res.note).toContain("sessionNotFound 时自动重绑重试恰一次");
-
-    // 成员在首次失败前由 lead 幂等重供给到新 sid（xc_team member-add → joinTeam
-    // 刷花名册 + member-add Phase 3 代写新 sid 的 boundName——r4 起这是 boundName
-    // 的唯一写入路径，重试前的分层复检因此放行；交互 takeover 换绑则不写，复检拒）
     await seedTeamWithMember("engine", "sess_b2");
     await seedSessionRecord("sess_b2", "b");
-
-    // 等重试落事件（恰一次的标记 = wake-retry 出现）
-    const sawRetry = await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-retry"));
-    expect(sawRetry).toBe(true);
-
-    // 恰一次：总 spawn = 原始 1 + 重试 1；重试打向重绑后的新 sid，prompt 携带新 sid
-    expect(captured).toHaveLength(2);
+    expect(await waitUntil(() => readEngineEvents().some((event) => event["event"] === "wake-retry-skipped"
+      && String(event["reason"]).includes("target-member-changed")))).toBe(true);
+    expect(captured).toHaveLength(1);
     expect(captured[0]!.sessionId).toBe("sess_b");
-    expect(captured[1]!.sessionId).toBe("sess_b2");
-    expect(captured[1]!.prompt).toContain("sessionId=sess_b2");
-    expect(captured[0]!.prompt).toContain("行动提示");
-    expect(captured[1]!.prompt).toContain("行动提示");
-    expect(captured[1]!.prompt).toContain("xc_read");
-    expect(captured[1]!.prompt.length).toBeLessThanOrEqual(4000);
-
-    const retry = readEngineEvents().find((e) => e["event"] === "wake-retry")!;
-    expect(retry["attempt"]).toBe(1);
-    expect(retry["fromSessionId"]).toBe("sess_b");
-    expect(retry["sid"]).toBe("sess_b2");
-    expect(retry["reason"]).toBe("session-not-found");
-
-    // 幂等：邮箱仍单份（不重投），消息留箱可 pull；首投 deliveredAt 已盖、无二次改写
+    expect(readEngineEvents().some((event) => event["event"] === "wake-retry")).toBe(false);
     const box = await readMailbox(root, "default", "b");
     expect(box).toHaveLength(1);
     expect(box[0]!.id).toBe(messageId);
     expect(box[0]!.deliveredAt).toBeDefined();
-
-    // 留痕链：wake-failed(where=wake-child) → wake-retry；重试成功无 wake-retry-failed
-    const failed = readEngineEvents().find((e) => e["event"] === "wake-failed")!;
-    expect(failed["where"]).toBe("wake-child");
-    expect(readEngineEvents().some((e) => e["event"] === "wake-retry-failed")).toBe(false);
+    expect(box[0]!.deliveryClaimedAt).toBeUndefined();
   });
 
   it("重试仍 sessionNotFound → wake-retry-failed 附恢复动作；总 spawn 恰 2（不再二次重试）", async () => {
@@ -369,9 +343,8 @@ describe("G-8 sessionNotFound：自动重绑重试恰一次（不重投邮箱、
           mkdirSync(dirname(opts.logFile), { recursive: true });
           appendFileSync(opts.logFile, "Error: Session not found: sess_b\n");
           const team = (await readTeam(root, "default"))!;
-          team.members.find((member) => member.key === "b")!.sessionId = "sess_b2";
           await writeTeam(root, team);
-          writeSession(root, { sessionId: "sess_b2", cwd: "D:\\ws", startedAt: 1, lastSeen: 1,
+          writeSession(root, { sessionId: "sess_b", cwd: "D:\\ws", startedAt: 1, lastSeen: 1,
             boundName: "b", liveness: "running", livenessTs: Date.now() });
           })();
         }, 100);
@@ -515,9 +488,8 @@ describe("V090-06 attemptWake：重试前复检成员状态门（removed 成员�
     const sawSkip = await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-retry-skipped"));
     expect(sawSkip).toBe(true);
     const skip = readEngineEvents().find((e) => e["event"] === "wake-retry-skipped")!;
-    expect(skip["memberState"]).toBe("removed");
-    expect(String(skip["reason"])).toContain("member-state:removed");
-    expect(String(skip["reason"])).toContain("V090-06");
+    expect(String(skip["reason"])).toContain("target-member-changed");
+    expect((await readTeam(root, "default"))!.members.find((member) => member.key === "b")!.state).toBe("removed");
     // 恰一次：总 spawn = 1（原始）；无 wake-retry / wake-retry-failed
     expect(captured).toHaveLength(1);
     expect(readEngineEvents().some((e) => e["event"] === "wake-retry")).toBe(false);
@@ -538,9 +510,8 @@ describe("V090-06 attemptWake：重试前复检成员状态门（removed 成员�
       watchPollMs: 20,
       spawn: spawnThenLog(captured, 60, "Error: Session not found: sess_b"),
     }));
-    // 窗内行被交互式会话接管 + config.json 显式关 → 重试前复检分层闸不过
-    await seedTeamWithMember("engine", "sess_INT_B");
-    await seedSessionRecord("sess_INT_B");
+    // 窗内同一供给的会话记录变为交互式持有 + config.json 显式关 → 重试前分层闸不过。
+    await seedSessionRecord("sess_b");
     seedConfig(JSON.stringify({ wake_enabled: false }));
     const sawSkip = await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-retry-skipped"));
     expect(sawSkip).toBe(true);
