@@ -101,6 +101,37 @@ describe("multiline failure evidence", () => {
     expect(findProviderFailureEvidence(multiline)?.reason).toBe("provider-auth");
   });
 
+  it.each([
+    '{"response":"partial","success":false,"error":"HTTP 401"}',
+    '{"response":"partial","error":"APICallError: HTTP 503 Service Unavailable"}',
+  ])("parses the whole failure before applying a response-shaped success boundary: %s", (compact) => {
+    const multiline = JSON.stringify(JSON.parse(compact), null, 2) + "\n";
+    expect(findWakeFailureEvidence(multiline)).toBe(compact);
+    expect(findWakeFailureEvidence(multiline)?.length).toBe(findWakeFailureEvidence(compact)?.length);
+  });
+
+  it("classifies compact and multiline provider failures identically", () => {
+    for (const [error, reason] of [
+      ["APICallError: HTTP 401 Unauthorized", "provider-auth"],
+      ["HTTP 503 Service Unavailable", "provider-http-502"],
+      ["HTTP 429 Too Many Requests", "provider-rate-limit"],
+    ] as const) {
+      const compact = JSON.stringify({ response: "partial", success: false, error });
+      const multiline = JSON.stringify(JSON.parse(compact), null, 2) + "\n";
+      expect(findWakeFailureEvidence(multiline)).toBe(compact);
+      expect(findProviderFailureEvidence(multiline)?.reason).toBe(findProviderFailureEvidence(compact)?.reason);
+      expect(findProviderFailureEvidence(multiline)?.reason).toBe(reason);
+    }
+  });
+
+  it.each([
+    '{"response":"partial",\n"success":false,"error":"HTTP 401"}',
+    '{"response":"partial",\n"success":false,\n"error":"HTTP 401"',
+  ])("does not let an unclosed response-shaped failure line become a success boundary: %s", (text) => {
+    expect(findWakeFailureEvidence(text)).toBeDefined();
+    expect(findProviderFailureEvidence(text)?.reason).toBe("provider-auth");
+  });
+
   it("does not treat multiline success or neutral objects as generic failures", () => {
     expect(findWakeFailureEvidence(successObject)).toBeUndefined();
     expect(findWakeFailureEvidence('{\n  "message": "quota exhausted"\n}\n')).toBeUndefined();

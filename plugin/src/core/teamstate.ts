@@ -14,6 +14,7 @@
  * @module core/teamstate
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, open, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
@@ -43,6 +44,13 @@ import { withTeamLock } from './lock.js';
 import { readNames } from './registry.js';
 
 export { DEFAULT_TEAM_ID } from './types.js';
+
+const teamObservation = new AsyncLocalStorage<boolean>();
+
+/** Keep nested observation helpers (for example panel peer services) read-only too. */
+export function withTeamObservation<T>(operation: () => Promise<T>): Promise<T> {
+  return teamObservation.run(true, operation);
+}
 
 /**
  * v0.5.1（故障注-1 修复）：解析并校验一段 team.json 文本（主文件或备份共用）。
@@ -194,6 +202,15 @@ async function preserveCorruptTeamFile(stateRoot: string, teamId: string, raw: s
  * 本函数从不写主文件：持锁的变更路径随后 writeTeam 自然把磁盘治好。
  */
 export async function readTeam(stateRoot: string, teamId: string): Promise<TeamState | undefined> {
+  return readTeamInternal(stateRoot, teamId, !teamObservation.getStore());
+}
+
+/** Observation-only read: use a valid backup without preserving, repairing or auditing it. */
+export async function readTeamForObservation(stateRoot: string, teamId: string): Promise<TeamState | undefined> {
+  return readTeamInternal(stateRoot, teamId, false);
+}
+
+async function readTeamInternal(stateRoot: string, teamId: string, repair: boolean): Promise<TeamState | undefined> {
   const file = teamFile(stateRoot, teamId);
   let raw: string;
   try {
@@ -206,7 +223,7 @@ export async function readTeam(stateRoot: string, teamId: string): Promise<TeamS
   if (primary.state !== undefined) {
     // v0.10.3：本次读的是健康主文件（不是 .bak 回退）。清掉本进程可能残留的旧
     // 恢复告警，避免其它进程修好真源后看门狗仍永久 fail-closed。
-    recoveryNotices.delete(recoveryNoticeKey(stateRoot, teamId));
+    if (repair) recoveryNotices.delete(recoveryNoticeKey(stateRoot, teamId));
     return primary.state;
   }
 
@@ -221,35 +238,42 @@ export async function readTeam(stateRoot: string, teamId: string): Promise<TeamS
   if (backupRaw !== undefined) {
     const backup = parseTeamText(backupRaw, teamId);
     if (backup.state !== undefined) {
-      await preserveCorruptTeamFile(stateRoot, teamId, raw);
-      // v0.5.2（故障注-1 二番战修复）：恢复态与邮箱回执链对账——已完成任务的
-      // completed 回执已在派发方邮箱落盘，而恢复态把任务退回未完成 = 静默状态
-      // 回归。记录进披露台账（工具面经 teamRecoveryWarning 披露），审计附回滚
-      // 明细；台账由下一次 writeTeam（任意变更工具落盘治好真源）清除。
-      const rolledBackTaskIds = await completedReceiptTaskIds(
-        stateRoot,
-        teamId,
-        backup.state.members.map((member) => member.key),
-        backup.state.tasks,
-      );
-      recoveryNotices.set(recoveryNoticeKey(stateRoot, teamId), {
-        teamId,
-        defect: primary.defect ?? 'unparseable',
-        backup: backupPath,
-        at: Date.now(),
-        rolledBackTaskIds,
-      });
-      await logEngineEvent(stateRoot, {
-        event: 'team-state-recovered',
-        teamId,
-        defect: primary.defect,
-        backup: backupPath,
-        ...(rolledBackTaskIds.length > 0
-          ? { rolledBackTaskIds, rollbackConflict: true }
-          : {}),
-      });
+      if (repair) {
+        await preserveCorruptTeamFile(stateRoot, teamId, raw);
+        // v0.5.2（故障注-1 二番战修复）：恢复态与邮箱回执链对账——已完成任务的
+        // completed 回执已在派发方邮箱落盘，而恢复态把任务退回未完成 = 静默状态
+        // 回归。记录进披露台账（工具面经 teamRecoveryWarning 披露），审计附回滚
+        // 明细；台账由下一次 writeTeam（任意变更工具落盘治好真源）清除。
+        const rolledBackTaskIds = await completedReceiptTaskIds(
+          stateRoot,
+          teamId,
+          backup.state.members.map((member) => member.key),
+          backup.state.tasks,
+        );
+        recoveryNotices.set(recoveryNoticeKey(stateRoot, teamId), {
+          teamId,
+          defect: primary.defect ?? 'unparseable',
+          backup: backupPath,
+          at: Date.now(),
+          rolledBackTaskIds,
+        });
+        await logEngineEvent(stateRoot, {
+          event: 'team-state-recovered',
+          teamId,
+          defect: primary.defect,
+          backup: backupPath,
+          ...(rolledBackTaskIds.length > 0
+            ? { rolledBackTaskIds, rollbackConflict: true }
+            : {}),
+        });
+      }
       return backup.state;
     }
+  }
+  if (!repair) {
+    throw new Error(
+      `team state file "${file}" is corrupt (${primary.defect}); no usable backup — observation did not repair or audit state`,
+    );
   }
   await logEngineEvent(stateRoot, {
     event: 'team-state-corrupt',

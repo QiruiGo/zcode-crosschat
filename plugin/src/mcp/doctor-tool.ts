@@ -25,7 +25,7 @@ import { engineLogFile, sessionsDir } from "../core/paths.js";
 import { readSession } from "../core/registry.js";
 import { readTimelineTailWindow } from "../core/timeline.js";
 import { DEFAULT_TEAM_ID } from "../core/types.js";
-import { scanTextSecrets } from "../core/sanitize.js";
+import { maskTextSecrets, scanTextSecrets } from "../core/sanitize.js";
 import { peerRootFromEnv } from "../core/peerdir.js";
 import {
   capacityCacheFile,
@@ -541,9 +541,9 @@ export interface DoctorSecretScan {
   stoppedAt?: { root: SecretScanRoot; file: string; limit: "files" | "bytes" };
 }
 
-/** Replace terminal controls and Unicode line separators before displaying scan output. */
+/** Clean controls, then mask credentials in every path before displaying scan output. */
 function sanitizeSecretScanText(text: string): string {
-  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+  return maskTextSecrets(text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " "));
 }
 
 /** Use one sanitized report for both the human-readable and structured output blocks. */
@@ -800,7 +800,7 @@ export function registerDoctorTool(server: McpServer, input: {
   const shape = input.actionShape ?? {};
   server.tool(
     "xc_doctor",
-    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"secret-scan\" scans only the plugin state and peer roots for high-confidence credential shapes and returns masked findings without writing or auditing; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
+    "Read-only self check: plugin version, runtime, auto-detected zcode_exe/zcode_cjs paths and probe attempts, capacity sample (watermark / red rules), hook version registration counts and recent hook activity. Does not require registration. The default call writes nothing; the optional action \"secret-scan\" scans only the plugin state and peer roots for high-confidence credential shapes and masks both previews and reported paths (hit, skipped and stop locations) without writing, auditing, messaging or waking; the optional action \"prune-preview\" is a read-only preview of dead-record pruning (how many registrations/witnesses the current retention would delete); \"repair-team\" remains the one write face — it self-heals a team.json poisoned with duplicate member keys (the M01 aftermath, where every team-axis tool answers \"internal\" and the .bak is poisoned too).",
     shape,
     async (args: { action?: "repair-team" | "prune-preview" | "secret-scan" }) => {
       if (args.action === "secret-scan") {

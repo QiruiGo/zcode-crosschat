@@ -325,7 +325,8 @@ function failureLine(line: string, isSuccess = successResponseLine(line)): boole
       /* 非 JSON 行继续按显式 provider 失败标记判定。 */
     }
   }
-  return /^APICallError\b/i.test(stripped);
+  return /^APICallError\b/i.test(stripped)
+    || (line.startsWith("{") && JSON_FAILURE_FLAG_RES.some((pattern) => pattern.test(line)));
 }
 
 function failureEvidenceLine(line: string): string | undefined {
@@ -344,6 +345,9 @@ function wakeFailureBlockEvidence(block: WakeFailureBlock): string | undefined {
   for (const line of block.lines) {
     const evidence = failureEvidenceLine(line);
     if (evidence !== undefined) return evidence;
+  }
+  if (block.first.startsWith("{") && block.lines.some((line) => JSON_FAILURE_FLAG_RES.some((pattern) => pattern.test(line)))) {
+    return safeErrorText(block.lines.join("\n"), 200);
   }
   return undefined;
 }
@@ -541,16 +545,20 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!.trim();
     if (line === "") continue;
-    const isSuccess = successResponseLine(line);
+    const isSuccess = !line.startsWith("{") && successResponseLine(line);
     if (isSuccess) {
       flush();
       continue;
     }
+    let completeSingleLineObject = false;
     if (index >= nextJsonCandidate && line.startsWith("{")) {
-      let completeSingleLineObject = false;
       try {
         const parsed: unknown = JSON.parse(line);
         completeSingleLineObject = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+        if (completeSingleLineObject && isSuccessResponseObject(parsed)) {
+          flush();
+          continue;
+        }
       } catch {
         /* 未闭合行才需要多行对象结束表。 */
       }
@@ -603,10 +611,26 @@ function providerFailureBlocks(logText: string, stopAtFailureEvidence = false): 
         }
       }
     }
-    if (failureLine(line, isSuccess)) {
+    // 未解析的 { 开头行不是独立成功日志；仅保留旧的空 error 容错形态。
+    if ((!line.startsWith("{") || JSON_EMPTY_ERROR_RE.test(line)) && successResponseLine(line)) {
+      flush();
+      continue;
+    }
+    if (!completeSingleLineObject && line.startsWith("{") && current.length === 0 && JSON_RESPONSE_VALUE_RE.test(line)) {
+      current = [line];
+      currentEnd = index;
+      continue;
+    }
+    if (failureLine(line, false)) {
       flush();
       current = [line];
       currentEnd = index;
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (isFailureResponseObject(parsed)) compactFailure = JSON.stringify(parsed);
+      } catch {
+        /* 非完整 JSON 失败行保留原文。 */
+      }
       if (stopAtFailureEvidence) {
         flush();
         return blocks;
@@ -661,7 +685,7 @@ function jsonObjectEndByLine(lines: string[]): Map<number, number> {
 const PROVIDER_HTTP_STATUS_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?(401|403)\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?(401|403)"?\b|\b(401|403)\s+(?:Unauthorized|Forbidden)\b/i;
 const PROVIDER_HTTP_402_RE = /\bHTTP(?:\/\d(?:\.\d)?)?\s+(?:status\s*)?402\b|\b"?status(?:Code)?\b"?\s*[:=]?\s*"?402"?\b|\b402\s+(?:Payment Required|Quota)\b/i;
 const PROVIDER_TRANSPORT_RES = [
-  /\b502\b|bad gateway/i,
+  /\b50[23]\b|bad gateway|service unavailable/i,
   /\bETIMEDOUT\b|\btimed out\b|\b\w*Timeout ?Error\b|\bUND_ERR_\w*TIMEOUT\b/i,
   /\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND)\b|\bfailed to connect\b|\bconnection (?:refused|reset|failed|error)\b|APICallError.*\bconnect/i,
 ] as const;
@@ -690,20 +714,27 @@ function isFileUnauthorizedText(text: string): boolean {
   return false;
 }
 
+/** 完整失败对象先归一为紧凑 JSON，再按同一套供应商判据分类。 */
+function providerBlockText(block: WakeFailureBlock): string {
+  return block.compactFailure ?? block.first;
+}
+
 /** 只在失败块中分类；失败行用完整词表，续行只用 HTTP 状态或结构化供应商标记。 */
 export function findProviderFailureEvidence(logText: string): { reason: ProviderFailureReason; evidence: string } | undefined {
   const blocks = providerFailureBlocks(logText);
-  const firstText = (block: WakeFailureBlock): string => block.compactFailure ?? block.first;
+  const firstText = (block: WakeFailureBlock): string => providerBlockText(block);
   const result = (block: WakeFailureBlock, reason: ProviderFailureReason) =>
     ({ reason, evidence: safeErrorText(block.lines.join("\n"), 200) });
   const transportReasons: ProviderTransportReason[] = ["provider-http-502", "provider-timeout", "provider-connect"];
   for (let index = 0; index < PROVIDER_TRANSPORT_RES.length; index += 1) {
-    const block = blocks.find((candidate) => candidate.lines.some((line, lineIndex) =>
-      lineIndex === 0
-        ? /APICallError/i.test(firstText(candidate)) && PROVIDER_TRANSPORT_RES[index]!.test(firstText(candidate))
-        : (index === 0 && PROVIDER_HTTP_5XX_RE.test(line))
-          || (index === 1 && (/\bETIMEDOUT\b/.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Timeout/.test(line))))
-          || (index === 2 && (PROVIDER_ERRNO_RE.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Connect|Connection|Network/.test(line))))));
+    const block = blocks.find((candidate) => candidate.compactFailure !== undefined
+      ? PROVIDER_TRANSPORT_RES[index]!.test(providerBlockText(candidate))
+      : candidate.lines.some((line, lineIndex) =>
+        lineIndex === 0
+          ? /APICallError/i.test(firstText(candidate)) && PROVIDER_TRANSPORT_RES[index]!.test(firstText(candidate))
+          : (index === 0 && PROVIDER_HTTP_5XX_RE.test(line))
+            || (index === 1 && (/\bETIMEDOUT\b/.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Timeout/.test(line))))
+            || (index === 2 && (PROVIDER_ERRNO_RE.test(line) || (PROVIDER_PASCAL_ERROR_RE.test(line) && /Connect|Connection|Network/.test(line))))));
     if (block !== undefined) return result(block, transportReasons[index]!);
   }
   const auth = blocks.find((block) => {
@@ -837,19 +868,13 @@ export function wakeTierCountsLine(counts: WakeTierCounts): string {
  * 失败侦听与生命周期监视共享同一判定，保证降级去重且后续 tick 不再发消息。
  */
 const providerFailureDisclosedNonces = new Set<string>();
-/** 限流 urgent 的实际外发去重与生命周期静默判定分开记账。 */
-const rateLimitUrgentDisclosedNonces = new Set<string>();
 
 function hasProviderFailureDisclosure(nonceToken: string): boolean {
   return providerFailureDisclosedNonces.has(wakeNonceDigest(nonceToken));
 }
 
 /**
- * v0.9.3（A2）：provider 限流致死的**披露**（事件 + urgent 告知 lead，一次）。
- *
- * 与既有 wake-failed 的关系：限流死亡同时是一次投递失败（wake-failed 事件与租约释放
- * 照旧发生），但**告警不叠加**——调用方在已披露本函数时跳过 wake-failed 的 urgent
- * （同一次死亡一条告警；wake-degraded 的文案带根因与恢复指引，信息量严格更多）。
+ * v0.10.13：provider 限流只在时间线记稳定原因、目标和恢复状态，不发消息、不唤醒。
  */
 async function discloseProviderRateLimit(
   stateRoot: string,
@@ -877,22 +902,10 @@ async function discloseProviderRateLimit(
       to: input.to,
       nonce: digest,
       sid: input.sid,
-      evidence: safeErrorText(input.evidence, 200),
       note: "唤醒子日志含 provider 限流类证据（RateLimitError/429/too many requests）——该轮唤醒疑似被上游限流杀死；"
         + "消息仍在邮箱（pull 兜底不丢），限流消退后可重发；持续限流请调低唤醒频率或更换 provider 额度",
     });
   }
-  if (input.notify === false || rateLimitUrgentDisclosedNonces.has(digest)) return;
-  memoAddBounded(rateLimitUrgentDisclosedNonces, digest, DEGRADED_DISCLOSURE_MEMO_LIMIT);
-  await notifyLeadUrgent(
-    stateRoot,
-    input.teamId,
-    `[zcode-crosschat 引擎信号] wake-degraded：唤醒 "${input.to}" 疑似被 provider 限流杀死`
-      + `（场景 ${input.scene}，${input.where}）：${safeErrorText(input.evidence, 200)}。`
-      + `消息仍在邮箱（pull 兜底不丢），限流消退后可重发；持续限流请调低唤醒频率或检查 provider 额度。`,
-    process.env,
-    input.spawn,
-  );
 }
 
 /** v0.10.13：认证与额度降级只记稳定原因，不落错误原文、不发消息、不唤醒。 */
@@ -942,7 +955,6 @@ async function discloseProviderTransportFailure(
     to: input.to,
     nonce: digest,
     sid: input.sid,
-    evidence: safeErrorText(input.evidence, 200),
     note: "唤醒子日志含 APICallError 传输类证据（502/timeout/connect）——只记审计，不发送消息或唤醒",
   });
 }
@@ -3752,9 +3764,8 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
       const pid = cfg.getChildPid();
 
       // ① exit 尾行：观察到唤醒子进程消失即写（时长 + 失败证据快照）。
-      //    v0.9.3（A2）：同一快照做**致死原因回读**——含 provider 限流关键词即披露
-      //    `wake-degraded{reason:"provider-rate-limit"}` + urgent 告知 lead（与失败侦听面
-      //    共用 nonce 摘要去重，同一次死亡只披露一次）。
+      //   同一快照先归并完成证据；仍未完成时才回读 provider 稳定原因。
+      //   限流只记 wake-degraded，不发消息、不唤醒（与失败侦听面共用 nonce 去重）。
       if (!exitRecorded && pid !== undefined && !isAlive(pid)) {
         exitRecorded = true;
         let logText = "";
@@ -3764,8 +3775,9 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
           /* 日志尚未出现/不可读：无快照 */
         }
         const evidence = logText === "" ? undefined : findWakeFailureEvidence(logText);
-        if (logText !== "") {
-          const provider = findProviderFailureEvidence(logText);
+        const completionLines = evidence === undefined ? undefined : findWakeCompletionAfterFailure(logText);
+        const provider = logText === "" || completionLines !== undefined ? undefined : findProviderFailureEvidence(logText);
+        if (provider !== undefined) {
           if (provider?.reason === "provider-rate-limit") {
             await discloseProviderRateLimit(cfg.stateRoot, {
               nonceToken: cfg.nonce,
@@ -3801,7 +3813,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
           durationMs: now - cfg.stampedAt,
           exitCode: null, // 孤儿化唤醒子（V9）的退出码对引擎进程不可观测——如实记 null
           startConfirmed,
-          ...(evidence !== undefined ? { evidence: safeErrorText(evidence, 200) } : {}),
+          ...(completionLines === undefined && provider === undefined && evidence !== undefined ? { evidence: safeErrorText(evidence, 200) } : {}),
         });
         // v0.10.2（活性残留修复①）：**子进程退出即翻 idle**——回合异常结束（进程被杀/
         // 崩溃/关机/Stop 钩子超时或失败）时宿主 Stop 钩子不会执行，注册表自述 running
@@ -5206,7 +5218,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       /* 尽力而为 */
     }
     await logEngineEvent(stateRoot, {
-      event, where, error: safeErrorText(err), scene: req.reason, teamId: req.teamId,
+      event, where, scene: req.reason, teamId: req.teamId,
+      // 供应商失败只记稳定原因；原始日志可能带路径或凭据，不进入审计。
+      ...(reason === undefined ? { error: safeErrorText(err) } : {}),
       // v0.9.1 打回第 1 轮（V091-01）：失败事件只记 nonce 摘要，真值不进共享日志。
       to: toKey, nonce: wakeNonceDigest(lease.nonce),
       ...(reason !== undefined ? { reason } : {}),
@@ -5777,9 +5791,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // - 其余证据 → wake-failed{where:"wake-child"} + 释放投递租约 + 消费 nonce
   //   （pull 立即可见消息、重试不被 15min 在途标记挡住）；
   // 窗口静默 → 不表态（成功回合可能远超窗口，日志与 pull 仍是真源）。定时器全部 unref。
-  // v0.9.3（A2）：同一轮询里追加**致死原因回读**——日志含 provider 限流关键词即披露
-  // `wake-degraded{reason:"provider-rate-limit"}` + urgent 告知 lead，并抑制紧随其后的
-  // wake-failed urgent（同一次死亡一条告警；事件与租约释放照旧）。
+  // 同一轮询先归并完成证据；仍未完成时才回读 provider 稳定原因。
+  // 限流只记 wake-degraded，不发消息、不唤醒，并抑制紧随其后的 wake-failed urgent。
   const watchWindowMs = req.watchWindowMs ?? WAKE_WATCH_WINDOW_MS;
   const watchPollMs = req.watchPollMs ?? WAKE_WATCH_POLL_MS;
   /** lease = 该次 spawn 对应的租约身份（原始尝试缺省；重试传自己的 nonce/sid/ids）。 */
@@ -5851,8 +5864,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       }
       const provider = findProviderFailureEvidence(text);
       const evidence = findWakeFailureEvidence(text) ?? provider?.evidence;
+      const completionLines = evidence === undefined ? undefined : findWakeCompletionAfterFailure(text);
       providerReason = provider?.reason;
-      if (!rateLimitDisclosed && !transportDisclosed && provider !== undefined) {
+      if (completionLines === undefined && !rateLimitDisclosed && !transportDisclosed && provider !== undefined) {
         if (provider.reason === "provider-rate-limit") {
           rateLimitDisclosed = true;
           void discloseProviderRateLimit(stateRoot, {
@@ -5887,15 +5901,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
           }
         }
       }
-      const completionLines = evidence === undefined ? undefined : findWakeCompletionAfterFailure(text);
       if (evidence === undefined) return;
+      if (completionLines !== undefined) {
+        completeWithRetries(completionLines);
+        return;
+      }
       // sessionNotFound 保持既有立即结算语义；其余失败先挂起，等回合收尾或子退。
       if (!pendingFailure && !retried && isSessionNotFoundEvidence(evidence)) {
         settleFailure(evidence);
-        return;
-      }
-      if (completionLines !== undefined) {
-        completeWithRetries(completionLines);
         return;
       }
       if (!pendingFailure) {

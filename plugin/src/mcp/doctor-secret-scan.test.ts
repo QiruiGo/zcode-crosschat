@@ -92,6 +92,28 @@ describe("xc_doctor secret-scan", () => {
     expect(JSON.stringify(secretScanToolResult(report))).not.toContain(secret);
   });
 
+  it("masks credential-shaped hit, skip and stop paths while preserving locations", async () => {
+    const stateRoot = tempDir("xc-secret-path-");
+    const peerRoot = tempDir("xc-secret-path-peer-");
+    const secret = "sk-" + "A1b2".repeat(8);
+    const hitName = `${secret}.txt`;
+    const skippedName = `sk-${"B".repeat(20)}.txt`;
+    const stoppedName = `sk-${"C".repeat(20)}.txt`;
+    writeFileSync(join(stateRoot, hitName), `${secret}\n`);
+    writeFileSync(join(stateRoot, skippedName), Buffer.alloc(4));
+    writeFileSync(join(stateRoot, stoppedName), "clean\n");
+    const report = await runSecretScan(stateRoot, { XC_MESSAGING_DIR: peerRoot }, {
+      maxFileBytes: 2 * 1024 * 1024, maxFiles: 2, maxTotalBytes: 64 * 1024 * 1024,
+    });
+    const returned = JSON.stringify(secretScanToolResult(report));
+    const structured = JSON.parse((secretScanToolResult(report).content[1] as { text: string }).text);
+    expect(structured.hits[0]).toMatchObject({ file: "[redacted].txt", line: 1, column: 1 });
+    expect(structured.skipped[0].file).toBe("[redacted].txt");
+    expect(structured.stoppedAt.file).toBe("[redacted].txt");
+    for (const value of [secret, skippedName, stoppedName]) expect(returned).not.toContain(value);
+    expect(returned).toContain("state/[redacted].txt:1:1");
+  });
+
   it.each([
     ["password-semicolon", "password=abcdefgh;ijklmnop"],
     ["api-key-comma", "api_key=abcdefgh,ijklmnop"],

@@ -22,6 +22,8 @@ export interface WakeSummaryGroup {
   count: number;
   lastAt: number;
   retryAfterMs?: number;
+  /** Stable recovery guidance from the latest wake-degraded event in this group. */
+  note?: string;
 }
 export interface WakeSummary {
   available: boolean;
@@ -89,7 +91,7 @@ export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
     const reason = reasonCode(record["reason"]);
     const failureEvent = event === "wake-degraded" || event === "wake-failed" || event === "wake-retry-failed";
     const reasonSource = failureEvent && (event === "wake-degraded" || reason !== "unspecified");
-    return { record, reason, reasonSource, failureEvent, to, ts };
+    return { record, event, reason, reasonSource, failureEvent, to, ts };
   });
   // 先按目标+nonce 归并：具体原因覆盖 unspecified，多个具体原因以最后一条为准。
   for (const row of nonc) {
@@ -103,11 +105,11 @@ export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
       nonceReasons.set(key, row.reason);
     }
   }
-  const groups = new Map<string, WakeSummaryGroup & { nonces: Set<string>; retryAt?: number }>();
+  const groups = new Map<string, WakeSummaryGroup & { nonces: Set<string>; retryAt?: number; noteAt?: number }>();
   let uncorrelatedEvents = 0;
   for (const row of nonc) {
     if (row === undefined) continue;
-    const { record, to, ts } = row;
+    const { record, event, to, ts } = row;
     const nonce = text(record["nonce"]);
     const reason = nonce === undefined || !row.failureEvent ? row.reason : nonceReasons.get(JSON.stringify([to, nonce])) ?? row.reason;
     const key = JSON.stringify([to, reason]);
@@ -124,6 +126,11 @@ export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
       group.count += 1;
     }
     group.lastAt = Math.max(group.lastAt, ts);
+    const note = event === "wake-degraded" ? text(record["note"]) : undefined;
+    if (note !== undefined && (group.noteAt === undefined || ts >= group.noteAt)) {
+      group.note = timelineTextField(note);
+      group.noteAt = ts;
+    }
     if (group.retryAt === undefined || ts >= group.retryAt) {
       group.retryAt = ts;
       const retryAfterMs = record["retryAfterMs"];
@@ -135,7 +142,7 @@ export function summarizeWakeTail(tail: WakeTailWindow | null): WakeSummary {
   const omittedGroups = Math.max(0, all.length - 20);
   return {
     available: true,
-    groups: all.slice(0, 20).map(({ nonces: _nonces, retryAt: _retryAt, ...group }) => group),
+    groups: all.slice(0, 20).map(({ nonces: _nonces, retryAt: _retryAt, noteAt: _noteAt, ...group }) => group),
     observedFrom, observedTo, skippedEvents: tail.skippedEvents, olderEventsOmitted: tail.olderEventsOmitted,
     ...(omittedGroups > 0 ? { omittedGroups } : {}),
     counting: uncorrelatedEvents > 0 ? "nonce-or-event" : "nonce-deduped",
@@ -153,7 +160,8 @@ export function renderWakeSummary(summary: WakeSummary, maxChars?: number): stri
   ];
   const groupLines = summary.groups.map((group) =>
     `${targetText(group.to)} | ${group.reason} | ${group.class} | ${group.count} | last ${new Date(group.lastAt).toISOString()}`
-    + (group.retryAfterMs === undefined ? "" : ` | retryAfterMs ${group.retryAfterMs}`));
+    + (group.retryAfterMs === undefined ? "" : ` | retryAfterMs ${group.retryAfterMs}`)
+    + (group.note === undefined ? "" : ` | ${group.note}`));
   const footer: string[] = [];
   if (summary.omittedGroups !== undefined) footer.push(`[省略 ${summary.omittedGroups} 组（最多展示 20 组）]`);
   if (summary.olderEventsOmitted) footer.push("[更早事件未读入（olderEventsOmitted）]");

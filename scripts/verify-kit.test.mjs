@@ -134,6 +134,26 @@ test('A16 rejects changes to an existing field type', () => {
   assert.match(report.failures.join('\n'), /tool\.value: 类型由 string 改为 number/);
 });
 
+test('A16 rejects primitive array item type changes', () => {
+  const current = tool();
+  current.properties.items = { type: 'array', items: { type: 'number' } };
+  const old = tool();
+  old.properties.items = { type: 'array', items: { type: 'string' } };
+  const report = compareSchemas([{ name: 'tool', inputSchema: current }], [{ name: 'tool', inputSchema: old }]);
+  assert.equal(report.status, 'fail');
+  assert.match(report.failures.join('\n'), /tool\.items\[\]: 类型由 string 改为 number/);
+});
+
+test('A16 compares every tuple item by index', () => {
+  const current = tool();
+  current.properties.items = { type: 'array', items: [{ type: 'number' }, { type: 'number' }] };
+  const old = tool();
+  old.properties.items = { type: 'array', items: [{ type: 'string' }, { type: 'number' }] };
+  const report = compareSchemas([{ name: 'tool', inputSchema: current }], [{ name: 'tool', inputSchema: old }]);
+  assert.equal(report.status, 'fail');
+  assert.match(report.failures.join('\n'), /tool\.items\[0\]: 类型由 string 改为 number/);
+});
+
 test('A16 compares normalized type arrays and ignores absent types', () => {
   const current = tool();
   const old = tool();

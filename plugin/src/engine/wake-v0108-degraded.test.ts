@@ -481,15 +481,15 @@ describe('v0.10.13 provider reason classification', () => {
     expect(events('wake-slow')).toHaveLength(0);
     expect(events('delivery-unconfirmed')).toHaveLength(0);
     expect(events('message-limbo')).toHaveLength(0);
-    const expectedMail = reason === 'provider-rate-limit' ? 1 : 0;
+    const expectedMail = 0;
     expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === expectedMail)).toBe(true);
     expect(await readMailbox(root, 'default', 'lead')).toHaveLength(expectedMail);
   });
 
   it.each([
     ['APICallError: 401 Unauthorized\n', 0, 'provider-auth'],
-    ['APICallError: 429 Too Many Requests\n', 1, 'provider-rate-limit'],
-  ])('failure watcher handles bare provider line: %s', async (text, expectedMail, reason) => {
+    ['APICallError: 429 Too Many Requests\n', 0, 'provider-rate-limit'],
+  ])('failure watcher handles bare provider line without proactive mail: %s', async (text, expectedMail, reason) => {
     await seedTeam();
     await seedIdleBob();
     const message = createMessage('lead', 'bob', 'bare provider', { deliveryClaimedAt: Date.now() });
@@ -510,8 +510,8 @@ describe('v0.10.13 provider reason classification', () => {
   });
 
   it.each([
-    [10, 800, 'Error: APICallError: 429 Too Many Requests\n', 1],
-    [800, 10, 'Error: APICallError: 429 Too Many Requests\n', 1],
+    [10, 800, 'Error: APICallError: 429 Too Many Requests\n', 0],
+    [800, 10, 'Error: APICallError: 429 Too Many Requests\n', 0],
     [10, 800, 'Error: APICallError: AuthenticationError: invalid api key\n', 0],
     [800, 10, 'Error: APICallError: AuthenticationError: invalid api key\n', 0],
     [10, 800, 'Error: APICallError: insufficient_quota\n', 0],
@@ -523,6 +523,73 @@ describe('v0.10.13 provider reason classification', () => {
     expect(events('wake-degraded').length).toBeGreaterThanOrEqual(1);
     expect(events('wake-degraded').every((event) => event['reason'] === events('wake-degraded')[0]!['reason'])).toBe(true);
     expect(events('wake-failed')).toHaveLength(1);
+  });
+
+  it('keeps rate-limit recovery in the timeline without mail, wake or raw evidence', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'recovered rate limit', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const marker = 'fixture-private-path';
+    const text = `Error: APICallError: HTTP 429 Too Many Requests at /${marker}\n`
+      + SUCCESS_WITH_TRAP_WORDS;
+    let spawns = 0;
+    const request = wakeRequest(text, () => {});
+    const spawn = request.spawn!;
+    request.spawn = (opts) => { spawns += 1; return spawn(opts); };
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-completed-with-retries').length === 1)).toBe(true);
+    expect(spawns).toBe(1);
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+    expect(events('wake-degraded')).toEqual([]);
+    expect(JSON.stringify(events('wake-completed-with-retries'))).not.toContain(marker);
+  });
+
+  it('records stable rate-limit reasons without raw log evidence or proactive mail', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'rate limit', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const marker = 'fixture-private-path';
+    const request = wakeRequest(`Error: APICallError: HTTP 429 Too Many Requests at /${marker}\n`, () => {});
+    request.pidAliveProbe = () => false;
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-degraded').length === 1 && events('wake-failed').length === 1)).toBe(true);
+    expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-rate-limit', to: 'bob', scene: 'message' });
+    expect(events('wake-degraded')[0]).not.toHaveProperty('evidence');
+    expect(JSON.stringify(events('wake-degraded'))).not.toContain(marker);
+    expect(events('wake-failed')[0]).not.toHaveProperty('error');
+    expect(JSON.stringify(events('wake-failed'))).not.toContain(marker);
+    const lifecycle = readdirSync(join(root, 'logs')).filter((file) => file.startsWith('wake-lifecycle-'))
+      .map((file) => readFileSync(join(root, 'logs', file), 'utf8')).join('\n');
+    expect(lifecycle).not.toContain(marker);
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
+  });
+
+  it('merges completion before lifecycle degradation and omits raw exit evidence', async () => {
+    await seedTeam();
+    const marker = 'fixture-private-path';
+    await runWatch(`Error: APICallError: HTTP 429 Too Many Requests at /${marker}\n` + SUCCESS_WITH_TRAP_WORDS);
+    expect(events('wake-degraded')).toEqual([]);
+    const lifecycle = readdirSync(join(root, 'logs')).filter((file) => file.startsWith('wake-lifecycle-'))
+      .map((file) => readFileSync(join(root, 'logs', file), 'utf8')).join('\n');
+    expect(lifecycle).toContain('wake-child-exit');
+    expect(lifecycle).not.toContain(marker);
+  });
+
+  it('completion wins over session-not-found and provider failure in a mixed log', async () => {
+    await seedTeam();
+    await seedIdleBob();
+    const message = createMessage('lead', 'bob', 'mixed recovery', { deliveryClaimedAt: Date.now() });
+    await appendMailbox(root, 'default', 'bob', message);
+    const marker = 'fixture-private-path';
+    const request = wakeRequest('Error: Session not found: sess-bob\n'
+      + `Error: APICallError: HTTP 429 Too Many Requests at /${marker}\n` + SUCCESS_WITH_TRAP_WORDS, () => {});
+    await attemptWake(request);
+    expect(await waitUntil(() => events('wake-completed-with-retries').length === 1)).toBe(true);
+    expect(events('wake-failed')).toEqual([]);
+    expect(events('wake-degraded')).toEqual([]);
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
   });
 
   it('spawn failure receipts and audits redact credentials', async () => {
@@ -607,7 +674,7 @@ describe('v0.10.13 provider reason classification', () => {
     expect(events('wake-slow')).toHaveLength(0);
     expect(events('delivery-unconfirmed')).toHaveLength(0);
     expect(events('message-limbo')).toHaveLength(0);
-    const expectedMail = text.includes('429') ? 1 : 0;
+    const expectedMail = 0;
     expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === expectedMail)).toBe(true);
     expect(await readMailbox(root, 'default', 'lead')).toHaveLength(expectedMail);
   });
@@ -642,15 +709,15 @@ describe('v0.10.13 provider reason classification', () => {
       .toBeUndefined();
   });
 
-  it('redacts credentials from all wake audit files but keeps diagnostics', async () => {
+  it('redacts raw provider diagnostics from all wake audit files', async () => {
     await seedTeam();
     await runWatch(`Error: APICallError: 502 Bad Gateway ${credentialShape()}\n`);
     const lifecycle = readFileSync(join(root, 'logs', 'wake-lifecycle-bob-1.jsonl'), 'utf8');
     const engine = readFileSync(engineLogFile(root), 'utf8');
     expect(lifecycle).not.toContain(credentialShape());
     expect(engine).not.toContain(credentialShape());
-    expect(lifecycle).toContain('Bad Gateway');
-    expect(engine).toContain('Bad Gateway');
+    expect(lifecycle).not.toContain('Bad Gateway');
+    expect(engine).not.toContain('Bad Gateway');
   });
 
   it.each([
@@ -684,7 +751,7 @@ describe('v0.10.13 provider reason classification', () => {
     expect(await waitUntil(() => events('wake-failed').length === 1)).toBe(true);
     expect(events('wake-failed')[0]).toMatchObject({ reason, where: 'wake-child' });
     expect(JSON.stringify(events('wake-failed'))).not.toContain(credentialShape());
-    expect(String(events('wake-failed')[0]!['error'])).toContain(diagnostic);
+    expect(events('wake-failed')[0]).not.toHaveProperty('error');
     expect(await waitUntil(() => lifecycleExited())).toBe(true);
     if (reason === "provider-auth" || reason === "provider-quota") {
       expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
@@ -849,7 +916,7 @@ describe('v0.10.8-05 provider transport degradation', () => {
     expect(leadMail[0]!.content).not.toContain('wake-degraded');
   });
 
-  it('lifecycle rate limit after the failure watcher window emits one urgent', async () => {
+  it('lifecycle rate limit after the failure watcher window emits one audit without urgent', async () => {
     await seedTeam();
     await seedIdleBob();
     const message = createMessage('lead', 'bob', 'late rate limit', { deliveryClaimedAt: Date.now() });
@@ -878,10 +945,7 @@ describe('v0.10.8-05 provider transport degradation', () => {
     expect(await waitUntil(() => lifecycleExited(), 3_000)).toBe(true);
     expect(events('wake-degraded')).toHaveLength(1);
     expect(events('wake-degraded')[0]).toMatchObject({ reason: 'provider-rate-limit', where: 'wake-child-exit' });
-    expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === 1)).toBe(true);
-    const leadMail = await readMailbox(root, 'default', 'lead');
-    expect(leadMail).toHaveLength(1);
-    expect(leadMail[0]!.urgent).toBe(true);
+    expect(await readMailbox(root, 'default', 'lead')).toHaveLength(0);
   });
 
   it('failure monitor emits one transport audit for a real failed wake and deduplicates later ticks', async () => {

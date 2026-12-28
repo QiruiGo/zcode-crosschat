@@ -156,6 +156,14 @@ describe("xc_overview timeline summary=wake", () => {
     expect(summary.groups.find((g) => g.reason === "recipient-turn-running")).toMatchObject({ class: "busy", count: 1 });
     expect(summary).toMatchObject({ counting: "nonce-or-event", uncorrelatedEvents: 1, observedFrom: 1, observedTo: 6 });
   });
+  it("renders the stable degradation recovery note without raw evidence", async () => {
+    await writeLog([{ ts: 1, event: "wake-degraded", teamId: "default", to: "alice", reason: "provider-rate-limit", nonce: "n1", note: "消息仍在邮箱；限流消退后可重发", evidence: "raw-secret" }]);
+    const result = await view({ view: "timeline", summary: "wake" });
+    expect(summaryOf(result).groups[0]).toMatchObject({ note: "消息仍在邮箱；限流消退后可重发" });
+    expect(textOf(result)).toContain("消息仍在邮箱；限流消退后可重发");
+    expect(JSON.stringify(result)).not.toContain("raw-secret");
+  });
+
   it("增补平面成员名按完整名称归并，展示时按码点裁切", async () => {
     const prefix = "😀".repeat(24);
     await writeLog([

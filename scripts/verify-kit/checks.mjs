@@ -52,12 +52,17 @@ export async function checkA15(root, build) {
   }
 }
 export function flattenSchemas(schemas, prefix = '', required = [], out = new Map()) {
-  for (const [name, schema] of Object.entries(schemas ?? {})) {
-    const path = prefix ? `${prefix}.${name}` : name;
-    out.set(path, { ...schema, required: required.includes(name) });
-    if (schema?.properties) flattenSchemas(schema.properties, path, schema.required ?? [], out);
-    if (schema?.items?.properties) flattenSchemas(schema.items.properties, `${path}[]`, schema.items.required ?? [], out);
-  }
+  const visit = (schema, path, isRequired) => {
+    if (!schema || typeof schema !== 'object') return;
+    out.set(path, { ...schema, required: isRequired });
+    for (const [name, child] of Object.entries(schema.properties ?? {})) {
+      visit(child, path ? `${path}.${name}` : name, (schema.required ?? []).includes(name));
+    }
+    if (Array.isArray(schema.items)) {
+      for (const [index, child] of schema.items.entries()) visit(child, `${path}[${index}]`, false);
+    } else if (schema.items) visit(schema.items, `${path}[]`, false);
+  };
+  for (const [name, schema] of Object.entries(schemas ?? {})) visit(schema, prefix ? `${prefix}.${name}` : name, required.includes(name));
   return out;
 }
 /** 字符串或排序后的字符串数组；任一侧无 type 时不比较。 */

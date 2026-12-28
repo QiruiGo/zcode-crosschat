@@ -1,12 +1,14 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { handleOverview } from "./tools-overview.js";
 import { okResult, payloadOf, type ToolResult } from "./protocol.js";
 import type { ToolDeps } from "./core.js";
 import { TAIL_READ_MAX_BYTES } from "../core/timeline.js";
 import { renderWakeSummary, type WakeSummary } from "../core/wake-summary.js";
+import { teamBackupFile, teamCorruptFile, teamFile } from "../core/paths.js";
+import { newTeamState } from "../core/teamstate.js";
 
 let workDir: string;
 let stateRoot: string;
@@ -57,6 +59,45 @@ async function singleBodyAtLength(target: number): Promise<void> {
 }
 function eventLines(text: string): string[] {
   return text.split("\n").filter((line) => /^\d{4}-\d{2}-\d{2}T/.test(line));
+}
+
+describe("timeline read-only observation", () => {
+  it("uses a valid backup without repairing the corrupt primary or auditing", async () => {
+    await mkdir(dirname(teamFile(stateRoot, "default")), { recursive: true });
+    await mkdir(join(stateRoot, "logs"), { recursive: true });
+    await writeFile(teamFile(stateRoot, "default"), "{bad\n");
+    await writeFile(teamBackupFile(stateRoot, "default"), JSON.stringify(newTeamState({ teamId: "default", founderKey: "lead", now: 1 })));
+    await writeFile(join(stateRoot, "logs", "engine.jsonl"), JSON.stringify({ ts: 1, event: "status", teamId: "default", summary: "ready" }) + "\n");
+    const before = await snapshotTree(stateRoot);
+    const result = await view({ view: "timeline", summary: "wake" });
+    expect(textOf(result)).toContain("引擎事件");
+    expect(await snapshotTree(stateRoot)).toEqual(before);
+    await expect(readFile(teamCorruptFile(stateRoot, "default"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["team", "status", "panel"] as const)("%s observes a valid backup without repairing or auditing", async (viewName) => {
+    await mkdir(dirname(teamFile(stateRoot, "default")), { recursive: true });
+    await writeFile(teamFile(stateRoot, "default"), "{bad\n");
+    await writeFile(teamBackupFile(stateRoot, "default"), JSON.stringify(newTeamState({ teamId: "default", founderKey: "lead", now: 1 })));
+    const result = await view({ view: viewName });
+    expect(result.isError).toBeUndefined();
+    expect(await readFile(teamFile(stateRoot, "default"), "utf8")).toBe("{bad\n");
+    await expect(readFile(teamCorruptFile(stateRoot, "default"))).rejects.toMatchObject({ code: "ENOENT" });
+    const engine = join(stateRoot, "logs", "engine.jsonl");
+    if (await readdir(join(stateRoot, "logs")).then((files) => files.includes("engine.jsonl")).catch(() => false)) {
+      expect(await readFile(engine, "utf8")).not.toContain("team-state-recovered");
+    }
+  });
+});
+
+async function snapshotTree(dir: string): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const file = join(dir, entry.name);
+    if (entry.isDirectory()) for (const [key, value] of await snapshotTree(file)) result.set(`${entry.name}/${key}`, value);
+    else result.set(entry.name, await readFile(file, "utf8"));
+  }
+  return result;
 }
 
 describe("timeline wake summary budget boundaries", () => {

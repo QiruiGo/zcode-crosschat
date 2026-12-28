@@ -46,13 +46,12 @@ import {
   type StatusSnapshot,
 } from "./render.js";
 import { identityStore } from "./identity.js";
-import { memberBindingVerdict } from "../core/teamstate.js";
+import { memberBindingVerdict, readTeamForObservation, withTeamObservation } from "../core/teamstate.js";
 import { requireCurrentMember, requireCurrentMemberRead } from "./member-binding.js";
 import { engineLogFile, inboxFile, isValidTeamId } from "../core/paths.js";
 // v0.9.3（A2）：唤醒三级指标（判据与取数的单一真源在 engine/wake.ts）。
 import { readWakeTierCounts, wakeTierCountsLine } from "../engine/wake.js";
 import { readWatchdogState, residualAuditCounts } from "../engine/watchdog-state.js";
-import { readTeam } from "../core/teamstate.js";
 import { computeWriteOverlaps, hasWriteDeclarations as hasActiveWriteDeclarations, type WriteOverlapGroup } from "../core/write-overlap.js";
 import { headlessTurnMembers, orderedExecutingTasks, sortTasksForBoard, type HeadlessTurnFlag } from "../core/teamstate.js";
 import { orphanTaskIds, readMailbox, scanMailboxQuiet, staleCompletedReceiptTaskIds } from "../core/mailbox.js";
@@ -454,7 +453,8 @@ export const OverviewShape = {
   view: z.enum(["team", "peers", "panel", "timeline", "status"]).optional().describe(
     "缺省 team：任务板+成员+未读；peers：本机可寻址 peer 清单；panel：self+peers+members+tasks+入站策略+容量+停滞；"
     + "timeline：引擎日志时间线（ts 降序；limit 缺省 20 上限 100，offset=自最新往回跳过 N 条的位置游标，预算截断披露+续读指针，跳过行计 skippedEvents，尾窗截断每页披露 olderEventsOmitted）；"
-    + "status：紧凑状态视图（任务七态计数/stalled/容量色+水位/离线成员/checkpoint 年龄/未读数/上下文体积估算（context 块+超阈值建议行，不自动压缩），替代状态栏）",
+    + "status：紧凑状态视图（任务七态计数/stalled/容量色+水位/离线成员/checkpoint 年龄/未读数/上下文体积估算（context 块+超阈值建议行，不自动压缩），替代状态栏）。"
+    + "timeline 只读且不修复团队板、不写审计；team/panel 的容量采样可能更新缓存",
   ),
   history: z.boolean().optional().describe("附 lead 角色变更史（R-7）"),
   offset: z.number().int().min(0).optional().describe(
@@ -513,7 +513,7 @@ export function createTeamOverviewCore(deps: ToolDeps): TeamOverviewCore {
       return runCore(stateRoot, async () => {
         const teamId = "default"; // v1 单队固定 default（v0.6：teamId 调用面参数移除）
         const bound = identityStore.get(connectionKey); // 豁免注册（§2.8）：未注册省略个人字段
-        const team = await readTeam(stateRoot, teamId);
+        const team = await readTeamForObservation(stateRoot, teamId);
         const me = bound !== undefined && (team === undefined || memberBindingVerdict(team, bound.agentKey, bound.sessionId) !== "identity_stale") ? bound : undefined;
         const now = Date.now();
         // v0.5（R-23）：任务 result/error 观测面截断（磁盘真源 team.json 不动，xc_read scope:"task" 拉全文）。
@@ -911,6 +911,10 @@ import type { TeamMessage, TeamState } from "../core/types.js";
 
 /** xc_overview 主处理器（注册器由 registerOverviewTools 挂进 server + dispatcher）。 */
 export async function handleOverview(deps: ToolDeps, args: OverviewArgs, connectionKey: string): Promise<ToolResult> {
+  return withTeamObservation(() => handleOverviewInner(deps, args, connectionKey));
+}
+
+async function handleOverviewInner(deps: ToolDeps, args: OverviewArgs, connectionKey: string): Promise<ToolResult> {
   const view = args.view ?? "team";
   if (args.summary !== undefined && (view !== "timeline" || args.summary !== "wake")) {
     return errorResult({ error: "invalid_params", message: 'summary:"wake" is only supported with view:"timeline"' });
@@ -973,7 +977,7 @@ export async function overviewPanel(deps: ToolDeps): Promise<ToolResult> {
   // v0.9（G-9）：team 读数与活性只读扫描**先于** services.agents()——agents() 的
   // 花名解析走全量 scanPeers（惰性清扫死记录），其后补扫会让 pid-dead 判据因记录
   // 刚被清掉而失真（先扫 = panel 与 team/status 在同一份注册表快照上判死）。
-  const team = await readTeam(deps.stateRoot, "default");
+  const team = await readTeamForObservation(deps.stateRoot, "default");
   const now = Date.now();
   const peerScanPre = team !== undefined ? await scanPeersSafe(deps, now) : null;
   const liveness = team !== undefined ? await livenessMount(deps, team, now, peerScanPre) : null;
@@ -1219,7 +1223,7 @@ export async function timelineView(deps: ToolDeps, args: OverviewArgs, connectio
 async function callerDeclaredContextChars(deps: ToolDeps, connectionKey: string): Promise<number | undefined> {
   try {
     const bound = identityStore.get(connectionKey);
-    const team = await readTeam(deps.stateRoot, "default");
+    const team = await readTeamForObservation(deps.stateRoot, "default");
     const boundSessionId = bound !== undefined && (team === undefined || memberBindingVerdict(team, bound.agentKey, bound.sessionId) !== "identity_stale") ? bound.sessionId : undefined;
     const sessionId = boundSessionId ?? getPeerSessionContext()?.sessionId;
     if (sessionId === undefined) return undefined;
@@ -1361,7 +1365,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
   return runCore(deps.stateRoot, async () => {
     const teamId = "default"; // v1 单队固定 default
     const bound = identityStore.get(connectionKey);
-    const team = await readTeam(deps.stateRoot, teamId);
+    const team = await readTeamForObservation(deps.stateRoot, teamId);
     const me = bound !== undefined && (team === undefined || memberBindingVerdict(team, bound.agentKey, bound.sessionId) !== "identity_stale") ? bound : undefined;
     const now = Date.now();
     const budget = receiverInjectBudget(contextCharsFromEnv(deps.env), deps.env);
