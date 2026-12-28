@@ -37,7 +37,7 @@ import { appendJsonl, readJsonl, type MalformedLine } from './jsonl.js';
 import { appendMailboxLocked, readMailboxStrict } from './mailbox.js';
 import { logEngineEvent, type EngineEvent } from './log.js';
 import { sanitizeKey } from './sanitize.js';
-import { isRecord, type TeamMessage } from './types.js';
+import { isRecord, isTeamMessage, type TeamMessage } from './types.js';
 
 /** Inbound policy modes (CC crossSessionInbound; §7.4-I4). */
 export type InboundMode = 'accept' | 'hold' | 'refuse';
@@ -304,8 +304,10 @@ export async function readHeldMessagesQuiet(
   const malformed: MalformedLine[] = [];
   const messages = await readJsonl<TeamMessage>(
     file,
+    // Held status rows must also be renderable as dates; keep the shared
+    // mailbox validator's timestamp semantics unchanged.
     (value): value is TeamMessage =>
-      isRecord(value) && typeof value['id'] === 'string' && typeof value['content'] === 'string',
+      isTeamMessage(value) && Number.isFinite(value.ts) && Math.abs(value.ts) <= 8.64e15,
     (line) => malformed.push(line),
   );
   return { messages, malformed };

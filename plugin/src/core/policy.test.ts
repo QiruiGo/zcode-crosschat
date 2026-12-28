@@ -381,6 +381,23 @@ describe("held 队列（.held.jsonl）", () => {
     expect(existsSync(join(dir, "logs", "engine.jsonl"))).toBe(false);
   });
 
+  it("静默读取隔离区时把可解析但缺身份或时间字段的行计为坏行", async () => {
+    await appendHeldMessage(dir, "default", "b", createMessage("a", "b", "ok"));
+    const file = heldInboxFile(dir, "default", "b");
+    const malformed = [
+      { id: "missing-ts", from: "a", to: "b", content: "probe" },
+      { id: "invalid-ts", from: "a", to: "b", content: "probe", ts: "not-a-number" },
+      { id: "out-of-range-ts", from: "a", to: "b", content: "probe", ts: 1e300 },
+      { id: "missing-from", to: "b", content: "probe", ts: 1 },
+      { id: "missing-to", from: "a", content: "probe", ts: 1 },
+    ];
+    writeFileSync(file, `${readFileSync(file, "utf8")}${malformed.map((line) => JSON.stringify(line)).join("\n")}\n`, "utf8");
+    const quiet = await readHeldMessagesQuiet(dir, "default", "b");
+    expect(quiet.messages).toHaveLength(1);
+    expect(quiet.malformed.map((line) => line.lineNo)).toEqual([2, 3, 4, 5, 6]);
+    expect(existsSync(join(dir, "logs", "engine.jsonl"))).toBe(false);
+  });
+
   it("损坏行容错（跳过 + 审计）；ids 未命中 → 空操作", async () => {
     await appendHeldMessage(dir, "default", "b", createMessage("a", "b", "ok"));
     const file = heldInboxFile(dir, "default", "b");

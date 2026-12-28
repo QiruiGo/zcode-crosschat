@@ -158,6 +158,38 @@ describe('toolrelay v0.7: tool_request 发送侧校验', () => {
     }
   });
 
+  it('rejects assignment credentials whose values span MCP namespace separators', () => {
+    for (const tool of [
+      'mcp__fixture__token:AbC' + '__987xy',
+      'mcp__fixture__token:' + ['AbC', '987', 'xy'].join('__'),
+    ]) {
+      expect(isSafeToolIdentifier(tool), tool).toBe(false);
+      expect(safeToolIdentifier(tool)).toBe('(unsafe tool identifier)');
+      expect(checkToolRequestFrame(requestFrame({ tool }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS).ok).toBe(false);
+    }
+  });
+
+  it('rejects assignment credentials after overlapping or single underscore boundaries', () => {
+    const credential = ['AbC', '987xy'].join('');
+    for (const tool of [
+      'mcp__fixture___token:AbC' + '__987xy',
+      'mcp__fixture____token:AbC' + '__987xy',
+      '_token:' + credential,
+      'mcp__fixture__nested_token:' + credential,
+    ]) {
+      expect(isSafeToolIdentifier(tool), tool).toBe(false);
+      expect(safeToolIdentifier(tool)).toBe('(unsafe tool identifier)');
+      expect(checkToolRequestFrame(requestFrame({ tool }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS).ok).toBe(false);
+    }
+  });
+
+  it('keeps legal MCP tool names safe when their ordinary segments contain no credentials', () => {
+    const tool = ['mcp', 'fixture', 'token', 'AbC', '987xy'].join('__');
+    expect(isSafeToolIdentifier(tool)).toBe(true);
+    expect(safeToolIdentifier(tool)).toBe(tool);
+    expect(checkToolRequestFrame(requestFrame({ tool }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS).ok).toBe(true);
+  });
+
   it('非 JSON / 非 tool_request type → invalid_frame', () => {
     expect(checkToolRequestFrame('{oops', 'bee', DEFAULT_TOOL_REQUEST_TTL_MS).ok).toBe(false);
     const wrongType = checkToolRequestFrame(JSON.stringify({ type: 'tool_result', requestId: 'x' }), 'bee', DEFAULT_TOOL_REQUEST_TTL_MS);

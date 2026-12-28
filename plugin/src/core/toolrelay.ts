@@ -58,12 +58,18 @@ const TOOL_IDENTIFIER_SECRET_RE = /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{16,}|ghp_
 
 /** 工具标识只允许单段名称；控制字符、路径与凭据形状均不得进入可信输出。 */
 export function isSafeToolIdentifier(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= MAX_TOOL_NAME_CHARS
-    && !/^[A-Za-z]:/.test(value)
-    && /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/.test(value)
-    && scanTextSecrets(value).length === 0
-    && value.split('__').every((segment) => scanTextSecrets(segment).length === 0)
-    && !TOOL_IDENTIFIER_SECRET_RE.test(value);
+  if (typeof value !== 'string' || value.length > MAX_TOOL_NAME_CHARS
+    || /^[A-Za-z]:/.test(value)
+    || !/^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/.test(value)
+    || scanTextSecrets(value).length > 0
+    || !value.split('__').every((segment) => scanTextSecrets(segment).length === 0)
+    || TOOL_IDENTIFIER_SECRET_RE.test(value)) return false;
+  // Scan each suffix following an underscore: namespaces may overlap, and an
+  // underscore is not a word boundary for assignment-shaped credentials.
+  for (let boundary = value.indexOf('_'); boundary !== -1; boundary = value.indexOf('_', boundary + 1)) {
+    if (scanTextSecrets(value.slice(boundary + 1)).length > 0) return false;
+  }
+  return true;
 }
 
 /** 历史台账的显示值：不安全工具名用固定占位，原始值仍留在请求正文与台账。 */

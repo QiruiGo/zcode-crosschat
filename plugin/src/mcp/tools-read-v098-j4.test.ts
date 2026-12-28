@@ -270,6 +270,64 @@ describe("v0.9.8 J4：一行消息状态（发送方视角，与 mailbox 真值�
     await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("statusOnly treats a parseable held row missing its timestamp as malformed", async () => {
+    bind("lead", "conn-lead", "sess-lead");
+    try {
+      const team = await import("../core/teamstate.js").then((m) => m.readTeam(stateRoot, "default"));
+      team!.leadKey = "lead";
+      await writeTeam(stateRoot, team!);
+      await appendFile(join(stateRoot, "teams", "default", "inbox", "bob.held.jsonl"), '{"id":"held-probe","content":"probe"}\n');
+
+      const observed = await status("conn-lead", "held-probe");
+      expect(observed.isError).toBe(false);
+      expect(observed.payload).toMatchObject({ status: "unknown", mailboxMalformedLines: 1 });
+      expect(observed.text).not.toContain("Invalid time value");
+      await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      identityStore.unbind("conn-lead");
+    }
+  });
+
+  it("statusOnly counts malformed held rows while still returning a normal held message", async () => {
+    const held = createMessage("alice", "bob", "held status with damaged queue row");
+    await appendHeldMessage(stateRoot, "default", "bob", held);
+    await appendFile(join(stateRoot, "teams", "default", "inbox", "bob.held.jsonl"), '{"id":"held-probe","content":"probe"}\n');
+
+    const observed = await status("conn-alice", held.id);
+    expect(observed.isError).toBe(false);
+    expect(observed.payload).toMatchObject({
+      status: "held", location: "held:bob", mailboxMalformedLines: 1,
+    });
+    await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("statusOnly treats a held timestamp outside the valid date range as malformed", async () => {
+    bind("lead", "conn-lead", "sess-lead");
+    try {
+      const team = await import("../core/teamstate.js").then((m) => m.readTeam(stateRoot, "default"));
+      team!.leadKey = "lead";
+      await writeTeam(stateRoot, team!);
+      const held = createMessage("alice", "bob", "valid held message");
+      await appendHeldMessage(stateRoot, "default", "bob", held);
+      await appendFile(
+        join(stateRoot, "teams", "default", "inbox", "bob.held.jsonl"),
+        '{"id":"held-out-of-range","from":"alice","to":"bob","content":"probe","ts":1e300}\n',
+      );
+
+      const invalid = await status("conn-lead", "held-out-of-range");
+      expect(invalid.isError).toBe(false);
+      expect(invalid.payload).toMatchObject({ status: "unknown", mailboxMalformedLines: 1 });
+      expect(invalid.text).not.toContain("Invalid time value");
+
+      const valid = await status("conn-lead", held.id);
+      expect(valid.isError).toBe(false);
+      expect(valid.payload).toMatchObject({ status: "held", location: "held:bob", mailboxMalformedLines: 1 });
+      await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      identityStore.unbind("conn-lead");
+    }
+  });
+
   it("statusOnly uses a valid team backup without preserving or auditing corruption", async () => {
     const id = await send();
     await writeFile(join(stateRoot, "teams", "default", "team.json"), "fixture damaged team\n");
