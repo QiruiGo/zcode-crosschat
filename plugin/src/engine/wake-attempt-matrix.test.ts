@@ -138,6 +138,9 @@ describe('wake attempt cross-stage matrix', () => {
       await mutateAtPhase(path, phase, () => fixture.mutateMember('removed'));
       await fixture.run(request);
       if (path === 'retry') await fixture.waitForRetry();
+      if (path === 'retry' && phase === 'during-stop') {
+        await fixture.waitFor(async () => (await fixture.evidence()).leases.after.every((value) => value === undefined));
+      }
     }
     const evidence = await fixture.evidence();
     expect(evidence.spawns, JSON.stringify(fixture.events())).toBe(path === 'retry' ? 1 : 0);
