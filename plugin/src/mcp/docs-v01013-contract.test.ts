@@ -239,6 +239,14 @@ describe('public document contracts', () => {
     expect(afterCommit).toContain('approvalClosedAfterWrite(requestId, file, committed.ledger, true, shouldWrite)');
   });
 
+  it('applies the request deadline to same-decision denial recovery', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.skill]) {
+      expect(text).toContain('同语义拒绝恢复同样受请求截止时间约束');
+      expect(text).toContain('不能只在入口判断请求是否已经过期');
+      expect(text).not.toContain('拒绝恢复不受请求截止时间约束');
+    }
+  });
+
   it('limits old-turn preservation to skips before termination', () => {
     for (const text of [docs.protocol, docs.changelog]) {
       expect(text).not.toContain('未发起新回合（如容量不足等跳过）时旧回合保持不动');
