@@ -11,7 +11,7 @@ import { appendMailbox, appendMailboxLocked, createMessage, readMailbox } from '
 import { sessionFile, teamFile, wakeDir, wakeFile } from '../core/paths.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import type { StoredWakeNonce } from '../core/registry.js';
-import { attemptWake } from './wake.js';
+import { attemptWake, wakeNonceDigest } from './wake.js';
 import { holdFirstMarkerWrite, lockTimeout, useWakeFixture } from '../test-setup/wake-attempt-fixture.js';
 
 const ownershipReadFault = vi.hoisted(() => ({ paths: [] as string[] }));
@@ -518,7 +518,7 @@ describe('wake attempt cross-stage matrix', () => {
     expect((await fixture.evidence()).spawns).toBe(2);
   });
 
-  it('an expired old operation cannot spawn after takeover by a different PID', async () => {
+  it('an expired old operation cannot spawn or cancel the takeover ticket for a different PID', async () => {
     const fixture = useWakeFixture();
     const firstId = await fixture.seedMessage();
     await fixture.enableSteer();
@@ -529,21 +529,79 @@ describe('wake attempt cross-stage matrix', () => {
     let signalSleeping!: () => void;
     const sleeping = new Promise<void>((resolve) => { signalSleeping = resolve; });
     const held = new Promise<void>((resolve) => { releaseSleep = resolve; });
+    let signalAudit!: () => void;
+    const auditLogged = new Promise<void>((resolve) => { signalAudit = resolve; });
+    let releaseAudit!: () => void;
+    const auditHeld = new Promise<void>((resolve) => { releaseAudit = resolve; });
+    const realLog = log.logEngineEvent;
+    vi.spyOn(log, 'logEngineEvent').mockImplementation(async (...args) => {
+      const result = await realLog(...args);
+      if (args[1].event === 'steer-stopped' && args[1].pid === 5252) {
+        signalAudit();
+        await auditHeld;
+      }
+      return result;
+    });
+    const firstKills: number[] = [];
+    const secondKills: number[] = [];
     const first = attemptWake(fixture.requestFor(firstId, {
       reason: 'steer', env: { XC_STEER_GRACE_MS: '31000' },
-      steer: { by: 'lead', kill: fixture.steerKill([]), sleep: async () => { signalSleeping(); await held; fixture.stopTarget(); } },
+      steer: { by: 'lead', kill: fixture.steerKill(firstKills), sleep: async () => { signalSleeping(); await held; fixture.stopTarget(5252); } },
     }));
     await sleeping;
     fixture.clock.advance(151_001);
-    fixture.writeLiveSession();
-    fixture.setSpawnLine('host accepted');
-    const secondResult = await attemptWake(fixture.requestFor(second.id, { reason: 'steer', ticket: second.content,
-      steer: { by: 'lead', kill: fixture.steerKill([]), sleep: async () => { fixture.stopTarget(); } } }));
+    fixture.writeLiveSession(6262);
     releaseSleep();
+    await auditLogged;
+    fixture.setSpawnLine('host accepted');
+    const realSpawn = fixture.requestFor(second.id).spawn!;
+    let takeoverLeaseOwner: string | undefined;
+    const secondResult = await attemptWake(fixture.requestFor(second.id, { reason: 'steer', ticket: second.content,
+      spawn: (options) => {
+        const file = join(fixture.root, 'teams', 'default', 'inbox', 'b.jsonl');
+        const stored = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .find((message) => message['id'] === second.id);
+        takeoverLeaseOwner = typeof stored?.['deliveryClaimOwner'] === 'string' ? stored['deliveryClaimOwner'] : undefined;
+        return realSpawn(options);
+      },
+      steer: { by: 'lead', kill: fixture.steerKill(secondKills), sleep: async () => { fixture.stopTarget(6262); } } }));
+    releaseAudit();
     const firstResult = await first;
-    expect(secondResult.delivered).toBe('wake');
     expect(firstResult.delivered).toBe('mailbox');
+    expect(secondResult.delivered).toBe('wake');
+    expect(firstKills).toEqual([5252]);
+    expect(secondKills).toEqual([6262]);
+    expect(takeoverLeaseOwner).toEqual(expect.any(String));
+    expect(fixture.events().filter((event) => event['event'] === 'steer-stopped').map((event) => event['pid'])).toEqual([5252, 6262]);
     expect((await fixture.evidence()).spawns).toBe(1);
+
+    const evidence = await fixture.evidence();
+    const oldTicket = evidence.ticketStates.find((ticket) => ticket['steerPreemptionStage'] === 'prepared');
+    const takeoverTicket = evidence.ticketStates.find((ticket) => ticket['steerPreemptionStage'] === 'committed');
+    expect(oldTicket, JSON.stringify(evidence.ticketStates)).toBeDefined();
+    expect(takeoverTicket, JSON.stringify(evidence.ticketStates)).toBeDefined();
+    const oldToken = String(oldTicket!['token']);
+    const takeoverToken = String(takeoverTicket!['token']);
+    expect(oldTicket!['cancelledAt']).toEqual(expect.any(Number));
+    expect(takeoverTicket!['cancelledAt'], JSON.stringify(evidence.ticketStates)).toBeUndefined();
+    expect(evidence.lifecycle.find((entry) => entry.file === `${takeoverToken}.json`)?.events).toContain('wake-child-start');
+    expect(evidence.lifecycle.some((entry) => entry.file === `${oldToken}.json` && entry.events.includes('wake-child-start'))).toBe(false);
+    expect(fixture.events().find((event) => event['event'] === 'steer-turn-started')).toMatchObject({
+      stoppedPid: 6262, nonce: wakeNonceDigest(takeoverToken),
+    });
+    const takeoverMessage = (await readMailbox(fixture.root, 'default', 'b')).find((entry) => entry.id === second.id)!;
+    expect(takeoverMessage.deliveredAt).toEqual(expect.any(Number));
+    expect(takeoverMessage.deliveryClaimedAt).toBeUndefined();
+    expect(takeoverMessage.deliveryClaimOwner).toBeUndefined();
+
+    const oldStored = oldTicket as unknown as StoredWakeNonce['nonce'];
+    expect(await registry.restoreWakeNonce(fixture.root, { token: oldToken, nonce: oldStored })).toBe(false);
+    const consumed = await registry.consumeWakeTicketForSession(fixture.root, { sid: 'sid-b', teamId: 'default' });
+    expect(consumed?.token).toBe(takeoverToken);
+    expect(consumed).toMatchObject({ nonce: { steerPreemptionStage: 'committed' } });
+    expect(consumed?.nonce.cancelledAt).toBeUndefined();
+    expect(await registry.consumeWakeTicketForSession(fixture.root, { sid: 'sid-b', teamId: 'default' })).toBeUndefined();
   });
 
   it('two concurrent steers inside the preemption window allow only the first replacement startup', async () => {
