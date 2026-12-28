@@ -21,6 +21,7 @@
  * - `list axis:"approval"`：待批清单（台账 pending 且无审批文件的请求）。
  */
 
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { invalidParamsError, okResult, ToolError, type ToolResult } from "./protocol.js";
 import { identityStore, type BoundIdentity } from "./identity.js";
@@ -29,10 +30,10 @@ import { errorResult, mapToolError } from "./protocol.js";
 import { LockBusyError, withTeamLock } from "../core/lock.js";
 import { logEngineEvent } from "../core/log.js";
 import { acceptHeldMessages, discardHeldMessages, readHeldMessages } from "../core/policy.js";
-import { appendMailboxLocked, createMessage } from "../core/mailbox.js";
+import { appendMailboxLocked, createMessage, readMailbox } from "../core/mailbox.js";
 import { leadKeyOf, readTeam } from "../core/teamstate.js";
 import { approvalsFile } from "../core/paths.js";
-import { appendGateReceiptMessageId, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, ToolRequestUpdateUnavailableError, updateToolRequest, type ToolRequestLedger, type ToolRequestState } from "../core/toolledger.js";
+import { appendGateReceiptMessageId, commitToolRequest, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, ToolRequestUpdateUnavailableError, updateToolRequest, type ToolRequestLedger, type ToolRequestState, type ToolReviewOperation } from "../core/toolledger.js";
 import {
   approvalFilePresence,
   buildApprovalFile,
@@ -163,6 +164,8 @@ function approvalDecisionSemantics(approval: ApprovalFile): string {
     approval.decidedAt,
     approval.expiresAt,
     approval.note,
+    approval.reviewOperationId,
+    approval.reviewReceiptMessageId,
   ]);
 }
 
@@ -172,6 +175,7 @@ async function assertApprovalFileUnchanged(
   requestId: string,
   approvalFile: string | undefined,
   expected: Awaited<ReturnType<typeof readApprovalFile>>,
+  written = false,
 ): Promise<void> {
   const current = await readApprovalFile(stateRoot, requestId, approvalFile);
   if (expected.status === 'missing' && current.status === 'missing') return;
@@ -182,6 +186,7 @@ async function assertApprovalFileUnchanged(
       error: 'approval_file_conflict',
       requestId,
       approvalFile: approvalFile ?? approvalsFile(stateRoot, requestId),
+      ...(written ? { approvalFileWritten: true, ledgerPendingRecovery: true } : {}),
       message: `the approval file for tool-transfer request "${requestId}" changed before the decision could be committed; `
         + 'no ledger, receipt, or success audit was written for the earlier decision — inspect the current file and retry',
     });
@@ -230,6 +235,39 @@ function approvalHalfCommit(
   });
 }
 
+function approvalNotificationPending(requestId: string, approvalFile: string, ledger: ToolRequestLedger, operation: ToolReviewOperation): ToolError {
+  return new ToolError({
+    error: 'approval_notification_pending',
+    requestId,
+    approvalFile,
+    decisionCommitted: true,
+    notificationPending: true,
+    ledgerState: ledger.state,
+    receiptMessageId: operation.receiptMessageId,
+    message: `the decision for tool-transfer request "${requestId}" is committed, but its approval_result notification is not confirmed; retry the same decision to finish notification recovery`,
+  });
+}
+
+function operationForApproval(approval: ApprovalFile, ledger: ToolRequestLedger): ToolReviewOperation {
+  const existing = ledger.reviewOperation;
+  const matchesLedger = existing !== undefined
+    && existing.decision === approval.decision
+    && existing.approvedBy === approval.approvedBy
+    && existing.decidedAt === approval.decidedAt
+    && existing.expiresAt === approval.expiresAt
+    && existing.note === approval.note;
+  return {
+    operationId: matchesLedger ? existing.operationId : approval.reviewOperationId ?? randomUUID(),
+    receiptMessageId: matchesLedger ? existing.receiptMessageId : approval.reviewReceiptMessageId ?? randomUUID(),
+    decision: approval.decision,
+    approvedBy: approval.approvedBy,
+    decidedAt: approval.decidedAt,
+    expiresAt: approval.expiresAt,
+    ...(approval.note !== undefined ? { note: approval.note } : {}),
+    receiptConfirmed: matchesLedger && existing.receiptConfirmed,
+  };
+}
+
 async function commitApprovalDecision(
   stateRoot: string,
   requestId: string,
@@ -237,20 +275,90 @@ async function commitApprovalDecision(
   previous: ToolRequestLedger,
   expectedState: ToolRequestState,
   landedGateReceiptId: string | undefined,
-  mutate: (ledger: ToolRequestLedger) => ToolRequestLedger | undefined,
-): Promise<ToolRequestLedger> {
-  let next: ToolRequestLedger | undefined;
-  try {
-    next = await updateToolRequest(stateRoot, requestId, mutate, { failOnUnreadable: true, requireMutation: true });
-  } catch {
+  operation: ToolReviewOperation,
+): Promise<{ ledger: ToolRequestLedger; committed: boolean }> {
+  const result = await commitToolRequest(stateRoot, requestId, {
+    requestBinding: {
+      requestMessageId: previous.requestMessageId,
+      requestFingerprint: previous.requestFingerprint,
+    },
+    allowedStates: expectedState === 'approved' ? ['pending', 'refused', 'denied', 'approved'] : ['pending', 'approved', 'refused', 'denied'],
+    expected: {
+      state: previous.state,
+      decidedAt: previous.decidedAt,
+      decidedBy: previous.decidedBy,
+      decisionSource: previous.decisionSource,
+      gateReceiptPendingMessageId: previous.gateReceiptPendingMessageId,
+      reviewOperation: previous.reviewOperation,
+    },
+  }, (l) => {
+    if (l.reviewOperation?.operationId === operation.operationId && l.reviewOperation.receiptConfirmed) return undefined;
+    return {
+      ...l,
+      state: expectedState,
+      decidedAt: operation.decidedAt,
+      decidedBy: operation.approvedBy,
+      decisionSource: 'review',
+      decisionReason: operation.note ?? `${expectedState === 'approved' ? 'approved' : 'denied'} via xc_review`,
+      reviewOperation: operation,
+      ...(landedGateReceiptId !== undefined ? {
+        gateReceiptPendingMessageId: undefined,
+        gateReceiptMessageIds: appendGateReceiptMessageId(l, landedGateReceiptId),
+      } : {}),
+    };
+  }).catch(() => ({ status: 'unreadable' as const, reason: 'read-failed' as const }));
+  if (result.status === 'unreadable' || result.status === 'missing' || result.status === 'conflict') {
     throw approvalHalfCommit(requestId, approvalFile, previous);
   }
   const receiptMigrated = landedGateReceiptId === undefined
-    || (next !== undefined && next.gateReceiptPendingMessageId === undefined && next.gateReceiptMessageIds?.includes(landedGateReceiptId) === true);
-  if (next === undefined || next.state !== expectedState || !receiptMigrated) {
-    throw approvalHalfCommit(requestId, approvalFile, previous);
+    || (result.ledger.gateReceiptPendingMessageId === undefined && result.ledger.gateReceiptMessageIds?.includes(landedGateReceiptId) === true);
+  if (!receiptMigrated) throw approvalHalfCommit(requestId, approvalFile, previous);
+  return { ledger: result.ledger, committed: result.status === 'committed' };
+}
+
+async function finishApprovalReceipt(
+  stateRoot: string,
+  teamId: string,
+  requestId: string,
+  approvalFile: string,
+  previous: ToolRequestLedger,
+  committed: boolean,
+  operation: ToolReviewOperation,
+  frame: ReturnType<typeof buildApprovalResult>,
+): Promise<{ ledger: ToolRequestLedger; receiptId: string; audited: boolean }> {
+  const alreadyConfirmed = previous.reviewOperation?.operationId === operation.operationId && previous.reviewOperation.receiptConfirmed;
+  if (alreadyConfirmed) return { ledger: previous, receiptId: operation.receiptMessageId, audited: false };
+  const receipt = createMessage('engine', previous.from, JSON.stringify(frame), { deliveryClaimedAt: operation.decidedAt });
+  receipt.id = operation.receiptMessageId;
+  try {
+    const history = await readMailbox(stateRoot, teamId, previous.from);
+    if (!history.some((entry) => entry.id === receipt.id)) {
+      await appendMailboxLocked(stateRoot, teamId, previous.from, receipt);
+    }
+  } catch {
+    throw approvalNotificationPending(requestId, approvalFile, previous, operation);
   }
-  return next;
+  const confirmation = await commitToolRequest(stateRoot, requestId, {
+    expected: { state: operation.decision, reviewOperation: operation },
+  }, (ledger) => ledger.reviewOperation?.operationId === operation.operationId
+    ? { ...ledger, reviewOperation: { ...ledger.reviewOperation, receiptConfirmed: true } }
+    : undefined);
+  if (confirmation.status !== 'committed' && confirmation.status !== 'unchanged') {
+    throw approvalNotificationPending(requestId, approvalFile, previous, operation);
+  }
+  return { ledger: confirmation.ledger, receiptId: receipt.id, audited: committed || previous.reviewOperation?.receiptConfirmed === false };
+}
+
+function approvalClosedAfterWrite(requestId: string, approvalFile: string, ledger: ToolRequestLedger, decisionCommitted: boolean): ToolError {
+  return new ToolError({
+    error: 'approval_window_closed',
+    requestId,
+    approvalFile,
+    approvalFileWritten: true,
+    ...(decisionCommitted ? { decisionCommitted: true, notificationPending: true } : { ledgerPendingRecovery: true }),
+    ledgerState: ledger.state,
+    message: `the approval window for tool-transfer request "${requestId}" closed before its success notification could be sent; do not renew it — ask the requester to send a fresh request`,
+  });
 }
 
 /**
@@ -422,55 +530,45 @@ async function handleApprovalDecision(
       let ttlMs: number;
       let expiresAt: number;
       let clamped: boolean;
-      let approval: ApprovalFile;
       if (plan.kind === 'recover' || plan.kind === 'replay') {
         checkedAt = plan.approval.decidedAt;
         expiresAt = plan.approval.expiresAt;
         ttlMs = expiresAt - checkedAt;
         clamped = requestedTtl !== undefined && requestedTtl > ttlMs;
-        approval = plan.approval;
       } else {
         ttlMs = plan.ttlMs;
         expiresAt = plan.expiresAt;
         clamped = plan.clamped;
-        approval = buildApprovalFile({
-          requestId,
-          decision: "approved",
-          approvedBy: me.agentKey,
-          decidedAt: checkedAt,
-          expiresAt,
-          tool: ledger.tool,
-          ...(args.note !== undefined ? { note: args.note } : {}),
-          reviewOperation: 'xc_review-v1',
-        });
       }
       const existing = plan.kind === 'recover' || plan.kind === 'replay' ? plan.approval : undefined;
+      const initialApproval = existing ?? buildApprovalFile({
+        requestId,
+        decision: "approved",
+        approvedBy: me.agentKey,
+        decidedAt: checkedAt,
+        expiresAt,
+        tool: ledger.tool,
+        ...(args.note !== undefined ? { note: args.note } : {}),
+        reviewOperation: 'xc_review-v1',
+      });
+      const operation = operationForApproval(initialApproval, ledger);
+      const approval = existing === undefined ? {
+        ...initialApproval,
+        reviewOperationId: operation.operationId,
+        reviewReceiptMessageId: operation.receiptMessageId,
+      } : initialApproval;
       const file = existing === undefined
         ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
         : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
-      await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval });
-      const next = await commitApprovalDecision(
-        stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, (l) =>
-        !isApprovalAnswered(l)
-          && (l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved")
-          ? {
-            ...l,
-            state: "approved",
-            decidedAt: checkedAt,
-            decidedBy: me.agentKey,
-            decisionSource: 'review',
-            decisionReason: args.note ?? "approved via xc_review",
-            ...(landedGateReceiptId !== undefined ? {
-              gateReceiptPendingMessageId: undefined,
-              gateReceiptMessageIds: appendGateReceiptMessageId(l, landedGateReceiptId),
-            } : {}),
-          }
-          : undefined,
+      await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, true);
+      if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, ledger, false);
+      const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, operation);
+      if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, committed.ledger, true);
+      const finished = await finishApprovalReceipt(
+        stateRoot, me.teamId, requestId, file, ledger, committed.committed, operation,
+        buildApprovalResult(requestId, "approved", me.agentKey, checkedAt, expiresAt),
       );
-      const receiptFrame = buildApprovalResult(requestId, "approved", me.agentKey, checkedAt, expiresAt);
-      const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: checkedAt });
-      await appendMailboxLocked(stateRoot, me.teamId, ledger.from, receipt);
-      await logEngineEvent(stateRoot, {
+      if (finished.audited) await logEngineEvent(stateRoot, {
         event: "tool-approval",
         teamId: me.teamId,
         requestId,
@@ -481,8 +579,8 @@ async function handleApprovalDecision(
         tool: safeToolIdentifier(ledger.tool),
         expiresAt,
         approvalFile: file,
-        ledgerState: next?.state ?? ledger.state,
-        receiptMessageId: receipt.id,
+        ledgerState: finished.ledger.state,
+        receiptMessageId: finished.receiptId,
         ...(clamped ? { approvalWindowClamped: true } : {}),
       });
       return okResult(
@@ -496,8 +594,8 @@ async function handleApprovalDecision(
           approvedBy: me.agentKey,
           expiresAt,
           approvalFile: file,
-          ledgerState: next?.state ?? ledger.state,
-          receiptMessageId: receipt.id,
+          ledgerState: finished.ledger.state,
+          receiptMessageId: finished.receiptId,
           ...(clamped ? { approvalWindowClamped: true, requestedTtlMs: requestedTtl, requestRemainingMs: ledger.expiresAt - checkedAt } : {}),
         },
       );
@@ -532,7 +630,7 @@ async function handleApprovalDecision(
     if (plan.kind === 'conflict' || plan.kind === 'closed') throw approvalPlanError(requestId, plan.reason);
     const existing = plan.kind === 'recover' || plan.kind === 'replay' ? plan.approval : undefined;
     if (existing !== undefined) decidedAt = existing.decidedAt;
-    const approval = existing ?? buildApprovalFile({
+    const initialApproval = existing ?? buildApprovalFile({
       requestId,
       decision: "denied",
       approvedBy: me.agentKey,
@@ -542,32 +640,22 @@ async function handleApprovalDecision(
       ...(args.note !== undefined ? { note: args.note } : {}),
       reviewOperation: 'xc_review-v1',
     });
+    const operation = operationForApproval(initialApproval, ledger);
+    const approval = existing === undefined ? {
+      ...initialApproval,
+      reviewOperationId: operation.operationId,
+      reviewReceiptMessageId: operation.receiptMessageId,
+    } : initialApproval;
     const file = existing === undefined
       ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
       : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
-    await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval });
-    const next = await commitApprovalDecision(
-      stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, (l) =>
-        !isApprovalAnswered(l)
-          && (l.state === "pending" || l.state === "approved" || l.state === "refused" || l.state === "denied")
-          ? {
-            ...l,
-            state: "denied",
-            decidedAt,
-            decidedBy: me.agentKey,
-            decisionSource: 'review',
-            decisionReason: args.note ?? "denied via xc_review",
-            ...(landedGateReceiptId !== undefined ? {
-              gateReceiptPendingMessageId: undefined,
-              gateReceiptMessageIds: appendGateReceiptMessageId(l, landedGateReceiptId),
-            } : {}),
-          }
-          : undefined,
-      );
-    const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, decidedAt);
-    const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: decidedAt });
-    await appendMailboxLocked(stateRoot, me.teamId, ledger.from, receipt);
-    await logEngineEvent(stateRoot, {
+    await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, true);
+    const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, operation);
+    const finished = await finishApprovalReceipt(
+      stateRoot, me.teamId, requestId, file, ledger, committed.committed, operation,
+      buildApprovalResult(requestId, "denied", me.agentKey, decidedAt),
+    );
+    if (finished.audited) await logEngineEvent(stateRoot, {
       event: "tool-approval",
       teamId: me.teamId,
       requestId,
@@ -577,8 +665,8 @@ async function handleApprovalDecision(
       to: ledger.to,
       tool: safeToolIdentifier(ledger.tool),
       approvalFile: file,
-      ledgerState: next?.state ?? ledger.state,
-      receiptMessageId: receipt.id,
+      ledgerState: finished.ledger.state,
+      receiptMessageId: finished.receiptId,
     });
     return okResult(
       `Tool-transfer request ${requestId} denied by "${me.agentKey}"; an approval_result receipt was sent to "${ledger.from}".`,
@@ -589,8 +677,8 @@ async function handleApprovalDecision(
         decision: "denied",
         approvedBy: me.agentKey,
         approvalFile: file,
-        ledgerState: next?.state ?? ledger.state,
-        receiptMessageId: receipt.id,
+        ledgerState: finished.ledger.state,
+        receiptMessageId: finished.receiptId,
       },
     );
   });

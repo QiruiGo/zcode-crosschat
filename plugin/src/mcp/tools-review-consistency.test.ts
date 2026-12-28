@@ -9,9 +9,10 @@ import { createToolRequest, readToolRequest, toolRequestFingerprint, updateToolR
 import { approvalsFile, engineLogFile, toolRequestFile } from '../core/paths.js';
 import { readJsonl } from '../core/jsonl.js';
 import * as approval from '../core/toolapproval.js';
+import * as mailbox from '../core/mailbox.js';
 import * as toolgate from '../core/toolgate.js';
 
-const ledgerIo = vi.hoisted(() => ({ fail: false, reads: 0, failAtRead: 0 }));
+const ledgerIo = vi.hoisted(() => ({ fail: false, reads: 0, failAtRead: 0, onRead: undefined as (() => void) | undefined }));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>();
   return {
@@ -22,6 +23,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
         if (ledgerIo.fail || ledgerIo.failAtRead === ledgerIo.reads) {
           throw Object.assign(new Error('ledger io failure'), { code: 'EIO' });
         }
+        ledgerIo.onRead?.();
       }
       return await (original.readFile as (path: unknown, opts: unknown) => Promise<unknown>)(file, options);
     }),
@@ -66,6 +68,7 @@ afterEach(async () => {
   ledgerIo.fail = false;
   ledgerIo.reads = 0;
   ledgerIo.failAtRead = 0;
+  ledgerIo.onRead = undefined;
   await Promise.all(clients.map((client) => client.close()));
   await rm(root, { recursive: true, force: true });
 });
@@ -116,6 +119,133 @@ async function assertApprovalEvidence(beforeApproval: string | undefined, expect
   expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(expected.receipts);
   expect(await successAudits()).toHaveLength(expected.audits);
 }
+
+describe('approval operation recovery', () => {
+  it.each(['approve', 'deny'] as const)('does not duplicate the receipt when the same %s operation repeats', async (action) => {
+    await seed();
+    const args = { action, axis: 'approval' as const, id: REQUEST, note: 'same operation' };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(first.result.isError, JSON.stringify(toolPayload(first.result))).not.toBe(true);
+    const firstId = toolPayload(first.result)['receiptMessageId'];
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+    const repeated = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(repeated.result.isError, JSON.stringify(toolPayload(repeated.result))).not.toBe(true);
+    expect(toolPayload(repeated.result)['receiptMessageId']).toBe(firstId);
+    const receipts = (await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result');
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]?.id).toBe(firstId);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('keeps the committed ledger identity when file metadata changes', async () => {
+    await seed();
+    const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 5_000 };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+    const firstId = toolPayload(first.result)['receiptMessageId'];
+    const file = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
+    await writeFile(approvalsFile(stateRoot, REQUEST), JSON.stringify({
+      ...file,
+      reviewOperationId: '11111111-1111-4111-8111-111111111111',
+      reviewReceiptMessageId: '22222222-2222-4222-8222-222222222222',
+    }));
+    const repeated = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(repeated.result.isError, JSON.stringify(toolPayload(repeated.result))).not.toBe(true);
+    expect(toolPayload(repeated.result)['receiptMessageId']).toBe(firstId);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it.each(['before', 'after'] as const)('discloses a committed decision and recovers a receipt failure %s landing', async (failurePoint) => {
+    await seed();
+    const originalAppend = mailbox.appendMailboxLocked;
+    let fail = true;
+    vi.spyOn(mailbox, 'appendMailboxLocked').mockImplementation(async (...args) => {
+      if (fail && failurePoint === 'after') await originalAppend(...args);
+      if (fail) {
+        fail = false;
+        throw new Error('receipt storage unavailable');
+      }
+      return await originalAppend(...args);
+    });
+    const args = { action: 'approve' as const, axis: 'approval' as const, id: REQUEST, ttlMs: 5_000 };
+    const first = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(first.result.isError).toBe(true);
+    expect(toolPayload(first.result)).toMatchObject({ error: 'approval_notification_pending', decisionCommitted: true, notificationPending: true });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', reviewOperation: { receiptConfirmed: false } });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result'))
+      .toHaveLength(failurePoint === 'after' ? 1 : 0);
+    expect(await successAudits()).toEqual([]);
+
+    vi.mocked(Date.now).mockReturnValue(NOW + 500);
+    const recovered = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', reviewOperation: { receiptConfirmed: true } });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(1);
+    expect(await successAudits()).toHaveLength(1);
+  });
+
+  it('rechecks approval expiry after the final file verification and does not send a success receipt', async () => {
+    await seed();
+    const originalRead = approval.readApprovalFile;
+    let approvalReads = 0;
+    vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...args) => {
+      approvalReads += 1;
+      if (approvalReads === 3) vi.mocked(Date.now).mockReturnValue(NOW + 1_001);
+      return await originalRead(...args);
+    });
+    const response = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 1_000,
+    });
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ error: 'approval_window_closed', approvalFileWritten: true, ledgerPendingRecovery: true });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'pending' });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+
+  it('discloses the written file when post-write verification is unreadable', async () => {
+    await seed();
+    const originalRead = approval.readApprovalFile;
+    let approvalReads = 0;
+    vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...args) => {
+      approvalReads += 1;
+      if (approvalReads === 3) return { status: 'unreadable', reason: 'approval file unreadable' };
+      return await originalRead(...args);
+    });
+    const response = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 1_000,
+    });
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'approval_file_conflict', approvalFileWritten: true, ledgerPendingRecovery: true,
+    });
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'pending' });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+
+  it('does not send a success receipt when the ledger read crosses the approval deadline', async () => {
+    await seed();
+    const originalRead = approval.readApprovalFile;
+    let approvalReads = 0;
+    vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...args) => {
+      approvalReads += 1;
+      const result = await originalRead(...args);
+      if (approvalReads === 3) {
+        ledgerIo.reads = 0;
+        ledgerIo.onRead = () => vi.mocked(Date.now).mockReturnValue(NOW + 1_001);
+      }
+      return result;
+    });
+    const response = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 1_000,
+    });
+    expect(ledgerIo.reads).toBeGreaterThanOrEqual(1);
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({ error: 'approval_window_closed', decisionCommitted: true, notificationPending: true });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+});
 
 describe('approval decision matrix', () => {
   it.each([
@@ -449,13 +579,16 @@ describe('approval commit consistency', () => {
       ledgerIo.fail = false;
     }
     expect(toolPayload(half.result)).toMatchObject({ error: 'approval_half_committed' });
+    const halfFile = JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')) as Record<string, unknown>;
+    expect(halfFile['reviewOperationId']).toEqual(expect.any(String));
+    expect(halfFile['reviewReceiptMessageId']).toEqual(expect.any(String));
     vi.mocked(Date.now).mockReturnValue(NOW + 500);
 
     const recovered = await callToolWithWire(clients[2]!, 'xc_review', {
       action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 1_000, note: 'original',
     });
     expect(recovered.result.isError, JSON.stringify(toolPayload(recovered.result))).not.toBe(true);
-    expect(toolPayload(recovered.result)).toMatchObject({ expiresAt: NOW + 1_000 });
+    expect(toolPayload(recovered.result)).toMatchObject({ expiresAt: NOW + 1_000, receiptMessageId: halfFile['reviewReceiptMessageId'] });
     expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', decidedAt: NOW, decisionReason: 'original' });
     expect(JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8'))).toMatchObject({ decidedAt: NOW, expiresAt: NOW + 1_000 });
     const receipts = (await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result');

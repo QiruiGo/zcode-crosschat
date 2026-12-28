@@ -18,6 +18,7 @@ import {
   appendGateReceiptMessageId,
   TOOL_APPROVAL_KEEP_MS,
   cleanupToolArtifacts,
+  commitToolRequest,
   createToolRequest,
   expireToolRequests,
   isGatePassState,
@@ -58,6 +59,33 @@ function ledger(overrides: Partial<ToolRequestLedger> = {}): ToolRequestLedger {
     ...overrides,
   };
 }
+
+describe('conditional tool request commits', () => {
+  it('reports committed, unchanged, missing, unreadable, and conflict from actual migration results', async () => {
+    expect(await commitToolRequest(stateRoot, 'r-001', {}, (l) => ({ ...l, state: 'approved' })))
+      .toMatchObject({ status: 'missing' });
+    await createToolRequest(stateRoot, ledger({ requestMessageId: 'm1', requestFingerprint: 'f1', gateReceiptPendingMessageId: 'g1' }));
+    expect(await commitToolRequest(stateRoot, 'r-001', {
+      requestBinding: { requestMessageId: 'm1', requestFingerprint: 'f1' },
+      allowedStates: ['pending'], expected: { gateReceiptPendingMessageId: 'g1' },
+    }, (l) => ({ ...l, state: 'approved' }))).toMatchObject({ status: 'committed', ledger: { state: 'approved' } });
+    expect(await commitToolRequest(stateRoot, 'r-001', { allowedStates: ['pending'] }, (l) => ({ ...l, state: 'denied' })))
+      .toMatchObject({ status: 'conflict', ledger: { state: 'approved' } });
+    expect(await commitToolRequest(stateRoot, 'r-001', {}, () => undefined))
+      .toMatchObject({ status: 'unchanged', ledger: { state: 'approved' } });
+    expect(await commitToolRequest(stateRoot, 'r-001', { requestBinding: { requestMessageId: 'other' } }, (l) => l))
+      .toMatchObject({ status: 'conflict' });
+    writeFileSync(toolRequestFile(stateRoot, 'r-001'), '{broken');
+    expect(await commitToolRequest(stateRoot, 'r-001', {}, (l) => l))
+      .toMatchObject({ status: 'unreadable', reason: 'unparseable-json' });
+  });
+
+  it('never returns the old same-state ledger as a successful mutation', async () => {
+    await createToolRequest(stateRoot, ledger({ state: 'approved' }));
+    expect(await commitToolRequest(stateRoot, 'r-001', { allowedStates: ['approved'] }, (l) => l))
+      .toMatchObject({ status: 'unchanged', ledger: { state: 'approved' } });
+  });
+});
 
 describe('gate receipt collection', () => {
   it('appends distinct receipts, deduplicates by value, and keeps only the latest 16', () => {

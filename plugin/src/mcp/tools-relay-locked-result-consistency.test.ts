@@ -334,7 +334,7 @@ describe('locked result recipient and consistency', () => {
     const team = (await readTeam(stateRoot, 'default'))!;
     team.leadKey = 'c';
     await writeTeam(stateRoot, team);
-    vi.spyOn(ledgerModule, 'updateToolRequest').mockRejectedValueOnce(new Error('ledger write failed'));
+    vi.spyOn(ledgerModule, 'commitToolRequest').mockRejectedValueOnce(new Error('ledger write failed'));
     const response = await callToolWithWire(c, 'xc_review', { action: 'approve', axis: 'approval', id: REQUEST });
     expect(response.result.isError).toBe(true);
     expect(JSON.parse(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8'))).toMatchObject({ decision: 'approved', approvedBy: 'c' });

@@ -123,8 +123,12 @@ describe('toolapproval v0.7: 读取三态', () => {
       status: 'ok', approval: { reviewOperation: 'xc_review-v1' },
     });
     await writeRaw(JSON.stringify({ ...approval(), reviewOperation: 'unknown-track' }));
-    expect(await readApprovalFile(stateRoot, 'r-001')).toMatchObject({
+    expect(await readApprovalFile(stateRoot, request.requestId)).toMatchObject({
       status: 'malformed', reason: 'approval file malformed (invalid fields: reviewOperation must be "xc_review-v1" when present)',
+    });
+    await writeRaw(JSON.stringify({ ...approval(), reviewOperationId: 'not-a-uuid' }));
+    expect(await readApprovalFile(stateRoot, request.requestId)).toMatchObject({
+      status: 'malformed', reason: 'approval file malformed (invalid fields: reviewOperationId must be a UUID)',
     });
   });
 

@@ -50,6 +50,9 @@ export interface ApprovalFile {
   note?: string;
   /** Durable tool-track operation marker; recovery adopts this file's original deadline. */
   reviewOperation?: 'xc_review-v1';
+  /** Stable tool-track operation and preallocated receipt identities for crash recovery. */
+  reviewOperationId?: string;
+  reviewReceiptMessageId?: string;
 }
 
 /** 审批文件读取结果（missing/malformed/ok/unreadable；malformed 含不可解析与形状不符）。 */
@@ -98,6 +101,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * 审批文件字段清单（缺字段/类型不符逐项列出，供诊断分流；顺序固定便于测试断言）。
  * `decision` 只接受 'approved'|'denied'；`requestId` 与文件名的一致性在调用方判。
  */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const APPROVAL_FIELDS: ReadonlyArray<{ key: string; ok: (v: unknown) => boolean; want: string }> = [
   { key: 'requestId', ok: (v) => typeof v === 'string' && v !== '', want: 'non-empty string' },
   { key: 'decision', ok: (v) => v === 'approved' || v === 'denied', want: '"approved" | "denied"' },
@@ -106,6 +110,8 @@ const APPROVAL_FIELDS: ReadonlyArray<{ key: string; ok: (v: unknown) => boolean;
   { key: 'expiresAt', ok: (v) => typeof v === 'number' && Number.isFinite(v), want: 'number' },
   { key: 'tool', ok: isSafeToolIdentifier, want: 'a safe single tool identifier' },
   { key: 'reviewOperation', ok: (v) => v === undefined || v === 'xc_review-v1', want: '"xc_review-v1" when present' },
+  { key: 'reviewOperationId', ok: (v) => typeof v === 'string' && UUID_RE.test(v), want: 'a UUID' },
+  { key: 'reviewReceiptMessageId', ok: (v) => typeof v === 'string' && UUID_RE.test(v), want: 'a UUID' },
 ];
 
 function invalidApprovalFields(value: Record<string, unknown>): string[] {
@@ -113,6 +119,7 @@ function invalidApprovalFields(value: Record<string, unknown>): string[] {
   for (const f of APPROVAL_FIELDS) {
     const v = value[f.key];
     if (f.key === 'reviewOperation' && v === undefined) continue;
+    if ((f.key === 'reviewOperationId' || f.key === 'reviewReceiptMessageId') && v === undefined) continue;
     if (v === undefined) bad.push(`${f.key} missing`);
     else if (!f.ok(v)) bad.push(`${f.key} must be ${f.want}`);
   }
@@ -297,6 +304,8 @@ export function buildApprovalFile(params: {
   tool: string;
   note?: string;
   reviewOperation?: 'xc_review-v1';
+  reviewOperationId?: string;
+  reviewReceiptMessageId?: string;
 }): ApprovalFile {
   return {
     requestId: params.requestId,
@@ -307,5 +316,7 @@ export function buildApprovalFile(params: {
     tool: params.tool,
     ...(params.note !== undefined ? { note: params.note } : {}),
     ...(params.reviewOperation !== undefined ? { reviewOperation: params.reviewOperation } : {}),
+    ...(params.reviewOperationId !== undefined ? { reviewOperationId: params.reviewOperationId } : {}),
+    ...(params.reviewReceiptMessageId !== undefined ? { reviewReceiptMessageId: params.reviewReceiptMessageId } : {}),
   };
 }

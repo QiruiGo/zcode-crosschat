@@ -61,6 +61,17 @@ export function isGatePassState(state: ToolRequestState): boolean {
   return state === 'approved' || state === 'executed' || state === 'error';
 }
 
+export interface ToolReviewOperation {
+  operationId: string;
+  receiptMessageId: string;
+  decision: 'approved' | 'denied';
+  approvedBy: string;
+  decidedAt: number;
+  expiresAt: number;
+  note?: string;
+  receiptConfirmed: boolean;
+}
+
 export interface ToolRequestLedger {
   requestId: string;
   /** 请求方（B）。 */
@@ -105,6 +116,8 @@ export interface ToolRequestLedger {
   resultMessageId?: string;
   /** 引擎门/清扫器写的拒绝回执号集合；不是执行方答案，不参与已回答判定。 */
   gateReceiptMessageIds?: string[];
+  /** Current tool-track decision identity and its durable receipt delivery fact. */
+  reviewOperation?: ToolReviewOperation;
 }
 
 /** 规范化 JSON 的请求摘要：对象键排序，数组顺序保留。 */
@@ -130,6 +143,21 @@ export function appendGateReceiptMessageId(ledger: ToolRequestLedger, messageId:
   return (current.includes(messageId) ? current : [...current, messageId]).slice(-16);
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isReviewOperation(value: unknown): value is ToolReviewOperation {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const operation = value as Record<string, unknown>;
+  return typeof operation['operationId'] === 'string' && UUID_RE.test(operation['operationId'])
+    && typeof operation['receiptMessageId'] === 'string' && UUID_RE.test(operation['receiptMessageId'])
+    && (operation['decision'] === 'approved' || operation['decision'] === 'denied')
+    && typeof operation['approvedBy'] === 'string'
+    && typeof operation['decidedAt'] === 'number' && Number.isFinite(operation['decidedAt'])
+    && typeof operation['expiresAt'] === 'number' && Number.isFinite(operation['expiresAt'])
+    && (operation['note'] === undefined || typeof operation['note'] === 'string')
+    && typeof operation['receiptConfirmed'] === 'boolean';
+}
+
 function isLedgerShape(value: unknown): value is ToolRequestLedger {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
@@ -144,7 +172,8 @@ function isLedgerShape(value: unknown): value is ToolRequestLedger {
     && typeof v['createdAt'] === 'number'
     && typeof v['expiresAt'] === 'number'
     && (v['decidedAt'] === undefined
-      || (typeof v['decidedAt'] === 'number' && Number.isFinite(v['decidedAt'])));
+      || (typeof v['decidedAt'] === 'number' && Number.isFinite(v['decidedAt'])))
+    && (v['reviewOperation'] === undefined || isReviewOperation(v['reviewOperation']));
 }
 
 export interface ToolRequestReadOptions {
@@ -286,6 +315,53 @@ export class ToolRequestUpdateUnavailableError extends Error {
     super(`tool request ledger update unavailable: ${reason}`);
     this.name = 'ToolRequestUpdateUnavailableError';
   }
+}
+
+export interface ToolRequestCommitCondition {
+  requestBinding?: { requestMessageId?: string; requestFingerprint?: string };
+  allowedStates?: readonly ToolRequestState[];
+  expected?: Partial<Pick<ToolRequestLedger,
+    'state' | 'decidedAt' | 'decidedBy' | 'decisionSource' | 'gateReceiptPendingMessageId' | 'reviewOperation'>>;
+}
+
+export type ToolRequestCommitResult =
+  | { status: 'committed'; ledger: ToolRequestLedger }
+  | { status: 'unchanged'; ledger: ToolRequestLedger }
+  | { status: 'missing' }
+  | { status: 'unreadable'; reason: ToolRequestUnreadable }
+  | { status: 'conflict'; ledger: ToolRequestLedger };
+
+function matchesCommitCondition(ledger: ToolRequestLedger, condition: ToolRequestCommitCondition): boolean {
+  if (condition.requestBinding !== undefined
+    && (ledger.requestMessageId !== condition.requestBinding.requestMessageId
+      || ledger.requestFingerprint !== condition.requestBinding.requestFingerprint)) return false;
+  if (condition.allowedStates !== undefined && !condition.allowedStates.includes(ledger.state)) return false;
+  if (condition.expected !== undefined) {
+    for (const key of Object.keys(condition.expected) as Array<keyof ToolRequestCommitCondition['expected']>) {
+      if (JSON.stringify(ledger[key]) !== JSON.stringify(condition.expected[key])) return false;
+    }
+  }
+  return true;
+}
+
+/** Commit only when the complete read-side condition still holds; report the actual migration outcome. */
+export async function commitToolRequest(
+  stateRoot: string,
+  requestId: string,
+  condition: ToolRequestCommitCondition,
+  mutate: (ledger: ToolRequestLedger) => ToolRequestLedger | undefined,
+): Promise<ToolRequestCommitResult> {
+  const current = await readToolRequestStatus(stateRoot, requestId);
+  if (current.unreadable !== undefined) {
+    await logEngineEvent(stateRoot, { event: 'tool-ledger-unreadable', requestId, reason: current.unreadable });
+    return { status: 'unreadable', reason: current.unreadable };
+  }
+  if (current.ledger === undefined) return { status: 'missing' };
+  if (!matchesCommitCondition(current.ledger, condition)) return { status: 'conflict', ledger: current.ledger };
+  const next = mutate(current.ledger);
+  if (next === undefined || next === current.ledger) return { status: 'unchanged', ledger: current.ledger };
+  await writeFileAtomic(toolRequestFile(stateRoot, requestId), JSON.stringify(next, null, 2));
+  return { status: 'committed', ledger: next };
 }
 
 /**
