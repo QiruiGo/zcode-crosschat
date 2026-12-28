@@ -684,8 +684,8 @@ describe('v0.10.13 provider reason classification', () => {
     const request = wakeRequest(JSON.stringify({ error: `HTTP 503 Service Unavailable at ${privatePath}` }) + '\n', () => {});
     request.pidAliveProbe = () => false;
     const prompts: string[] = [];
-    const spawn = request.spawn!;
-    request.spawn = (opts) => { prompts.push(opts.prompt); return spawn(opts); };
+    const realSpawn = request.spawn!;
+    request.spawn = (opts) => { prompts.push(opts.prompt); return realSpawn(opts); };
     await attemptWake(request);
     expect(await waitUntil(async () => (await readMailbox(root, 'default', 'lead')).length === 1
       && events('wake-failed').length === 1)).toBe(true);
