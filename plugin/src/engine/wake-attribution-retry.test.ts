@@ -859,6 +859,19 @@ async function steerPromptFailure(): Promise<{ result: Awaited<ReturnType<typeof
 }
 
 describe('final signing revalidation', () => {
+  it('does not cancel an unrelated ordinary ticket when no old turn is terminated', async () => {
+    const id = await seed();
+    const other = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'c', sid: 'sid-c', now: Date.now(),
+    });
+    const captured: SpawnResumeOptions[] = [];
+    const result = await attemptWake(req(id, spawnLog(captured, 'host accepted')));
+    expect(result.delivered).toBe('wake');
+    expect(captured).toHaveLength(1);
+    expect((await readWakeNonce(root, other.token))?.cancelledAt).toBeUndefined();
+    expect((await readWakeNonce(root, other.token))?.used).toBeUndefined();
+  });
+
   it.each(['delete', 'corrupt', 'rebind'] as const)('refuses destructive preemption after the signed nonce is %s', async (fault) => {
     const id = await seed();
     const team = (await readTeam(root, 'default'))!;

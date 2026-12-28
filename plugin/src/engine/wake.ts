@@ -191,7 +191,6 @@ import { readTeam, leadKeyOf, orderedExecutingTasks, readTeamObservation } from 
 import { memberAllowsWake, memberSnapshotOf, readMemberSnapshot, sameMemberSupply, type MemberSnapshot } from "../core/member-snapshot";
 import {
   adoptByPpidEnabledFromEnv,
-  consumeWakeNonce,
   voidWakeNonce,
   voidWakeNonceUnderLock,
   createWakeNonce,
@@ -5860,11 +5859,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 唤醒/重试（findLiveInflightWakeNonce 只认「有 start 证据且无 exit 尾行」的票据；
     // 强杀可能导致 exit 尾行缺失，见 wakeTicketHasLiveEvidence 的边界声明）。
     if (inflight !== undefined) {
-      try {
-        await consumeWakeNonce(stateRoot, inflight.token, { teamId: req.teamId, agentKey: toKey, sid: inflight.nonce.sid }, now);
-      } catch {
-        /* 尽力而为 */
-      }
+      await voidWakeNonce(stateRoot, inflight.token, {
+        teamId: inflight.nonce.teamId, agentKey: inflight.nonce.agentKey, sid: inflight.nonce.sid,
+      }, now).catch(() => undefined);
     }
   }
 
@@ -6430,13 +6427,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         return false;
       }
       if (candidate !== undefined) {
-        try {
-          await consumeWakeNonce(stateRoot, candidate.token, {
-            teamId: req.teamId, agentKey: toKey, sid: candidate.nonce.sid,
-          }, at);
-        } catch {
-          /* 尽力而为 */
-        }
+        await voidWakeNonce(stateRoot, candidate.token, {
+          teamId: candidate.nonce.teamId, agentKey: candidate.nonce.agentKey, sid: candidate.nonce.sid,
+        }, at).catch(() => undefined);
       }
       return true;
     };

@@ -2,7 +2,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +11,10 @@ import type { ToolDeps } from '../mcp/core.js';
 import { createMemberToolCore } from '../mcp/tools-team.js';
 import { identityStore } from '../mcp/identity.js';
 import { resetPeerServicesForTests } from '../mcp/peer-services.js';
-import { consumeWakeTicketForSession, createWakeNonce, readNames, readSession, readWakeNonce, voidWakeNonce, writeNames, writeSession } from '../core/registry.js';
+import { consumeWakeTicketForSession, createWakeNonce, readNames, readSession, readWakeNonce, restoreWakeNonce, voidWakeNonce, writeNames, writeSession } from '../core/registry.js';
+import { appendMailbox, createMessage } from '../core/mailbox.js';
+import { wakeLifecycleFile } from '../core/paths.js';
+import { attemptWake, wakeNonceDigest, type WakeRequest } from '../engine/wake.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { readPeerBaseRecord, writePeerBaseRecord } from '../core/peerdir.js';
 import { withTeamLock } from '../core/lock.js';
@@ -195,6 +198,59 @@ function expectBindingSnapshotUnchanged(before: Awaited<ReturnType<typeof bindin
 }
 
 describe('SessionStart ticket authorization', () => {
+  it('does not revive an old ticket claimed during steer termination waiting', async () => {
+    const stateRoot = await seed({ sessionId: 'sid-current' });
+    const team = (await readTeam(stateRoot, 'default'))!;
+    team.members[0]!.identity = 'engine';
+    await writeTeam(stateRoot, team);
+    const now = Date.now();
+    const oldTicket = await createWakeNonce(stateRoot, {
+      teamId: 'default', agentKey: 'm', sid: 'sid-current', now,
+      issuedToSid: 'sid-current', name: 'm',
+    });
+    const lifecycle = wakeLifecycleFile(stateRoot, 'm', now);
+    await mkdir(dirname(lifecycle), { recursive: true });
+    await writeFile(lifecycle, JSON.stringify({
+      event: 'wake-child-start', nonce: wakeNonceDigest(oldTicket.token),
+    }) + '\n');
+    await writeSession(stateRoot, {
+      sessionId: 'sid-current', cwd: root, startedAt: now, lastSeen: now,
+      boundName: 'm', liveness: 'running', livenessTs: now, pid: 5252,
+    });
+    const message = createMessage('lead', 'm', 'correction');
+    await appendMailbox(stateRoot, 'default', 'm', message);
+    const livePids = new Set([5252]);
+    let releaseSleep!: () => void;
+    const sleeping = new Promise<void>((resolve) => { releaseSleep = resolve; });
+    let signalSleeping!: () => void;
+    const enteredSleep = new Promise<void>((resolve) => { signalSleeping = resolve; });
+    const request: WakeRequest = {
+      stateRoot, teamId: 'default', toAgentKey: 'm', toSessionId: 'sid-current', workspace: root,
+      reason: 'steer', receiptIds: [message.id], ticket: message.content,
+      env: { XC_WAKE_ENABLED: 'true', XC_MEM_WAKE_GATE: 'off' },
+      cfg: { zcodeExe: 'z.exe', zcodeCjs: 'z.cjs' }, watchWindowMs: 0, lifecycleWindowMs: 100,
+      steer: { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {
+        signalSleeping();
+        await sleeping;
+        livePids.delete(5252);
+      } },
+      pidAliveProbe: (pid) => livePids.has(pid),
+      spawn: () => ({ pid: 4242, logFile: join(root, 'unused.log') }),
+    };
+    const waking = attemptWake(request);
+    await enteredSleep;
+    // Exact SessionStart claim boundary, before its binding lock and possible rollback.
+    const claimed = await consumeWakeTicketForSession(stateRoot, { sid: 'sid-current' });
+    expect(claimed?.token).toBe(oldTicket.token);
+    expect(claimed?.nonce).toMatchObject({ used: true, claimId: expect.any(String) });
+    releaseSleep();
+    const result = await waking;
+    expect(result.delivered).toBe('wake');
+    expect(await readWakeNonce(stateRoot, oldTicket.token)).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(await restoreWakeNonce(stateRoot, claimed!)).toBe(false);
+    expect((await consumeWakeTicketForSession(stateRoot, { sid: 'sid-current' }))?.token).not.toBe(oldTicket.token);
+  });
+
   it('projects rollback write failures without leaking the ticket path', async () => {
     const stateRoot = await seed({ sessionId: 'sid-current' });
     const ticket = await createWakeNonce(stateRoot, {
