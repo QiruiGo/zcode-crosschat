@@ -32,7 +32,7 @@ import { compactReceiptContent, groupMailByThread, normalizeThreadKey, threadKey
 // xc_overview 成员行同源（memberLivenessView 现场派生 pid 证据，V094-13 单一派生点）。
 import { memberLivenessView } from "../core/liveness.js";
 import { readSession } from "../core/registry.js";
-import { memberState, SWEEPABLE_TASK_STATUSES } from "../core/types.js";
+import { isStatusRenderableTeamMessage, memberState, SWEEPABLE_TASK_STATUSES } from "../core/types.js";
 import { lastProgressTs, stallThresholdMs, stalledTasks } from "../core/stall.js";
 import { staleThresholdMsFromEnv } from "./task-edges.js";
 import { capacityCacheFile, judgeCapacity, sampleCapacityReadOnly } from "../core/capacity.js";
@@ -699,7 +699,9 @@ export async function findMessageStatus(
       diagnostics.malformedLines += box.malformed.length;
       diagnostics.rejectedFrames += box.rejected.length;
     }
-    const hit = box.messages.find((m) => m.id === messageId);
+    const renderable = box.messages.filter(isStatusRenderableTeamMessage);
+    if (diagnostics !== undefined) diagnostics.malformedLines += box.messages.length - renderable.length;
+    const hit = renderable.find((m) => m.id === messageId);
     if (hit !== undefined) {
       const refusalEvidence = isDeliveryRefusedReceipt(hit)
         ? await refusalReceiptEvidence(stateRoot, teamId, messageId)

@@ -398,6 +398,33 @@ describe("held 队列（.held.jsonl）", () => {
     expect(existsSync(join(dir, "logs", "engine.jsonl"))).toBe(false);
   });
 
+  it.each(["accept", "discard"] as const)("%s 只移除目标行，原样保留越界时间行与坏行", async (action) => {
+    const h1 = createMessage("a", "b", "selected");
+    const h2 = { ...createMessage("a", "b", "retained despite invalid timestamp"), ts: 8640000000000001 };
+    const h3 = createMessage("a", "b", "also retained");
+    const file = heldInboxFile(dir, "default", "b");
+    mkdirSync(join(dir, "teams", "default", "inbox"), { recursive: true });
+    const h2Line = JSON.stringify(h2);
+    writeFileSync(file, [JSON.stringify(h1), h2Line, JSON.stringify(h3), "{broken"].join("\n") + "\n", "utf8");
+
+    const result = action === "accept"
+      ? await acceptHeldMessages(dir, "default", "b", [h1.id], 1234)
+      : await discardHeldMessages(dir, "default", "b", [h1.id]);
+    expect(result.map((m) => m.id)).toEqual([h1.id]);
+    const lines = readFileSync(file, "utf8").split("\n");
+    expect(lines).toContain(h2Line);
+    expect(lines).toContain(JSON.stringify(h3));
+    expect(lines).toContain("{broken");
+    const quiet = await readHeldMessagesQuiet(dir, "default", "b");
+    expect(quiet.messages.map((m) => m.id)).toEqual([h3.id]);
+    expect(quiet.malformed.map((line) => line.lineNo)).toEqual([1, 3]);
+    if (action === "accept") {
+      expect(readFileSync(join(dir, "teams", "default", "inbox", "b.jsonl"), "utf8")).toContain(h1.id);
+    } else {
+      expect(existsSync(join(dir, "teams", "default", "inbox", "b.jsonl"))).toBe(false);
+    }
+  });
+
   it("损坏行容错（跳过 + 审计）；ids 未命中 → 空操作", async () => {
     await appendHeldMessage(dir, "default", "b", createMessage("a", "b", "ok"));
     const file = heldInboxFile(dir, "default", "b");

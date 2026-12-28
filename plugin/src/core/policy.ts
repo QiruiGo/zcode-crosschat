@@ -37,7 +37,7 @@ import { appendJsonl, readJsonl, type MalformedLine } from './jsonl.js';
 import { appendMailboxLocked, readMailboxStrict } from './mailbox.js';
 import { logEngineEvent, type EngineEvent } from './log.js';
 import { sanitizeKey } from './sanitize.js';
-import { isRecord, isTeamMessage, type TeamMessage } from './types.js';
+import { isRecord, isStatusRenderableTeamMessage, type TeamMessage } from './types.js';
 
 /** Inbound policy modes (CC crossSessionInbound; §7.4-I4). */
 export type InboundMode = 'accept' | 'hold' | 'refuse';
@@ -304,10 +304,7 @@ export async function readHeldMessagesQuiet(
   const malformed: MalformedLine[] = [];
   const messages = await readJsonl<TeamMessage>(
     file,
-    // Held status rows must also be renderable as dates; keep the shared
-    // mailbox validator's timestamp semantics unchanged.
-    (value): value is TeamMessage =>
-      isTeamMessage(value) && Number.isFinite(value.ts) && Math.abs(value.ts) <= 8.64e15,
+    (value): value is TeamMessage => isStatusRenderableTeamMessage(value),
     (line) => malformed.push(line),
   );
   return { messages, malformed };
@@ -382,7 +379,7 @@ export async function discardHeldMessages(
   return selected;
 }
 
-/** Rewrite the held file keeping only messages matching keep (atomic write). */
+/** Rewrite raw held lines, removing only renderable messages rejected by keep (atomic write). */
 async function rewriteHeldFile(
   stateRoot: string,
   teamId: string,
@@ -390,10 +387,26 @@ async function rewriteHeldFile(
   keep: (message: TeamMessage) => boolean,
 ): Promise<void> {
   const file = heldInboxFile(stateRoot, teamId, agentKey);
-  const held = await readHeldMessages(stateRoot, teamId, agentKey);
-  const kept = held.filter(keep);
-  await mkdir(dirname(file), { recursive: true });
-  if (kept.length === 0) {
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  // Never feed the observational filter's output back to disk: malformed or
+  // non-renderable rows must survive a targeted accept/discard verbatim.
+  const kept = raw.split('\n').filter((rawLine) => {
+    const line = stripLeadingBom(rawLine);
+    if (line.trim() === '') return true;
+    try {
+      const value: unknown = JSON.parse(line);
+      return !isStatusRenderableTeamMessage(value) || keep(value);
+    } catch {
+      return true;
+    }
+  });
+  if (kept.every((line) => line.trim() === '')) {
     // 空队列直接删除文件：主邮箱/钩子路径从未见过它，删除无副作用。
     try {
       await unlink(file);
@@ -402,5 +415,6 @@ async function rewriteHeldFile(
     }
     return;
   }
-  await writeFileAtomic(file, kept.map((m) => JSON.stringify(m)).join('\n') + '\n');
+  await mkdir(dirname(file), { recursive: true });
+  await writeFileAtomic(file, kept.join('\n'));
 }

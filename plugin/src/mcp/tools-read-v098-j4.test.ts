@@ -328,6 +328,48 @@ describe("v0.9.8 J4：一行消息状态（发送方视角，与 mailbox 真值�
     }
   });
 
+  it.each(["deliveredAt", "consumedAt", "readAt", "discardedAt", "deliveryClaimedAt"] as const)(
+    "statusOnly treats an out-of-range held %s stamp as malformed without throwing",
+    async (stamp) => {
+      const invalid = { ...createMessage("alice", "bob", "invalid optional stamp"), [stamp]: 8640000000000001 };
+      await appendFile(
+        join(stateRoot, "teams", "default", "inbox", "bob.held.jsonl"),
+        `${JSON.stringify(invalid)}\n`,
+      );
+
+      const observed = await status("conn-alice", invalid.id);
+      expect(observed.isError).toBe(false);
+      expect(observed.payload).toMatchObject({ status: "unknown", mailboxMalformedLines: 1 });
+      expect(observed.text).not.toContain("Invalid time value");
+      await expect(readFile(engineLogFile(stateRoot), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
+
+  it("statusOnly treats an out-of-range main mailbox stamp as malformed without throwing", async () => {
+    const invalid = { ...createMessage("alice", "bob", "invalid mailbox stamp"), deliveredAt: 8640000000000001 };
+    await appendMailbox(stateRoot, "default", "bob", invalid);
+
+    const observed = await status("conn-alice", invalid.id);
+    expect(observed.isError).toBe(false);
+    expect(observed.payload).toMatchObject({ status: "unknown", mailboxMalformedLines: 1 });
+    expect(observed.text).not.toContain("Invalid time value");
+  });
+
+  it("statusOnly renders valid optional held stamps normally", async () => {
+    const held = {
+      ...createMessage("alice", "bob", "valid optional stamps"),
+      deliveredAt: 2000, consumedAt: 3000, readAt: 4000, discardedAt: 5000, deliveryClaimedAt: 1000,
+    };
+    await appendHeldMessage(stateRoot, "default", "bob", held);
+
+    const observed = await status("conn-alice", held.id);
+    expect(observed.isError).toBe(false);
+    expect(observed.payload).toMatchObject({ status: "held", location: "held:bob" });
+    for (const stamp of ["deliveryClaimedAt", "deliveredAt", "consumedAt", "readAt", "discardedAt"] as const) {
+      expect(observed.text).toContain(`${stamp}=${new Date(held[stamp]!).toISOString()}`);
+    }
+  });
+
   it("statusOnly uses a valid team backup without preserving or auditing corruption", async () => {
     const id = await send();
     await writeFile(join(stateRoot, "teams", "default", "team.json"), "fixture damaged team\n");

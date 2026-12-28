@@ -697,6 +697,19 @@ function optionalFinite(value: unknown): number | undefined {
 // Message validation (JSONL read side, port of state.js:1075-1092 + null tolerance)
 // ---------------------------------------------------------------------------
 
+/** True only for finite timestamps that Date can render as ISO strings. */
+export function isStatusTimeStamp(value: unknown): value is number {
+  return isFiniteNumber(value) && Math.abs(value) <= 8.64e15;
+}
+
+/** Held/status observation requires every timestamp shown in a status row to be renderable. */
+export function isStatusRenderableTeamMessage(value: unknown): value is TeamMessage {
+  if (!isTeamMessage(value)) return false;
+  return isStatusTimeStamp(value.ts)
+    && [value.deliveryClaimedAt, value.deliveredAt, value.consumedAt, value.readAt, value.discardedAt]
+      .every((stamp) => stamp === undefined || isStatusTimeStamp(stamp));
+}
+
 /** Shape-check one parsed mailbox line so rendering cannot crash on `{}`/`null`. */
 export function isTeamMessage(value: unknown): value is TeamMessage {
   if (!isRecord(value)) return false;
