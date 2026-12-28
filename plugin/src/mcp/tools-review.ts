@@ -246,14 +246,17 @@ function approvalNotificationPending(requestId: string, approvalFile: string, le
   });
 }
 
+function operationMatchesApproval(operation: ToolReviewOperation, approval: ApprovalFile): boolean {
+  return operation.decision === approval.decision
+    && operation.approvedBy === approval.approvedBy
+    && operation.decidedAt === approval.decidedAt
+    && operation.expiresAt === approval.expiresAt
+    && operation.note === approval.note;
+}
+
 function operationForApproval(approval: ApprovalFile, ledger: ToolRequestLedger): ToolReviewOperation {
   const existing = ledger.reviewOperation;
-  const matchesLedger = existing !== undefined
-    && existing.decision === approval.decision
-    && existing.approvedBy === approval.approvedBy
-    && existing.decidedAt === approval.decidedAt
-    && existing.expiresAt === approval.expiresAt
-    && existing.note === approval.note;
+  const matchesLedger = existing !== undefined && operationMatchesApproval(existing, approval);
   return {
     operationId: matchesLedger ? existing.operationId : approval.reviewOperationId ?? randomUUID(),
     receiptMessageId: matchesLedger ? existing.receiptMessageId : approval.reviewReceiptMessageId ?? randomUUID(),
@@ -306,11 +309,11 @@ async function commitApprovalDecision(
     };
   }).catch(() => ({ status: 'unreadable' as const, reason: 'read-failed' as const }));
   if (result.status === 'unreadable' || result.status === 'missing' || result.status === 'conflict') {
-    throw approvalHalfCommit(requestId, approvalFile, previous);
+    throw approvalHalfCommit(requestId, approvalFile, result.status === 'conflict' ? result.ledger : previous);
   }
   const receiptMigrated = landedGateReceiptId === undefined
     || (result.ledger.gateReceiptPendingMessageId === undefined && result.ledger.gateReceiptMessageIds?.includes(landedGateReceiptId) === true);
-  if (!receiptMigrated) throw approvalHalfCommit(requestId, approvalFile, previous);
+  if (!receiptMigrated) throw approvalHalfCommit(requestId, approvalFile, result.ledger);
   return { ledger: result.ledger, committed: result.status === 'committed' };
 }
 
@@ -323,6 +326,7 @@ async function finishApprovalReceipt(
   committed: boolean,
   operation: ToolReviewOperation,
   frame: ReturnType<typeof buildApprovalResult>,
+  allowClosedWindow = false,
 ): Promise<{ ledger: ToolRequestLedger; receiptId: string; audited: boolean }> {
   const alreadyConfirmed = previous.reviewOperation?.operationId === operation.operationId && previous.reviewOperation.receiptConfirmed;
   if (alreadyConfirmed) return { ledger: previous, receiptId: operation.receiptMessageId, audited: false };
@@ -332,7 +336,7 @@ async function finishApprovalReceipt(
   try {
     const history = await readMailbox(stateRoot, teamId, previous.from);
     receiptLanded = history.some((entry) => entry.id === receipt.id);
-    if (!receiptLanded && operation.decision === 'approved' && operation.expiresAt <= Date.now()) {
+    if (!allowClosedWindow && !receiptLanded && operation.decision === 'approved' && operation.expiresAt <= Date.now()) {
       throw approvalNotificationPending(requestId, approvalFile, previous, operation);
     }
     if (!receiptLanded) await appendMailboxLocked(stateRoot, teamId, previous.from, receipt);
@@ -341,22 +345,22 @@ async function finishApprovalReceipt(
     throw approvalNotificationPending(requestId, approvalFile, previous, operation);
   }
   const confirmation = await commitToolRequest(stateRoot, requestId, {
-    expected: { state: operation.decision, reviewOperation: operation },
+    expected: { reviewOperation: operation },
   }, (ledger) => ledger.reviewOperation?.operationId === operation.operationId
     ? { ...ledger, reviewOperation: { ...ledger.reviewOperation, receiptConfirmed: true } }
     : undefined);
   if (confirmation.status !== 'committed' && confirmation.status !== 'unchanged') {
-    throw approvalNotificationPending(requestId, approvalFile, previous, operation);
+    throw approvalNotificationPending(requestId, approvalFile, confirmation.status === 'conflict' ? confirmation.ledger : previous, operation);
   }
   return { ledger: confirmation.ledger, receiptId: receipt.id, audited: committed || previous.reviewOperation?.receiptConfirmed === false };
 }
 
-function approvalClosedAfterWrite(requestId: string, approvalFile: string, ledger: ToolRequestLedger, decisionCommitted: boolean): ToolError {
+function approvalClosedAfterWrite(requestId: string, approvalFile: string, ledger: ToolRequestLedger, decisionCommitted: boolean, fileWritten: boolean): ToolError {
   return new ToolError({
     error: 'approval_window_closed',
     requestId,
     approvalFile,
-    approvalFileWritten: true,
+    ...(fileWritten ? { approvalFileWritten: true } : {}),
     ...(decisionCommitted ? { decisionCommitted: true, notificationPending: true } : { ledgerPendingRecovery: true }),
     ledgerState: ledger.state,
     message: `the approval window for tool-transfer request "${requestId}" closed before its success notification could be sent; do not renew it — ask the requester to send a fresh request`,
@@ -411,7 +415,54 @@ async function handleApprovalDecision(
     const knownApprovalState = isToolRequestState(ledger.state);
     const pendingOperation = ledger.reviewOperation;
     if (knownApprovalState && !isToolRequestApprovable(ledger) && pendingOperation !== undefined && !pendingOperation.receiptConfirmed) {
-      throw approvalNotificationPending(requestId, ledger.approvalFile ?? approvalsFile(stateRoot, requestId), ledger, pendingOperation);
+      const approvalFile = ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
+      const matchesInvocation = pendingOperation.decision === (action === 'approve' ? 'approved' : 'denied')
+        && pendingOperation.approvedBy === me.agentKey
+        && pendingOperation.note === args.note;
+      const read = matchesInvocation ? await readApprovalFile(stateRoot, requestId, ledger.approvalFile) : { status: 'missing' as const };
+      if (read.status !== 'ok' || read.approval.requestId !== requestId || read.approval.tool !== ledger.tool
+        || !operationMatchesApproval(pendingOperation, read.approval)) {
+        throw new ToolError({
+          error: 'request_already_finalized',
+          requestId,
+          ledgerState: ledger.state,
+          decisionCommitted: true,
+          notificationPending: true,
+          receiptMessageId: pendingOperation.receiptMessageId,
+          message: `tool-transfer request "${requestId}" is already final (state=${ledger.state}); its earlier decision notification cannot be recovered safely from the current approval file, so no retry will repair it — ask the requester to send a fresh request`,
+        });
+      }
+      const finished = await finishApprovalReceipt(
+        stateRoot, me.teamId, requestId, approvalFile, ledger, false, pendingOperation,
+        buildApprovalResult(requestId, pendingOperation.decision, pendingOperation.approvedBy, pendingOperation.decidedAt), true,
+      );
+      if (finished.audited) await logEngineEvent(stateRoot, {
+        event: 'tool-approval',
+        teamId: me.teamId,
+        requestId,
+        decision: pendingOperation.decision,
+        approvedBy: pendingOperation.approvedBy,
+        from: ledger.from,
+        to: ledger.to,
+        tool: safeToolIdentifier(ledger.tool),
+        approvalFile,
+        ledgerState: finished.ledger.state,
+        receiptMessageId: finished.receiptId,
+      });
+      return okResult(
+        `The earlier ${pendingOperation.decision} notification for finalized tool-transfer request ${requestId} was recovered (state=${finished.ledger.state}).`,
+        {
+          action,
+          axis: 'approval',
+          requestId,
+          decision: pendingOperation.decision,
+          approvedBy: pendingOperation.approvedBy,
+          approvalFile,
+          ledgerState: finished.ledger.state,
+          receiptMessageId: finished.receiptId,
+          notificationRecovered: true,
+        },
+      );
     }
     // 终态闸（§3.1；v0.7.2 C7-B6）：不可审批请求不再接受任何审批动作
     // ——不写审批文件、不发回执、不改台账。无来源 refused 保守按已回答；门拒即使带结果也可重开。
@@ -566,11 +617,11 @@ async function handleApprovalDecision(
         ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
         : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
       await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, existing === undefined);
-      if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, ledger, false);
+      if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, ledger, false, existing === undefined);
       const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, operation);
-      if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, committed.ledger, true);
+      if (approval.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, committed.ledger, true, existing === undefined);
       const finished = await finishApprovalReceipt(
-        stateRoot, me.teamId, requestId, file, ledger, committed.committed, operation,
+        stateRoot, me.teamId, requestId, file, committed.ledger, committed.committed, operation,
         buildApprovalResult(requestId, "approved", me.agentKey, checkedAt, expiresAt),
       );
       if (finished.audited) await logEngineEvent(stateRoot, {
@@ -657,7 +708,7 @@ async function handleApprovalDecision(
     await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, existing === undefined);
     const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, operation);
     const finished = await finishApprovalReceipt(
-      stateRoot, me.teamId, requestId, file, ledger, committed.committed, operation,
+      stateRoot, me.teamId, requestId, file, committed.ledger, committed.committed, operation,
       buildApprovalResult(requestId, "denied", me.agentKey, decidedAt),
     );
     if (finished.audited) await logEngineEvent(stateRoot, {
