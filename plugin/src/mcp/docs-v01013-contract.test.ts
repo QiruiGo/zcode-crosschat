@@ -228,15 +228,33 @@ describe('public document contracts', () => {
     const helperStart = docs.review.indexOf('function approvalClosedAfterWrite');
     const helper = docs.review.slice(helperStart, docs.review.indexOf('/**', helperStart));
     expect(helper).toContain("...(fileWritten ? { approvalFileWritten: true } : {})");
-    expect(helper).toContain("...(decisionCommitted ? { decisionCommitted: true, notificationPending: true } : { ledgerPendingRecovery: true })");
+    if (helper.includes('operation: ToolReviewOperation')) {
+      expect(helper).toContain('const matchesOperation = ledger.state === operation.decision');
+      expect(helper).toContain('ledger.reviewOperation?.operationId === operation.operationId');
+      expect(helper).toContain('const receiptConfirmed = matchesOperation && ledger.reviewOperation?.receiptConfirmed === true');
+      expect(helper).toContain('...(receiptConfirmed ? {} : { notificationPending: true })');
+      expect(helper).toContain(': decisionCommitted ? { decisionCommitted: true, notificationPending: true } : { ledgerPendingRecovery: true }');
+      expect(helper).not.toContain('...(decisionCommitted ? { decisionCommitted: true, notificationPending: true } : { ledgerPendingRecovery: true })');
+    } else {
+      expect(helper).toContain("...(decisionCommitted ? { decisionCommitted: true, notificationPending: true } : { ledgerPendingRecovery: true })");
+    }
     const writeStart = docs.review.indexOf('const shouldWrite = existing === undefined || identityChanged');
     const commitStart = docs.review.indexOf('const committed = await commitApprovalDecision', writeStart);
     const finishStart = docs.review.indexOf('const finished = await finishApprovalReceipt', commitStart);
     const beforeCommit = docs.review.slice(writeStart, commitStart);
     const afterCommit = docs.review.slice(commitStart, finishStart);
     expect(beforeCommit).toContain('await writeApprovalFile');
-    expect(beforeCommit).toContain('approvalClosedAfterWrite(requestId, file, ledger, false, shouldWrite)');
-    expect(afterCommit).toContain('approvalClosedAfterWrite(requestId, file, committed.ledger, true, shouldWrite)');
+    expect(beforeCommit).toMatch(/approvalClosedAfterWrite\(requestId, file, ledger, false, shouldWrite(?:, operation)?\)/);
+    expect(afterCommit).toMatch(/approvalClosedAfterWrite\(requestId, file, committed\.ledger, true, shouldWrite(?:, operation)?\)/);
+  });
+
+  it('distinguishes confirmed replay from pending notification when the window closes', () => {
+    for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
+      expect(text).toContain('已提交且回执已确认的同参数重放跨期只披露 `decisionCommitted:true`');
+      expect(text).toContain('不再报 `ledgerPendingRecovery`/`notificationPending`');
+      expect(text).toContain('已提交但通知未确认报 `decisionCommitted:true`+`notificationPending:true` 且不可补发');
+      expect(text).toContain('未匹配才报台账待恢复');
+    }
   });
 
   it('applies the request deadline to same-decision denial recovery', () => {
