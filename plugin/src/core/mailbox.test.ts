@@ -94,6 +94,31 @@ describe('mailbox JSONL lifecycle', () => {
     expect(stored.find((message) => message.id === fresh.id)?.deliveryClaimedAt).toBeUndefined();
   });
 
+  it('does not let an older lease owner release, restore or stamp a replacement lease', async () => {
+    const message = createMessage('a', 'b', 'owned lease');
+    await appendMailbox(dir, 'default', 'b', message);
+    const firstPrevious = new Map<string, number | undefined>();
+    await claimMailboxDelivery(dir, 'default', 'b', [message.id], 100, firstPrevious, { owner: 'attempt-a' });
+    const secondPrevious = new Map<string, number | undefined>();
+    await claimMailboxDelivery(dir, 'default', 'b', [message.id], 200, secondPrevious, { owner: 'attempt-b' });
+    await releaseMailboxDelivery(dir, 'default', 'b', [message.id], { owner: 'attempt-a' });
+    await restoreMailboxDelivery(dir, 'default', 'b', firstPrevious, { owner: 'attempt-a' });
+    await markMailboxDelivered(dir, 'default', 'b', [message.id], 300, { owner: 'attempt-a' });
+    expect((await readMailbox(dir, 'default', 'b'))[0]).toMatchObject({
+      deliveryClaimedAt: 200, deliveryClaimOwner: 'attempt-b',
+    });
+    expect((await readMailbox(dir, 'default', 'b'))[0]?.deliveredAt).toBeUndefined();
+    await releaseMailboxDelivery(dir, 'default', 'b', [message.id], { owner: 'attempt-b' });
+    expect((await readMailbox(dir, 'default', 'b'))[0]?.deliveryClaimedAt).toBeUndefined();
+  });
+
+  it('keeps legacy unowned lease release compatible', async () => {
+    const message = { ...createMessage('a', 'b', 'legacy lease'), deliveryClaimedAt: 100 };
+    await appendMailbox(dir, 'default', 'b', message);
+    await releaseMailboxDelivery(dir, 'default', 'b', [message.id]);
+    expect((await readMailbox(dir, 'default', 'b'))[0]?.deliveryClaimedAt).toBeUndefined();
+  });
+
   it('ack stamps deliveredAt AND readAt, and never resurrects an older deliveredAt', async () => {
     const m: TeamMessage = { ...createMessage('a', 'b', 'one'), deliveredAt: 111 };
     await appendMailbox(dir, 'default', 'b', m);

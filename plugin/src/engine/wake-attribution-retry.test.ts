@@ -287,6 +287,18 @@ describe('retry eligibility', () => {
     expect(JSON.stringify(retry)).not.toContain(marker);
     expect(readFileSync(captured[0]!.logFile, 'utf8')).toContain(marker);
   });
+  it('uses the same absolute composite lock budget for first signing and retry signing', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    const lock = await import('../core/lock.js');
+    const combined = vi.spyOn(lock, 'withRegistryThenTeamLocks');
+    await attemptWake(req(id, spawnLog(captured, 'Error: Session not found: sid-b')));
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-failed'));
+    expect(captured).toHaveLength(2);
+    expect(combined).toHaveBeenCalledTimes(2);
+    for (const call of combined.mock.calls) expect(call[3]).toEqual({ waitMs: 2_000 });
+  });
+
   it('a second sessionNotFound remains a qualified single retry and never reappends mail', async () => {
     const id = await seed();
     const captured: SpawnResumeOptions[] = [];
@@ -936,7 +948,7 @@ describe('final signing revalidation', () => {
     request.reason = 'steer';
     request.steer = { by: 'lead', kill: () => { killCalls++; return { ok: true }; }, sleep: async () => {} };
     request.pidAliveProbe = () => true;
-    vi.spyOn(await import('../core/lock.js'), 'withRegistryLock')
+    vi.spyOn(await import('../core/lock.js'), 'withRegistryThenTeamLocks')
       .mockRejectedValueOnce(new LockBusyError('registry'));
     const registryModule = await import('../core/registry.js');
     const create = vi.spyOn(registryModule, 'createWakeNonce').mockRejectedValueOnce(new Error('signing failed'));
@@ -962,7 +974,7 @@ describe('final signing revalidation', () => {
     request.reason = 'steer';
     request.steer = { by: 'lead', kill: () => { killCalls++; return { ok: true }; }, sleep: async () => {} };
     request.pidAliveProbe = () => true;
-    vi.spyOn(await import('../core/lock.js'), 'withRegistryLock')
+    vi.spyOn(await import('../core/lock.js'), 'withRegistryThenTeamLocks')
       .mockRejectedValueOnce(new LockBusyError('registry'));
     const registryModule = await import('../core/registry.js');
     const live = JSON.parse(readFileSync(sessionFile(root, 'sid-b'), 'utf8')) as Record<string, unknown>;
@@ -995,7 +1007,7 @@ describe('final signing revalidation', () => {
       sleep: async () => {},
     };
     request.pidAliveProbe = (pid) => livePids.has(pid);
-    const registry = vi.spyOn(await import('../core/lock.js'), 'withRegistryLock')
+    const registry = vi.spyOn(await import('../core/lock.js'), 'withRegistryThenTeamLocks')
       .mockRejectedValueOnce(new LockBusyError('registry'));
     const claim = vi.spyOn(mailboxModule, 'claimMailboxDelivery').mockRejectedValueOnce(new Error('claim failed'));
     const result = await attemptWake(request);
@@ -1071,8 +1083,8 @@ describe('signing regressions', () => {
     request.steer = { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => {} };
     request.pidAliveProbe = () => true;
     const lock = await import('../core/lock.js');
-    const original = lock.withRegistryLock;
-    vi.spyOn(lock, 'withRegistryLock').mockImplementation(async (...args: Parameters<typeof original>) => {
+    const original = lock.withRegistryThenTeamLocks;
+    vi.spyOn(lock, 'withRegistryThenTeamLocks').mockImplementation(async (...args: Parameters<typeof original>) => {
       const result = await original(...args);
       const record = JSON.parse(readFileSync(sessionFile(root, 'sid-b'), 'utf8')) as Record<string, unknown>;
       writeFileSync(sessionFile(root, 'sid-b'), JSON.stringify({ ...record, pid: 6262, startedAt: record.startedAt }));
@@ -1091,7 +1103,7 @@ describe('signing regressions', () => {
     const second = createMessage('a', 'b', 'correction');
     await appendMailbox(root, 'default', 'b', second);
     if (path === 'registry-timeout') {
-      vi.spyOn(await import('../core/lock.js'), 'withRegistryLock').mockRejectedValueOnce(new LockBusyError('registry'));
+      vi.spyOn(await import('../core/lock.js'), 'withRegistryThenTeamLocks').mockRejectedValueOnce(new LockBusyError('registry'));
     }
     const kills: number[] = [];
     const result = await attemptWake({ ...req(second.id, spawnLog(captured, 'host accepted')), ticket: second.content, reason: 'steer',
@@ -1222,7 +1234,7 @@ describe('signing regressions', () => {
     const firstResult = await first;
     expect(secondResult.delivered).toBe('wake');
     expect(firstResult.delivered).toBe('mailbox');
-    expect(firstResult.note).toContain('抢占资格已过期或被替代');
+    expect(firstResult.note).toContain('抢占资格或票据已被替代');
     expect(kills.length).toBeGreaterThan(0);
     expect(captured).toHaveLength(1);
   });
@@ -2289,6 +2301,49 @@ describe('signing regressions', () => {
     expect(kills).toHaveLength(steer ? 1 : 0);
     expect(events().find((event) => event['event'] === 'wake-retry-skipped')?.['reason']).toContain('供给代次');
   });
+
+  it.each((['after-signing', 'during-stop', 'final-preparation'] as const).flatMap((stage) =>
+    (['withdrawn', 'read', 'discarded', 'changed'] as const).map((change) => ({ stage, change }))))(
+    '$stage rejects $change message bodies before spawn', async ({ stage, change }) => {
+      const id = await seed();
+      const team = (await readTeam(root, 'default'))!;
+      team.members[1]!.identity = 'engine';
+      await writeTeam(root, team);
+      const captured: SpawnResumeOptions[] = [];
+      const request = req(id, spawnLog(captured, 'host accepted'));
+      const mutate = (): void => mutateSeededMessage(id, (message) => change === 'read'
+        ? { ...message, readAt: Date.now() }
+        : change === 'changed' ? { ...message, content: 'replacement body' }
+          : { ...message, discardedAt: Date.now(), discardReason: change === 'withdrawn' ? 'withdrawn' : 'other' });
+      if (stage === 'after-signing') {
+        const registry = await import('../core/registry.js');
+        const realCreate = (await vi.importActual<typeof registry>('../core/registry.js')).createWakeNonce;
+        let mutated = false;
+        vi.spyOn(registry, 'createWakeNonce').mockImplementation(async (...args) => {
+          const created = await realCreate(...args);
+          if (!mutated) { mutated = true; mutate(); }
+          return created;
+        });
+      } else if (stage === 'during-stop') {
+        writeLiveSession();
+        const livePids = new Set([5252]);
+        request.reason = 'steer';
+        request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => { mutate(); livePids.delete(5252); } };
+        request.pidAliveProbe = (pid) => livePids.has(pid);
+      } else {
+        const realLog = logModule.logEngineEvent;
+        let mutated = false;
+        vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+          if (args[1].event === 'zcode-locate' && !mutated) { mutated = true; mutate(); }
+          return realLog(...args);
+        });
+      }
+      const result = await attemptWake(request);
+      expect(result.delivered).toBe('mailbox');
+      expect(captured).toHaveLength(0);
+      expect(events().some((event) => String(event['reason']).includes('message-not-deliverable'))).toBe(true);
+    },
+  );
 
   it('refuses final spawn when only a stale ready backup remains after signing', async () => {
     const id = await seed();

@@ -446,6 +446,8 @@ export interface TeamMessage {
   sourceAttemptId?: string;
   sourceTaskStatus?: TaskStatus;
   deliveryClaimedAt?: number;
+  /** Attempt that owns the current delivery lease; absent on legacy leases. */
+  deliveryClaimOwner?: string;
   deliveredAt?: number;
   /**
    * v0.9.1（G-12v3 机制 B）：**消费确认**回写时刻——与 deliveredAt（投递盖章）分离。
@@ -749,6 +751,7 @@ export function isTeamMessage(value: unknown): value is TeamMessage {
     && typeof value['content'] === 'string'
     && isFiniteNumber(value['ts'])
     && absentOrFinite(value['deliveryClaimedAt'])
+    && absentOrString(value['deliveryClaimOwner'])
     && absentOrFinite(value['deliveredAt'])
     // v0.9.1（G-12v3 机制 B）：consumedAt 宽容增量——旧记录缺省照读；在场时必须
     // 有限数（deliveredAt/readAt 同款纪律）。
@@ -821,6 +824,7 @@ export function normalizeMessage(value: TeamMessage): TeamMessage {
   assign('sourceAttemptId', absent(value.sourceAttemptId));
   assign('sourceTaskStatus', absent(value.sourceTaskStatus));
   assign('deliveryClaimedAt', absent(value.deliveryClaimedAt));
+  assign('deliveryClaimOwner', absent(value.deliveryClaimOwner));
   assign('deliveredAt', absent(value.deliveredAt));
   // v0.9.1（G-12v3 机制 B）：consumedAt 宽容拷贝（deliveredAt 同款纪律）。
   assign('consumedAt', absent(value.consumedAt));

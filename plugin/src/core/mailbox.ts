@@ -659,7 +659,7 @@ export async function mutateMailbox(
   teamId: string,
   agentKey: string,
   messageIds: readonly string[],
-  mutate: (message: TeamMessage) => TeamMessage,
+  mutate: (message: TeamMessage) => TeamMessage | string | undefined,
 ): Promise<Set<string>> {
   if (messageIds.length === 0) return new Set();
   const selected = new Set(messageIds);
@@ -676,30 +676,41 @@ export async function mutateMailbox(
 export async function claimMailboxDelivery(
   stateRoot: string, teamId: string, agentKey: string, ids: readonly string[], now: number = Date.now(),
   previousClaims?: Map<string, number | undefined>,
+  options: { owner?: string } = {},
+  previousOwners?: Map<string, string | undefined>,
 ): Promise<Set<string>> {
   return mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => {
     previousClaims?.set(message.id, message.deliveryClaimedAt);
-    return { ...message, deliveryClaimedAt: now };
+    previousOwners?.set(message.id, message.deliveryClaimOwner);
+    return { ...message, deliveryClaimedAt: now,
+      ...(options.owner !== undefined ? { deliveryClaimOwner: options.owner } : {}) };
   });
 }
 
 /** Restore the leases captured before a partial claim, removing newly acquired ones. */
 export async function restoreMailboxDelivery(
   stateRoot: string, teamId: string, agentKey: string, previousClaims: ReadonlyMap<string, number | undefined>,
+  options: { owner?: string } = {}, previousOwners?: ReadonlyMap<string, string | undefined>,
 ): Promise<void> {
   await mutateMailbox(stateRoot, teamId, agentKey, [...previousClaims.keys()], (message) => {
+    if (options.owner !== undefined && message.deliveryClaimOwner !== options.owner) return undefined;
     const claimedAt = previousClaims.get(message.id);
-    const { deliveryClaimedAt: _claimed, ...rest } = message;
-    return claimedAt === undefined ? rest : { ...rest, deliveryClaimedAt: claimedAt };
+    const owner = previousOwners?.get(message.id);
+    const { deliveryClaimedAt: _claimed, deliveryClaimOwner: _owner, ...rest } = message;
+    return { ...rest,
+      ...(claimedAt === undefined ? {} : { deliveryClaimedAt: claimedAt }),
+      ...(owner === undefined ? {} : { deliveryClaimOwner: owner }) };
   });
 }
 
 /** Release a failed delivery lease so delivery can retry later (state.js:489-494). */
 export async function releaseMailboxDelivery(
   stateRoot: string, teamId: string, agentKey: string, ids: readonly string[],
+  options: { owner?: string } = {},
 ): Promise<void> {
   await mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => {
-    const { deliveryClaimedAt: _released, ...rest } = message;
+    if (options.owner !== undefined && message.deliveryClaimOwner !== options.owner) return undefined;
+    const { deliveryClaimedAt: _released, deliveryClaimOwner: _owner, ...rest } = message;
     return rest;
   });
 }
@@ -707,9 +718,11 @@ export async function releaseMailboxDelivery(
 /** Mark selected messages delivered (host accepted; not yet read) (state.js:511-516). */
 export async function markMailboxDelivered(
   stateRoot: string, teamId: string, agentKey: string, ids: readonly string[], now: number = Date.now(),
+  options: { owner?: string } = {},
 ): Promise<void> {
   await mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => {
-    const { deliveryClaimedAt: _claimed, ...rest } = message;
+    if (options.owner !== undefined && message.deliveryClaimOwner !== options.owner) return undefined;
+    const { deliveryClaimedAt: _claimed, deliveryClaimOwner: _owner, ...rest } = message;
     return { ...rest, deliveredAt: message.deliveredAt ?? now };
   });
 }
@@ -727,7 +740,7 @@ export async function acknowledgeMailbox(
   stateRoot: string, teamId: string, agentKey: string, ids: readonly string[], now: number = Date.now(),
 ): Promise<void> {
   await mutateMailbox(stateRoot, teamId, agentKey, ids, (message) => {
-    const { deliveryClaimedAt: _claimed, ...rest } = message;
+    const { deliveryClaimedAt: _claimed, deliveryClaimOwner: _owner, ...rest } = message;
     return {
       ...rest,
       deliveredAt: message.deliveredAt ?? now,
