@@ -28,6 +28,7 @@ import { writeFileAtomic } from './atomic.js';
 import { logEngineEvent } from './log.js';
 import { approvalsDir, approvalsFile, toolRequestFile, toolRequestsDir } from './paths.js';
 import { readMailbox } from './mailbox.js';
+import { isUsableApprovalPath } from './toolapproval.js';
 
 /** 台账状态枚举（§2.5；approval 文件侧只有 approved/denied 两词——denied=显式拒绝，
  *  refused=门自动拒，executed/error=回投终态，expired=ttl 超期）。 */
@@ -144,18 +145,30 @@ export interface ToolRequestReadOptions {
 
 export interface ToolRequestListOptions extends ToolRequestReadOptions {
   /** 静默扫描时由调用方披露坏台账数量，不持久化审计。 */
-  onUnreadable?: (requestId: string, reason: 'shape-mismatch' | 'unparseable-json') => void;
+  onUnreadable?: (requestId: string, reason: 'shape-mismatch' | 'unparseable-json' | 'read-failed') => void;
+  /** 观察入口在目录不可读时明确失败，不能把不可用误报为空清单。 */
+  failOnUnavailable?: boolean;
 }
+
+export class ToolRequestListUnavailableError extends Error {
+  constructor() {
+    super('tool request ledger directory is unavailable');
+    this.name = 'ToolRequestListUnavailableError';
+  }
+}
+
+type ToolRequestUnreadable = 'shape-mismatch' | 'unparseable-json' | 'read-failed';
 
 async function readToolRequestStatus(
   stateRoot: string,
   requestId: string,
-): Promise<{ ledger?: ToolRequestLedger; unreadable?: 'shape-mismatch' | 'unparseable-json' }> {
+): Promise<{ ledger?: ToolRequestLedger; unreadable?: ToolRequestUnreadable }> {
   let text: string;
   try {
     text = await readFile(toolRequestFile(stateRoot, requestId), 'utf8');
-  } catch {
-    return {};
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    return { unreadable: 'read-failed' };
   }
   let value: unknown;
   try {
@@ -164,9 +177,13 @@ async function readToolRequestStatus(
     return { unreadable: 'unparseable-json' };
   }
   if (!isLedgerShape(value) || value.requestId !== requestId) return { unreadable: 'shape-mismatch' };
-  if (value.approvalFile !== undefined && typeof value.approvalFile !== 'string') {
-    const { approvalFile: _invalid, ...rest } = value;
-    return { ledger: { ...rest, approvalFileInvalid: true } };
+  if (value.approvalFile !== undefined
+    && (typeof value.approvalFile !== 'string' || !isUsableApprovalPath(stateRoot, value.approvalFile))) {
+    if (typeof value.approvalFile !== 'string') {
+      const { approvalFile: _invalid, ...rest } = value;
+      return { ledger: { ...rest, approvalFileInvalid: true } };
+    }
+    return { ledger: { ...value, approvalFileInvalid: true } };
   }
   return { ledger: value };
 }
@@ -193,7 +210,11 @@ export async function listToolRequests(stateRoot: string, options: ToolRequestLi
   let names: string[];
   try {
     names = await readdir(toolRequestsDir(stateRoot));
-  } catch {
+  } catch (error) {
+    if (options.failOnUnavailable === true
+      && !(error !== null && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ENOENT')) {
+      throw new ToolRequestListUnavailableError();
+    }
     return [];
   }
   const out: ToolRequestLedger[] = [];

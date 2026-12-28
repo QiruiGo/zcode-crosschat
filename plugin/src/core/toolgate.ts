@@ -74,7 +74,6 @@ export type ToolGateOutcome = 'pass' | 'refuse';
 export async function validateToolResultSubmission(
   stateRoot: string,
   ledger: ToolRequestLedger,
-  now: number,
   options: { teamId?: string; requireRequestEnvelope?: boolean } = {},
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (ledger.approvalFileInvalid === true) return { ok: false, reason: 'request binding mismatch' };
@@ -87,14 +86,18 @@ export async function validateToolResultSubmission(
     const binding = await checkToolRequestBinding(stateRoot, options.teamId, ledger);
     if (!binding.ok) return binding;
   }
-  if (now > ledger.expiresAt) return { ok: false, reason: 'request expired' };
+  if (Date.now() > ledger.expiresAt) return { ok: false, reason: 'request expired' };
   const answered = isToolRequestAnswered(ledger);
   if (ledger.state !== 'approved' && !answered) return { ok: false, reason: 'request not approved' };
   const read = await readApprovalFile(stateRoot, ledger.requestId, ledger.approvalFile);
+  // Binding and approval-file I/O may outlive either window; sample only after
+  // the authoritative file has returned, with the request boundary checked first.
+  const checkedAt = Date.now();
+  if (checkedAt > ledger.expiresAt) return { ok: false, reason: 'request expired' };
   const verdict = checkApproval(
     read,
     { requestId: ledger.requestId, tool: ledger.tool, from: ledger.from, to: ledger.to, expiresAt: ledger.expiresAt },
-    now,
+    checkedAt,
   );
   return verdict.ok ? { ok: true } : { ok: false, reason: verdict.reason };
 }

@@ -32,7 +32,7 @@ import { acceptHeldMessages, discardHeldMessages, readHeldMessages } from "../co
 import { appendMailboxLocked, createMessage } from "../core/mailbox.js";
 import { leadKeyOf, readTeam } from "../core/teamstate.js";
 import { approvalsFile } from "../core/paths.js";
-import { listPendingToolRequests, readToolRequest, updateToolRequest } from "../core/toolledger.js";
+import { listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, updateToolRequest } from "../core/toolledger.js";
 import {
   approvalFileExists,
   buildApprovalFile,
@@ -275,15 +275,26 @@ async function handleApprovalDecision(
         });
       }
       await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
+      const checkedAt = Date.now();
+      const currentRemaining = ledger.expiresAt - checkedAt;
+      if (currentRemaining <= 0) {
+        throw new ToolError({
+          error: "approval_window_closed",
+          requestId,
+          expiresAt: ledger.expiresAt,
+          message: `request "${requestId}" already expired at ${new Date(ledger.expiresAt).toISOString()}; `
+            + "ask the requester to send a fresh request",
+        });
+      }
       const requestedTtl = args.ttlMs;
-      const ttlMs = requestedTtl === undefined ? remaining : Math.min(requestedTtl, remaining);
-      const clamped = requestedTtl !== undefined && requestedTtl > remaining;
-      const expiresAt = now + ttlMs;
+      const ttlMs = requestedTtl === undefined ? currentRemaining : Math.min(requestedTtl, currentRemaining);
+      const clamped = requestedTtl !== undefined && requestedTtl > currentRemaining;
+      const expiresAt = checkedAt + ttlMs;
       const approval = buildApprovalFile({
         requestId,
         decision: "approved",
         approvedBy: me.agentKey,
-        decidedAt: now,
+        decidedAt: checkedAt,
         expiresAt,
         tool: ledger.tool,
         ...(args.note !== undefined ? { note: args.note } : {}),
@@ -292,11 +303,11 @@ async function handleApprovalDecision(
       const next = await updateToolRequest(stateRoot, requestId, (l) =>
         !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved")
-          ? { ...l, state: "approved", decidedAt: now, decidedBy: me.agentKey, decisionSource: 'review', decisionReason: args.note ?? "approved via xc_review" }
+          ? { ...l, state: "approved", decidedAt: checkedAt, decidedBy: me.agentKey, decisionSource: 'review', decisionReason: args.note ?? "approved via xc_review" }
           : undefined,
       );
-      const receiptFrame = buildApprovalResult(requestId, "approved", me.agentKey, now, expiresAt);
-      const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: now });
+      const receiptFrame = buildApprovalResult(requestId, "approved", me.agentKey, checkedAt, expiresAt);
+      const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: checkedAt });
       await appendMailboxLocked(stateRoot, me.teamId, ledger.from, receipt);
       await logEngineEvent(stateRoot, {
         event: "tool-approval",
@@ -326,13 +337,15 @@ async function handleApprovalDecision(
           approvalFile: file,
           ledgerState: next?.state ?? ledger.state,
           receiptMessageId: receipt.id,
-          ...(clamped ? { approvalWindowClamped: true, requestedTtlMs: requestedTtl, requestRemainingMs: remaining } : {}),
+          ...(clamped ? { approvalWindowClamped: true, requestedTtlMs: requestedTtl, requestRemainingMs: currentRemaining } : {}),
         },
       );
     }
 
     // deny：pending / 无结果门拒 refused 任何成员可拒；撤销已有有效批准仅现任 lead。
-    if (checkApproval(approvalRead, ledger, now).ok) {
+    // The approval-file read is asynchronous: an expired window no longer requires lead revocation.
+    const deniedAt = Date.now();
+    if (checkApproval(approvalRead, ledger, deniedAt).ok) {
       const leadKey = leadKeyOf(team);
       if (leadKey === null || leadKey === "" || leadKey !== me.agentKey) {
         throw new ToolError({
@@ -348,8 +361,8 @@ async function handleApprovalDecision(
       requestId,
       decision: "denied",
       approvedBy: me.agentKey,
-      decidedAt: now,
-      expiresAt: now,
+      decidedAt: deniedAt,
+      expiresAt: deniedAt,
       tool: ledger.tool,
       ...(args.note !== undefined ? { note: args.note } : {}),
     });
@@ -357,11 +370,11 @@ async function handleApprovalDecision(
     const next = await updateToolRequest(stateRoot, requestId, (l) =>
         !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "approved" || l.state === "refused")
-          ? { ...l, state: "denied", decidedAt: now, decidedBy: me.agentKey, decisionSource: 'review', decisionReason: args.note ?? "denied via xc_review" }
+          ? { ...l, state: "denied", decidedAt: deniedAt, decidedBy: me.agentKey, decisionSource: 'review', decisionReason: args.note ?? "denied via xc_review" }
           : undefined,
       );
-    const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, now);
-    const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: now });
+    const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, deniedAt);
+    const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: deniedAt });
     await appendMailboxLocked(stateRoot, me.teamId, ledger.from, receipt);
     await logEngineEvent(stateRoot, {
       event: "tool-approval",
@@ -405,10 +418,27 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
   const rows: Array<Record<string, unknown>> = [];
   let lapsed = 0;
   let unreadableLedgers = 0;
-  const pending = await listPendingToolRequests(deps.stateRoot, {
-    quiet: true,
-    onUnreadable: () => { unreadableLedgers += 1; },
-  });
+  const unreadableLedgerReasons = { readFailed: 0, malformed: 0 };
+  let pending: Awaited<ReturnType<typeof listPendingToolRequests>>;
+  try {
+    pending = await listPendingToolRequests(deps.stateRoot, {
+      quiet: true,
+      failOnUnavailable: true,
+      onUnreadable: (_requestId, reason) => {
+        unreadableLedgers += 1;
+        if (reason === 'read-failed') unreadableLedgerReasons.readFailed += 1;
+        else unreadableLedgerReasons.malformed += 1;
+      },
+    });
+  } catch (error) {
+    if (error instanceof ToolRequestListUnavailableError) {
+      throw new ToolError({
+        error: "approval_queue_unavailable",
+        message: "the tool request ledger directory could not be read; the approval queue is unavailable",
+      });
+    }
+    throw error;
+  }
   for (const l of pending) {
     const pathInvalid = l.approvalFileInvalid === true;
     const canonicalPath = !pathInvalid && (l.approvalFile === undefined
@@ -451,7 +481,11 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
         ? 'xc_review({action:"approve", axis:"approval", id:"' + l.requestId + '"}) (lead only), '
           + "or write the approval file " + approvalsFile(deps.stateRoot, l.requestId)
         : "legacy custom approval path: file-track repair is required; the tool track neither writes nor migrates it",
-      ...(legacyRead !== undefined ? {
+      ...(pathInvalid ? {
+        ...(typeof l.approvalFile === 'string' ? { approvalFile: l.approvalFile } : {}),
+        approvalPathCanonical: false,
+        approvalPathStatus: 'malformed',
+      } : legacyRead !== undefined ? {
         approvalFile: l.approvalFile,
         approvalPathCanonical: false,
         approvalPathStatus: legacyRead.status,
@@ -470,9 +504,14 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
   const lapsedNote = lapsed > 0
     ? `\n（另有 ${lapsed} 条已过 expiresAt、尚未被 sweeper 标记 expired 的请求，不在可批清单内；批准窗已关，需请求方重发）`
     : "";
-  const unreadableNote = unreadableLedgers > 0
-    ? `\n（另有 ${unreadableLedgers} 条坏台账已跳过，未写入审计；需请求方重发）`
-    : "";
+  const unreadableNotes: string[] = [];
+  if (unreadableLedgerReasons.readFailed > 0) {
+    unreadableNotes.push(`另有 ${unreadableLedgerReasons.readFailed} 条台账因文件读取失败未能检查，未写入审计；请检查存储权限或 I/O 后重试`);
+  }
+  if (unreadableLedgerReasons.malformed > 0) {
+    unreadableNotes.push(`另有 ${unreadableLedgerReasons.malformed} 条损坏台账已跳过，未写入审计；需请求方重发`);
+  }
+  const unreadableNote = unreadableNotes.length > 0 ? `\n（${unreadableNotes.join('；')}）` : "";
   return okResult(
     rows.length === 0
       ? `没有待批准的转办请求（tool_request ledger pending 且无审批文件）。${lapsedNote}${unreadableNote}`
@@ -480,7 +519,7 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
     {
       action: "list", axis: "approval", count: rows.length, rows,
       ...(lapsed > 0 ? { lapsedWindowClosed: lapsed } : {}),
-      ...(unreadableLedgers > 0 ? { unreadableLedgers } : {}),
+      ...(unreadableLedgers > 0 ? { unreadableLedgers, unreadableLedgerReasons: { ...unreadableLedgerReasons } } : {}),
     },
   );
 }

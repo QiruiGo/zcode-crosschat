@@ -371,7 +371,7 @@ describe('toolgate v0.7: 文件轨放行', () => {
     await approvalFile();
     const ledger = (await readToolRequest(stateRoot, REQUEST_ID))!;
     const { requestFingerprint: _fingerprint, ...unbound } = ledger;
-    await expect(validateToolResultSubmission(stateRoot, unbound, NOW)).resolves.toEqual({ ok: false, reason: 'request binding missing' });
+    await expect(validateToolResultSubmission(stateRoot, unbound)).resolves.toEqual({ ok: false, reason: 'request binding missing' });
   });
 
   it('a failed gate receipt append remains pending rather than delivered', async () => {

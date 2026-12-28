@@ -227,6 +227,11 @@ export function checkApproval(read: ApprovalRead, request: ApprovalRequestView, 
   return { ok: true };
 }
 
+/** Paths usable by either approval track: the default target or a non-empty legacy absolute path inside the state root. */
+export function isUsableApprovalPath(stateRoot: string, file: unknown): boolean {
+  return file === undefined || (typeof file === 'string' && isWithinStateRoot(stateRoot, file));
+}
+
 /** 路径 containment：p 解析后必须位于 stateRoot 内（§2.2 approval.file 约束）。 */
 export function isWithinStateRoot(stateRoot: string, p: string): boolean {
   if (!isAbsolute(p)) return false;

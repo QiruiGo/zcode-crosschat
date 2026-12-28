@@ -1214,9 +1214,8 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             });
           }
 
-          // v0.10.12-03: authorization windows use time sampled after the team lock
-          // is acquired, never the pre-lock timestamp captured by the outer relay path.
-          const lockedNow = Date.now();
+          // v0.10.12-03: membership precedes the one authoritative recipient check.
+          // Result authorization samples its own windows after asynchronous reads.
           const commitResult = async (
             requestId: string,
             frame: Record<string, unknown>,
@@ -1234,12 +1233,13 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             if (current !== undefined && isUndeliveredToolResult(current)) {
               fromStates.push(current.state);
             }
+            const committedAt = Date.now();
             let next;
             try {
               next = await transitionToolRequest(stateRoot, requestId, fromStates, (ledger) => ({
                 ...ledger,
                 state: nextState,
-                decidedAt: lockedNow,
+                decidedAt: committedAt,
                 decidedBy: ledger.to,
                 decisionSource: 'executor',
                 decisionReason: `tool_result:${status}`,
@@ -1309,32 +1309,13 @@ export function createTeamRelayCore(deps: ToolDeps): TeamRelayCore {
             // Executor refusals without a result are not "answered" by the shared
             // predicate, but they use the same undelivered terminal receipt path.
             const undelivered = isUndeliveredToolResult(ledger);
-            // A surviving same-text orphan is already a landed result, not a first
-            // append. Keep its compensation path independent of a later withdrawal.
-            let undeliveredOrphan = false;
-            if (undelivered && recipient.state !== 'removed') {
-              const history = await readMailbox(stateRoot, me.teamId, ledger.from);
-              const gateReceiptIds = new Set(Array.isArray(ledger.gateReceiptMessageIds) ? ledger.gateReceiptMessageIds : []);
-              if (ledger.gateReceiptPendingMessageId !== undefined) gateReceiptIds.add(ledger.gateReceiptPendingMessageId);
-              const priorResults = history.filter((entry) => {
-                if (gateReceiptIds.has(entry.id)) return false;
-                try {
-                  const frame = JSON.parse(entry.content) as Record<string, unknown>;
-                  return frame["type"] === "tool_result" && frame["requestId"] === ledger.requestId;
-                } catch {
-                  return false;
-                }
-              });
-              undeliveredOrphan = priorResults.length === 1 && sameToolResult(content, priorResults[0]!);
-            }
             const approval = await validateToolResultSubmission(stateRoot,
-              undelivered ? { ...ledger, state: 'approved' } : ledger, lockedNow, {
+              undelivered ? { ...ledger, state: 'approved' } : ledger, {
                 teamId: me.teamId,
-                // Confirmed results and stopped-recipient receipts are idempotent.
-                // A restored undelivered retry must prove its request before the
-                // first real append; an existing orphan only completes bookkeeping.
+                // Only a confirmed historical result keeps idempotency after withdrawal.
+                // Undelivered retries, including orphan reconciliation, prove the original request.
                 requireRequestEnvelope: undelivered
-                  ? recipient.state !== 'removed' && !undeliveredOrphan
+                  ? recipient.state !== 'removed'
                   : !answered,
               });
             if (!approval.ok) {

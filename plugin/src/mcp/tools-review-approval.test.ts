@@ -15,14 +15,15 @@
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as approvalFiles from '../core/toolapproval.js';
 import { payloadOf } from './protocol.js';
 import { identityStore } from './identity.js';
 import { newTeamState, writeTeam } from '../core/teamstate.js';
 import { readMailbox, appendMailboxLocked, createMessage } from '../core/mailbox.js';
 import { readToolRequest, toolRequestFingerprint } from '../core/toolledger.js';
 import { readApprovalFile } from '../core/toolapproval.js';
-import { engineLogFile, inboxFile } from '../core/paths.js';
+import { approvalsFile, engineLogFile, inboxFile, toolRequestFile } from '../core/paths.js';
 import { handleReview, mapReviewError } from './tools-review.js';
 
 let stateRoot: string;
@@ -49,6 +50,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(join(stateRoot, '..'), { recursive: true, force: true });
 });
 
@@ -318,6 +320,45 @@ describe('xc_review v0.10.13: request binding at approval entry', () => {
     expect(approved.isError).toBe(true);
     expect(payloadOf(approved)).toMatchObject({ error: 'invalid_approval_path', requestId: REQUEST_ID });
     expect((await readApprovalFile(stateRoot, REQUEST_ID)).status).toBe('missing');
+  });
+
+  it.each(['relative.json', ''])('isolates an unusable string approval path %j without reading it', async (approvalFile) => {
+    await seedRequest();
+    const damaged = JSON.parse(readFileSync(toolRequestFile(stateRoot, REQUEST_ID), 'utf8'));
+    damaged.approvalFile = approvalFile;
+    writeFileSync(toolRequestFile(stateRoot, REQUEST_ID), JSON.stringify(damaged));
+    const readSpy = vi.spyOn(approvalFiles, 'readApprovalFile');
+    const listed = await review({ action: 'list', axis: 'approval' }, 'conn-lead');
+    expect(listed.isError).not.toBe(true);
+    expect(payloadOf(listed)['rows']).toEqual([
+      expect.objectContaining({
+        requestId: REQUEST_ID, approvable: false, bindingReason: 'invalid_approval_path', approvalPathStatus: 'malformed',
+      }),
+    ]);
+    expect(readSpy).not.toHaveBeenCalled();
+    const approved = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID }, 'conn-lead');
+    expect(approved.isError).toBe(true);
+    expect(payloadOf(approved)).toMatchObject({ error: 'invalid_approval_path', requestId: REQUEST_ID });
+    expect(readSpy).not.toHaveBeenCalled();
+  });
+
+  it('allows a non-lead deny after the approval window closes during file reading', async () => {
+    await seedRequest();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    const approved = await review({ action: 'approve', axis: 'approval', id: REQUEST_ID, ttlMs: 1_000 }, 'conn-lead');
+    expect(approved.isError).not.toBe(true);
+    const original = approvalFiles.readApprovalFile;
+    const readSpy = vi.spyOn(approvalFiles, 'readApprovalFile').mockImplementationOnce(async (...args) => {
+      const read = await original(...args);
+      clock.mockReturnValue(NOW + 1_001);
+      return read;
+    });
+    expect(JSON.parse(readFileSync(approvalsFile(stateRoot, REQUEST_ID), 'utf8')).expiresAt).toBe(NOW + 1_000);
+    const denied = await review({ action: 'deny', axis: 'approval', id: REQUEST_ID }, 'conn-bee');
+    expect(readSpy).toHaveBeenCalledTimes(1);
+    expect(denied.isError, JSON.stringify(payloadOf(denied))).not.toBe(true);
+    expect(await readToolRequest(stateRoot, REQUEST_ID)).toMatchObject({ state: 'denied', decidedBy: 'bee' });
+    expect(await readApprovalFile(stateRoot, REQUEST_ID)).toMatchObject({ status: 'ok', approval: { decision: 'denied' } });
   });
 
   it('keeps approval-list ledger reads quiet while approval mutations still audit bad ledgers', async () => {

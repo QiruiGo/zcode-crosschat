@@ -358,7 +358,7 @@ describe('tool result retry after stopped requester', () => {
     expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'executed' });
   });
 
-  it('keeps same-text orphan compensation after an undelivered retry and withdrawal', async () => {
+  it('rejects same-text orphan compensation after an undelivered retry and withdrawal', async () => {
     const { msg } = await prepareUndelivered('ok');
     await setRequesterState('ready');
     const requestMessage = (await readMailbox(stateRoot, 'default', 'b'))[0]!;
@@ -370,9 +370,35 @@ describe('tool result retry after stopped requester', () => {
       to: 'b', withdrawMessageIds: [requestMessage.id],
     });
     expect(withdrawn.result.isError).not.toBe(true);
+    const before = await snapshot();
+    const response = await relay(clients[1]!, msg);
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'tool_result_rejected', errorClass: 'request_binding_mismatch', submission: 'not_committed',
+    });
+    await expectNoWrites(before);
+    expect((await readToolRequest(stateRoot, REQUEST))?.resultMessageId).toBeUndefined();
+    const results = (await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'tool_result');
+    expect(results.map((entry) => entry.id)).toEqual([orphan.id]);
+  });
+
+  it('keeps same-text orphan compensation when the original request remains valid', async () => {
+    const { msg } = await prepareUndelivered('ok');
+    await setRequesterState('ready');
+    const { createMessage } = await import('../core/mailbox.js');
+    const { appendMailboxLocked } = await import('../core/mailbox.js');
+    const orphanContent = msg.replace('"ts":123', '"ts":456');
+    expect(orphanContent).not.toBe(msg);
+    const orphan = createMessage('b', 'a', orphanContent);
+    await appendMailboxLocked(stateRoot, 'default', 'a', orphan);
+    expect((await readMailbox(stateRoot, 'default', 'a')).find((entry) => entry.id === orphan.id)?.content).toBe(orphanContent);
+    expect((await readToolRequest(stateRoot, REQUEST))?.resultMessageId).toBeUndefined();
     const response = await relay(clients[1]!, msg);
     expect(response.result.isError).not.toBe(true);
     expect(toolPayload(response.result)).toMatchObject({ delivered: 'duplicate', messageId: orphan.id });
+    expect((await snapshot()).audit.filter((event) => event['event'] === 'tool-executed' && event['messageId'] === orphan.id)).toEqual([
+      expect.objectContaining({ messageId: orphan.id, delivered: 'duplicate', compensated: true }),
+    ]);
     expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'executed', resultMessageId: orphan.id });
     expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'tool_result')).toHaveLength(1);
   });
