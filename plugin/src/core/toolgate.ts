@@ -135,8 +135,9 @@ export async function checkToolRequestBinding(
 }
 
 /**
- * v0.10.13: 团队锁内核对首拒回执的半提交。预分配号本身不是送达证明，
- * 只有实际信封存在时才迁入正式集合并清除 pending。
+ * v0.10.13: 团队锁内只读核对首拒回执的半提交并返回待迁移号。
+ * 预分配号本身不是送达证明，只有实际信封存在时才可由调用方与裁决合并迁移；
+ * 本函数不写台账，批准窗最终判断前调用不会产生关窗写账。
  */
 export async function recoverLandedGateReceipt(stateRoot: string, teamId: string, requestId: string): Promise<string | undefined> {
   const ledger = await readToolRequest(stateRoot, requestId);
@@ -144,11 +145,6 @@ export async function recoverLandedGateReceipt(stateRoot: string, teamId: string
   if (ledger === undefined || pending === undefined) return undefined;
   const history = await readMailbox(stateRoot, teamId, ledger.from);
   if (!history.some((entry) => entry.id === pending)) return undefined;
-  await updateToolRequest(stateRoot, requestId, (current) => current.gateReceiptPendingMessageId !== pending ? undefined : ({
-    ...current,
-    gateReceiptPendingMessageId: undefined,
-    gateReceiptMessageIds: appendGateReceiptMessageId(current, pending),
-  }));
   return pending;
 }
 

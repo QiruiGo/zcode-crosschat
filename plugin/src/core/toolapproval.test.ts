@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   approvalFileExists,
+  approvalFilePresence,
   buildApprovalFile,
   checkApproval,
   isToolRequestAnswered,
@@ -165,8 +166,20 @@ describe('toolapproval v0.7: 写入与 containment', () => {
     expect(file).toBe(approvalsFile(stateRoot, 'r-001'));
     expect(existsSync(file)).toBe(true);
     expect(await approvalFileExists(stateRoot, 'r-001')).toBe(true);
+    expect(await approvalFilePresence(stateRoot, 'r-001')).toBe('file');
     expect(await approvalFileExists(stateRoot, 'r-zzz')).toBe(false);
+    expect(await approvalFilePresence(stateRoot, 'r-zzz')).toBe('missing');
     expect(await approvalFileExists(stateRoot, 'r-001', join(stateRoot, 'approvals', 'custom.json'))).toBe(false);
+  });
+
+  it('approvalFileExists 对存在目录返回 false，presence 标记 directory', async () => {
+    const directory = join(stateRoot, 'approvals', 'custom.json');
+    mkdirSync(directory, { recursive: true });
+    expect(await approvalFileExists(stateRoot, 'r-001', directory)).toBe(false);
+    expect(await approvalFilePresence(stateRoot, 'r-001', directory)).toBe('directory');
+    expect(await readApprovalFile(stateRoot, 'r-001', directory)).toEqual({
+      status: 'malformed', reason: 'approval file malformed (not a regular file)',
+    });
   });
 
   it('buildApprovalFile 字段与 note 可选', () => {
@@ -175,9 +188,9 @@ describe('toolapproval v0.7: 写入与 containment', () => {
     expect(buildApprovalFile({ requestId: 'r', decision: 'approved', approvedBy: 'x', decidedAt: 1, expiresAt: 2, tool: 't', note: 'n' }).note).toBe('n');
   });
 
-  it('isWithinStateRoot：根内/根自身/相对路径/逃逸', () => {
+  it('isWithinStateRoot：严格根内/根自身/相对路径/逃逸', () => {
     expect(isWithinStateRoot(stateRoot, approvalsFile(stateRoot, 'r'))).toBe(true);
-    expect(isWithinStateRoot(stateRoot, stateRoot)).toBe(true);
+    expect(isWithinStateRoot(stateRoot, stateRoot)).toBe(false);
     expect(isWithinStateRoot(stateRoot, 'approvals/r.json')).toBe(false);
     expect(isWithinStateRoot(stateRoot, join(stateRoot, '..', 'evil.json'))).toBe(false);
   });

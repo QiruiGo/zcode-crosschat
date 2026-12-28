@@ -32,9 +32,9 @@ import { acceptHeldMessages, discardHeldMessages, readHeldMessages } from "../co
 import { appendMailboxLocked, createMessage } from "../core/mailbox.js";
 import { leadKeyOf, readTeam } from "../core/teamstate.js";
 import { approvalsFile } from "../core/paths.js";
-import { listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, updateToolRequest } from "../core/toolledger.js";
+import { appendGateReceiptMessageId, listPendingToolRequests, readToolRequest, ToolRequestListUnavailableError, updateToolRequest } from "../core/toolledger.js";
 import {
-  approvalFileExists,
+  approvalFilePresence,
   buildApprovalFile,
   checkApproval,
   isCanonicalApprovalPath,
@@ -233,6 +233,20 @@ async function handleApprovalDecision(
     }
     assertCanonicalApprovalTarget(stateRoot, requestId, ledger.approvalFile);
     const approvalRead = await readApprovalFile(stateRoot, requestId, ledger.approvalFile);
+    if (approvalRead.status === "malformed" && approvalRead.reason === "approval file malformed (not a regular file)") {
+      throw new ToolError({
+        error: "invalid_approval_path",
+        requestId,
+        message: `tool-transfer request "${requestId}" has a directory as its approvalFile; ask the requester to send a fresh request`,
+      });
+    }
+    if (approvalRead.status === "unreadable") {
+      throw new ToolError({
+        error: "approval_file_unreadable",
+        requestId,
+        message: `the approval file for tool-transfer request "${requestId}" could not be read; no decision was written, retry after storage is available`,
+      });
+    }
 
     if (action === "approve") {
       // lead 闸（§3.2）。
@@ -274,7 +288,7 @@ async function handleApprovalDecision(
           message: `tool-transfer request "${requestId}" cannot be approved (${binding.reason}); ask the requester to send a fresh request`,
         });
       }
-      await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
+      const landedGateReceiptId = await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
       const checkedAt = Date.now();
       const currentRemaining = ledger.expiresAt - checkedAt;
       if (currentRemaining <= 0) {
@@ -303,7 +317,18 @@ async function handleApprovalDecision(
       const next = await updateToolRequest(stateRoot, requestId, (l) =>
         !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "refused" || l.state === "denied" || l.state === "approved")
-          ? { ...l, state: "approved", decidedAt: checkedAt, decidedBy: me.agentKey, decisionSource: 'review', decisionReason: args.note ?? "approved via xc_review" }
+          ? {
+            ...l,
+            state: "approved",
+            decidedAt: checkedAt,
+            decidedBy: me.agentKey,
+            decisionSource: 'review',
+            decisionReason: args.note ?? "approved via xc_review",
+            ...(landedGateReceiptId !== undefined ? {
+              gateReceiptPendingMessageId: undefined,
+              gateReceiptMessageIds: appendGateReceiptMessageId(l, landedGateReceiptId),
+            } : {}),
+          }
           : undefined,
       );
       const receiptFrame = buildApprovalResult(requestId, "approved", me.agentKey, checkedAt, expiresAt);
@@ -356,7 +381,7 @@ async function handleApprovalDecision(
       }
     }
     assertSafeRequestTool(requestId, ledger.tool);
-    await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
+    const landedGateReceiptId = await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
     const approval = buildApprovalFile({
       requestId,
       decision: "denied",
@@ -370,7 +395,18 @@ async function handleApprovalDecision(
     const next = await updateToolRequest(stateRoot, requestId, (l) =>
         !isApprovalAnswered(l)
           && (l.state === "pending" || l.state === "approved" || l.state === "refused")
-          ? { ...l, state: "denied", decidedAt: deniedAt, decidedBy: me.agentKey, decisionSource: 'review', decisionReason: args.note ?? "denied via xc_review" }
+          ? {
+            ...l,
+            state: "denied",
+            decidedAt: deniedAt,
+            decidedBy: me.agentKey,
+            decisionSource: 'review',
+            decisionReason: args.note ?? "denied via xc_review",
+            ...(landedGateReceiptId !== undefined ? {
+              gateReceiptPendingMessageId: undefined,
+              gateReceiptMessageIds: appendGateReceiptMessageId(l, landedGateReceiptId),
+            } : {}),
+          }
           : undefined,
       );
     const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, deniedAt);
@@ -440,14 +476,18 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
     throw error;
   }
   for (const l of pending) {
-    const pathInvalid = l.approvalFileInvalid === true;
+    const approvalPresence = l.approvalFileInvalid === true
+      ? undefined
+      : await approvalFilePresence(deps.stateRoot, l.requestId, l.approvalFile);
+    const pathInvalid = l.approvalFileInvalid === true || approvalPresence === 'directory';
     const canonicalPath = !pathInvalid && (l.approvalFile === undefined
       || isCanonicalApprovalPath(deps.stateRoot, l.requestId, l.approvalFile));
     // 路径形状、文件存在性与绑定均逐条裁决；坏路径不进入文件读取。
     const legacyRead = !pathInvalid && !canonicalPath
       ? await readApprovalFile(deps.stateRoot, l.requestId, l.approvalFile)
       : undefined;
-    if (!pathInvalid && canonicalPath && await approvalFileExists(deps.stateRoot, l.requestId, l.approvalFile)) continue;
+    const approvalUnreadable = approvalPresence === 'unreadable' || legacyRead?.status === 'unreadable';
+    if (!pathInvalid && canonicalPath && approvalPresence === 'file') continue;
     if (l.expiresAt <= now) {
       lapsed += 1;
       continue;
@@ -460,10 +500,12 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
     }
     const bindingReason = pathInvalid
       ? 'invalid_approval_path'
-      : !isSafeToolIdentifier(l.tool)
-        ? 'unsafe_tool_identifier'
-        : binding.ok ? undefined : binding.reason;
-    const approvable = !pathInvalid && binding.ok && isSafeToolIdentifier(l.tool);
+      : approvalUnreadable
+        ? 'approval_file_unreadable'
+        : !isSafeToolIdentifier(l.tool)
+          ? 'unsafe_tool_identifier'
+          : binding.ok ? undefined : binding.reason;
+    const approvable = !pathInvalid && !approvalUnreadable && binding.ok && isSafeToolIdentifier(l.tool);
     rows.push({
       requestId: l.requestId,
       from: l.from,
@@ -490,6 +532,10 @@ async function listApprovalQueue(deps: ToolDeps, teamId: string): Promise<ToolRe
         approvalPathCanonical: false,
         approvalPathStatus: legacyRead.status,
         ...(legacyRead.status === "ok" ? { approvalDecision: legacyRead.approval.decision } : {}),
+      } : approvalUnreadable ? {
+        approvalFile: l.approvalFile ?? approvalsFile(deps.stateRoot, l.requestId),
+        approvalPathCanonical: canonicalPath,
+        approvalPathStatus: 'unreadable',
       } : {}),
     });
   }

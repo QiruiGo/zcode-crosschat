@@ -535,6 +535,40 @@ describe('real-link approval party membership', () => {
 });
 
 describe('real-link legacy approval path listing', () => {
+  it('rejects the state root itself as an approval path in the queue and tool-track approval', async () => {
+    await seedRequest('approval-root-directory');
+    await updateToolRequest(stateRoot, 'approval-root-directory', (ledger) => ({ ...ledger, approvalFile: stateRoot }));
+    const listed = await review('alice', { action: 'list', axis: 'approval' });
+    const rows = toolPayload(listed.result)['rows'] as Array<Record<string, unknown>>;
+    expect(rows.find((row) => row['requestId'] === 'approval-root-directory')).toMatchObject({
+      approvable: false,
+      bindingReason: 'invalid_approval_path',
+      approvalPathCanonical: false,
+      approvalPathStatus: 'malformed',
+    });
+    const response = await review('lead', { action: 'approve', axis: 'approval', id: 'approval-root-directory' });
+    expect(toolPayload(response.result)).toMatchObject({ error: 'invalid_approval_path', requestId: 'approval-root-directory' });
+    expect(await readToolRequest(stateRoot, 'approval-root-directory')).toMatchObject({ state: 'pending' });
+  });
+
+  it('rejects an existing directory inside the state root as a legacy approval path', async () => {
+    await seedRequest('approval-existing-directory');
+    const directory = join(stateRoot, 'approvals');
+    mkdirSync(directory, { recursive: true });
+    await updateToolRequest(stateRoot, 'approval-existing-directory', (ledger) => ({ ...ledger, approvalFile: directory }));
+    const listed = await review('alice', { action: 'list', axis: 'approval' });
+    const rows = toolPayload(listed.result)['rows'] as Array<Record<string, unknown>>;
+    expect(rows.find((row) => row['requestId'] === 'approval-existing-directory')).toMatchObject({
+      approvable: false,
+      bindingReason: 'invalid_approval_path',
+      approvalPathCanonical: false,
+      approvalPathStatus: 'malformed',
+    });
+    const response = await review('lead', { action: 'approve', axis: 'approval', id: 'approval-existing-directory' });
+    expect(toolPayload(response.result)).toMatchObject({ error: 'invalid_approval_path', requestId: 'approval-existing-directory' });
+    expect(await readToolRequest(stateRoot, 'approval-existing-directory')).toMatchObject({ state: 'pending' });
+  });
+
   it('keeps legacy custom-path rows and reports missing, malformed, approved, or denied status', async () => {
     mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
     const cases = [

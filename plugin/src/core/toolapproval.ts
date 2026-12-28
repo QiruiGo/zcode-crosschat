@@ -11,7 +11,7 @@
  *
  * @module core/toolapproval
  */
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { approvalsDir, approvalsFile } from './paths.js';
@@ -50,10 +50,11 @@ export interface ApprovalFile {
   note?: string;
 }
 
-/** 审批文件读取结果（missing/malformed/ok 三态；malformed 含不可解析与形状不符）。 */
+/** 审批文件读取结果（missing/malformed/ok/unreadable；malformed 含不可解析与形状不符）。 */
 export type ApprovalRead =
   | { status: 'missing' }
   | { status: 'malformed'; reason: string }
+  | { status: 'unreadable'; reason: 'approval file unreadable' }
   | { status: 'ok'; approval: ApprovalFile };
 
 /**
@@ -74,6 +75,7 @@ export type ApprovalRefuseReason =
   | 'self-approval refused'
   | 'approval window exceeds request ttl'
   | 'approval file outside state root'
+  | 'approval file unreadable'
   | `approval file malformed (${string})`;
 
 /** 请求侧视图（门/校验只需要这几个字段）。 */
@@ -127,11 +129,20 @@ export async function readApprovalFile(
   if (overridePath !== undefined && (typeof overridePath !== 'string' || !isWithinStateRoot(stateRoot, overridePath))) {
     return { status: 'malformed', reason: 'approval file outside state root' };
   }
+  let info;
+  try {
+    info = await stat(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' };
+    return { status: 'unreadable', reason: 'approval file unreadable' };
+  }
+  if (info.isDirectory()) return { status: 'malformed', reason: 'approval file malformed (not a regular file)' };
   let text: string;
   try {
     text = await readFile(file, 'utf8');
-  } catch {
-    return { status: 'missing' };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'missing' };
+    return { status: 'unreadable', reason: 'approval file unreadable' };
   }
   let value: unknown;
   try {
@@ -185,16 +196,32 @@ export async function writeApprovalFile(stateRoot: string, approval: ApprovalFil
   return file;
 }
 
-/** 审批文件是否存在（xc_review axis:"approval" 待批清单判据；不解析内容）。 */
-export async function approvalFileExists(stateRoot: string, requestId: string, overridePath?: string): Promise<boolean> {
-  if (overridePath !== undefined && typeof overridePath !== 'string') return false;
+/** 待批清单用的路径状态：目录不是审批文件，读取失败不得误判为缺失。 */
+export async function approvalFilePresence(
+  stateRoot: string,
+  requestId: string,
+  overridePath?: string,
+): Promise<'missing' | 'file' | 'directory' | 'unreadable'> {
+  if (overridePath !== undefined && typeof overridePath !== 'string') return 'missing';
   const file = overridePath !== undefined ? overridePath : approvalsFile(stateRoot, requestId);
+  let info;
+  try {
+    info = await stat(file);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable';
+  }
+  if (info.isDirectory()) return 'directory';
   try {
     await readFile(file, 'utf8');
-    return true;
-  } catch {
-    return false;
+    return 'file';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable';
   }
+}
+
+/** 审批文件是否存在（xc_review axis:"approval" 待批清单判据；不解析内容）。 */
+export async function approvalFileExists(stateRoot: string, requestId: string, overridePath?: string): Promise<boolean> {
+  return await approvalFilePresence(stateRoot, requestId, overridePath) === 'file';
 }
 
 /**
@@ -212,6 +239,7 @@ export async function approvalFileExists(stateRoot: string, requestId: string, o
  */
 export function checkApproval(read: ApprovalRead, request: ApprovalRequestView, now: number): { ok: true } | { ok: false; reason: ApprovalRefuseReason } {
   if (read.status === 'missing') return { ok: false, reason: 'approval missing' };
+  if (read.status === 'unreadable') return { ok: false, reason: read.reason };
   if (read.status === 'malformed') return { ok: false, reason: read.reason as ApprovalRefuseReason };
   const approval = read.approval;
   if (approval.decision === 'denied') return { ok: false, reason: 'approval denied' };
@@ -232,12 +260,11 @@ export function isUsableApprovalPath(stateRoot: string, file: unknown): boolean 
   return file === undefined || (typeof file === 'string' && isWithinStateRoot(stateRoot, file));
 }
 
-/** 路径 containment：p 解析后必须位于 stateRoot 内（§2.2 approval.file 约束）。 */
+/** 路径 containment：p 解析后必须是 stateRoot 的严格子路径（§2.2 approval.file 约束）。 */
 export function isWithinStateRoot(stateRoot: string, p: string): boolean {
   if (!isAbsolute(p)) return false;
   const root = resolve(stateRoot);
   const abs = resolve(p);
-  if (abs === root) return true;
   const withSep = root.endsWith(sep) ? root : root + sep;
   return abs.startsWith(withSep);
 }
