@@ -25,6 +25,7 @@ const sharedMocks = vi.hoisted(() => ({
     names: [] as string[], messages: [] as Array<Record<string, unknown>>, history: [] as Array<Record<string, unknown>>,
     team: undefined, peers: [] as Array<{ name: string; sessionId?: string }>,
   })),
+  confirmBoundUnread: vi.fn(async (_root: string, _sid: string, collection: import("./shared.js").BoundUnreadCollection) => collection),
   summarizeBoundUnread: vi.fn((_collection: unknown, options?: { twoStepAction?: boolean; messages?: Array<Record<string, unknown>> }) => ({
     text: "summary", groups: [] as Array<Record<string, unknown>>, count: options?.messages?.length ?? 0, urgentCount: 0, mustProcessCount: 0,
   })),

@@ -53,6 +53,7 @@ const sharedMocks = vi.hoisted(() => ({
     const team = await import('../core/teamstate.js').then((module) => module.readTeam('<stateRoot>', 'default')).catch(() => undefined);
     return { names: ['alice'], messages, history: messages, team, peers: [] };
   }),
+  confirmBoundUnread: vi.fn(async (_root: string, _sid: string, collection: import("./shared.js").BoundUnreadCollection) => collection),
   peerRootFromEnv: vi.fn(() => "/peers"),
   readHookPermissionMode: vi.fn(() => "prompting" as const),
   refreshPeerBaseRecord: vi.fn(async () => {}),

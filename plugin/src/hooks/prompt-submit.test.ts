@@ -41,6 +41,7 @@ const sharedMocks = vi.hoisted(() => ({
     }));
     return { names: ['alice'], messages, history: messages, team: undefined, peers: [] };
   }),
+  confirmBoundUnread: vi.fn(async (_root: string, _sid: string, collection: import("./shared.js").BoundUnreadCollection) => collection),
   summarizeCalls: [] as unknown[],
   summarizeBoundUnread: vi.fn(() => ({
     text: "[zcode-crosschat] 未读 1 条（urgent 0，须处理 0）\n行动提示：请按组调用 xc_read({scope:\"inbox\"}) 读取正文。",
@@ -581,39 +582,39 @@ describe("UserPromptSubmit 钩子：零注入块的 stdout 形状（C1-B03）", 
 // ---------------------------------------------------------------------------
 // v0.9.1（G-12v3 机制 B）：hook 注入 = 消费确认回写（limbo 降级的放行判据）。
 // 真实写入行为（团队锁 + 邮箱盘）由 engine/wake-v091-limbo.test.ts 锚点 2b 覆盖；
-// 本文件只测钩子侧接线：有未读注入时必须调用 markInjectedConsumed，零注入不调用。
+// 本文件只测钩子侧接线：有未读注入时必须调用 confirmBoundUnread，零未读不写消费章。
 // ---------------------------------------------------------------------------
 describe("UserPromptSubmit 钩子：未读注入的 consumedAt 回写接线", () => {
-  it("有未读 → 注入前调用 markInjectedConsumed（会话活着≠limbo）", async () => {
-    sharedMocks.markInjectedConsumed.mockClear();
+  it("有未读 → 注入前调用 confirmBoundUnread（会话活着≠limbo）", async () => {
+    sharedMocks.confirmBoundUnread.mockClear();
     sharedMocks.unreadSummary.mockResolvedValue({ count: 1, senders: ["bob"], messages: [] });
     peerMocks.drainPeerQueue.mockResolvedValue([]);
     await runHook();
-    expect(sharedMocks.markInjectedConsumed).toHaveBeenCalledTimes(1);
-    expect(sharedMocks.markInjectedConsumed).toHaveBeenCalledWith("<stateRoot>", "alice", ["mock-0"], expect.any(Number), { sessionId: "sess-a" });
+    expect(sharedMocks.confirmBoundUnread).toHaveBeenCalledTimes(1);
+    expect(sharedMocks.confirmBoundUnread).toHaveBeenCalledWith("<stateRoot>", "sess-a", expect.objectContaining({ names: ["alice"] }), expect.any(Number), { consume: true });
   });
 
   it("归属在收集后失效 → 不渲染旧集合、不盖消费章", async () => {
-    sharedMocks.markInjectedConsumed.mockClear();
+    sharedMocks.confirmBoundUnread.mockClear();
     sharedMocks.summarizeCalls.length = 0;
-    sharedMocks.boundNameStillOwned.mockResolvedValueOnce(false);
+    sharedMocks.confirmBoundUnread.mockResolvedValueOnce({ names: [], messages: [], history: [], team: undefined, peers: [] });
     sharedMocks.unreadSummary.mockResolvedValue({ count: 1, senders: ["bob"], messages: [] });
     peerMocks.drainPeerQueue.mockResolvedValue([]);
     const writes = await runHook();
-    expect(sharedMocks.markInjectedConsumed).not.toHaveBeenCalled();
+    expect(sharedMocks.confirmBoundUnread).toHaveBeenCalledTimes(1);
     expect(sharedMocks.summarizeCalls).toHaveLength(1);
     expect(sharedMocks.summarizeCalls[0]).toMatchObject({ names: [], messages: [], history: [] });
     expect(writes.join("")).not.toContain("未读 1 条");
     expect(writes.join("")).not.toContain("mock message 0");
   });
 
-  it("零未读 → 不回写（无需证明）", async () => {
-    sharedMocks.markInjectedConsumed.mockClear();
+  it("零未读 → 空集合归属复验，不盖消费章", async () => {
+    sharedMocks.confirmBoundUnread.mockClear();
     sharedMocks.unreadSummary.mockResolvedValue({ count: 0, senders: [], messages: [] });
     peerMocks.drainPeerQueue.mockResolvedValue([]);
     checkpointMocks.checkpointNudgeState.mockResolvedValue({ openTaskCount: 0, lastCheckpointAt: null, lastNudgeAt: null });
     checkpointMocks.checkpointNudgeDecision.mockReturnValue({ nudge: false, reason: "no-active-task" });
     await runHook();
-    expect(sharedMocks.markInjectedConsumed).not.toHaveBeenCalled();
+    expect(sharedMocks.confirmBoundUnread).toHaveBeenCalledWith("<stateRoot>", "sess-a", expect.objectContaining({ messages: [] }), expect.any(Number), { consume: true });
   });
 });

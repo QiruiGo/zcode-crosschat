@@ -35,6 +35,7 @@ const sharedMocks = vi.hoisted(() => ({
     messages: [] as unknown[],
     urgentCount: 0,
   })),
+  confirmBoundUnread: vi.fn(async (_root: string, _sid: string, collection: import("./shared.js").BoundUnreadCollection) => collection),
   markInjectedConsumed: vi.fn(async () => 0),
   refreshSessionRegistration: vi.fn(async () => undefined),
   sweepStaleProvisioning: vi.fn(async () => [] as string[]),

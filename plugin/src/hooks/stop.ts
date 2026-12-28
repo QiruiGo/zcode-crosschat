@@ -15,6 +15,7 @@ import {
   boundOrStoppedNamesForSession,
   boundNameStillOwned,
   collectBoundUnread,
+  confirmBoundUnread,
   emitAdditionalContext,
   HOOK_LOCK_WAIT_MS,
   logHookEvent,
@@ -130,12 +131,10 @@ export async function runStopHook(): Promise<void> {
   try {
     await withSessionTurnLock(ctx.stateRoot, sessionId, async () => {
       const collected = await collectBoundUnread(ctx.stateRoot, sessionId);
-      const ownedNames: string[] = [];
-      for (const name of collected.names) {
-        if (await boundNameStillOwned(ctx.stateRoot, sessionId, name)) ownedNames.push(name);
-      }
+      const current = await confirmBoundUnread(ctx.stateRoot, sessionId, collected, Date.now(), { consume: false });
+      const ownedNames = current.names;
       const stopped = await readBoundStoppedMemberFinalMessages(
-        ctx.stateRoot, sessionId, boundNames.filter((name) => !collected.names.includes(name)),
+        ctx.stateRoot, sessionId, boundNames.filter((name) => !current.names.includes(name)),
       );
       const visibleNames = [...ownedNames, ...stopped.names];
       if (visibleNames.length === 0) {
@@ -147,10 +146,10 @@ export async function runStopHook(): Promise<void> {
         return;
       }
       const collection: typeof collected = {
-        ...collected,
+        ...current,
         names: visibleNames,
-        messages: [...collected.messages.filter((message) => ownedNames.includes(message.to)), ...stopped.messages],
-        history: [...collected.history.filter((message) => ownedNames.includes(message.to)), ...stopped.messages],
+        messages: [...current.messages, ...stopped.messages],
+        history: [...current.history, ...stopped.messages],
       };
       if (collection.names.length === 0) {
         try {
@@ -160,8 +159,8 @@ export async function runStopHook(): Promise<void> {
         }
         return;
       }
-      const blocking = collected.messages.filter((message) =>
-        ownedNames.includes(message.to) && mustProcessMessage(message) && message.guardAt === undefined);
+      const blocking = current.messages.filter((message) =>
+        mustProcessMessage(message) && message.guardAt === undefined);
       const summaryOptions = { twoStepAction: true, stoppedNames: stopped.names, activeNames: ownedNames };
       if (blocking.length === 0) {
         if (stopped.messages.length > 0) {

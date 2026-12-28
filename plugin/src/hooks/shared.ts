@@ -608,6 +608,92 @@ export async function readStoppedMemberFinalMessages(
   }
 }
 
+/**
+ * Recheck the collected mail under the registry/team locks. The returned
+ * collection is the exact display/blocking set; consumption stamping is a
+ * separate best-effort step used only by UserPromptSubmit. Lock/read failures
+ * retain ordinary mail but fail closed for unverifiable control envelopes.
+ */
+export async function confirmBoundUnread(
+  stateRoot: string,
+  sessionId: string,
+  collection: BoundUnreadCollection,
+  now: number = Date.now(),
+  options: { consume?: boolean } = {},
+): Promise<BoundUnreadCollection> {
+  if (sessionId.trim() === '') return { ...collection, names: [], messages: [], history: [] };
+  const requestedIds = new Set(collection.messages.map((message) => message.id));
+  if (requestedIds.size === 0) {
+    const names: string[] = [];
+    for (const name of collection.names) {
+      if (await boundNameStillOwned(stateRoot, sessionId, name)) names.push(name);
+    }
+    return { ...collection, names, messages: [], history: collection.history.filter((message) => names.includes(message.to)) };
+  }
+  const withoutControls = (): BoundUnreadCollection => ({
+    ...collection,
+    team: undefined,
+    messages: collection.messages.filter((message) => message.compactTarget === undefined),
+    history: collection.history.filter((message) => message.compactTarget === undefined),
+  });
+  let team: BoundUnreadCollection['team'];
+  let names: string[] = [];
+  let stateUnreadable = false;
+  let bindings: NameBindings;
+  const current = new Map<string, TeamMessage>();
+  const toConsume = new Map<string, TeamMessage[]>();
+  try {
+    await withRegistryThenTeamLocks(stateRoot, DEFAULT_TEAM_ID, async () => {
+      try {
+        team = await readTeam(stateRoot, DEFAULT_TEAM_ID);
+        bindings = await readNames(stateRoot);
+      } catch {
+        stateUnreadable = true;
+        return;
+      }
+      // Read every mailbox before stamping any of them, so a later read error
+      // cannot leave a partially consumed batch with no corresponding output.
+      for (const name of collection.names) {
+        const binding = bindings[name];
+        const member = team?.members.find((row) => row.key === name);
+        if ((binding !== undefined && binding.sessionId !== sessionId)
+          || member === undefined || !activeMemberOwnsSession(member, sessionId)) continue;
+        names.push(name);
+        const allowed = (await readMailboxStrict(stateRoot, DEFAULT_TEAM_ID, name))
+          .filter((message) => message.to === name && requestedIds.has(message.id)
+            && isCurrentCompactTarget(team, message));
+        if (allowed.length === 0) continue;
+        for (const message of allowed) current.set(message.id, message);
+        const unconsumed = allowed.filter((message) => message.consumedAt === undefined);
+        if (unconsumed.length > 0) toConsume.set(name, unconsumed);
+      }
+      if (options.consume === true) {
+        for (const [name, messages] of toConsume) {
+          try {
+            await markMailboxConsumed(stateRoot, DEFAULT_TEAM_ID, name, messages.map((message) => message.id), now);
+          } catch {
+            // Display eligibility is independent of best-effort receipt writes.
+          }
+        }
+      }
+    }, { waitMs: HOOK_LOCK_WAIT_MS });
+  } catch {
+    // Lock contention or unreadable state/mailbox: ordinary mail remains
+    // actionable, but no unverifiable compact control envelope may be shown.
+    return withoutControls();
+  }
+  if (stateUnreadable) return { ...collection, names: [], messages: [], history: [] };
+  const allowedIds = new Set(current.keys());
+  return {
+    ...collection,
+    team,
+    names,
+    messages: collection.messages.filter((message) => allowedIds.has(message.id)),
+    history: collection.history.filter((message) => names.includes(message.to)
+      && isCurrentCompactTarget(team, message)),
+  };
+}
+
 /** One summary call site policy for both hooks; rendering itself lives in core. */
 export function summarizeBoundUnread(
   collection: BoundUnreadCollection,

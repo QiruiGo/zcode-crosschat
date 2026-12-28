@@ -38,10 +38,8 @@ import {
   auditHookFailure,
   auditStateRootAnchorStale,
   boundOrStoppedNamesForSession,
-  boundNameStillOwned,
   emitAdditionalContext,
   logHookEvent,
-  markInjectedConsumed,
   peerRootFromEnv,
   readHookPermissionMode,
   readStdinPayload,
@@ -50,6 +48,7 @@ import {
   resolveHookContext,
   sweepStaleProvisioning,
   collectBoundUnread,
+  confirmBoundUnread,
   summarizeBoundUnread,
 } from './shared.js';
 // v0.9.2（A3）：回合开始事故摘要——计数真源与文案属主 core/incidents.ts（M1），
@@ -209,27 +208,16 @@ async function main(): Promise<void> {
   }
   if (names.length > 0) {
     try {
-      const collection = await collectBoundUnread(ctx.stateRoot, ctx.sessionId!);
-      const ownedNames: string[] = [];
-      for (const name of collection.names) {
-        if (await boundNameStillOwned(ctx.stateRoot, ctx.sessionId, name)) ownedNames.push(name);
-      }
+      const collected = await collectBoundUnread(ctx.stateRoot, ctx.sessionId!);
+      const collection = await confirmBoundUnread(ctx.stateRoot, ctx.sessionId!, collected, Date.now(), { consume: true });
+      const ownedNames = collection.names;
       // Removed members' final mail belongs exclusively to the one-time Stop
       // display; PromptSubmit must not replay it on every turn.
       names = ownedNames;
-      const visibleMessages = collection.messages.filter((message) => ownedNames.includes(message.to));
-      const visible: typeof collection = {
-        ...collection,
-        names: ownedNames,
-        messages: visibleMessages,
-        history: collection.history.filter((message) => ownedNames.includes(message.to)),
-      };
-      const summary = summarizeBoundUnread(visible);
+      const summary = summarizeBoundUnread(collection);
       let unrelayed: Array<{ id: string; title: string }> = [];
       if (collection.team !== undefined) unrelayed = unrelayedCompletedTasks(collection.team, summary.groups.flatMap((group) => group.messages));
       if (summary.count > 0 || unrelayed.length > 0) {
-        const summaryIds = summary.groups.flatMap((group) => group.messages.map((message) => message.id));
-        for (const name of ownedNames) await markInjectedConsumed(ctx.stateRoot, name, summaryIds, Date.now(), { sessionId: ctx.sessionId });
         const handoff = unrelayed.length > 0
           ? `\n另有 ${unrelayed.length} 个已完成任务尚未被你接力：${unrelayed.map((task) => `${task.id}「${task.title}」`).join('、')}。`
           : '';
