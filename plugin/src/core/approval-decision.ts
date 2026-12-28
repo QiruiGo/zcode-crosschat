@@ -96,6 +96,12 @@ export function planApprovalDecision(input: ApprovalDecisionInput): PlannedAppro
     }
     return { kind: 'closed', reason: 'request_already_finalized' };
   }
+  if (request.expiresAt <= input.now) {
+    if (read.status === 'ok' && sameDecision(read.approval, input) && hasPendingNotification(read.approval, ledger)) {
+      return { kind: 'closed', reason: 'approval_window_closed', decisionCommitted: true, notificationPending: true };
+    }
+    return { kind: 'closed', reason: 'approval_window_closed' };
+  }
   if (read.status === 'unreadable') return { kind: 'conflict', reason: 'approval_decision_conflict' };
   if (read.status === 'missing') return newWindow(input);
   if (read.status === 'malformed') {

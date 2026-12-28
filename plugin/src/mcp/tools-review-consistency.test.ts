@@ -167,6 +167,43 @@ describe('approval operation recovery', () => {
     expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
     expect(await successAudits()).toEqual([]);
   });
+  it('closes deny half-commit recovery when final file verification crosses the request deadline', async () => {
+    await seed();
+    const originalWrite = approval.writeApprovalFile;
+    vi.spyOn(approval, 'writeApprovalFile').mockImplementationOnce(async (...args) => {
+      const file = await originalWrite(...args);
+      ledgerIo.fail = true;
+      return file;
+    });
+    const args = { action: 'deny' as const, axis: 'approval' as const, id: REQUEST };
+    let half: Awaited<ReturnType<typeof callToolWithWire>>;
+    try {
+      half = await callToolWithWire(clients[2]!, 'xc_review', args);
+    } finally {
+      ledgerIo.fail = false;
+    }
+    expect(toolPayload(half.result)).toMatchObject({ error: 'approval_half_committed' });
+    const beforeFile = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const originalRead = approval.readApprovalFile;
+    let approvalReads = 0;
+    vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...readArgs) => {
+      approvalReads += 1;
+      const result = await originalRead(...readArgs);
+      if (approvalReads === 2) vi.mocked(Date.now).mockReturnValue(NOW + 10_001);
+      return result;
+    });
+    vi.mocked(Date.now).mockReturnValue(NOW + 9_999);
+
+    const retry = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(retry.result.isError).toBe(true);
+    expect(toolPayload(retry.result)).toMatchObject({ error: 'approval_window_closed' });
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(beforeFile);
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+
   it.each(['approve', 'deny'] as const)('does not duplicate the receipt when the same %s operation repeats', async (action) => {
     await seed();
     const args = { action, axis: 'approval' as const, id: REQUEST, note: 'same operation' };

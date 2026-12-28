@@ -344,6 +344,22 @@ describe('planApprovalDecision', () => {
     })).toMatchObject({ kind: 'closed', reason: 'approval_window_closed' });
   });
 
+  it('closes denial recovery and replay when the request window has elapsed', () => {
+    const existing = approval({ decision: 'denied', expiresAt: NOW });
+    const closedRequest = { ...request, expiresAt: NOW };
+    const recovered = planApprovalDecision({
+      request: closedRequest, ledger: { state: 'denied', decidedAt: existing.decidedAt, decidedBy: existing.approvedBy },
+      read: { status: 'ok', approval: existing }, action: 'deny', approvedBy: existing.approvedBy, now: NOW,
+    });
+    expect(recovered).toMatchObject({ kind: 'closed', reason: 'approval_window_closed' });
+    const replayed = planApprovalDecision({
+      request: closedRequest,
+      ledger: { state: 'denied', decidedAt: existing.decidedAt, decidedBy: existing.approvedBy, decisionSource: 'review' },
+      read: { status: 'ok', approval: existing }, action: 'deny', approvedBy: existing.approvedBy, now: NOW,
+    });
+    expect(replayed).toMatchObject({ kind: 'closed', reason: 'approval_window_closed' });
+  });
+
   it('creates a new bounded window and clamps an oversized requested TTL', () => {
     expect(plan({ status: 'missing' })).toMatchObject({ kind: 'create', decidedAt: NOW, expiresAt: request.expiresAt, ttlMs: request.expiresAt - NOW, clamped: false });
     expect(plan({ status: 'missing' }, pending, request.expiresAt)).toMatchObject({ kind: 'create', clamped: true });

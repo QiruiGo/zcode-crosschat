@@ -781,6 +781,7 @@ async function handleApprovalDecision(
       ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
       : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
     await assertApprovalFileUnchanged(stateRoot, requestId, ledger.approvalFile, { status: 'ok', approval }, shouldWrite);
+    if (ledger.expiresAt <= Date.now()) throw approvalClosedAfterWrite(requestId, file, ledger, false, shouldWrite);
     const committed = await commitApprovalDecision(stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, operation);
     const finished = await finishApprovalReceipt(
       stateRoot, me.teamId, requestId, file, committed.ledger, committed.committed, operation,
