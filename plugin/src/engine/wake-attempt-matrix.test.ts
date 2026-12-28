@@ -230,9 +230,9 @@ describe('wake attempt cross-stage matrix', () => {
   it.each(paths)('%s preserves partial existing leases without signing another ticket', async (path) => {
     const fixture = useWakeFixture();
     const first = await fixture.seedMessage();
-    const claimedAt = Date.now() - 1_000;
+    const claimedAt = Date.now() - 61_000;
     const original = (await readMailbox(fixture.root, 'default', 'b')).find((entry) => entry.id === first)!;
-    const second = createMessage('a', 'b', 'second dispatch');
+    const second = createMessage('a', 'b', 'message body');
     await appendMailbox(fixture.root, 'default', 'b', second);
     // Remove and reinsert the claimed envelope without touching the new envelope.
     const { withTeamLock } = await import('../core/lock.js');
@@ -242,18 +242,61 @@ describe('wake attempt cross-stage matrix', () => {
       await appendMailboxLocked(fixture.root, 'default', 'b', { ...original, deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner' });
     });
     const before = await fixture.evidence();
-    const result = await fixture.run(fixture.requestFor(first, {
-      reason: path === 'retry' ? 'dispatch-resume' : 'dispatch', receiptIds: [first, second.id],
-      beforeNonceCreate: async () => {
-        const { withTeamLock } = await import('../core/lock.js');
-        const { deleteMailboxMessagesLocked } = await import('../core/mailbox.js');
-        await withTeamLock(fixture.root, 'default', () => deleteMailboxMessagesLocked(fixture.root, 'default', 'b', [second.id]));
-      },
-    }));
-    const after = await fixture.evidence();
-    expect(result.delivered).toBe('mailbox');
-    expect(after.tickets).toBe(before.tickets);
-    expect(after.spawns).toBe(0);
+    if (path === 'primary') {
+      const result = await fixture.run(fixture.requestFor(first, {
+        reason: 'dispatch', receiptIds: [first, second.id],
+        beforeNonceCreate: async () => {
+          await withTeamLock(fixture.root, 'default', () => deleteMailboxMessagesLocked(fixture.root, 'default', 'b', [second.id]));
+        },
+      }));
+      const after = await fixture.evidence();
+      expect(result.delivered).toBe('mailbox');
+      expect(after.tickets).toBe(before.tickets);
+      expect(after.spawns).toBe(0);
+    } else {
+      fixture.setSpawnLine('Error: Session not found: sid-b');
+      const realClaim = mailbox.claimMailboxDelivery;
+      let claims = 0;
+      let beforeRetryClaim: Record<string, unknown> | undefined;
+      vi.spyOn(mailbox, 'claimMailboxDelivery').mockImplementation(async (...args) => {
+        claims += 1;
+        if (claims === 2) {
+          // Re-establish a prior owned lease at the retry claim boundary, then remove one id for a partial hit.
+          const file = join(fixture.root, 'teams', 'default', 'inbox', 'b.jsonl');
+          const lines = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '');
+          const remaining = lines.map((line) => {
+            const message = JSON.parse(line) as Record<string, unknown>;
+            return message['id'] === first
+              ? JSON.stringify({ ...message, deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner' })
+              : line;
+          }).filter((line) => (JSON.parse(line) as Record<string, unknown>)['id'] !== second.id);
+          writeFileSync(file, remaining.join('\n') + '\n');
+          beforeRetryClaim = remaining.map((line) => JSON.parse(line) as Record<string, unknown>)
+            .find((message) => message['id'] === first);
+        }
+        return realClaim(...args);
+      });
+      const result = await fixture.run(fixture.requestFor(first, {
+        reason: 'message', receiptIds: [first, second.id],
+      }));
+      await fixture.waitForRetry();
+      const after = await fixture.evidence();
+      expect(result.delivered).toBe('wake');
+      expect(after.spawns).toBe(1);
+      expect(after.tickets).toBe(before.tickets + 1);
+      const skipped = fixture.events().filter((event) => event['event'] === 'wake-retry-skipped');
+      expect(skipped).toHaveLength(1);
+      expect(skipped[0], JSON.stringify(skipped)).toMatchObject({ scene: 'message', teamId: 'default', to: 'b' });
+      expect(String(skipped[0]?.['reason'])).toContain('签票前部分或全部消息未命中租约');
+      expect(String(skipped[0]?.['reason'])).toContain(first);
+      expect(String(skipped[0]?.['reason'])).toContain(second.id);
+      expect(fixture.events().some((event) => event['event'] === 'wake-failed' && event['where'] === 'wake-child'
+        && event['error'] === 'session-not-found')).toBe(true);
+      expect((await readMailbox(fixture.root, 'default', 'b')).some((entry) => entry.id === second.id)).toBe(false);
+      expect(beforeRetryClaim, JSON.stringify(beforeRetryClaim)).toMatchObject({
+        deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner',
+      });
+    }
     expect((await readMailbox(fixture.root, 'default', 'b')).find((entry) => entry.id === first)).toMatchObject({
       deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner',
     });
