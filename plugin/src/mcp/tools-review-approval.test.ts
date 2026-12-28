@@ -191,7 +191,7 @@ describe('xc_review v0.7: approve（lead 轨）', () => {
       'conn-lead',
     );
     const payload = payloadOf(result);
-    expect(payload['approvalWindowClamped']).toBe(true);
+    expect(payload['approvalWindowClamped'], JSON.stringify(payload)).toBe(true);
     const read = await readApprovalFile(stateRoot, REQUEST_ID);
     if (read.status !== 'ok') throw new Error('expected ok');
     expect(read.approval.expiresAt).toBeLessThanOrEqual(NOW + 600_000);

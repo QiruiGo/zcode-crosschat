@@ -15,13 +15,15 @@
  * - 遮蔽占位不含请求正文（安全方向）；复读不产生第二张回执（防回投风暴）。
  */
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { rename } from 'node:fs/promises';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gateToolRequestRender, maskedToolRequestText, approvedToolRequestText, validateToolResultSubmission, type ToolGateContext } from './toolgate.js';
 import { createToolRequest, readToolRequest, toolRequestFingerprint, updateToolRequest, type ToolRequestLedger } from './toolledger.js';
 import { writeApprovalFile, type ApprovalFile } from './toolapproval.js';
+import * as approvalFiles from './toolapproval.js';
+import { toolRequestFile } from './paths.js';
 import { newTeamState, writeTeam } from './teamstate.js';
 import * as mailbox from './mailbox.js';
 import { appendMailbox, createMessage, deleteMailboxMessagesLocked, readMailbox } from './mailbox.js';
@@ -287,6 +289,28 @@ describe('toolgate v0.7: 文件轨放行', () => {
     expect(ledger?.state).toBe('approved');
     expect(ledger?.decidedBy).toBe('lead');
     expect(await receiptsIn('bee')).toHaveLength(0);
+  });
+
+  it('refuses without exposing the body when the ledger becomes unreadable before approval migration', async () => {
+    await seedLedger();
+    await approvalFile();
+    const originalRead = approvalFiles.readApprovalFile;
+    const readSpy = vi.spyOn(approvalFiles, 'readApprovalFile').mockImplementationOnce(async (...args) => {
+      const read = await originalRead(...args);
+      const ledger = JSON.parse(await readFile(toolRequestFile(stateRoot, REQUEST_ID), 'utf8')) as Record<string, unknown>;
+      ledger['state'] = 'broken';
+      await writeFile(toolRequestFile(stateRoot, REQUEST_ID), JSON.stringify(ledger), 'utf8');
+      return read;
+    });
+
+    const result = await gateToolRequestRender(toolRequestMessage(), ctx());
+    expect(readSpy).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ gate: 'refuse', state: 'pending', transitioned: false, reason: 'approval ledger transition unavailable' });
+    expect(result.text).not.toContain(SECRET_ARG);
+    expect(result.text).not.toContain('APPROVAL VERIFIED');
+    expect(await receiptsIn('bee')).toHaveLength(0);
+    const events = await readJsonl<{ event: string }>(join(stateRoot, 'logs', 'engine.jsonl'), (v): v is { event: string } => typeof v === 'object' && v !== null && typeof (v as { event?: unknown }).event === 'string');
+    expect(events.some((event) => event.event === 'tool-decision')).toBe(false);
   });
 
   it('approved 后审批文件过期 → 渲染-only 拒绝（不迁移、不重复回投）', async () => {

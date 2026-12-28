@@ -42,6 +42,12 @@ export type ToolRequestState =
   | 'error'
   | 'expired';
 
+export const TOOL_REQUEST_STATES: readonly ToolRequestState[] = ['pending', 'approved', 'denied', 'refused', 'executed', 'error', 'expired'];
+
+export function isToolRequestState(state: unknown): state is ToolRequestState {
+  return typeof state === 'string' && (TOOL_REQUEST_STATES as readonly string[]).includes(state);
+}
+
 /** 终态集合（§3.3 清理域；error 与 executed 同为回投终态——设计 §3.3 列举四项时
  *  未含 error，实现按状态机语义并入，避免 error 台账永驻）。 */
 export const TERMINAL_TOOL_STATES: readonly ToolRequestState[] = ['executed', 'error', 'refused', 'denied', 'expired'];
@@ -134,7 +140,7 @@ function isLedgerShape(value: unknown): value is ToolRequestLedger {
     && typeof v['reason'] === 'string'
     && typeof v['ttlMs'] === 'number'
     && typeof v['maxResultChars'] === 'number'
-    && typeof v['state'] === 'string'
+    && isToolRequestState(v['state'])
     && typeof v['createdAt'] === 'number'
     && typeof v['expiresAt'] === 'number'
     && (v['decidedAt'] === undefined
@@ -208,6 +214,12 @@ export async function readToolRequest(
   return result.ledger;
 }
 
+/** 台账与审批目录共用平台文件身份：Windows 扩展名不区分大小写。 */
+function jsonRequestId(name: string): string | undefined {
+  if (process.platform === 'win32' && name.toLowerCase().endsWith('.json')) return name.slice(0, -'.json'.length);
+  return name.endsWith('.json') ? name.slice(0, -'.json'.length) : undefined;
+}
+
 /** 列全部台账（xc_review axis:"approval" 与 sweeper 用；坏行跳过）。 */
 export async function listToolRequests(stateRoot: string, options: ToolRequestListOptions = {}): Promise<ToolRequestLedger[]> {
   let names: string[];
@@ -222,8 +234,8 @@ export async function listToolRequests(stateRoot: string, options: ToolRequestLi
   }
   const out: ToolRequestLedger[] = [];
   for (const name of names) {
-    if (!name.endsWith('.json')) continue;
-    const requestId = name.slice(0, -'.json'.length);
+    const requestId = jsonRequestId(name);
+    if (requestId === undefined) continue;
     const result = await readToolRequestStatus(stateRoot, requestId);
     if (result.ledger !== undefined) {
       out.push(result.ledger);
@@ -427,9 +439,9 @@ export async function cleanupToolArtifacts(
     else terminalApprovals.set(approvalPathIdentity(approvalsFile(stateRoot, ledger.requestId)), ledger);
   }
   for (const name of await listApprovalNames(stateRoot)) {
-    if (!name.endsWith('.json')) continue;
-    const requestId = name.slice(0, -'.json'.length);
-    const file = approvalsFile(stateRoot, requestId);
+    const requestId = jsonRequestId(name);
+    if (requestId === undefined) continue;
+    const file = resolve(approvalsDir(stateRoot), name);
     const identity = approvalPathIdentity(file);
     if (referencedApprovals.has(identity) || liveApprovals.has(identity)) continue;
     const ledger = terminalApprovals.get(identity);

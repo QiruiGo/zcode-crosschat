@@ -41,6 +41,7 @@ import {
   isToolRequestAnswered,
   readApprovalFile,
   writeApprovalFile,
+  type ApprovalFile,
 } from "../core/toolapproval.js";
 import { buildApprovalResult, isSafeToolIdentifier, safeToolIdentifier, safeToolRequestReason } from "../core/toolrelay.js";
 import { checkToolRequestBinding, recoverLandedGateReceipt } from "../core/toolgate.js";
@@ -151,6 +152,22 @@ function assertSafeRequestTool(requestId: string, tool: string): void {
   });
 }
 
+/** 同一动作、裁决人、批注与工具才可按半提交恢复；窗口另按请求窗和原始参数复验。 */
+function isSameApprovalDecision(
+  approval: ApprovalFile,
+  requestId: string,
+  action: "approve" | "deny",
+  approvedBy: string,
+  tool: string,
+  note: string | undefined,
+): boolean {
+  return approval.requestId === requestId
+    && approval.decision === (action === "approve" ? "approved" : "denied")
+    && approval.approvedBy === approvedBy
+    && approval.tool === tool
+    && approval.note === note;
+}
+
 function approvalHalfCommit(
   requestId: string,
   approvalFile: string,
@@ -248,6 +265,20 @@ async function handleApprovalDecision(
       });
     }
 
+    // 纵深防御：正常读取已由 toolledger.ts 的 isLedgerShape 拒绝非法状态；
+    // 若调用方绕过该读取校验，写文件前仍须拦住非本动作可迁移状态。
+    const allowedStates: readonly ToolRequestState[] = action === "approve"
+      ? ["pending", "refused", "denied", "approved"]
+      : ["pending", "approved", "refused", "denied"];
+    if (!allowedStates.includes(ledger.state)) {
+      throw new ToolError({
+        error: "approval_state_not_allowed",
+        requestId,
+        ledgerState: ledger.state,
+        message: `tool-transfer request "${requestId}" cannot be ${action === "approve" ? "approved" : "denied"} from state ${ledger.state}`,
+      });
+    }
+
     for (const party of ["from", "to"] as const) {
       const memberKey = ledger[party];
       const member = team.members.find((candidate) => candidate.key === memberKey);
@@ -328,21 +359,57 @@ async function handleApprovalDecision(
         });
       }
       const landedGateReceiptId = await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
-      const checkedAt = Date.now();
-      const currentRemaining = ledger.expiresAt - checkedAt;
-      if (currentRemaining <= 0) {
+      let checkedAt = Date.now();
+      const requestedTtl = args.ttlMs;
+      const candidate = approvalRead.status === "ok" && (ledger.state !== "approved" || ledger.gateReceiptPendingMessageId !== undefined)
+        && isSameApprovalDecision(approvalRead.approval, requestId, action, me.agentKey, ledger.tool, args.note)
+        ? approvalRead.approval
+        : undefined;
+      if (candidate !== undefined && candidate.expiresAt > ledger.expiresAt) {
+        throw new ToolError({
+          error: "approval_window_exceeds_request",
+          requestId,
+          expiresAt: candidate.expiresAt,
+          requestExpiresAt: ledger.expiresAt,
+          message: `the existing approval for request "${requestId}" expires after its request window; storage recovery cannot adopt this conflicting decision`,
+        });
+      }
+      const existing = candidate !== undefined
+        && (requestedTtl === undefined || candidate.expiresAt - candidate.decidedAt === Math.min(requestedTtl, ledger.expiresAt - candidate.decidedAt))
+        ? candidate
+        : undefined;
+      if (existing !== undefined && existing.expiresAt <= checkedAt) {
         throw new ToolError({
           error: "approval_window_closed",
           requestId,
-          expiresAt: ledger.expiresAt,
-          message: `request "${requestId}" already expired at ${new Date(ledger.expiresAt).toISOString()}; `
-            + "ask the requester to send a fresh request",
+          expiresAt: existing.expiresAt,
+          message: `the original approval for request "${requestId}" expired at ${new Date(existing.expiresAt).toISOString()}; `
+            + "storage recovery does not renew it — ask the requester to send a fresh request",
         });
       }
-      const requestedTtl = args.ttlMs;
-      const ttlMs = requestedTtl === undefined ? currentRemaining : Math.min(requestedTtl, currentRemaining);
-      const clamped = requestedTtl !== undefined && requestedTtl > currentRemaining;
-      const expiresAt = checkedAt + ttlMs;
+      let ttlMs: number;
+      let expiresAt: number;
+      let clamped: boolean;
+      if (existing !== undefined) {
+        checkedAt = existing.decidedAt;
+        expiresAt = existing.expiresAt;
+        ttlMs = existing.expiresAt - existing.decidedAt;
+        clamped = requestedTtl !== undefined && requestedTtl > ttlMs;
+      } else {
+        const currentRemaining = ledger.expiresAt - checkedAt;
+        if (currentRemaining <= 0) {
+          throw new ToolError({
+            error: "approval_window_closed",
+            requestId,
+            expiresAt: ledger.expiresAt,
+            message: `request "${requestId}" already expired at ${new Date(ledger.expiresAt).toISOString()}; `
+              + "ask the requester to send a fresh request",
+          });
+        }
+        ttlMs = requestedTtl === undefined ? currentRemaining : Math.min(requestedTtl, currentRemaining);
+        clamped = requestedTtl !== undefined && requestedTtl > currentRemaining;
+        expiresAt = checkedAt + ttlMs;
+      }
       const approval = buildApprovalFile({
         requestId,
         decision: "approved",
@@ -352,7 +419,9 @@ async function handleApprovalDecision(
         tool: ledger.tool,
         ...(args.note !== undefined ? { note: args.note } : {}),
       });
-      const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
+      const file = existing === undefined
+        ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
+        : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
       const next = await commitApprovalDecision(
         stateRoot, requestId, file, ledger, "approved", landedGateReceiptId, (l) =>
         !isApprovalAnswered(l)
@@ -402,7 +471,7 @@ async function handleApprovalDecision(
           approvalFile: file,
           ledgerState: next?.state ?? ledger.state,
           receiptMessageId: receipt.id,
-          ...(clamped ? { approvalWindowClamped: true, requestedTtlMs: requestedTtl, requestRemainingMs: currentRemaining } : {}),
+          ...(clamped ? { approvalWindowClamped: true, requestedTtlMs: requestedTtl, requestRemainingMs: ledger.expiresAt - checkedAt } : {}),
         },
       );
     }
@@ -422,16 +491,32 @@ async function handleApprovalDecision(
     }
     assertSafeRequestTool(requestId, ledger.tool);
     const landedGateReceiptId = await recoverLandedGateReceipt(stateRoot, me.teamId, requestId);
+    const candidate = approvalRead.status === "ok" && (ledger.state !== "denied" || ledger.gateReceiptPendingMessageId !== undefined)
+      && isSameApprovalDecision(approvalRead.approval, requestId, action, me.agentKey, ledger.tool, args.note)
+      ? approvalRead.approval
+      : undefined;
+    if (candidate !== undefined && candidate.expiresAt > ledger.expiresAt) {
+      throw new ToolError({
+        error: "approval_window_exceeds_request",
+        requestId,
+        expiresAt: candidate.expiresAt,
+        requestExpiresAt: ledger.expiresAt,
+        message: `the existing denial for request "${requestId}" expires after its request window; storage recovery cannot adopt this conflicting decision`,
+      });
+    }
+    const decidedAt = candidate?.decidedAt ?? deniedAt;
     const approval = buildApprovalFile({
       requestId,
       decision: "denied",
       approvedBy: me.agentKey,
-      decidedAt: deniedAt,
-      expiresAt: deniedAt,
+      decidedAt,
+      expiresAt: candidate?.expiresAt ?? decidedAt,
       tool: ledger.tool,
       ...(args.note !== undefined ? { note: args.note } : {}),
     });
-    const file = await writeApprovalFile(stateRoot, approval, ledger.approvalFile);
+    const file = candidate === undefined
+      ? await writeApprovalFile(stateRoot, approval, ledger.approvalFile)
+      : ledger.approvalFile ?? approvalsFile(stateRoot, requestId);
     const next = await commitApprovalDecision(
       stateRoot, requestId, file, ledger, "denied", landedGateReceiptId, (l) =>
         !isApprovalAnswered(l)
@@ -439,7 +524,7 @@ async function handleApprovalDecision(
           ? {
             ...l,
             state: "denied",
-            decidedAt: deniedAt,
+            decidedAt,
             decidedBy: me.agentKey,
             decisionSource: 'review',
             decisionReason: args.note ?? "denied via xc_review",
@@ -450,8 +535,8 @@ async function handleApprovalDecision(
           }
           : undefined,
       );
-    const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, deniedAt);
-    const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: deniedAt });
+    const receiptFrame = buildApprovalResult(requestId, "denied", me.agentKey, decidedAt);
+    const receipt = createMessage("engine", ledger.from, JSON.stringify(receiptFrame), { deliveryClaimedAt: decidedAt });
     await appendMailboxLocked(stateRoot, me.teamId, ledger.from, receipt);
     await logEngineEvent(stateRoot, {
       event: "tool-approval",

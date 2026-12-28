@@ -538,6 +538,9 @@ export async function gateToolRequestRender(message: TeamMessage, ctx: ToolGateC
       if (next !== undefined) {
         current = next;
         transitioned = true;
+      } else {
+        const reason = 'approval ledger transition unavailable';
+        return { gate: 'refuse', requestId: ledger.requestId, state: ledger.state, reason, text: maskedToolRequestText(ledger.requestId, ledger.state, reason), transitioned: false };
       }
     }
     await logEngineEvent(ctx.stateRoot, {

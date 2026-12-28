@@ -10,7 +10,7 @@
  * - cleanupToolArtifacts：终态保留 7 天后删台账+审批文件；在途不动；孤儿审批文件清；
  * - listPendingToolRequests / TERMINAL_TOOL_STATES / isGatePassState 词表。
  */
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -266,6 +266,45 @@ describe('toolledger v0.7: 终态清理（7 天）', () => {
     expect(cleaned).toEqual({ ledgers: [], approvals: ['Orphan'] });
     expect(existsSync(join(stateRoot, 'approvals', 'Referenced.json'))).toBe(true);
     expect(existsSync(orphan)).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'win32')('keeps a pending canonical approval when the ledger filename extension is uppercase on Windows', async () => {
+    const now = Date.now();
+    await createToolRequest(stateRoot, ledger({ requestId: 'r' }));
+    const ledgerFile = join(stateRoot, 'toolrequests', 'r.JSON');
+    renameSync(toolRequestFile(stateRoot, 'r'), ledgerFile);
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    const approvalFile = approvalsFile(stateRoot, 'r');
+    writeFileSync(approvalFile, '{}');
+
+    expect(await readToolRequest(stateRoot, 'r')).toMatchObject({ requestId: 'r', state: 'pending' });
+    expect(await listToolRequests(stateRoot)).toEqual([expect.objectContaining({ requestId: 'r' })]);
+
+    expect(await cleanupToolArtifacts(stateRoot, now)).toEqual({ ledgers: [], approvals: [] });
+    expect(existsSync(ledgerFile)).toBe(true);
+    expect(existsSync(approvalFile)).toBe(true);
+  });
+
+  it.skipIf(process.platform !== 'win32')('cleans a terminal canonical approval whose extension is uppercase on Windows', async () => {
+    const now = Date.now();
+    await createToolRequest(stateRoot, ledger({ requestId: 'r', state: 'denied', decidedAt: now }));
+    mkdirSync(join(stateRoot, 'approvals'), { recursive: true });
+    const approvalFile = join(stateRoot, 'approvals', 'r.JSON');
+    writeFileSync(approvalFile, '{}');
+
+    expect(await cleanupToolArtifacts(stateRoot, now + TOOL_APPROVAL_KEEP_MS)).toEqual({
+      ledgers: ['r'], approvals: ['r'],
+    });
+    expect(existsSync(approvalFile)).toBe(false);
+  });
+
+  it('rejects an unknown ledger state as unreadable', async () => {
+    await createToolRequest(stateRoot, ledger({ state: 'broken' as ToolRequestLedger['state'] }));
+
+    expect(await readToolRequest(stateRoot, 'r-001')).toBeUndefined();
+    const unreadable: string[] = [];
+    expect(await listToolRequests(stateRoot, { quiet: true, onUnreadable: (requestId) => { unreadable.push(requestId); } })).toEqual([]);
+    expect(unreadable).toEqual(['r-001']);
   });
 
   it('无目录时零成本（readdir 失败 → 空）', async () => {
