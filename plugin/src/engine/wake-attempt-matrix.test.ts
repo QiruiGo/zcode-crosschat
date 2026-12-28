@@ -143,7 +143,12 @@ describe('wake attempt cross-stage matrix', () => {
     expect(evidence.spawns, JSON.stringify(fixture.events())).toBe(path === 'retry' ? 1 : 0);
     expect(evidence.terminations, JSON.stringify(fixture.events())).toBe(phase === 'during-stop' ? (path === 'retry' ? 2 : 1) : 0);
     expect(evidence.tickets).toBe(phase === 'before-signing' ? (path === 'primary' ? 0 : 1) : path === 'retry' ? 2 : 1);
-    expect(evidence.leases.after.every((value) => value === undefined)).toBe(true);
+    if (phase === 'before-signing' && path === 'primary') {
+      // No claim occurred before this skip, so the production entry stamp remains untouched.
+      expect(evidence.leases.after).toEqual([expect.any(Number)]);
+    } else {
+      expect(evidence.leases.after.every((value) => value === undefined)).toBe(true);
+    }
   });
 
   it.each(paths.flatMap((path) => (['after-signing', 'during-stop', 'final-preparation'] as const)
@@ -231,7 +236,7 @@ describe('wake attempt cross-stage matrix', () => {
     const { deleteMailboxMessagesLocked } = await import('../core/mailbox.js');
     await withTeamLock(fixture.root, 'default', async () => {
       await deleteMailboxMessagesLocked(fixture.root, 'default', 'b', [first]);
-      await appendMailboxLocked(fixture.root, 'default', 'b', { ...original, deliveryClaimedAt: claimedAt });
+      await appendMailboxLocked(fixture.root, 'default', 'b', { ...original, deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner' });
     });
     const before = await fixture.evidence();
     const result = await fixture.run(fixture.requestFor(first, {
@@ -246,23 +251,56 @@ describe('wake attempt cross-stage matrix', () => {
     expect(result.delivered).toBe('mailbox');
     expect(after.tickets).toBe(before.tickets);
     expect(after.spawns).toBe(0);
-    expect((await readMailbox(fixture.root, 'default', 'b')).find((entry) => entry.id === first)?.deliveryClaimedAt).toBe(claimedAt);
+    expect((await readMailbox(fixture.root, 'default', 'b')).find((entry) => entry.id === first)).toMatchObject({
+      deliveryClaimedAt: claimedAt, deliveryClaimOwner: 'previous-owner',
+    });
   });
 
   it('full claim failure releases every newly acquired lease through attemptWake', async () => {
     const fixture = useWakeFixture();
     const first = await fixture.seedMessage();
-    const second = createMessage('a', 'b', 'message body');
-    await appendMailbox(fixture.root, 'default', 'b', second);
+    const second = await fixture.seedMessage();
     const result = await fixture.run(fixture.requestFor(first, {
-      receiptIds: [first, second.id],
+      receiptIds: [first, second],
       spawn: () => { throw new Error('spawn unavailable'); },
     }));
     expect(result.delivered).toBe('mailbox');
     const messages = await readMailbox(fixture.root, 'default', 'b');
     expect(messages).toHaveLength(2);
-    expect(messages.every((entry) => entry.deliveryClaimedAt === undefined && entry.deliveryClaimOwner === undefined)).toBe(true);
+    expect(messages.every((entry) => entry.deliveryClaimedAt === undefined && entry.deliveryClaimOwner === undefined), JSON.stringify(messages)).toBe(true);
     expect((await fixture.evidence()).ticketStates).toEqual([expect.objectContaining({ cancelledAt: expect.any(Number) })]);
+  });
+
+  it.each(paths)('%s clears the unowned entry stamp when cancelled after signing', async (path) => {
+    const fixture = useWakeFixture();
+    const { id } = await preparePath(path);
+    await mutateAtPhase(path, 'after-signing', () => fixture.mutateMessage(id, 'withdrawn'));
+    const result = await fixture.run(fixture.requestFor(id));
+    if (path === 'retry') await fixture.waitForRetry();
+    expect(result.delivered).toBe(path === 'retry' ? 'wake' : 'mailbox');
+    const message = (await readMailbox(fixture.root, 'default', 'b'))[0]!;
+    expect(message.deliveryClaimedAt).toBeUndefined();
+    expect(message.deliveryClaimOwner).toBeUndefined();
+  });
+
+  it('primary failure clears the unowned entry stamp before session-not-found retry', async () => {
+    const fixture = useWakeFixture();
+    const id = await fixture.seedMessage();
+    const initial = (await readMailbox(fixture.root, 'default', 'b'))[0]!;
+    expect(initial.deliveryClaimedAt).toEqual(expect.any(Number));
+    expect(initial.deliveryClaimOwner).toBeUndefined();
+    fixture.setSpawnLine('Error: Session not found: sid-b');
+    const result = await fixture.run(fixture.requestFor(id));
+    await fixture.waitForRetry();
+    await fixture.waitFor(() => fixture.events().some((event) => event['event'] === 'wake-retry'));
+    await fixture.waitFor(async () => (await fixture.evidence()).receipts === 1);
+    expect(result.delivered).toBe('wake');
+    expect(fixture.events().filter((event) => event['event'] === 'wake-retry'), JSON.stringify(fixture.events())).toHaveLength(1);
+    expect((await fixture.evidence()).spawns).toBe(2);
+    const delivered = (await readMailbox(fixture.root, 'default', 'b'))[0]!;
+    expect(delivered.deliveryClaimedAt).toBeUndefined();
+    expect(delivered.deliveryClaimOwner).toBeUndefined();
+    expect(delivered.deliveredAt).toEqual(expect.any(Number));
   });
 
   it('attemptWake cancellation cannot release a lease that a replacement owner has acquired', async () => {

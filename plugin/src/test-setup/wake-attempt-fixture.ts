@@ -114,12 +114,12 @@ export function createWakeFixture(): WakeFixture {
     root, stateRoot, request,
     requestFor: (id, overrides) => request({ receiptIds: [id], ...overrides }),
     seedMessage: async () => {
-      const message = createMessage('a', 'b', 'message body');
+      const message = createMessage('a', 'b', 'message body', { deliveryClaimedAt: Date.now() });
       await appendMailbox(root, 'default', 'b', message);
       return message.id;
     },
     seedMessageTo: async (to) => {
-      const message = createMessage('a', to, `${to} body`);
+      const message = createMessage('a', to, `${to} body`, { deliveryClaimedAt: Date.now() });
       await appendMailbox(root, 'default', to, message);
       return message.id;
     },
