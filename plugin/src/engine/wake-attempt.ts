@@ -24,6 +24,10 @@ export interface WakeAttempt {
   ticket?: { token: string };
   preemptionTarget?: unknown;
   lifecycleFile?: string;
+  lifecycleNonceDigest?: string;
+  lifecycleHeaderWritten: boolean;
+  childPid?: number;
+  startConfirmed?: boolean;
   spawnCommitted: boolean;
 }
 
@@ -53,6 +57,7 @@ export function createWakeAttempt(input: {
     previousOwners: new Map(),
     leaseOwner: attemptId,
     lifecycleFile: input.lifecycleFile,
+    lifecycleHeaderWritten: false,
     spawnCommitted: false,
   };
 }

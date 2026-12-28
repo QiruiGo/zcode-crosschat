@@ -2942,7 +2942,7 @@ export function createWakeStartLatch(): WakeStartLatch {
  */
 async function recordWakeStartConfirm(
   stateRoot: string,
-  lifecycleFile: string,
+  attempt: WakeAttempt,
   input: {
     teamId: string;
     to: string;
@@ -2963,10 +2963,14 @@ async function recordWakeStartConfirm(
     thresholdMs: input.thresholdMs,
     ...(input.outcome.pid !== undefined ? { pid: input.outcome.pid } : {}),
   };
-  appendWakeLifecycle(lifecycleFile, {
-    event: input.outcome.confirmed ? "wake-child-start-confirmed" : "wake-child-start-unconfirmed",
-    ...base,
-  });
+  attempt.startConfirmed = input.outcome.confirmed;
+  if (input.outcome.pid !== undefined) attempt.childPid = input.outcome.pid;
+  if (attempt.lifecycleHeaderWritten && attempt.lifecycleFile !== undefined) {
+    appendWakeLifecycle(attempt.lifecycleFile, {
+      event: input.outcome.confirmed ? "wake-child-start-confirmed" : "wake-child-start-unconfirmed",
+      ...base,
+    });
+  }
   await logEngineEvent(stateRoot, {
     event: "wake-start-confirm",
     ...base,
@@ -3083,13 +3087,29 @@ export function fakeSuccessMsFromEnv(env: NodeJS.ProcessEnv = process.env): numb
  * 与唤醒子 stdout 日志分文件（core/paths.ts wakeLifecycleFile）：失败证据侦听
  * （findWakeFailureEvidence）只解析后者，两本账互不干扰。
  */
-function appendWakeLifecycle(file: string, line: Record<string, unknown>): void {
+function appendWakeLifecycle(file: string, line: Record<string, unknown>): boolean {
   try {
     mkdirSync(dirname(file), { recursive: true });
     appendFileSync(file, `${JSON.stringify({ ts: Date.now(), ...line })}\n`);
+    return true;
   } catch {
-    /* 观测面尽力而为 */
+    return false;
   }
+}
+
+/** The only start-header commit entry; failure is never remembered as written. */
+function startAttemptLifecycle(attempt: WakeAttempt, line: Record<string, unknown>): boolean {
+  if (attempt.lifecycleFile === undefined) return false;
+  attempt.lifecycleNonceDigest = String(line['nonce'] ?? attempt.lifecycleNonceDigest ?? '');
+  attempt.lifecycleHeaderWritten = appendWakeLifecycle(attempt.lifecycleFile, {
+    ...line, nonce: attempt.lifecycleNonceDigest,
+  });
+  return attempt.lifecycleHeaderWritten;
+}
+
+function appendAttemptLifecycleExit(attempt: WakeAttempt, line: Record<string, unknown>): boolean {
+  if (!attempt.lifecycleHeaderWritten || attempt.lifecycleFile === undefined) return false;
+  return appendWakeLifecycle(attempt.lifecycleFile, { ...line, nonce: attempt.lifecycleNonceDigest });
 }
 
 /**
@@ -3188,6 +3208,8 @@ export interface WakeLifecycleWatchConfig {
   spawn?: typeof spawnResume;
   /** 生命周期日志文件（start 头行已由 attemptWake 在 spawn 前写下）。 */
   lifecycleFile: string;
+  /** Owning attempt; exit evidence is suppressed when its header was not written. */
+  lifecycleAttempt?: WakeAttempt;
   /** 投递盖章时刻（spawn 成功；limbo/wake-slow 两个计时都从它起算）。
    * v0.9.6（V095-15）：**重试轮传首轮 spawn 时刻**（继承原 attempt 时间线——重试的
    * markMailboxDelivered 因 mailbox first-wins 从不落邮箱行，锚 retryNow 等于锚一个
@@ -3937,14 +3959,17 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
         // 是否见到 helper 汇报的唤醒子 pid）的结算值。监视器观察到退出时确认可能尚未
         // 落账（提前退出竞态）→ undefined → 如实记 null（不猜、不伪造）。
         const startConfirmed = cfg.getStartConfirmed?.() ?? null;
-        appendWakeLifecycle(cfg.lifecycleFile, {
-          event: "wake-child-exit",
-          pid,
-          durationMs: now - cfg.stampedAt,
-          exitCode: null, // 孤儿化唤醒子（V9）的退出码对引擎进程不可观测——如实记 null
-          startConfirmed,
-          ...(completionLines === undefined && provider === undefined && evidence !== undefined ? { evidence: safeErrorText(evidence, 200) } : {}),
-        });
+        if (cfg.lifecycleAttempt?.lifecycleHeaderWritten !== false) {
+          appendWakeLifecycle(cfg.lifecycleFile, {
+            event: "wake-child-exit",
+            nonce: cfg.lifecycleAttempt?.lifecycleNonceDigest ?? wakeNonceDigest(cfg.nonce),
+            pid,
+            durationMs: now - cfg.stampedAt,
+            exitCode: null, // 孤儿化唤醒子（V9）的退出码对引擎进程不可观测——如实记 null
+            startConfirmed,
+            ...(completionLines === undefined && provider === undefined && evidence !== undefined ? { evidence: safeErrorText(evidence, 200) } : {}),
+          });
+        }
         // v0.10.2（活性残留修复①）：**子进程退出即翻 idle**——回合异常结束（进程被杀/
         // 崩溃/关机/Stop 钩子超时或失败）时宿主 Stop 钩子不会执行，注册表自述 running
         // 的残留此前只能等看门狗判亡（带 pid 的花名册成员，31 秒～15 分钟）或永不恢复
@@ -5484,6 +5509,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       return { kind: "abandoned", reason };
     }
     attempt.ticket = { token: created.token };
+    attempt.lifecycleNonceDigest = wakeNonceDigest(created.token);
     if (preempting && preemptionExpiresAt !== undefined) {
       try {
         await writeFileAtomic(steerPreemptionFile(stateRoot, created.token), JSON.stringify({
@@ -5847,7 +5873,6 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   const logFile = wakeLogFile(stateRoot, toKey, now);
   // v0.9.1（G-12v3）：wake-child 生命周期日志文件（start 头行/exit 尾行/limbo 行）。
   const lifecycleFile = attempt.lifecycleFile!;
-  let startHeaderWritten = false;
   /**
    * 失败善后（释放投递租约 + 消费 nonce + 审计）。v0.9（G-8）参数化：原始尝试与
    * sessionNotFound 重试共用一份释放逻辑，事件名与恢复动作由调用方给定——
@@ -5868,6 +5893,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 语义注意：本参数是**抑制**开关（true = 不发 urgent），缺省 false = 照常告知。
     suppressLeadUrgent = false,
     reason?: ProviderFailureReason,
+    lifecycleAttempt: WakeAttempt = attempt,
   ): Promise<void> => {
     await withLockBestEffort(stateRoot, req.teamId, () =>
       releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...lease.ids], { owner: lease.owner }));
@@ -5886,8 +5912,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 只有实际写过 start 头行的 spawn 尝试才补 exit；锁竞争发生在头行之前时不写孤立尾行。
     // v0.9.4（A2）：「是否确认」= false（子进程从未被拉起，启动确认无从成立——如实记
     // false，不与「确认未结算」的 null 混写）。
-    if ((where === "spawn" || where === "retry-spawn") && startHeaderWritten) {
-      appendWakeLifecycle(lifecycleFile, {
+    if (where === "spawn" || where === "retry-spawn") {
+      appendAttemptLifecycleExit(lifecycleAttempt, {
         event: "wake-child-exit",
         pid: null,
         durationMs: 0,
@@ -5920,8 +5946,6 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // v0.9.1 打回第 1 轮（V091-01）：头行只记 nonce 摘要——真值仅存于唤醒 prompt 与
   // registry/wake/ 真源；同状态根读者拿不到可消费的令牌（adv-1 TC-1 实锤的收割面）。
   // 唤醒子 pid（helper 汇报后才拿得到）——生命周期监视的退出观察经此 ref 读取。
-  const childPidRef: { pid: number | undefined } = { pid: undefined };
-  const startConfirmedRef: { value: boolean | undefined } = { value: undefined };
   const startLatch = createWakeStartLatch();
   let pid: number | undefined;
   let spawnedAt = now;
@@ -5937,7 +5961,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // 所有慢准备已在锁外完成；停员提交与最终资格读取 + spawn 发起按同一锁序排序。
     const spawned = await withTeamLock(stateRoot, req.teamId, async () => {
       await commitAttemptSpawn(attempt, token);
-      appendWakeLifecycle(lifecycleFile, {
+      startAttemptLifecycle(attempt, {
         event: "wake-child-start",
         nonce: wakeNonceDigest(token),
         sid: req.toSessionId,
@@ -5945,7 +5969,6 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         scene: req.reason,
         teamId: req.teamId,
       });
-      startHeaderWritten = true;
       // v0.9.4（A4）：spawn 时刻——在调用 spawnResume **之前**取（提交发起的瞬间）。
       // 与 stampedAt（盖章时刻）之差 = spawn 前开销，wake-consumed 的双窗口据此拆分。
       spawnedAt = Date.now();
@@ -5962,10 +5985,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       },
       // v0.2 W1 接线（DESIGN-V0.2 §4.2 审计）：helper 汇报的唤醒子 pid 追记
       // engine.jsonl {event:"wake-child", pid}，与 wake 行的 helper pid 并排可查。
-      // v0.9.1（G-12v3）：同时转交生命周期监视的退出观察（ref 读取，见 childPidRef）。
+      // v0.9.1（G-12v3）：同时转交生命周期监视的退出观察（读取本 attempt 的 childPid）。
       // v0.9.1 打回第 1 轮（V091-01）：pid 行只记 nonce 摘要（共享日志无真值）。
       onHelperSpawned: (childPid) => {
-        childPidRef.pid = childPid;
+        attempt.childPid = childPid;
         // v0.9.2（A1）：启动证据到闩（同步确认面的等待在此刻结算）。
         startLatch.signal(childPid);
         void logEngineEvent(stateRoot, {
@@ -6071,13 +6094,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     wakeLog: logFile,
     ...(req.spawn !== undefined ? { spawn: req.spawn } : {}),
     lifecycleFile,
+    lifecycleAttempt: attempt,
     stampedAt: now,
     // v0.9.4（A4）：spawn 时刻（与 stampedAt 之差 = spawn 前开销）——wake-consumed
     // 双计时窗口的起点之一。
     spawnedAt,
     // v0.9.4（A2）：exit 尾行的「是否确认」经此读取（确认落账后置位；未落账 = null）。
-    getStartConfirmed: () => startConfirmedRef.value,
-    getChildPid: () => childPidRef.pid,
+    getStartConfirmed: () => attempt.startConfirmed,
+    getChildPid: () => attempt.childPid,
     pollMs: req.lifecyclePollMs ?? WAKE_LIFECYCLE_POLL_MS,
     limboTimeoutMs: req.limboTimeoutMs ?? limboTimeoutFromEnv(req.env),
     // v0.9.2（A4-a）：limbo 宽限窗（会话活着而被知会时，锁竞争回写未落盘不立即判未消费）。
@@ -6108,7 +6132,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   const startOutcome = req.spawn !== undefined
     ? await startLatch.confirm(0)
     : await startLatch.confirm(startConfirmThresholdMs, () => pidAlive(pid!));
-  await recordWakeStartConfirm(stateRoot, lifecycleFile, {
+  await recordWakeStartConfirm(stateRoot, attempt, {
     teamId: req.teamId,
     to: toKey,
     scene: req.reason,
@@ -6119,7 +6143,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   });
   // v0.9.4（A2）：确认结算落账——exit 尾行的「是否确认」自此有真值（落账前观察到的
   // 退出仍记 null：不猜）。
-  startConfirmedRef.value = startOutcome.confirmed;
+  // v0.9.4（A4）：启动确认结果已由 recordWakeStartConfirm 写入本 attempt。
 
   // v0.9.8（S3）：steer 新回合审计——`steer-turn-started{nonce,startConfirmed}`。
   // nonce 只落**不可反查摘要**（V091-01 纪律：真值仅存于 registry/wake/ 真源与唤醒
@@ -6663,10 +6687,6 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       ...(wakeRoster.length > 0 ? { roster: wakeRoster } : {}),
     });
     const retryLogFile = wakeLogFile(stateRoot, toKey, retryNow);
-    // v0.9.1（G-12v3）：重试轮次的唤醒子 pid ref（生命周期监视的退出观察）。
-    const retryChildPidRef: { pid: number | undefined } = { pid: undefined };
-    // v0.9.4（A4）：重试轮次的 spawn 时刻与（A2）确认结算读取位。
-    const retryStartConfirmedRef: { value: boolean | undefined } = { value: undefined };
     // v0.9.6（V095-15）：重试轮自己的 spawn 时刻——不再作双窗口锚（锚首轮 spawn），
     // 仅作 wake-retry 事件的审计字段（重试自身的发起时刻）。
     let retrySpawnedAt = retryNow;
@@ -6677,6 +6697,15 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       // 与首次启动相同：最终成员资格和 spawn 提交在 member-stop 之后串行化。
       const spawned = await withTeamLock(stateRoot, req.teamId, async () => {
         await commitAttemptSpawn(signedRetry.attempt, retryToken);
+        startAttemptLifecycle(signedRetry.attempt, {
+          event: "wake-child-start",
+          nonce: wakeNonceDigest(retryToken),
+          sid,
+          to: toKey,
+          scene: req.reason,
+          teamId: req.teamId,
+          retried: true,
+        });
         // v0.9.4（A4）：spawn 时刻（调 spawnResume 前取；审计面披露重试自身的发起时刻）。
         retrySpawnedAt = Date.now();
         return (req.spawn ?? spawnResume)({
@@ -6690,10 +6719,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         onAsyncError: (err) => {
           void releaseOnFailure("retry-async", err,
             { nonce: retryToken, sid, ids: retryIds, now: retryNow, owner: retryLeaseOptions.owner },
-            "wake-retry-failed", SESSION_NOT_FOUND_RECOVERY).catch(() => undefined);
+            "wake-retry-failed", SESSION_NOT_FOUND_RECOVERY, false, undefined, signedRetry.attempt).catch(() => undefined);
         },
         onHelperSpawned: (childPid) => {
-          retryChildPidRef.pid = childPid;
+          signedRetry.attempt.childPid = childPid;
           // v0.9.2（A1）：重试轮次的启动证据（闩由下方异步确认消费）。
           retryStartLatch.signal(childPid);
           void logEngineEvent(stateRoot, {
@@ -6722,12 +6751,11 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         const outcome = req.spawn !== undefined
           ? await retryStartLatch.confirm(0)
           : await retryStartLatch.confirm(threshold, () => pidAlive(retryPid!));
-        await recordWakeStartConfirm(stateRoot, signedRetry.attempt.lifecycleFile!, {
+        await recordWakeStartConfirm(stateRoot, signedRetry.attempt, {
           teamId: req.teamId, to: toKey, scene: req.reason, sid,
           nonceToken: retryToken, outcome, thresholdMs: threshold,
         });
-        // v0.9.4（A4）：重试轮次的确认结算（exit 尾行的「是否确认」读取位）。
-        retryStartConfirmedRef.value = outcome.confirmed;
+        // v0.9.4（A4）：确认结果已写入重试 attempt。
       })().catch(() => undefined);
     } catch (err) {
       if (err instanceof WakeAttemptInvalidatedError) {
@@ -6748,7 +6776,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       }
       await releaseOnFailure("retry-spawn", err,
         { nonce: retryToken, sid, ids: retryIds, now: retryNow, owner: retryLeaseOptions.owner },
-        "wake-retry-failed", SESSION_NOT_FOUND_RECOVERY);
+        "wake-retry-failed", SESSION_NOT_FOUND_RECOVERY, false, undefined, signedRetry.attempt);
       return;
     }
     await rmAsync(steerPreemptionFile(stateRoot, retryToken), { force: true }).catch(() => undefined);
@@ -6772,7 +6800,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       ...(req.urgent === true ? { urgent: true } : {}),
     });
     startFailureWatch(retryLogFile, true, { nonce: retryToken, sid, ids: retryIds, now: retryNow, owner: retryLeaseOptions.owner },
-      () => retryChildPidRef.pid ?? retryPid);
+      () => signedRetry.attempt.childPid ?? retryPid, signedRetry.attempt);
     // v0.9.1（G-12v3）：重试也是一次盖章（markMailboxDelivered）——生命周期监视对
     // 重试轮次同等生效（exit 尾行/limbo 降级/假成功检测从重试盖章时刻起算）。
     // v0.9.6（V095-15/adv3-F2）：**双窗口锚首轮 spawn 时刻**——旧实现 stampedAt=retryNow，
@@ -6792,12 +6820,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       wakeLog: retryLogFile,
       ...(req.spawn !== undefined ? { spawn: req.spawn } : {}),
       lifecycleFile: signedRetry.attempt.lifecycleFile!,
+      lifecycleAttempt: signedRetry.attempt,
       stampedAt: spawnedAt,
       // v0.9.6（V095-15）：双窗口都锚首轮 spawn（见上）。v0.9.4（A2）：确认结算读取位。
       spawnedAt,
       retryStampedAt: retryNow,
-      getStartConfirmed: () => retryStartConfirmedRef.value,
-      getChildPid: () => retryChildPidRef.pid,
+      getStartConfirmed: () => signedRetry.attempt.startConfirmed,
+      getChildPid: () => signedRetry.attempt.childPid,
       pollMs: req.lifecyclePollMs ?? WAKE_LIFECYCLE_POLL_MS,
       limboTimeoutMs: req.limboTimeoutMs ?? limboTimeoutFromEnv(req.env),
       wakeSlowMs: req.wakeSlowMs ?? wakeSlowFromEnv(req.env),
@@ -6831,7 +6860,8 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     targetLogFile: string,
     retried: boolean,
     lease?: { nonce: string; sid: string; ids: readonly string[]; now: number; owner?: string },
-    getChildPid: () => number | undefined = () => childPidRef.pid ?? pid,
+    getChildPid: () => number | undefined = () => attempt.childPid ?? pid,
+    lifecycleAttempt: WakeAttempt = attempt,
   ): void => {
     if (watchWindowMs <= 0 || watchPollMs <= 0) return;
     let rateLimitDisclosed = false;
@@ -6870,7 +6900,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         || providerReason === "provider-auth" || providerReason === "provider-quota";
       if (!retried && providerReason === undefined && isSessionNotFoundEvidence(evidence)) {
         void (async () => {
-          await releaseOnFailure("wake-child", evidence, undefined, "wake-failed", undefined, suppressLeadUrgent, providerReason);
+          await releaseOnFailure("wake-child", evidence, undefined, "wake-failed", undefined, suppressLeadUrgent, providerReason, lifecycleAttempt);
           await retryOnceAfterSessionNotFound(evidence);
         })().catch(() => undefined);
         return;
@@ -6883,6 +6913,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         retried ? SESSION_NOT_FOUND_RECOVERY : undefined,
         suppressLeadUrgent,
         providerReason,
+        lifecycleAttempt,
       ).catch(() => undefined);
     };
     pollTimer = setInterval(() => {

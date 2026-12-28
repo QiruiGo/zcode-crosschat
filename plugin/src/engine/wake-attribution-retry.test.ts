@@ -23,6 +23,20 @@ import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 
 const preemptionReadFault = vi.hoisted(() => ({ path: '' }));
 const preemptionWriteFault = vi.hoisted(() => ({ path: '' }));
+const lifecycleWriteFault = vi.hoisted(() => ({ path: '', remaining: 0 }));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    appendFileSync: (...args: Parameters<typeof actual.appendFileSync>) => {
+      if (String(args[0]) === lifecycleWriteFault.path && lifecycleWriteFault.remaining > 0) {
+        lifecycleWriteFault.remaining--;
+        throw Object.assign(new Error('lifecycle write failed'), { code: 'EIO' });
+      }
+      return (actual.appendFileSync as (...values: unknown[]) => void)(...args);
+    },
+  };
+});
 vi.mock('../core/atomic.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../core/atomic.js')>();
   return {
@@ -53,6 +67,8 @@ afterEach(() => {
   vi.useRealTimers();
   preemptionReadFault.path = '';
   preemptionWriteFault.path = '';
+  lifecycleWriteFault.path = '';
+  lifecycleWriteFault.remaining = 0;
   rmSync(root, { recursive: true, force: true });
 });
 function events(): Array<Record<string, unknown>> {
@@ -193,6 +209,21 @@ function spawnAfterMutation(
     return { pid: 4242, logFile: opts.logFile };
   };
 }
+function lifecycleLines(file: string): Array<Record<string, unknown>> {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+function ticketRecords(): Array<{ token: string; ts: number }> {
+  return readdirSync(wakeDir(root)).filter((entry) => entry.endsWith('.json') && !entry.endsWith('.steer-preempting.json'))
+    .map((entry) => {
+      const token = entry.slice(0, -'.json'.length);
+      const stored = JSON.parse(readFileSync(wakeFile(root, token), 'utf8')) as { ts: number };
+      return { token, ts: stored.ts };
+    });
+}
+
 async function waitForRetryOutcome(captured: SpawnResumeOptions[]): Promise<void> {
   await waitFor(() => captured.length >= 2 || events().some((event) => event['event'] === 'wake-retry-skipped'));
 }
@@ -2067,6 +2098,101 @@ describe('signing regressions', () => {
     expect(result.delivered).toBe('mailbox');
     expect(captured).toHaveLength(0);
     expect(await findInflightWakeNonce(root, 'b', { teamId: 'default' })).toBeUndefined();
+  });
+
+  it('does not append a retry lock-timeout exit to the successful primary lifecycle', async () => {
+    const id = await seed();
+    const now = Date.now();
+    const captured: SpawnResumeOptions[] = [];
+    const registry = await import('../core/registry.js');
+    const realCreate = (await vi.importActual<typeof registry>('../core/registry.js')).createWakeNonce;
+    const lock = await import('../core/lock.js');
+    const realTeamLock = lock.withTeamLock;
+    let signings = 0;
+    let rejected = false;
+    vi.spyOn(lock, 'withTeamLock').mockImplementation((...args: Parameters<typeof realTeamLock>) => {
+      if (signings === 2 && !rejected) {
+        rejected = true;
+        return Promise.reject(new LockBusyError('team:default'));
+      }
+      return realTeamLock(...args);
+    });
+    vi.spyOn(registry, 'createWakeNonce').mockImplementation(async (...args) => {
+      const created = await realCreate(...args);
+      signings++;
+      return created;
+    });
+    await attemptWake({ ...req(id, spawnLog(captured, 'Error: Session not found: sid-b')), now });
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-failed'));
+    expect(captured).toHaveLength(1);
+    const primary = lifecycleLines(wakeLifecycleFile(root, 'b', now));
+    expect(primary.some((line) => line['event'] === 'wake-child-start')).toBe(true);
+    expect(primary.filter((line) => line['event'] === 'wake-child-exit')).toEqual([]);
+    const retry = ticketRecords().find((ticket) => ticket.ts !== now)!;
+    expect(lifecycleLines(wakeLifecycleFile(root, 'b', retry.ts)).filter((line) => line['event'] === 'wake-child-exit')).toEqual([]);
+  });
+
+  it('writes a retry synchronous spawn exit only to the retry lifecycle', async () => {
+    const id = await seed();
+    const now = Date.now();
+    const captured: SpawnResumeOptions[] = [];
+    const firstSpawn = spawnLog(captured, 'Error: Session not found: sid-b');
+    await attemptWake({ ...req(id, (opts) => {
+      if (captured.length === 0) return firstSpawn(opts);
+      captured.push(opts);
+      throw new Error('retry spawn failed');
+    }), now });
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-failed'));
+    const primary = lifecycleLines(wakeLifecycleFile(root, 'b', now));
+    expect(primary.filter((line) => line['event'] === 'wake-child-exit')).toEqual([]);
+    const retry = ticketRecords().find((ticket) => ticket.ts !== now)!;
+    const retryLines = lifecycleLines(wakeLifecycleFile(root, 'b', retry.ts));
+    expect(retryLines.filter((line) => line['event'] === 'wake-child-start')).toHaveLength(1);
+    expect(retryLines.filter((line) => line['event'] === 'wake-child-exit')).toHaveLength(1);
+    expect(retryLines.find((line) => line['event'] === 'wake-child-start')?.['nonce']).toBe(wakeNonceDigest(retry.token));
+    expect(retryLines.find((line) => line['event'] === 'wake-child-exit')?.['nonce']).toBe(wakeNonceDigest(retry.token));
+  });
+
+  it('does not write an orphan exit when the lifecycle header write failed', async () => {
+    const id = await seed();
+    const now = Date.now();
+    const lifecycle = wakeLifecycleFile(root, 'b', now);
+    lifecycleWriteFault.path = lifecycle;
+    lifecycleWriteFault.remaining = 1;
+    const result = await attemptWake({ ...req(id, () => { throw new Error('spawn failed'); }), now });
+    expect(result.delivered).toBe('mailbox');
+    expect(lifecycleLines(lifecycle).filter((line) => line['event'] === 'wake-child-exit')).toEqual([]);
+  });
+
+  it('ignores a late primary async failure callback after retry success', async () => {
+    const id = await seed();
+    const now = Date.now();
+    const captured: SpawnResumeOptions[] = [];
+    await attemptWake({ ...req(id, spawnLog(captured, 'Error: Session not found: sid-b')), now });
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry'));
+    captured[0]!.onAsyncError?.(new Error('late primary failure'));
+    await waitFor(() => events().some((event) => event['event'] === 'wake-failed' && event['where'] === 'async'));
+    expect(captured).toHaveLength(2);
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)?.deliveredAt).toBeDefined();
+    expect(lifecycleLines(wakeLifecycleFile(root, 'b', now)).filter((line) => line['event'] === 'wake-child-exit')).toEqual([]);
+  });
+
+  it('keeps primary and retry lifecycle headers bound to their own ticket digests', async () => {
+    const id = await seed();
+    const now = Date.now();
+    const captured: SpawnResumeOptions[] = [];
+    let spawns = 0;
+    await attemptWake({ ...req(id, (opts) => spawnLog(captured, ++spawns === 1
+      ? 'Error: Session not found: sid-b' : 'host accepted')(opts)), now });
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry'));
+    const records = ticketRecords();
+    expect(records).toHaveLength(2);
+    for (const ticket of records) {
+      const headers = lifecycleLines(wakeLifecycleFile(root, 'b', ticket.ts))
+        .filter((line) => line['event'] === 'wake-child-start');
+      expect(headers).toHaveLength(1);
+      expect(headers[0]?.['nonce']).toBe(wakeNonceDigest(ticket.token));
+    }
   });
 
   it('spawn team-lock contention writes no orphan exit and redacts lock paths', async () => {
