@@ -592,7 +592,16 @@ export function withRegistryThenTeamLocks<T>(
   return withProcessLockUntil(registry.processKey, () =>
     withProcessLockUntil(team.processKey, () =>
       withFileLock(stateRoot, registry.file, () =>
-        withFileLock(stateRoot, team.file, fn, remainingOptions(team.file)), remainingOptions(registry.file)),
+        withFileLock(stateRoot, team.file, async () => {
+          // The last acquisition can succeed after its backoff crosses the
+          // shared deadline. Recheck before entering user code; withFileLock
+          // releases the team lock and the outer scope releases the registry.
+          // waitMs:0 keeps its single immediate-attempt semantics.
+          if (deadlineAt !== undefined && options.waitMs !== 0 && Date.now() >= deadlineAt) {
+            throw new LockBusyError(team.file, `composite lock budget exhausted: ${team.file}`);
+          }
+          return fn();
+        }, remainingOptions(team.file)), remainingOptions(registry.file)),
       deadlineAt), deadlineAt).catch((error: unknown) => {
     if (error instanceof LockBusyError) {
       if (error.lock === registry.processKey) return Promise.reject(new LockBusyError(registry.file, error.message));

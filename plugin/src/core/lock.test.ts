@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +10,7 @@ import {
   withProcessLock,
   withRegistryThenTeamLocks,
   withTeamLock,
+  LOCK_BACKOFF_START_MS,
   UNPARSEABLE_LOCK_GRACE_MS,
 } from './lock.js';
 import { lockFile, registryLockNames, teamLockNames } from './paths.js';
@@ -311,6 +312,57 @@ describe('withTeamLock / withRegistryThenTeamLocks (fixed registry -> team order
       await holding;
       await pending;
     }
+  });
+
+  it('withRegistryThenTeamLocks releases a team lock acquired after backoff crosses the deadline', async () => {
+    mkdirSync(join(dir, 'locks'), { recursive: true });
+    const registry = registryLockNames(dir);
+    const team = teamLockNames(dir, 'default');
+    const teamPath = lockFile(dir, team.file);
+    writeFileSync(teamPath, JSON.stringify({ pid: process.pid, ts: Date.now(), token: 'held' }), 'utf8');
+    const base = Date.now();
+    let ticks = 0;
+    let backoffElapsed = 0;
+    const nativeSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay?: number) => {
+      if (delay === LOCK_BACKOFF_START_MS) {
+        // The first attempt has failed: release synchronously so the retry
+        // after this backoff is guaranteed to find the team lock available.
+        if (existsSync(teamPath)) unlinkSync(teamPath);
+        backoffElapsed += 20;
+      }
+      return nativeSetTimeout(callback, delay);
+    }) as typeof setTimeout);
+    // Advance the logical clock past the entry deadline while the first real
+    // backoff is pending; later successful acquisition must recheck it.
+    vi.spyOn(Date, 'now').mockImplementation(() => base + backoffElapsed + (ticks += 2));
+    let ran = false;
+    const error = await withRegistryThenTeamLocks(dir, 'default', async () => { ran = true; }, { waitMs: 20 })
+      .then(() => undefined, (value: unknown) => value);
+    expect(error).toBeInstanceOf(LockBusyError);
+    expect((error as LockBusyError).lock).toBe(team.file);
+    expect(ran).toBe(false);
+    expect(existsSync(lockFile(dir, registry.file))).toBe(false);
+    expect(existsSync(teamPath)).toBe(false);
+  });
+
+  it('withRegistryThenTeamLocks keeps waitMs zero as an immediate attempt', async () => {
+    const registry = registryLockNames(dir);
+    const team = teamLockNames(dir, 'default');
+    let ran = false;
+    await withRegistryThenTeamLocks(dir, 'default', async () => {
+      ran = true;
+      expect(existsSync(lockFile(dir, registry.file))).toBe(true);
+      expect(existsSync(lockFile(dir, team.file))).toBe(true);
+    }, { waitMs: 0 });
+    expect(ran).toBe(true);
+    mkdirSync(join(dir, 'locks'), { recursive: true });
+    writeFileSync(lockFile(dir, team.file), JSON.stringify({ pid: process.pid, ts: Date.now(), token: 'held' }), 'utf8');
+    let busyRan = false;
+    const error = await withRegistryThenTeamLocks(dir, 'default', async () => { busyRan = true; }, { waitMs: 0 })
+      .then(() => undefined, (value: unknown) => value);
+    expect(error).toBeInstanceOf(LockBusyError);
+    expect(busyRan).toBe(false);
   });
 
   it('withRegistryThenTeamLocks shares one budget across both cross-process file locks', async () => {
