@@ -720,6 +720,15 @@ async function handleApprovalDecision(
     // deny：pending / 无结果门拒 refused 任何成员可拒；撤销已有有效批准仅现任 lead。
     // The approval-file read is asynchronous: an expired window no longer requires lead revocation.
     const deniedAt = Date.now();
+    if (ledger.expiresAt <= deniedAt) {
+      throw new ToolError({
+        error: "approval_window_closed",
+        requestId,
+        expiresAt: ledger.expiresAt,
+        message: `request "${requestId}" already expired at ${new Date(ledger.expiresAt).toISOString()}; `
+          + "ask the requester to send a fresh request",
+      });
+    }
     if (checkApproval(approvalRead, ledger, deniedAt).ok) {
       const leadKey = leadKeyOf(team);
       if (leadKey === null || leadKey === "" || leadKey !== me.agentKey) {

@@ -73,10 +73,10 @@ type NewApprovalDecision = Extract<PlannedApprovalDecision, { kind: 'create' | '
 function newWindow(input: ApprovalDecisionInput): NewApprovalDecision {
   const decision = input.action === 'approve' ? 'approved' : 'denied';
   const remaining = input.request.expiresAt - input.now;
+  if (remaining <= 0) return { kind: 'closed', reason: 'approval_window_closed' };
   if (input.action === 'deny') {
     return { kind: 'create', decision, decidedAt: input.now, expiresAt: input.now, ttlMs: 0, clamped: false };
   }
-  if (remaining <= 0) return { kind: 'closed', reason: 'approval_window_closed' };
   const ttlMs = input.ttlMs === undefined ? remaining : Math.min(input.ttlMs, remaining);
   return {
     kind: 'create', decision, decidedAt: input.now, expiresAt: input.now + ttlMs, ttlMs,

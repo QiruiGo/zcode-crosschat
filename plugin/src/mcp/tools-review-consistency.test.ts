@@ -122,6 +122,51 @@ async function assertApprovalEvidence(beforeApproval: string | undefined, expect
 }
 
 describe('approval operation recovery', () => {
+  it('closes an expired pending request before deny writes any artifact', async () => {
+    await seed();
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    vi.mocked(Date.now).mockReturnValue(NOW + 10_001);
+    const args = { action: 'deny' as const, axis: 'approval' as const, id: REQUEST };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await callToolWithWire(clients[2]!, 'xc_review', args);
+      expect(response.result.isError).toBe(true);
+      expect(toolPayload(response.result)).toMatchObject({ error: 'approval_window_closed' });
+      await expect(readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+      expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+      expect(await successAudits()).toEqual([]);
+    }
+  });
+
+  it('does not finish a pre-expiry deny half commit after the request window closes', async () => {
+    await seed();
+    const originalWrite = approval.writeApprovalFile;
+    vi.spyOn(approval, 'writeApprovalFile').mockImplementationOnce(async (...args) => {
+      const file = await originalWrite(...args);
+      ledgerIo.fail = true;
+      return file;
+    });
+    const args = { action: 'deny' as const, axis: 'approval' as const, id: REQUEST };
+    let half: Awaited<ReturnType<typeof callToolWithWire>>;
+    try {
+      half = await callToolWithWire(clients[2]!, 'xc_review', args);
+    } finally {
+      ledgerIo.fail = false;
+    }
+    expect(toolPayload(half.result)).toMatchObject({ error: 'approval_half_committed' });
+    const beforeFile = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    vi.mocked(Date.now).mockReturnValue(NOW + 10_001);
+
+    const retry = await callToolWithWire(clients[2]!, 'xc_review', args);
+    expect(retry.result.isError).toBe(true);
+    expect(toolPayload(retry.result)).toMatchObject({ error: 'approval_window_closed' });
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(beforeFile);
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
   it.each(['approve', 'deny'] as const)('does not duplicate the receipt when the same %s operation repeats', async (action) => {
     await seed();
     const args = { action, axis: 'approval' as const, id: REQUEST, note: 'same operation' };

@@ -337,6 +337,13 @@ describe('planApprovalDecision', () => {
     });
   });
 
+  it('closes an expired request before creating a denial window', () => {
+    expect(planApprovalDecision({
+      request: { ...request, expiresAt: NOW }, ledger: pending, read: { status: 'missing' },
+      action: 'deny', approvedBy: 'lead', now: NOW,
+    })).toMatchObject({ kind: 'closed', reason: 'approval_window_closed' });
+  });
+
   it('creates a new bounded window and clamps an oversized requested TTL', () => {
     expect(plan({ status: 'missing' })).toMatchObject({ kind: 'create', decidedAt: NOW, expiresAt: request.expiresAt, ttlMs: request.expiresAt - NOW, clamped: false });
     expect(plan({ status: 'missing' }, pending, request.expiresAt)).toMatchObject({ kind: 'create', clamped: true });
