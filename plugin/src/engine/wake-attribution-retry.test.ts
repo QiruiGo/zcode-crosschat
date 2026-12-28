@@ -24,6 +24,7 @@ import type { SpawnResumeOptions, SpawnResumeResult } from './resume-cli.js';
 const preemptionReadFault = vi.hoisted(() => ({ path: '' }));
 const preemptionWriteFault = vi.hoisted(() => ({ path: '' }));
 const lifecycleWriteFault = vi.hoisted(() => ({ path: '', remaining: 0 }));
+const wakeReaddirFault = vi.hoisted(() => ({ path: '' }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -55,6 +56,10 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       if (String(file) === preemptionReadFault.path) throw Object.assign(new Error('nonce EIO'), { code: 'EIO' });
       return (actual.readFile as (...values: unknown[]) => Promise<unknown>)(file, ...args);
     },
+    readdir: async (...args: Parameters<typeof actual.readdir>) => {
+      if (String(args[0]) === wakeReaddirFault.path) throw Object.assign(new Error('wake directory EIO'), { code: 'EIO' });
+      return (actual.readdir as (...values: unknown[]) => Promise<unknown>)(...args);
+    },
   };
 });
 
@@ -69,6 +74,7 @@ afterEach(() => {
   preemptionWriteFault.path = '';
   lifecycleWriteFault.path = '';
   lifecycleWriteFault.remaining = 0;
+  wakeReaddirFault.path = '';
   rmSync(root, { recursive: true, force: true });
 });
 function events(): Array<Record<string, unknown>> {
@@ -853,6 +859,115 @@ async function steerPromptFailure(): Promise<{ result: Awaited<ReturnType<typeof
 }
 
 describe('final signing revalidation', () => {
+  it.each(['delete', 'corrupt', 'rebind'] as const)('refuses destructive preemption after the signed nonce is %s', async (fault) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    await writeTeam(root, team);
+    writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const livePids = new Set([5252]);
+    const kills: number[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    request.reason = 'steer';
+    request.steer = { by: 'lead', kill: (pid) => { kills.push(pid); return { ok: true }; }, sleep: async () => {} };
+    request.pidAliveProbe = (pid) => livePids.has(pid);
+    const registry = await import('../core/registry.js');
+    const realCreate = (await vi.importActual<typeof registry>('../core/registry.js')).createWakeNonce;
+    vi.spyOn(registry, 'createWakeNonce').mockImplementation(async (...args) => {
+      const created = await realCreate(...args);
+      const file = wakeFile(root, created.token);
+      if (fault === 'delete') rmSync(file);
+      else if (fault === 'corrupt') writeFileSync(file, '{broken');
+      else writeFileSync(file, JSON.stringify({ ...created.nonce, teamId: 'other', agentKey: 'c', sid: 'sid-c' }));
+      return created;
+    });
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(kills).toEqual([]);
+    expect(captured).toHaveLength(0);
+  });
+
+  it.each(['ordinary', 'steer'] as const)('%s first request rejects a same-SID supply replacement before signing', async (kind) => {
+    const id = await seed();
+    const team = (await readTeam(root, 'default'))!;
+    team.members[1]!.identity = 'engine';
+    team.members[1]!.provisionAttemptId = 'supply-a';
+    await writeTeam(root, team);
+    if (kind === 'steer') writeLiveSession();
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    if (kind === 'steer') {
+      request.reason = 'steer';
+      request.steer = { by: 'lead', kill: () => ({ ok: true }), sleep: async () => {} };
+      request.pidAliveProbe = () => true;
+    }
+    request.beforeNonceCreate = () => {
+      const current = JSON.parse(readFileSync(teamFile(root, 'default'), 'utf8')) as TeamState;
+      current.members[1]!.provisionAttemptId = 'supply-b';
+      writeFileSync(teamFile(root, 'default'), JSON.stringify(current));
+    };
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(result.nonce).toBeUndefined();
+    expect(captured).toHaveLength(0);
+  });
+
+  it('restores the prior lease when a fully claimed attempt is cancelled before spawn', async () => {
+    const id = await seed();
+    const priorAt = Date.now() - 1_000;
+    await mailboxModule.claimMailboxDelivery(root, 'default', 'b', [id], priorAt, undefined, { owner: 'prior-owner' });
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'host accepted'));
+    const realLog = logModule.logEngineEvent;
+    vi.spyOn(logModule, 'logEngineEvent').mockImplementation(async (...args) => {
+      if (args[1].event === 'zcode-locate') {
+        const current = JSON.parse(readFileSync(teamFile(root, 'default'), 'utf8')) as TeamState;
+        current.members[1]!.compactInProgressAt = Date.now();
+        writeFileSync(teamFile(root, 'default'), JSON.stringify(current));
+      }
+      return realLog(...args);
+    });
+    const result = await attemptWake(request);
+    expect(result.delivered).toBe('mailbox');
+    expect(captured).toHaveLength(0);
+    expect((await readMailbox(root, 'default', 'b')).find((message) => message.id === id)).toMatchObject({
+      deliveryClaimedAt: priorAt, deliveryClaimOwner: 'prior-owner',
+    });
+  });
+
+  it('degrades to mailbox when the wake directory scan fails after append', async () => {
+    const id = await seed();
+    wakeReaddirFault.path = wakeDir(root);
+    const captured: SpawnResumeOptions[] = [];
+    const result = await attemptWake(req(id, spawnLog(captured, 'host accepted')));
+    expect(result.delivered).toBe('mailbox');
+    expect(result.receiptIds).toEqual([id]);
+    expect(result.note).toContain('wake-scan-failed');
+    expect(captured).toHaveLength(0);
+    expect(await readMailbox(root, 'default', 'b')).toHaveLength(1);
+  });
+
+  it('compensates a retry prompt failure without leaving ticket, lease or marker state', async () => {
+    const id = await seed();
+    const captured: SpawnResumeOptions[] = [];
+    const request = req(id, spawnLog(captured, 'Error: Session not found: sid-b'));
+    let promptReads = 0;
+    Object.defineProperty(request, 'source', { get: () => {
+      promptReads++;
+      if (promptReads === 2) throw new Error('retry prompt failed');
+      return undefined;
+    } });
+    await attemptWake(request);
+    await waitFor(() => events().some((event) => event['event'] === 'wake-retry-failed' && event['where'] === 'retry-prompt'));
+    expect(captured).toHaveLength(1);
+    const stored = await readMailbox(root, 'default', 'b');
+    expect(stored[0]?.deliveryClaimedAt).toBeUndefined();
+    const tokens = readdirSync(wakeDir(root)).filter((entry) => entry.endsWith('.json'));
+    expect(tokens.every((entry) => JSON.parse(readFileSync(join(wakeDir(root), entry), 'utf8'))['used'] === true)).toBe(true);
+    expect(tokens.some((entry) => entry.endsWith('.steer-preempting.json'))).toBe(false);
+  });
+
   it('reports the completed stop when steer prompt preparation fails', async () => {
     const { result, captured } = await steerPromptFailure();
     expect(result.delivered).toBe('mailbox');
@@ -1600,9 +1715,10 @@ describe('signing regressions', () => {
     const token = readdirSync(wakeDir(root)).find((entry) => entry.endsWith('.json') && !entry.endsWith('.steer-preempting.json'))!.slice(0, -5);
     preemptionReadFault.path = wakeFile(root, `${token}.steer-preempting`);
     const secondResult = await attemptWake(request(second.id, second.content, async () => {}));
+    preemptionReadFault.path = '';
     releaseSleep();
     const firstResult = await first;
-    expect(firstResult.delivered).toBe('wake');
+    expect(firstResult.delivered, JSON.stringify(firstResult)).toBe('wake');
     expect(secondResult.delivered).toBe('mailbox');
     expect(secondResult.nonce).toBeUndefined();
     expect(secondResult.note).toContain('上一张纠偏票正在抢占');
@@ -2033,6 +2149,7 @@ describe('signing regressions', () => {
     expect(kills).toEqual([5252]);
     expect(captured).toHaveLength(0);
     expect(existsSync(marker)).toBe(true);
+    preemptionReadFault.path = '';
     releaseSleep();
     expect((await first).delivered).toBe('wake');
   });

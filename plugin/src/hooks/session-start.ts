@@ -96,6 +96,7 @@ import { authorizeWakeTicket } from '../core/wake-ticket-authorization.js';
 import { readTeam, writeTeam } from '../core/teamstate.js';
 import { LockBusyError, withRegistryLock, withRegistryThenTeamLocks } from '../core/lock.js';
 import { DEFAULT_TEAM_ID } from '../core/types.js';
+import { projectErrorText } from '../core/sanitize.js';
 import { readPeerStateRootAnchorSync, upsertPeerBaseRecord } from '../core/peerdir.js';
 import { logEngineEvent } from '../core/log.js';
 import { isUsableStateRootAnchor } from '../core/paths.js';
@@ -354,14 +355,8 @@ async function bindWakeTicketIdentity(input: {
   const name = consumed.nonce.name ?? consumed.nonce.agentKey;
 
   const restoreOnlyCurrentTicket = async (): Promise<boolean> =>
-    await withRegistryLock(input.stateRoot, async () => {
-      const current = await readWakeNonce(input.stateRoot, consumed.token);
-      if (current === undefined || current.used !== true) return false;
-      if (current.sid !== consumed.nonce.sid || current.agentKey !== consumed.nonce.agentKey
-        || current.provisionAttemptId !== consumed.nonce.provisionAttemptId) return false;
-      await restoreWakeNonce(input.stateRoot, consumed);
-      return true;
-    }, { waitMs: 2_000 });
+    await withRegistryLock(input.stateRoot, async () =>
+      await restoreWakeNonce(input.stateRoot, consumed), { waitMs: 2_000 });
 
   /**
    * v0.9.5（A6/V094-03）：绑定失败的善后——**回滚票据**（恢复未用）+ 审计留痕。
@@ -385,7 +380,7 @@ async function bindWakeTicketIdentity(input: {
         reason: payload.reason,
         name,
         sessionId: input.sessionId,
-        error: error instanceof Error ? error.message : String(error),
+        error: projectErrorText(error, 'file', { stage: 'ticket-rollback' }),
       }).catch(() => undefined);
     }
     await logEngineEvent(input.stateRoot, {
@@ -411,7 +406,8 @@ async function bindWakeTicketIdentity(input: {
       const team = await readTeam(input.stateRoot, DEFAULT_TEAM_ID);
       const record = await readSession(input.stateRoot, input.sessionId);
       const currentTicket = await readWakeNonce(input.stateRoot, consumed.token);
-      if (currentTicket === undefined || currentTicket.used !== true
+      if (currentTicket === undefined || currentTicket.cancelledAt !== undefined || currentTicket.used !== true
+        || (consumed.nonce.claimId !== undefined && currentTicket.claimId !== consumed.nonce.claimId)
         || currentTicket.sid !== consumed.nonce.sid || currentTicket.agentKey !== consumed.nonce.agentKey
         || currentTicket.provisionAttemptId !== consumed.nonce.provisionAttemptId) {
         return { ok: false as const, reason: 'ticket-revoked' };
@@ -465,7 +461,7 @@ async function bindWakeTicketIdentity(input: {
         reason: 'lock-busy',
         name,
         sessionId: input.sessionId,
-        error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+        error: projectErrorText(rollbackError, 'file', { stage: 'ticket-rollback' }),
       }).catch(() => undefined);
     }
     await logEngineEvent(input.stateRoot, {

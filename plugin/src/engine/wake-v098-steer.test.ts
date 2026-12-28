@@ -648,7 +648,7 @@ describe("v0.9.8 V097-09（D3）：回执有界二次回读", () => {
     }));
     expect(res.delivered).toBe("wake");
     expect(res.wakeFailureSeen).toBe(true);
-    expect(res.failureEvidence).toContain("Session not found");
+    expect(res.failureEvidence).toBe("session-not-found");
     expect(res.note).toContain("失败侦听");
   });
 

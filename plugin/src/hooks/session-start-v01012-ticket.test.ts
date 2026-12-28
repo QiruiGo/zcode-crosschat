@@ -11,7 +11,7 @@ import type { ToolDeps } from '../mcp/core.js';
 import { createMemberToolCore } from '../mcp/tools-team.js';
 import { identityStore } from '../mcp/identity.js';
 import { resetPeerServicesForTests } from '../mcp/peer-services.js';
-import { createWakeNonce, readNames, readSession, readWakeNonce, writeNames, writeSession } from '../core/registry.js';
+import { consumeWakeTicketForSession, createWakeNonce, readNames, readSession, readWakeNonce, voidWakeNonce, writeNames, writeSession } from '../core/registry.js';
 import { newTeamState, readTeam, writeTeam } from '../core/teamstate.js';
 import { readPeerBaseRecord, writePeerBaseRecord } from '../core/peerdir.js';
 import { withTeamLock } from '../core/lock.js';
@@ -176,6 +176,20 @@ function expectBindingSnapshotUnchanged(before: Awaited<ReturnType<typeof bindin
 }
 
 describe('SessionStart ticket authorization', () => {
+  it('does not revive a ticket cancelled after SessionStart claimed it', async () => {
+    const stateRoot = await seed({ sessionId: 'sid-current' });
+    const ticket = await createWakeNonce(stateRoot, {
+      teamId: 'default', agentKey: 'm', sid: 'sid-current', issuedToSid: 'sid-current', name: 'm',
+    });
+    const result = await interleaveAfterConsumption(async () => {
+      await voidWakeNonce(stateRoot, ticket.token, { teamId: 'default', agentKey: 'm', sid: 'sid-current' });
+      await writeNames(stateRoot, { m: { sessionId: 'sid-other', role: 'worker', registeredAt: Date.now() } });
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(await readWakeNonce(stateRoot, ticket.token)).toMatchObject({ used: true, cancelledAt: expect.any(Number) });
+    expect(await consumeWakeTicketForSession(stateRoot, { sid: 'sid-current' })).toBeUndefined();
+  });
+
   it('does not consume a prepared preemption ticket until its spawn is committed', async () => {
     const stateRoot = await seed({ sessionId: 'sid-current' });
     const now = Date.now();

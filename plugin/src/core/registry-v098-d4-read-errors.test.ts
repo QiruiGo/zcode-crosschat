@@ -228,14 +228,28 @@ describe("v0.9.8 D4：readWakeNonce 的读取错误按坏票处理（不再整�
     expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now)).toBeUndefined();
   });
 
-  it('does not void a committed ticket', async () => {
+  it('cancellation wins over a prior SessionStart claim and prevents rollback', async () => {
+    const now = Date.now();
+    const created = await createWakeNonce(root, {
+      teamId: 'default', agentKey: 'b', sid: 'sess_b', now, issuedToSid: 'sess_b',
+    });
+    const claimed = await consumeWakeTicketForSession(root, { sid: 'sess_b', now });
+    expect(claimed?.nonce.claimId).toEqual(expect.any(String));
+    expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now))
+      .toMatchObject({ used: true, cancelledAt: now });
+    expect(await restoreWakeNonce(root, claimed!)).toBe(false);
+    expect(await readWakeNonce(root, created.token)).toMatchObject({ used: true, cancelledAt: now });
+  });
+
+  it('records cancellation on a committed ticket without clearing its commit stage', async () => {
     const now = Date.now();
     const created = await createWakeNonce(root, {
       teamId: 'default', agentKey: 'b', sid: 'sess_b', now,
       steerPreemptionExpiresAt: now + 120_000, steerPreemptionStage: 'committed',
     });
-    expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now)).toBeUndefined();
-    expect((await readWakeNonce(root, created.token))?.used).toBeUndefined();
+    expect(await voidWakeNonce(root, created.token, { teamId: 'default', agentKey: 'b', sid: 'sess_b' }, now))
+      .toMatchObject({ used: true, cancelledAt: now, steerPreemptionStage: 'committed' });
+    expect((await readWakeNonce(root, created.token))?.used).toBe(true);
   });
 
   it("voids only an unused prepared ticket with the exact target", async () => {

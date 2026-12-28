@@ -781,7 +781,7 @@ export async function consumeWakeNonce(
   now: number = Date.now(),
 ): Promise<WakeNonce | undefined> {
   const existing = await readWakeNonce(stateRoot, token);
-  if (existing === undefined) return undefined;
+  if (existing === undefined || existing.cancelledAt !== undefined) return undefined;
   if (existing.steerPreemptionStage === 'prepared') return undefined;
   if (existing.used === true) return undefined;
   if (!isWakeNonceFresh(existing, now)) return undefined;
@@ -790,7 +790,7 @@ export async function consumeWakeNonce(
   }
   // v0.9.5（A6）：与钩子面同判据——issuedToSid（缺省 = sid）也必须指向本会话。
   if ((existing.issuedToSid ?? existing.sid) !== match.sid) return undefined;
-  const used: WakeNonce = { ...existing, used: true };
+  const used: WakeNonce = { ...existing, used: true, claimId: randomUUID() };
   await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify(used, null, 2));
   return used;
 }
@@ -803,7 +803,7 @@ export async function consumePreparedWakeNonce(
   now: number = Date.now(),
 ): Promise<WakeNonce | undefined> {
   const existing = await readWakeNonce(stateRoot, token);
-  if (existing === undefined || existing.steerPreemptionStage !== 'prepared' || existing.used === true) return undefined;
+  if (existing === undefined || existing.cancelledAt !== undefined || existing.steerPreemptionStage !== 'prepared' || existing.used === true) return undefined;
   if (!isWakeNonceFresh(existing, now)) return undefined;
   if (existing.teamId !== match.teamId || existing.agentKey !== match.agentKey || existing.sid !== match.sid) return undefined;
   if ((existing.issuedToSid ?? existing.sid) !== match.sid) return undefined;
@@ -820,13 +820,12 @@ export async function voidWakeNonce(
   now: number = Date.now(),
 ): Promise<WakeNonce | undefined> {
   const existing = await readWakeNonce(stateRoot, token);
-  if (existing === undefined || existing.used === true || existing.steerPreemptionStage === 'committed') return undefined;
-  if (!isWakeNonceFresh(existing, now)) return undefined;
+  if (existing === undefined || existing.cancelledAt !== undefined) return undefined;
   if (existing.teamId !== match.teamId || existing.agentKey !== match.agentKey || existing.sid !== match.sid) return undefined;
   if ((existing.issuedToSid ?? existing.sid) !== match.sid) return undefined;
-  const used: WakeNonce = { ...existing, used: true };
-  await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify(used, null, 2));
-  return used;
+  const cancelled: WakeNonce = { ...existing, used: true, cancelledAt: now };
+  await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify(cancelled, null, 2));
+  return cancelled;
 }
 
 /** Whether a nonce is unused and inside its TTL window. */
@@ -886,7 +885,7 @@ export async function consumeWakeTicketForSession(
         if (!isWakeTicketEntry(entry)) continue;
         const token = entry.slice(0, -'.json'.length);
         const nonce = await readWakeNonce(stateRoot, token);
-        if (nonce === undefined) continue;
+        if (nonce === undefined || nonce.cancelledAt !== undefined) continue;
         if (nonce.steerPreemptionStage === 'prepared') continue;
         if (!isWakeNonceFresh(nonce, now)) continue;
         // 非目标 sid 拒：sid 与 issuedToSid（缺省 = sid）都必须指向本会话。
@@ -897,7 +896,7 @@ export async function consumeWakeTicketForSession(
       }
       if (found === undefined) return;
       // 锁内原子置 used（整文件覆写；另一钩子进程此时进不来）。
-      const used: WakeNonce = { ...found.nonce, used: true };
+      const used: WakeNonce = { ...found.nonce, used: true, claimId: randomUUID() };
       await writeFileAtomic(wakeFile(stateRoot, found.token), JSON.stringify(used, null, 2));
       claimed = { token: found.token, nonce: used };
     },
@@ -1060,9 +1059,15 @@ export function probePidResumeClaim(
  * name/voiceOwner/ts）原样保留，TTL 判据（isWakeNonceFresh 按 ts）不因回滚重置：
  * 回滚不续命，过期票回滚后仍然过期（一次性语义不放松）。原子整文件写。
  */
-export async function restoreWakeNonce(stateRoot: string, stored: StoredWakeNonce): Promise<void> {
-  const { used: _omit, ...nonce } = stored.nonce;
-  await writeWakeNonce(stateRoot, stored.token, nonce as WakeNonce);
+export async function restoreWakeNonce(stateRoot: string, stored: StoredWakeNonce): Promise<boolean> {
+  const current = await readWakeNonce(stateRoot, stored.token);
+  if (current === undefined || current.cancelledAt !== undefined || current.used !== true) return false;
+  if (stored.nonce.claimId !== undefined && current.claimId !== stored.nonce.claimId) return false;
+  if (current.teamId !== stored.nonce.teamId || current.agentKey !== stored.nonce.agentKey
+    || current.sid !== stored.nonce.sid || current.provisionAttemptId !== stored.nonce.provisionAttemptId) return false;
+  const { used: _used, claimId: _claimId, cancelledAt: _cancelledAt, ...nonce } = current;
+  await writeWakeNonce(stateRoot, stored.token, nonce);
+  return true;
 }
 
 /**

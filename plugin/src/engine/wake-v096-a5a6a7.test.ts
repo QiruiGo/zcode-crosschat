@@ -136,7 +136,7 @@ describe("v0.9.6 V095-14：wake 回执三态披露 + payload 结构化键", () =
     expect(res.delivered).toBe("wake");
     expect(res.startConfirmed).toBe(true);
     expect(res.wakeFailureSeen).toBe(true);
-    expect(res.failureEvidence).toContain("Session not found");
+    expect(res.failureEvidence).toBe("session-not-found");
     expect(res.note).toContain("失败侦听");
     // v0.10.7 N3：失败证据不再直接等于失败，先等回合收尾（最多 15 分钟）。
     expect(res.note).toContain("若其后没有完整回合收尾");

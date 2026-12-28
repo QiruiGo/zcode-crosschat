@@ -263,6 +263,18 @@ function safeErrorText(error: unknown, maxChars?: number): string {
   return maxChars === undefined ? masked : masked.slice(0, maxChars);
 }
 
+/** Public failure evidence is a fixed classification, never child-process free text. */
+function failureEvidenceSummary(text: string): string {
+  if (/session\s+not\s+found/i.test(text)) return 'session-not-found';
+  if (/rate\s*limit|too many requests|\b429\b/i.test(text)) return 'provider-rate-limit';
+  if (/quota|insufficient.*(?:credit|balance)/i.test(text)) return 'provider-quota';
+  if (/unauthorized|authentication|\b401\b|invalid api key/i.test(text)) return 'provider-auth';
+  if (/bad gateway|\b502\b/i.test(text)) return 'provider-http-502';
+  if (/timed?\s*out|timeout/i.test(text)) return 'provider-timeout';
+  if (/connection (?:refused|reset|failed)|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND/i.test(text)) return 'provider-connect';
+  return 'wake-child-failed';
+}
+
 function runFailureSettledProbe(probe: (() => void) | undefined): void {
   try {
     probe?.();
@@ -3940,7 +3952,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
               to: cfg.to,
               sid: cfg.sid,
               scene: cfg.scene,
-              evidence: safeErrorText(provider.evidence, 200),
+              evidence: provider.reason,
               where: "wake-child-exit",
               ...(cfg.spawn !== undefined ? { spawn: cfg.spawn } : {}),
             });
@@ -3953,7 +3965,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
             } else {
               await discloseProviderTransportFailure(cfg.stateRoot, {
                 nonceToken: cfg.nonce, teamId: cfg.teamId, to: cfg.to, sid: cfg.sid,
-                scene: cfg.scene, where: "wake-child-exit", reason: provider.reason, evidence: safeErrorText(provider.evidence, 200),
+                scene: cfg.scene, where: "wake-child-exit", reason: provider.reason, evidence: provider.reason,
               });
             }
           }
@@ -3970,7 +3982,7 @@ export function startWakeLifecycleWatch(cfg: WakeLifecycleWatchConfig): WakeLife
             durationMs: now - cfg.stampedAt,
             exitCode: null, // 孤儿化唤醒子（V9）的退出码对引擎进程不可观测——如实记 null
             startConfirmed,
-            ...(completionLines === undefined && provider === undefined && evidence !== undefined ? { evidence: safeErrorText(evidence, 200) } : {}),
+            ...(completionLines === undefined && provider === undefined && evidence !== undefined ? { evidence: failureEvidenceSummary(evidence) } : {}),
           });
         }
         // v0.10.2（活性残留修复①）：**子进程退出即翻 idle**——回合异常结束（进程被杀/
@@ -4654,7 +4666,8 @@ async function validateBeforePreemption(
   const contentIssue = await validateAttemptContent(attempt);
   if (contentIssue !== undefined) return contentIssue;
   if (attempt.preemptionTarget === undefined) return undefined;
-  if (!(await ownsSteerPreemption(attempt.request.stateRoot, token, attempt.request.teamId, attempt.memberSnapshot.key))) {
+  if (!(await ownsSteerPreemption(attempt.request.stateRoot, token, attempt.request.teamId,
+    attempt.memberSnapshot.key, attempt.memberSnapshot.sessionId))) {
     return 'steer-target-unconfirmed: 动作前抢占资格已过期或被替代';
   }
   if (target !== undefined && !(await steerTargetStillCurrent(attempt.request.stateRoot,
@@ -4672,8 +4685,10 @@ async function commitAttemptSpawn(attempt: WakeAttempt, token: string): Promise<
   }
   await assertSpawnMemberCurrent(attempt.request.stateRoot, attempt.request.teamId, attempt.memberSnapshot);
   if (attempt.preemptionTarget !== undefined) {
-    if (!(await ownsSteerPreemption(attempt.request.stateRoot, token, attempt.request.teamId, attempt.memberSnapshot.key))
-      || !(await commitSteerPreemption(attempt.request.stateRoot, token))) {
+    if (!(await ownsSteerPreemption(attempt.request.stateRoot, token, attempt.request.teamId,
+      attempt.memberSnapshot.key, attempt.memberSnapshot.sessionId))
+      || !(await commitSteerPreemption(attempt.request.stateRoot, token, attempt.request.teamId,
+        attempt.memberSnapshot.key, attempt.memberSnapshot.sessionId))) {
       throw new WakeAttemptInvalidatedError('steer-target-unconfirmed: 启动前抢占资格或票据已被替代');
     }
   }
@@ -4775,34 +4790,49 @@ async function findPendingSteerPreemption(
   return undefined;
 }
 
-/** Revalidate ownership immediately before a destructive action or spawn commit. */
-async function ownsSteerPreemption(
-  stateRoot: string, token: string, teamId: string, toKey: string,
-): Promise<boolean> {
-  const decision = decideWakePreemption({
-    teamId, to: toKey, now: Date.now(),
-    marker: await readSteerPreemptionMarker(stateRoot, token),
-    nonce: await readSteerPreemptionNonce(stateRoot, token),
-    legacyExpiryMs: LEGACY_STEER_PREEMPTION_EXPIRY_MS,
-  });
-  return decision === 'block';
+/** Scanning block is conservative; destructive authorization requires exact ticket proof. */
+async function readOwnedPreparedPreemption(
+  stateRoot: string, token: string, teamId: string, toKey: string, sid: string,
+): Promise<WakeNonce | undefined> {
+  const marker = await readSteerPreemptionMarker(stateRoot, token);
+  if (marker.kind !== 'valid' || marker.marker.teamId !== teamId || marker.marker.to !== toKey
+    || marker.marker.sid !== sid || marker.marker.expiresAt <= Date.now()) return undefined;
+  const read = await readSteerPreemptionNonce(stateRoot, token);
+  if (read.kind !== 'nonce') return undefined;
+  const nonce = read.nonce;
+  if (nonce.teamId !== teamId || nonce.agentKey !== toKey || nonce.sid !== sid
+    || (nonce.issuedToSid ?? nonce.sid) !== sid || nonce.used === true
+    || nonce.cancelledAt !== undefined || nonce.steerPreemptionStage !== 'prepared') return undefined;
+  if (nonce.steerPreemptionExpiresAt === undefined || nonce.steerPreemptionExpiresAt <= Date.now()) return undefined;
+  return nonce;
 }
 
-/** This operation alone records its final spawn commit, without a stale snapshot overwrite. */
-async function commitSteerPreemption(stateRoot: string, token: string): Promise<boolean> {
-  const existing = await readSteerPreemptionNonce(stateRoot, token);
-  if (existing.kind !== 'nonce' || existing.nonce.used === true
-    || existing.nonce.steerPreemptionStage !== 'prepared') return false;
-  const committed: WakeNonce = { ...existing.nonce, steerPreemptionStage: 'committed' };
+/** Revalidate exact ownership immediately before a destructive action. */
+async function ownsSteerPreemption(
+  stateRoot: string, token: string, teamId: string, toKey: string, sid: string,
+): Promise<boolean> {
+  return await readOwnedPreparedPreemption(stateRoot, token, teamId, toKey, sid) !== undefined;
+}
+
+/** This operation alone records its final spawn commit after re-proving ownership. */
+async function commitSteerPreemption(
+  stateRoot: string, token: string, teamId: string, toKey: string, sid: string,
+): Promise<boolean> {
+  const existing = await readOwnedPreparedPreemption(stateRoot, token, teamId, toKey, sid);
+  if (existing === undefined) return false;
+  const committed: WakeNonce = { ...existing, steerPreemptionStage: 'committed' };
   await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify(committed, null, 2));
   return true;
 }
 
-/** Record this operation's explicit failure without allowing prepared-ticket consumption. */
+/** Record explicit failure without allowing prepared-ticket consumption. */
 async function failSteerPreemption(stateRoot: string, token: string): Promise<void> {
   const existing = await readSteerPreemptionNonce(stateRoot, token);
-  if (existing.kind !== 'nonce') return;
-  await writeFileAtomic(wakeFile(stateRoot, token), JSON.stringify({ ...existing.nonce, used: true }, null, 2));
+  if (existing.kind === 'nonce') {
+    await voidWakeNonce(stateRoot, token, {
+      teamId: existing.nonce.teamId, agentKey: existing.nonce.agentKey, sid: existing.nonce.sid,
+    }).catch(() => undefined);
+  }
   await rmAsync(steerPreemptionFile(stateRoot, token), { force: true }).catch(() => undefined);
 }
 
@@ -5057,7 +5087,10 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   //    config.json 由 resolveWakeGate 现读（无缓存）——改文件即热生效（G-6 核心）。
   //    注：旧版「不碰磁盘先判」的优化随分层取消——file 层与成员身份都在盘上，
   //    这是 G-6「配置跟工作区走」决策的固有代价（小文件、投递频率级读取）。
-  const target = await readWakeTargetMember(stateRoot, req.teamId, toKey);
+  const entryObservation = await readTeamObservation(stateRoot, req.teamId).catch(() => ({ state: undefined }));
+  const target = entryObservation.state?.members.find((member) => member.key === toKey);
+  const entryMemberSnapshot = target !== undefined && memberAllowsWake(target)
+    ? memberSnapshotOf(req.teamId, target) : undefined;
   if (req.compactTarget !== undefined && !compactWakeTargetMatches(req.teamId, target, req.compactTarget)) {
     const reason = "compact-target-changed";
     await logEngineEvent(stateRoot, {
@@ -5373,7 +5406,14 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   // v0.9.8（S1）：**steer 不受在途去重阻挡**——「有活唤醒回合」正是 steer 的抢占对象：
   // 该在途票据所属的回合将被终止，票据随之作废（终止成功后消费，见 S2 终止块）。
   // 非 steer 路径行为逐字节不变。
-  let inflight = await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now });
+  let inflight: StoredWakeNonce | undefined;
+  try {
+    inflight = await findLiveInflightWakeNonce(stateRoot, toKey, { teamId: req.teamId, now });
+  } catch (error) {
+    const reason = `wake-scan-failed: ${projectErrorText(error, 'file', { stage: 'wake-directory-scan' })}`;
+    await logEngineEvent(stateRoot, { event: 'wake-skipped', reason, scene: req.reason, teamId: req.teamId, to: toKey });
+    return attachSteer({ delivered: 'mailbox', note: mailboxOnlyNote(reason), receiptIds: [...req.receiptIds] }, { skipReason: reason });
+  }
   if (inflight !== undefined && req.steer === undefined) {
     const d = decideDelivery({ wakeGate: gate, ownerAbsent: req.ownerAbsent, inflight: true });
     await logEngineEvent(stateRoot, {
@@ -5565,6 +5605,11 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey });
       return reason;
     }
+    if (entryMemberSnapshot === undefined || !sameMemberSupply(req.teamId, holder, entryMemberSnapshot)) {
+      const reason = "target-member-changed";
+      await logEngineEvent(stateRoot, { event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey });
+      return reason;
+    }
     const signingCompactAt = holder.compactInProgressAt;
     if (signingCompactAt !== undefined) {
       const compactAgeMs = Date.now() - signingCompactAt;
@@ -5652,7 +5697,11 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         ...(steerSnapshot !== undefined ? { steerSnapshot } : {}) };
     }, { waitMs: 2_000 });
   } catch (error) {
-    if (!(error instanceof LockBusyError)) throw error;
+    if (!(error instanceof LockBusyError)) {
+      const reason = `wake-scan-failed: ${projectErrorText(error, 'file', { stage: 'wake-directory-scan' })}`;
+      await logEngineEvent(stateRoot, { event: 'wake-skipped', reason, scene: req.reason, teamId: req.teamId, to: toKey });
+      return attachSteer({ delivered: 'mailbox', note: mailboxOnlyNote(reason), receiptIds: [...req.receiptIds] }, { skipReason: reason });
+    }
     const teamLockBusy = error.lock.startsWith("team:") || error.lock.startsWith("team-");
     const reason = teamLockBusy
       ? "inflight-nonce: 团队锁竞争，本次不唤醒（消息留邮箱）"
@@ -5688,7 +5737,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   if (req.steer !== undefined && nonceIssue.inflight !== undefined) inflight = nonceIssue.inflight;
   const ids = [...req.receiptIds];
   const releaseAttemptLease = (target: WakeAttempt): Promise<unknown> => withLockBestEffort(stateRoot, req.teamId, () =>
-    releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...target.messageIds], wakeAttemptLeaseOptions(target)));
+    restoreMailboxDelivery(stateRoot, req.teamId, toKey, target.previousClaims, wakeAttemptLeaseOptions(target), target.previousOwners));
   const settleAttempt = (target: WakeAttempt, at: number): Promise<unknown> => withLockBestEffort(stateRoot, req.teamId, () =>
     markMailboxDelivered(stateRoot, req.teamId, toKey, [...target.messageIds], at, wakeAttemptLeaseOptions(target)));
   const contentIssue = await validateBeforePreemption(attempt, token, nonceIssue.steerSnapshot);
@@ -5715,7 +5764,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       await failSteerPreemption(stateRoot, token).catch(() => undefined);
       return attachSteer({ delivered: "mailbox", note: mailboxOnlyNote(reason), receiptIds: ids }, { skipReason: reason });
     }
-    if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey))) {
+    if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey, req.toSessionId))) {
       const reason = "steer-target-unconfirmed: 终止前抢占资格已过期或被替代，未终止旧 PID、未发起新回合";
       await logEngineEvent(stateRoot, {
         event: "wake-skipped", reason, scene: req.reason, teamId: req.teamId, to: toKey,
@@ -5907,12 +5956,13 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     lifecycleAttempt: WakeAttempt = attempt,
   ): Promise<void> => {
     await withLockBestEffort(stateRoot, req.teamId, () =>
-      releaseMailboxDelivery(stateRoot, req.teamId, toKey, [...lease.ids], { owner: lease.owner }));
-    // 同步/异步 spawn 失败=没有真正的唤醒在途：立即消费 nonce，别让 15min 在途标记
-    // 挡住租约（60s）承诺的重试资格（§2.5 mailbox 行"投递租约到期后可重试"）。
-    await failSteerPreemption(stateRoot, lease.nonce).catch(() => undefined);
+      restoreMailboxDelivery(stateRoot, req.teamId, toKey, lifecycleAttempt.previousClaims, { owner: lease.owner }, lifecycleAttempt.previousOwners));
+    // Cancellation is explicit and dominates any earlier SessionStart claim.
+    await voidWakeNonce(stateRoot, lease.nonce, { teamId: req.teamId, agentKey: toKey, sid: lease.sid }, lease.now).catch(() => undefined);
+    await rmAsync(steerPreemptionFile(stateRoot, lease.nonce), { force: true }).catch(() => undefined);
     const errorText = where === 'wake-child' || where === 'wake-retry-child'
-      ? safeErrorText(err) : projectErrorText(err, 'operation', { stage: where });
+      ? failureEvidenceSummary(String(err))
+      : projectErrorText(err, 'operation', { stage: where });
     await logEngineEvent(stateRoot, {
       event, where, scene: req.reason, teamId: req.teamId,
       // 供应商失败只记稳定原因；原始日志可能带路径或凭据，不进入审计。
@@ -6321,7 +6371,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
         });
         return false;
       }
-      if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey))) return false;
+      if (!(await ownsSteerPreemption(stateRoot, token, req.teamId, toKey, sid))) return false;
       const stop = await stopTurnForSteer(snapshot.pid, steerGraceMsFromEnv(req.env), {
         ...(steer.kill !== undefined ? { kill: steer.kill } : {}),
         ...(steer.sleep !== undefined ? { sleep: steer.sleep } : {}),
@@ -6667,38 +6717,46 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // v0.9.4（A6）：重试轮次同样解析 taskId（幂等：同一批消息，taskId 不变）。
     // v0.9.5（A1）：重试 prompt 的身份行同样按 ppid 采纳档分流。
     // v0.9.8（S1/R1）：steer 重试轮同样带 steer 信封（aborted 沿用首轮终止实况）与队友名单。
-    const retryReceiptTaskId = await resolveReceiptTaskId(stateRoot, req.teamId, toKey, retryIds);
-    // v0.10.10：重试轮重读任务板后再定行动行（同一批消息，任务号不变，状态可能已变）。
-    const retryTaskAction = wakeTaskActionOf(retryTeam, retryReceiptTaskId, toKey);
-    const retrySteerEnvelope = req.steer !== undefined
-      ? buildSteerEnvelope({
-          body: req.ticket,
-          by: req.steer.by,
-          ...(req.steer.viaUser !== undefined ? { viaUser: req.steer.viaUser } : {}),
-          aborted: steerStopped !== undefined,
-          ...(retryReceiptTaskId !== undefined
-            ? { taskId: retryReceiptTaskId, journalPath: taskJournalPath(stateRoot, retryReceiptTaskId) }
-            : {}),
-        })
-      : undefined;
-    const retryPrompt = buildWakePrompt({
-      teamId: req.teamId,
-      recipientKey: toKey,
-      recipientSessionId: sid,
-      wakeToken: retryToken,
-      receiptIds: retryIds,
-      bodyText: retrySteerEnvelope ?? req.ticket,
-      ...(wakeSummary !== undefined ? { summaryText: wakeSummary } : {}),
-      includeMemberRules: includeRulesForScene(req.reason),
-      scene: req.reason,
-      adoptByPpidEnabled: adoptByPpid,
-      ...(retryTaskAction !== undefined
-        ? { taskId: retryTaskAction.taskId, ...(retryTaskAction.taskAction !== undefined ? { taskAction: retryTaskAction.taskAction } : {}), ...(retryTaskAction.resumeBehind !== undefined ? { resumeBehind: retryTaskAction.resumeBehind } : {}) }
-        : {}),
-      ...(req.urgent === true ? { urgent: true } : {}),
-      ...(req.source !== undefined ? { source: req.source } : {}),
-      ...(wakeRoster.length > 0 ? { roster: wakeRoster } : {}),
-    });
+    let retryPrompt: string;
+    try {
+      const retryReceiptTaskId = await resolveReceiptTaskId(stateRoot, req.teamId, toKey, retryIds);
+      // v0.10.10：重试轮重读任务板后再定行动行（同一批消息，任务号不变，状态可能已变）。
+      const retryTaskAction = wakeTaskActionOf(retryTeam, retryReceiptTaskId, toKey);
+      const retrySteerEnvelope = req.steer !== undefined
+        ? buildSteerEnvelope({
+            body: req.ticket,
+            by: req.steer.by,
+            ...(req.steer.viaUser !== undefined ? { viaUser: req.steer.viaUser } : {}),
+            aborted: steerStopped !== undefined,
+            ...(retryReceiptTaskId !== undefined
+              ? { taskId: retryReceiptTaskId, journalPath: taskJournalPath(stateRoot, retryReceiptTaskId) }
+              : {}),
+          })
+        : undefined;
+      retryPrompt = buildWakePrompt({
+        teamId: req.teamId,
+        recipientKey: toKey,
+        recipientSessionId: sid,
+        wakeToken: retryToken,
+        receiptIds: retryIds,
+        bodyText: retrySteerEnvelope ?? req.ticket,
+        ...(wakeSummary !== undefined ? { summaryText: wakeSummary } : {}),
+        includeMemberRules: includeRulesForScene(req.reason),
+        scene: req.reason,
+        adoptByPpidEnabled: adoptByPpid,
+        ...(retryTaskAction !== undefined
+          ? { taskId: retryTaskAction.taskId, ...(retryTaskAction.taskAction !== undefined ? { taskAction: retryTaskAction.taskAction } : {}), ...(retryTaskAction.resumeBehind !== undefined ? { resumeBehind: retryTaskAction.resumeBehind } : {}) }
+          : {}),
+        ...(req.urgent === true ? { urgent: true } : {}),
+        ...(req.source !== undefined ? { source: req.source } : {}),
+        ...(wakeRoster.length > 0 ? { roster: wakeRoster } : {}),
+      });
+    } catch (error) {
+      await releaseOnFailure('retry-prompt', error,
+        { nonce: retryToken, sid, ids: retryIds, now: retryNow, owner: retryLeaseOptions.owner },
+        'wake-retry-failed', SESSION_NOT_FOUND_RECOVERY, false, undefined, signedRetry.attempt);
+      return;
+    }
     const retryLogFile = wakeLogFile(stateRoot, toKey, retryNow);
     // v0.9.6（V095-15）：重试轮自己的 spawn 时刻——不再作双窗口锚（锚首轮 spawn），
     // 仅作 wake-retry 事件的审计字段（重试自身的发起时刻）。
@@ -6950,7 +7008,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
             to: toKey,
             sid: lease?.sid ?? req.toSessionId,
             scene: req.reason,
-            evidence: safeErrorText(provider.evidence, 200),
+            evidence: provider.reason,
             where: retried ? "wake-retry-child" : "wake-child",
             ...(req.spawn !== undefined ? { spawn: req.spawn } : {}),
           }).catch(() => undefined);
@@ -6971,7 +7029,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
               scene: req.reason,
               where,
               reason: provider.reason,
-              evidence: safeErrorText(provider.evidence, 200),
+              evidence: provider.reason,
             }).catch(() => undefined);
           }
         }
@@ -7031,7 +7089,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
   //（!confirmed）/ 失败（wake 日志已见失败证据）三态各自如实；失败态仍保留「已发起」的
   // 事实陈述（spawn 确实发起了），但不再让调用方把发起误读成成功。
   const failureNote = receiptFailureEvidence !== undefined
-    ? `；⚠ 失败侦听：回执时刻 wake 日志已见失败证据（${receiptFailureEvidence.slice(0, 160)}）——若其后没有完整回合收尾，引擎将按 wake-failed 结算并释放投递租约；已收尾则记 wake-completed-with-retries，消息 pull 兜底，请勿按已开工处理`
+    ? `；⚠ 失败侦听：回执时刻 wake 日志已见失败证据（${failureEvidenceSummary(receiptFailureEvidence)}）——若其后没有完整回合收尾，引擎将按 wake-failed 结算并释放投递租约；已收尾则记 wake-completed-with-retries，消息 pull 兜底，请勿按已开工处理`
     : "";
   const success: WakeResult = {
     delivered: "wake",
@@ -7055,7 +7113,7 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     // v0.9.6（V095-14）：失败第三态的结构化键（回执时刻已见失败证据才带；fast-fail
     // 场景调用方不必等 engine 事件即可知悉）。
     ...(receiptFailureEvidence !== undefined
-      ? { wakeFailureSeen: true, failureEvidence: safeErrorText(receiptFailureEvidence, 300) }
+      ? { wakeFailureSeen: true, failureEvidence: failureEvidenceSummary(receiptFailureEvidence) }
       : {}),
     wakeTiers: {
       spawnOk: "ok",

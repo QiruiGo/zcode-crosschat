@@ -230,6 +230,46 @@ describe("multiline failure evidence", () => {
 });
 
 describe("attemptWake multiline failure recovery", () => {
+  it("projects child diagnostics out of receipts, audit and lead notifications", async () => {
+    const now = Date.now();
+    const team = newTeamState({ teamId: "default", founderKey: "lead", now });
+    team.members.push(
+      { key: "lead", sessionId: "", role: "worker", joinedAt: now, lastSeen: now },
+      { key: "b", sessionId: "sid-b", role: "worker", joinedAt: now, lastSeen: now },
+    );
+    await writeTeam(root, team);
+    const message = createMessage("a", "b", "body");
+    await appendMailbox(root, "default", "b", message);
+    const registry = await import("../core/registry.js");
+    const realCreate = (await vi.importActual<typeof registry>("../core/registry.js")).createWakeNonce;
+    let ticketToken = "";
+    vi.spyOn(registry, "createWakeNonce").mockImplementation(async (...args) => {
+      const created = await realCreate(...args);
+      ticketToken = created.token;
+      return created;
+    });
+    const secret = "sk-" + "A1b2".repeat(8);
+    const faultPath = "C" + ":/private path/file";
+    const request: WakeRequest = {
+      stateRoot: root, teamId: "default", toAgentKey: "b", toSessionId: "sid-b", workspace: root,
+      reason: "message", receiptIds: [message.id], ticket: "body",
+      env: { XC_WAKE_ENABLED: "true", XC_MEM_WAKE_GATE: "off", XC_WAKE_RECEIPT_RECHECK_MS: "0", XC_WAKE_RECEIPT_RECHECK_ROUNDS: "0" },
+      cfg: { zcodeExe: "Z.exe", zcodeCjs: "z.cjs" }, watchWindowMs: 50, watchPollMs: 10, lifecycleWindowMs: 50,
+      spawn: (opts: SpawnResumeOptions): SpawnResumeResult => {
+        mkdirSync(dirname(opts.logFile), { recursive: true });
+        appendFileSync(opts.logFile, `Error: failed opening ${ticketToken} ${faultPath}\nuser=private-user secret=${secret}\n`);
+        return { pid: 4242, logFile: opts.logFile };
+      },
+    };
+    const result = await attemptWake(request);
+    expect(result.failureEvidence).toBe("wake-child-failed");
+    const { nonce: _internalToken, ...publicResult } = result;
+    const outputs = [JSON.stringify(publicResult), JSON.stringify(events()), JSON.stringify(await readMailbox(root, "default", "lead"))];
+    for (const output of outputs) {
+      for (const value of [ticketToken, faultPath, "private-user", secret, "failed opening"]) expect(output).not.toContain(value);
+    }
+  });
+
   it("does not report receipt failure after a completion boundary and trailing line", async () => {
     const now = Date.now();
     const team = newTeamState({ teamId: "default", founderKey: "lead", now });
@@ -288,7 +328,7 @@ describe("attemptWake multiline failure recovery", () => {
     expect(captured).toHaveLength(2);
     expect(events().filter((event) => event["event"] === "wake-failed")).toHaveLength(1);
     expect(events().find((event) => event["event"] === "wake-failed")).toMatchObject({
-      where: "wake-child", error: compactSessionFailure,
+      where: "wake-child", error: "session-not-found",
     });
     expect(events().filter((event) => event["event"] === "wake-retry")).toHaveLength(1);
     expect(events().filter((event) => event["event"] === "wake-retry-failed")).toHaveLength(1);

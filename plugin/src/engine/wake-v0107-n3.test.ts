@@ -307,7 +307,7 @@ describe("attemptWake 失败侦听（N3：落 failed 前核对回合完成度）
     }));
     expect(res.delivered).toBe("wake");
     expect(res.wakeFailureSeen).toBe(true);
-    expect(String(res.failureEvidence)).toContain("fatal after completion");
+    expect(String(res.failureEvidence)).toBe("wake-child-failed");
     expect(await waitUntil(() => readEngineEvents().some((e) => e["event"] === "wake-failed"))).toBe(true);
     expect(ticks).toBeGreaterThanOrEqual(2);
     expect(readEngineEvents().some((e) => e["event"] === "wake-completed-with-retries")).toBe(false);

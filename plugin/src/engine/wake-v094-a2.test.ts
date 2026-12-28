@@ -238,7 +238,7 @@ describe("v0.9.4 A2：wake-child exit 尾行（时长/是否确认/可观测信�
     }));
     expect(await waitUntil(() => readLifecycleLines().some((l) => l["event"] === "wake-child-exit"))).toBe(true);
     const exit = readLifecycleLines().find((l) => l["event"] === "wake-child-exit")!;
-    expect(String(exit["evidence"])).toContain("Session not found");
+    expect(String(exit["evidence"])).toBe("session-not-found");
     expect(existsSync(join(root, "logs"))).toBe(true);
   });
 });

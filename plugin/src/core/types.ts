@@ -617,6 +617,10 @@ export interface WakeNonce {
   sid: string;
   ts: number;
   used?: boolean;
+  /** SessionStart/MCP claim identity; rollback may only undo this exact claim. */
+  claimId?: string;
+  /** Explicit cancellation dominates any earlier temporary claim. */
+  cancelledAt?: number;
   /**
    * v0.9.1（G-11）：**用户语音归属**——本次唤醒续跑的原会话（= sid）。
    * 无头 --resume 回合与桌面原会话共享 sid，uservoice 盖章若按「sid 被别的活进程
@@ -1482,11 +1486,21 @@ export function coerceWakeNonce(value: unknown): ParsedNonce | RejectedNonce {
     && preemptionStage !== 'prepared' && preemptionStage !== 'committed') {
     return { ok: false, defect: 'field "steerPreemptionStage" is not prepared or committed' };
   }
+  const claimId = optionalString(value['claimId']);
+  if (value['claimId'] !== undefined && value['claimId'] !== null && claimId === undefined) {
+    return { ok: false, defect: 'field "claimId" is not a non-blank string' };
+  }
+  const cancelledAt = optionalFinite(value['cancelledAt']);
+  if (value['cancelledAt'] !== undefined && value['cancelledAt'] !== null && cancelledAt === undefined) {
+    return { ok: false, defect: 'field "cancelledAt" is not a finite number' };
+  }
   return {
     ok: true,
     nonce: {
       teamId, agentKey, sid, ts,
       ...(used === undefined ? {} : { used }),
+      ...(claimId === undefined ? {} : { claimId }),
+      ...(cancelledAt === undefined ? {} : { cancelledAt }),
       ...(voiceOwnerRaw === undefined ? {} : { voiceOwner: voiceOwnerRaw }),
       ...(issuedToSidRaw === undefined ? {} : { issuedToSid: issuedToSidRaw }),
       ...(nameRaw === undefined ? {} : { name: nameRaw }),

@@ -554,7 +554,7 @@ describe("attemptWake", () => {
     // 租约已释放（deliveryClaimedAt 移除），消息仍留在邮箱
     const after = (await readMailbox(root, "default", "b")).find((m) => m.id === message.id);
     expect(after).toBeDefined(); // 消息未丢
-    expect(after?.deliveryClaimedAt).toBeUndefined();
+    expect(after?.deliveryClaimedAt).toBe(message.deliveryClaimedAt);
     expect(after?.deliveredAt).toBeUndefined();
 
     // nonce 已消费（used=true），15min 在途标记不再挡重试
@@ -877,11 +877,11 @@ describe("attemptWake 失败侦听（FI-7：spawn 成功 ≠ 送达；回执须�
     expect(sawFailure).toBe(true);
     const failed = readEngineEvents().find((e) => e["event"] === "wake-failed");
     expect(failed!["where"]).toBe("wake-child");
-    expect(String(failed!["error"])).toContain("ENOENT");
+    expect(String(failed!["error"])).toBe("wake-child-failed");
     // 非 sessionNotFound 失败不触发自动重试（G-8 只对 sessionNotFound 重绑重试）
     expect(readEngineEvents().some((e) => e["event"] === "wake-retry")).toBe(false);
 
-    // 投递租约已释放：pull 立即可见（deliveryClaimedAt 移除，消息未丢）
+    // 已盖投递章后异步失败：租约已随投递结算移除，消息未丢。
     const after = (await readMailbox(root, "default", "b")).find((m) => m.id === message.id);
     expect(after).toBeDefined();
     expect(after?.deliveryClaimedAt).toBeUndefined();
