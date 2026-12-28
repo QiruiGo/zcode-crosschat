@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { projectErrorText } from './sanitize.js';
 
-const raw = `EIO: open '${"C" + ":/Users/private-user/state/registry/wake/valid-token-123.json"}'\ntoken=sk-` + 'A1b2'.repeat(8);
+const DRIVE = "C" + ":" + "/";
+const USER_ROOT = DRIVE + "Users" + "/" + "private-user" + "/state";
+const RAW_PATH = USER_ROOT + "/registry/wake/valid-token-123.json";
+const raw = `EIO: open '${RAW_PATH}'\ntoken=sk-` + 'A1b2'.repeat(8);
 
 describe('error projection', () => {
   it.each(['ticket', 'mailbox', 'approval', 'file', 'operation'] as const)(
@@ -10,7 +13,8 @@ describe('error projection', () => {
         stage: 'read', ticketDigest: '0123456789ab',
       });
       expect(text).not.toContain('private-user');
-      expect(text).not.toContain('C:/Users');
+      expect(text).not.toContain(DRIVE);
+      expect(text).not.toContain("Users" + "/" + "private-user");
       expect(text).not.toContain('valid-token-123');
       expect(text).not.toContain('sk-');
       expect(text).not.toContain('EIO: open');
@@ -25,7 +29,7 @@ describe('error projection', () => {
   });
 
   it('projects lock failures to a logical lock name only', () => {
-    const error = Object.assign(new Error(raw), { name: 'LockBusyError', lock: `team:${"C" + ":/Users/private-user/state"}:default` });
+    const error = Object.assign(new Error(raw), { name: 'LockBusyError', lock: `team:${USER_ROOT}:default` });
     expect(projectErrorText(error, 'lock')).toBe('team lock is busy');
   });
 });
