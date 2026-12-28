@@ -18,6 +18,7 @@ const docs = {
   skill: read('plugin/skills/crosschat/SKILL.md'),
   relay: read('plugin/src/mcp/tools-relay.ts'),
   review: read('plugin/src/mcp/tools-review.ts'),
+  approvalDecision: read('plugin/src/core/approval-decision.ts'),
 };
 
 describe('public document contracts', () => {
@@ -248,12 +249,24 @@ describe('public document contracts', () => {
     expect(afterCommit).toMatch(/approvalClosedAfterWrite\(requestId, file, committed\.ledger, true, shouldWrite(?:, operation)?\)/);
   });
 
-  it('distinguishes confirmed replay from pending notification when the window closes', () => {
+  it('requires current ledger facts before disclosing a committed historical operation', () => {
     for (const text of [docs.protocol, docs.limitations, docs.skill, docs.changelog]) {
-      expect(text).toContain('已提交且回执已确认的同参数重放跨期只披露 `decisionCommitted:true`');
-      expect(text).toContain('不再报 `ledgerPendingRecovery`/`notificationPending`');
-      expect(text).toContain('已提交但通知未确认报 `decisionCommitted:true`+`notificationPending:true` 且不可补发');
-      expect(text).toContain('未匹配才报台账待恢复');
+      expect(text).toContain('历史操作语义匹配且当前台账');
+      for (const field of ['state', 'decidedAt', 'decidedBy', 'decisionSource', 'operationId']) {
+        expect(text).toContain('`' + field + '`');
+      }
+      expect(text).toContain('即使历史操作已确认');
+      expect(text).toContain('ledgerPendingRecovery:true');
+      expect(text).toContain('不报 `decisionCommitted`');
+      expect(text).not.toContain('未匹配才报台账待恢复');
+      expect(text).not.toContain('历史操作已确认即可披露 decisionCommitted');
+    }
+    const disclosureStart = docs.approvalDecision.indexOf('export function approvalOperationDisclosure');
+    if (disclosureStart >= 0) {
+      const disclosure = docs.approvalDecision.slice(disclosureStart, docs.approvalDecision.indexOf('\n}', disclosureStart));
+      for (const field of ['ledger.state', 'ledger.decidedAt', 'ledger.decidedBy', 'ledger.decisionSource', 'ledger.reviewOperation?.operationId']) {
+        expect(disclosure).toContain(field);
+      }
     }
   });
 
