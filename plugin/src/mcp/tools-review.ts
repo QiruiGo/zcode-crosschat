@@ -223,12 +223,13 @@ function approvalHalfCommit(
   requestId: string,
   approvalFile: string,
   ledger: ToolRequestLedger,
+  fileWritten: boolean,
 ): ToolError {
   return new ToolError({
     error: "approval_half_committed",
     requestId,
     approvalFile,
-    approvalFileWritten: true,
+    ...(fileWritten ? { approvalFileWritten: true } : {}),
     ledgerPendingRecovery: true,
     ledgerState: ledger.state,
     message: `the approval file for tool-transfer request "${requestId}" was written, but the ledger commit was not confirmed; retry the same decision after storage is available to finish the ledger and receipt migration`,
@@ -297,7 +298,7 @@ async function commitApprovalDecision(
   operation: ToolReviewOperation,
   fileWritten: boolean,
 ): Promise<{ ledger: ToolRequestLedger; committed: boolean }> {
-  const commitOptions = expectedState === 'denied' ? { expiresAt: previous.expiresAt } : {};
+  const commitOptions = { expiresAt: expectedState === 'approved' ? operation.expiresAt : previous.expiresAt };
   const matchesExpectedDecision = (ledger: ToolRequestLedger): boolean => ledger.state === expectedState
     && ledger.decidedAt === operation.decidedAt
     && ledger.decidedBy === operation.approvedBy
@@ -351,11 +352,11 @@ async function commitApprovalDecision(
   }
   if (result.status === 'closed') throw approvalClosedAfterWrite(requestId, approvalFile, result.ledger, false, fileWritten);
   if (result.status === 'unreadable' || result.status === 'missing' || result.status === 'conflict') {
-    throw approvalHalfCommit(requestId, approvalFile, result.status === 'conflict' ? result.ledger : previous);
+    throw approvalHalfCommit(requestId, approvalFile, result.status === 'conflict' ? result.ledger : previous, fileWritten);
   }
   const receiptMigrated = landedGateReceiptId === undefined
     || (result.ledger.gateReceiptPendingMessageId === undefined && result.ledger.gateReceiptMessageIds?.includes(landedGateReceiptId) === true);
-  if (!matchesExpectedDecision(result.ledger) || !receiptMigrated) throw approvalHalfCommit(requestId, approvalFile, result.ledger);
+  if (!matchesExpectedDecision(result.ledger) || !receiptMigrated) throw approvalHalfCommit(requestId, approvalFile, result.ledger, fileWritten);
   return { ledger: result.ledger, committed: result.status === 'committed' };
 }
 
@@ -400,6 +401,9 @@ async function finishApprovalReceipt(
     if (!receiptLanded) await appendMailboxLocked(stateRoot, teamId, previous.from, receipt);
   } catch (error) {
     if (error instanceof ToolError) throw error;
+    if (operation.decision === 'approved' && operation.expiresAt <= Date.now()) {
+      throw approvalNotificationClosed(requestId, approvalFile, previous, operation);
+    }
     throw approvalNotificationPending(requestId, approvalFile, previous, operation);
   }
   const confirmation = await commitToolRequest(stateRoot, requestId, {

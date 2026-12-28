@@ -599,6 +599,31 @@ describe('approval operation recovery', () => {
     expect(await successAudits()).toEqual([]);
   });
 
+  it('reports a closed approval window when receipt mailbox reading crosses expiry and fails', async () => {
+    await seed();
+    const originalRead = mailbox.readMailbox;
+    let failed = false;
+    vi.spyOn(mailbox, 'readMailbox').mockImplementation(async (...args) => {
+      if (!failed && (await readToolRequest(stateRoot, REQUEST))?.state === 'approved') {
+        failed = true;
+        vi.mocked(Date.now).mockReturnValue(NOW + 1_001);
+        throw Object.assign(new Error('mailbox read failed'), { code: 'EIO' });
+      }
+      return await originalRead(...args);
+    });
+    const response = await callToolWithWire(clients[2]!, 'xc_review', {
+      action: 'approve', axis: 'approval', id: REQUEST, ttlMs: 1_000,
+    });
+    expect(response.result.isError).toBe(true);
+    expect(toolPayload(response.result)).toMatchObject({
+      error: 'approval_window_closed', decisionCommitted: true, notificationPending: true,
+    });
+    expect(String(toolPayload(response.result)['message'])).not.toContain('retry the same decision');
+    expect(await readToolRequest(stateRoot, REQUEST)).toMatchObject({ state: 'approved', reviewOperation: { receiptConfirmed: false } });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+
   it('discloses committed pending notification when recovery happens after the approval window closed', async () => {
     await seed();
     vi.spyOn(mailbox, 'appendMailboxLocked').mockRejectedValueOnce(new Error('receipt storage unavailable'));
@@ -611,6 +636,44 @@ describe('approval operation recovery', () => {
     expect(toolPayload(recovered.result)).toMatchObject({
       error: 'approval_notification_pending', decisionCommitted: true, notificationPending: true,
     });
+    expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
+    expect(await successAudits()).toEqual([]);
+  });
+
+  it('does not report a file write when reusing an existing approval and the ledger read fails', async () => {
+    await seed();
+    await approval.writeApprovalFile(stateRoot, {
+      requestId: REQUEST, decision: 'approved', approvedBy: 'c', decidedAt: NOW,
+      expiresAt: NOW + 5_000, tool: TOOL, note: 'same note',
+    });
+    const beforeFile = await readFile(approvalsFile(stateRoot, REQUEST), 'utf8');
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
+    const write = vi.spyOn(approval, 'writeApprovalFile');
+    const originalRead = approval.readApprovalFile;
+    let approvalReads = 0;
+    vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...args) => {
+      approvalReads += 1;
+      const result = await originalRead(...args);
+      if (approvalReads === 2) {
+        ledgerIo.reads = 0;
+        ledgerIo.failAtRead = 1;
+      }
+      return result;
+    });
+    let response: Awaited<ReturnType<typeof callToolWithWire>>;
+    try {
+      response = await callToolWithWire(clients[2]!, 'xc_review', {
+        action: 'approve', axis: 'approval', id: REQUEST, note: 'same note',
+      });
+    } finally {
+      ledgerIo.fail = false;
+      ledgerIo.failAtRead = 0;
+    }
+    expect(toolPayload(response.result)).toMatchObject({ error: 'approval_half_committed', ledgerPendingRecovery: true });
+    expect(toolPayload(response.result)).not.toHaveProperty('approvalFileWritten');
+    expect(write).not.toHaveBeenCalled();
+    expect(await readFile(approvalsFile(stateRoot, REQUEST), 'utf8')).toBe(beforeFile);
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
     expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
     expect(await successAudits()).toEqual([]);
   });
@@ -729,8 +792,9 @@ describe('approval operation recovery', () => {
     expect(await successAudits()).toEqual([]);
   });
 
-  it('does not send a success receipt when the ledger read crosses the approval deadline', async () => {
+  it('keeps the ledger unchanged when its commit read crosses the approval deadline', async () => {
     await seed();
+    const beforeLedger = await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8');
     const originalRead = approval.readApprovalFile;
     let approvalReads = 0;
     vi.spyOn(approval, 'readApprovalFile').mockImplementation(async (...args) => {
@@ -747,7 +811,9 @@ describe('approval operation recovery', () => {
     });
     expect(ledgerIo.reads).toBeGreaterThanOrEqual(1);
     expect(response.result.isError).toBe(true);
-    expect(toolPayload(response.result)).toMatchObject({ error: 'approval_window_closed', decisionCommitted: true, notificationPending: true });
+    expect(toolPayload(response.result)).toMatchObject({ error: 'approval_window_closed', approvalFileWritten: true });
+    expect(toolPayload(response.result)).not.toHaveProperty('decisionCommitted');
+    expect(await readFile(toolRequestFile(stateRoot, REQUEST), 'utf8')).toBe(beforeLedger);
     expect((await readMailbox(stateRoot, 'default', 'a')).filter((entry) => JSON.parse(entry.content).type === 'approval_result')).toHaveLength(0);
     expect(await successAudits()).toEqual([]);
   });
