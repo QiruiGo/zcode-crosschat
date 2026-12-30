@@ -118,6 +118,7 @@ import {
 } from "../core/checkpoint.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
+import { collectPendingUser, renderPendingUserLine } from "../core/attention.js";
 
 const _unused = _unusedRenderRegister;
 void _unused;
@@ -451,7 +452,7 @@ export const OverviewShape = {
   view: z.enum(["team", "peers", "panel", "timeline", "status"]).optional().describe(
     "缺省 team：任务板+成员+未读；peers：本机可寻址 peer 清单；panel：self+peers+members+tasks+入站策略+容量+停滞；"
     + "timeline：引擎日志时间线（ts 降序；limit 缺省 20 上限 100，offset=自最新往回跳过 N 条的位置游标，预算截断披露+续读指针，跳过行计 skippedEvents，尾窗截断每页披露 olderEventsOmitted）；"
-    + "status：紧凑状态视图（任务七态计数/stalled/容量色+水位/离线成员/checkpoint 年龄/未读数/上下文体积估算（context 块+超阈值建议行，不自动压缩），替代状态栏）。"
+    + "status：紧凑状态视图（任务七态计数/stalled/容量色+水位/离线成员/checkpoint 年龄/未读数/上下文体积估算（context 块+超阈值建议行，不自动压缩），替代状态栏）。status 另含候用户项计数与 pendingUser 负载。"
     + "timeline 只读且不修复团队板、不写审计；team/panel 的容量采样可能更新缓存",
   ),
   history: z.boolean().optional().describe("附 lead 角色变更史（R-7）"),
@@ -1370,10 +1371,12 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       : "";
 
     if (team === undefined) {
-      return okResult(residualLine === "" ? "team: (none) — 尚无团队（xc_identify 建队后本视图才有内容）" : `team: (none) — 尚无团队（xc_identify 建队后本视图才有内容）\n${residualLine}`, {
+      const pendingUser = await collectPendingUser(deps.stateRoot, now);
+      return okResult((residualLine === "" ? "team: (none) — 尚无团队（xc_identify 建队后本视图才有内容）" : `team: (none) — 尚无团队（xc_identify 建队后本视图才有内容）\n${residualLine}`) + `\n${renderPendingUserLine(pendingUser)}`, {
         teamId,
         phase: "none",
         residualAudit,
+        pendingUser,
         taskCounts: { pending: 0, claimed: 0, in_progress: 0, blocked: 0, completed: 0, failed: 0, cancelled: 0 },
         members: { total: 0, offline: null },
         liveness: { running: 0, idle: 0, dead: 0, byMember: {} },
@@ -1424,6 +1427,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
     // C5 停滞（复用 stalledTasks；钳制披露）
     const stall = stallThresholdMs(deps.env, staleThresholdMsFromEnv(deps.env));
     const stalled = stalledTasks(team.tasks, now, stall.ms);
+    const pendingUser = await collectPendingUser(deps.stateRoot, now);
 
     // 七态计数（一个不漏）
     const counts: Record<string, number> = {
@@ -1483,6 +1487,8 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       if (!deadKeys.has(key)) checkpointEntries.push({ key, ageMin: entry.ageMin });
     }
 
+    const pendingUserLine = renderPendingUserLine(pendingUser);
+    const statusBodyBudget = Math.max(0, budget.total - pendingUserLine.length - 1);
     const renderInput: StatusRenderInput = {
       team,
       leadKey: leadKeyOf(team),
@@ -1510,13 +1516,13 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
           `[已按 ${budget.total} 字符预算截断：略去/缩减 ${names.join("、")}；`
           + "全文用 xc_overview({view:\"team\"}) / xc_read({scope:\"inbox\"}) 取]";
         if (level === 5) {
-          const keep = Math.max(0, budget.total - marker.length - 1);
+          const keep = Math.max(0, statusBodyBudget - marker.length - 1);
           text = `${text.slice(0, keep)}\n${marker}`;
         } else {
           text = `${text}\n${marker}`;
         }
       }
-      if (text.length <= budget.total || level === 5) {
+      if (text.length <= statusBodyBudget || level === 5) {
         chosen = { level, text, dropped };
         break;
       }
@@ -1583,6 +1589,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
         + '——建议先 xc_read({scope:"inbox"}) 消费未读（或 xc_read({scope:"handoff"}) 换新会话），'
         + '再 xc_team({action:"checkpoint"}) 落盘摘要；checkpoint 不搬走信箱全文；不自动压缩，XC_CONTEXT_NUDGE=0 可关';
     }
+    final.text += `\n${pendingUserLine}`;
     final.text += deadSummary;
 
     return okResult(final.text, {
@@ -1590,6 +1597,7 @@ export async function statusView(deps: ToolDeps, connectionKey: string): Promise
       phase: team.phase,
       leadKey: renderInput.leadKey,
       residualAudit,
+      pendingUser,
       members: { total: team.members.length, offline: offlineCount },
       // v0.9（G-9）：活性块（三视图统一口径；byMember = status 无成员行文本的
       // 成员行等价物，值形状与 team/panel 的 members[].liveness 完全一致）。

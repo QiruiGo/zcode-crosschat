@@ -2225,6 +2225,15 @@ SessionStart 首次把本回合解析根写进锚；同一 sid 的后续 Session
 - 租约提交返回实际命中消息集合；请求消息号非空但零命中或部分命中时不签票。部分命中回滚恢复原 `deliveryClaimedAt`，只删除本轮新盖租约，不撤销其它投递路径此前已有的有效租约。默认交互式 lead 的预判读箱失败按落箱后降级返回 `delivered:"mailbox"`，公开载荷保留 `messageId`、`receiptIds` 与 `message-reverification-failed` 原因，不继续签票，不把已落箱消息报告为投递失败；正常 wake 回执仍只承诺单消息 `messageId`。
 - 携带 `messageBodyHash` 的摘要票只走完整正文摘要与渲染摘要双校验，正文相等不再短路；不带该摘要的普通票保留正文相等判断。消息身份、收件人、正文、已读与作废状态仍须同时通过复验。
 
+### 24.10 候用户项（attention）
+
+- 数据来源：收集器固定读当前唯一的 `default` 团队，汇总带 `blockedReason` 的 blocked 任务、72 小时内带 `error` 的 failed 任务、`toolrequests/` 中未过期的 pending 转办请求，以及 72 小时内的无头末段答复。pending 请求的标准 `approvals/<requestId>.json` 只有 `approvalFilePresence` 判定为可读文件才算已审批；缺失、目录或不可读均按待批。纯收集器零写入，`count` 为四组条数之和；无头答复每成员仅留最新一条并按 `ts` 倒序。
+- 无头回合判据：Stop 入参不能稳定区分回合角色，因此在 `attemptWake` 首次与 session-not-found 重试的 spawn 成功返回、确认有效 pid 之后，才写在途标记 `.crosschat/attention/inflight/<sessionId>.json`（`spawnedAt`、`scene`、成员键 `by`、`teamId`）；spawn 抛错或未启动时不写标记，标记写失败只审计且不改变唤醒结果。Stop 优先取 `session_id`、缺失时取 `sessionId`，按会话号精确找标记；`timestamp` 为数值、ISO 字符串或纯数字字符串，非法值才回落 `Date.now()`。时间不早于 `spawnedAt` 且不晚于 `spawnedAt + 2h` 时命中。每次捕获全目录清扫 `inflight/` 中超过 2 小时的标记；首个 Stop 命中后先摘当前标记再写答复，故同回合第二次 Stop 不重复落盘。UserPromptSubmit 复用 `headlessTurnMembers` 的引擎事件判据识别无头回合；判为用户发话时先摘该会话残留标记，之后的 Stop 不再按无头留言捕获。若上一次无头回合异常终止、引擎事件未落 `session-idle`，UserPromptSubmit 可能把用户发话误判为无头回合：此时不清残留标记、也不注入指针，直到引擎事件更新；这是既有无头判定的边界。
+- 文件与字段：答复追加到 `.crosschat/attention/default.jsonl`，每行 `{id, ts, kind:"headless-reply", by, turnId, scene, text}`。取 `last_assistant_message` 后复用 `maskTextSecrets` 遮蔽、清洗控制字符、按 UTF-8 安全码点截断到 2048 字符（上限包含 `…[truncated]`），空白文本不落盘。活动文件超过 500 行时轮转为 `default.<epochms>.rot`，后续追加自然创建新活动文件；收集器读活动文件与全部 `.rot`。捕获时删除最新一条也超过 72h TTL 的 `.rot`，轮转文件最多保留最新 3 个，超出删最旧；rename 失败则跳过本次压实，只记审计。
+- 任何捕获写盘异常只记 `attention-capture-failed` 审计，不向 Stop stdout 输出、不改退出码、不抛出；既有 Stop 输出与阻断行为不变。
+- 拉取与指针：`xc_overview({view:"status"})` 显示「候用户项 N（阻塞 a / 失败 b / 待批 c / 无头留言 d）」，零项只显示「候用户项 0」，并在 payload `pendingUser` 保留答复全文。`xc_read({scope:"handoff"})` 在既有 4000 字符预算内增加同名节；`count===0` 时整节省略但 payload 仍带零值；非零时每条留言按码点最多显示 500 字符（含截断标记），披露原码点数与「全文见 status 负载的 pendingUser」，`turnId` 清洗控制字符并截到 64 字符。用户发话且候用户项非零时，UserPromptSubmit 注入固定一行指针（不含留言原文）；无项、无头回合或预算紧张时优先省略该行，横幅长度计入预算。
+- 唤醒 prompt 明确「本回合是无头回合，不能弹交互卡；需要用户决定或查看时，在回合末尾用一句话写明。」本功能不做推送、唤醒、写邮箱或显式登记；介入延迟下限仍是用户下次发话或拉取。
+
 ## 25. v0.10.13 恢复与观察边界
 
 - 过期清扫只清台账与审批文件，不清请求方邮箱历史；同号历史结果仍触发 `request_result_conflict`，过期后仍须使用新请求号。终态保留期以有限数值 `decidedAt` 为优先锚点，否则使用 `expiresAt`；锚点与保留期之和须有限且已到期才删除，损坏的终态时间字段按不可读台账处理，台账与审批文件同时保留，无法证明保留期已达的条目不删除。Windows 下台账与审批目录共用大小写不敏感的扩展名识别，`.JSON` 与 `.json` 都可枚举；审批删除使用实际文件名，并按台账内容与规范化路径身份核对归属。非终态台账的显式 `approvalFile` 与隐含标准审批路径、终态台账的标准审批文件均受统一身份保护与保留期约束，其他平台保持精确路径比较。台账目录不可读，或存在任何 unreadable/损坏台账时，本轮跳过全部审批文件删除而不中断回投与通知；扫描完整时才清理无台账孤儿与确定超期的终态审批文件。已记结果号的 `tool_result` 重复零消息、零 `tool-executed` 审计；孤儿同文补偿可能补写带 `compensated:true` 的审计。审批清单的 `approvable:false` 请求不给出可执行批准指引，`bindingReason` 区分缺绑定、绑定不符、不安全工具标识、非法审批路径与审批文件不可读。

@@ -15,6 +15,7 @@ import {
   attemptWake,
   buildWakePrompt,
   decideDelivery,
+  HEADLESS_TURN_DISCIPLINE,
   URGENT_WAKE_BANNER,
   type WakeRequest,
 } from './wake.js';
@@ -123,7 +124,8 @@ describe('buildWakePrompt urgent（正文携带段首位横幅）', () => {
     const prompt = buildWakePrompt({ ...baseInput, bodyText: longBody, urgent: true });
     expect(prompt.length).toBeLessThanOrEqual(4000);
     expect(prompt).toContain(URGENT_WAKE_BANNER);
-    expect(prompt.endsWith('…[truncated]')).toBe(true);
+    expect(prompt).toContain('…[truncated]');
+    expect(prompt.endsWith(HEADLESS_TURN_DISCIPLINE)).toBe(true);
   });
 
   it('urgent=true + dispatch 守则场景：横幅仍在守则段之前（携带段次序 receipt→identity→body(横幅)→rules）', () => {

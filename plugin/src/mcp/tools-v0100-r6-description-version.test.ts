@@ -73,8 +73,8 @@ const PINNED: Array<{ file: string; line: number; what: string }> = [
   { file: "plugin/src/mcp/tools-tasks.ts", line: 1922, what: "xc_report 工具描述" },
   { file: "plugin/src/mcp/tools-team.ts", line: 4051, what: "xc_team 描述 duty" },
   { file: "plugin/src/mcp/tools-identify.ts", line: 1031, what: "xc_identify duty 参数 describe" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1657, what: "xc_overview 描述 duty/headlessTurn（两处）" },
-  { file: "plugin/src/mcp/tools-overview.ts", line: 1658, what: "xc_overview status 视图描述" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1665, what: "xc_overview 描述 duty/headlessTurn（两处）" },
+  { file: "plugin/src/mcp/tools-overview.ts", line: 1666, what: "xc_overview status 视图描述" },
 ];
 
 function readRepo(rel: string): string {
@@ -181,8 +181,8 @@ describe("v0.10.0 集成员·R6：工具描述里的版本号", () => {
       ["plugin/src/mcp/tools-tasks.ts", 1922, 1],
       ["plugin/src/mcp/tools-team.ts", 4051, 1],
       ["plugin/src/mcp/tools-identify.ts", 1031, 1],
-      ["plugin/src/mcp/tools-overview.ts", 1657, 2],
-      ["plugin/src/mcp/tools-overview.ts", 1658, 1],
+      ["plugin/src/mcp/tools-overview.ts", 1665, 2],
+      ["plugin/src/mcp/tools-overview.ts", 1666, 1],
     ];
     for (const [file, line, count] of expected) {
       const text = readRepo(file).split("\n")[line - 1]!;

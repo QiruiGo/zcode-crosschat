@@ -8,6 +8,7 @@ import { markSessionIdle } from '../core/registry.js';
 import { markMailboxGuarded } from '../core/mailbox.js';
 import { compactStopReasonWithDisplay, mustProcessMessage } from '../core/mail-summary.js';
 import { DEFAULT_TEAM_ID } from '../core/types.js';
+import { captureHeadlessReply } from '../core/attention.js';
 import { SessionTurnBusyError, withSessionTurnLock, withTeamLock } from '../core/lock.js';
 import {
   auditHookFailure,
@@ -92,6 +93,7 @@ export async function runStopHook(): Promise<void> {
   const sessionId = process.env['CLAUDE_SESSION_ID']?.trim() || stdin?.str('session_id', 'sessionId');
   if (sessionId === undefined) return;
   const ctx = resolveHookContext('Stop', stdin);
+  if (stdin !== undefined) captureHeadlessReply(ctx.stateRoot, stdin);
   await logHookEvent(ctx.stateRoot, {
     event: 'hook-stop-probe',
     sessionId: ctx.sessionId ?? null,

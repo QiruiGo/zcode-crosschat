@@ -36,6 +36,7 @@ import { COMPRESS_ADVICE_LINE } from './capacity.js';
 import { sanitizeKey } from './sanitize.js';
 import { checkpointUnreadRef, type CapacityLevel } from './checkpoint.js';
 import { formatWorktreeLine, type WorktreeFacts } from './worktree.js';
+import { attentionCodePointLength, truncateAttentionText, type PendingUser } from './attention.js';
 
 // ---------------------------------------------------------------------------
 // 常量（代码常量，无 env——「不新增必填配置」纪律）
@@ -205,6 +206,8 @@ export interface HandoffInput {
   appendices?: readonly string[];
   /** 工作树只读事实；absent = 旧调用方，不新增文本行或 payload 键。 */
   worktree?: WorktreeFacts;
+  /** Pending-user items; absent preserves the legacy seven-section packet. */
+  pendingUser?: PendingUser;
 }
 
 export interface HandoffTruncation {
@@ -257,6 +260,8 @@ export type HandoffPayload = {
   roster?: Array<{ key: string; peerName?: string; isLead?: boolean; duty?: string }>;
   /** 工作树只读事实；仅调用方注入时在场。 */
   worktree?: WorktreeFacts;
+  /** 候用户项；仅调用方注入时在场。 */
+  pendingUser?: PendingUser;
 };
 
 export interface HandoffAssembly {
@@ -670,8 +675,31 @@ function renderBody(input: HandoffInput, level: DegradeLevel, suggestions: reado
     for (const s of suggestions) lines.push(`- ${s}`);
   }
 
+  if (input.pendingUser !== undefined && input.pendingUser.count > 0) {
+    lines.push('## 8. 候用户项');
+    const pending = input.pendingUser;
+    if (level >= 4) {
+      lines.push(`（候用户项按 ${HANDOFF_BUDGET_CHARS} 字符预算略去：xc_overview({view:"status"})）`);
+      droppedSet.add('pendingUser');
+    } else {
+      lines.push(`- 候用户项 ${pending.count}（阻塞 ${pending.blocked.length} / 失败 ${pending.failed.length} / 待批 ${pending.approvals.length} / 无头留言 ${pending.replies.length}）`);
+      if (pending.blocked.length > 0) lines.push(`- 阻塞：${pending.blocked.join('、')}`);
+      if (pending.failed.length > 0) lines.push(`- 失败：${pending.failed.join('、')}`);
+      if (pending.approvals.length > 0) lines.push(`- 待批：${pending.approvals.join('、')}`);
+      for (const reply of pending.replies) {
+        const shown = truncateAttentionText(reply.text, 500);
+        const originalLength = attentionCodePointLength(reply.text);
+        const note = originalLength > 500
+          ? `（原长度 ${originalLength} 字符，已截断，全文见 status 负载的 pendingUser）`
+          : '';
+        const turnId = truncateAttentionText(reply.turnId.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' '), 64);
+        lines.push(`- ${reply.by} | ${isoTs(reply.ts)} | turn ${turnId}：${shown}${note}`);
+      }
+    }
+  }
+
   // droppedSections 按**固定降级序**排列（不是章序）：pool → unread → tasks → suggestions。
-  const DROP_ORDER = ['pool', 'unread', 'tasks', 'suggestions'] as const;
+  const DROP_ORDER = ['pool', 'unread', 'tasks', 'suggestions', 'pendingUser'] as const;
   const dropped = DROP_ORDER.filter((name) => droppedSet.has(name));
   return { body: lines.join('\n'), dropped };
 }
@@ -865,6 +893,7 @@ export function assembleHandoff(input: HandoffInput): HandoffAssembly {
     ...(input.warnings !== undefined && input.warnings.length > 0 ? { warnings: [...input.warnings] } : {}),
     ...(input.unread.withheld !== undefined ? { unreadWithheld: input.unread.withheld } : {}),
     ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
+    ...(input.pendingUser !== undefined ? { pendingUser: input.pendingUser } : {}),
   };
   return { text, payload };
 }

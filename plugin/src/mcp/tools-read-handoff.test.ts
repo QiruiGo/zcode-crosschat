@@ -261,7 +261,7 @@ describe("xc_read scope=handoff：self 视角七要素", () => {
     expect(textOf(res)).not.toContain("主要：");
   });
 
-  it("payload 十键（七要素 + filter + roster + worktree）；文本七章；identity/isLead 如实", async () => {
+  it("payload 含 pendingUser；文本含候用户项节；identity/isLead 如实", async () => {
     await seedTeam([
       task({ id: "t-a1", status: "in_progress", assignee: "alice", attempt: 2 }),
       task({ id: "t-b2", status: "blocked", assignee: "alice", blockedReason: "等审批文件", lastProgressTs: T0 - 200 * MIN }),
@@ -277,10 +277,11 @@ describe("xc_read scope=handoff：self 视角七要素", () => {
     const res = await handoff({}, "conn-alice");
     expect(res.isError).toBeUndefined();
     const payload = payloadOf(res) as Record<string, unknown>;
-    // 七要素 + filter + roster + worktree（临时目录非 git，工作树安静降级）。
+    // 七要素 + filter + roster + worktree + pendingUser（临时目录非 git，工作树安静降级）。
     expect(Object.keys(payload).sort()).toEqual(
-      ["capacity", "checkpoint", "filter", "identity", "pool", "roster", "suggestions", "tasks", "unread", "worktree"].sort(),
+      ["capacity", "checkpoint", "filter", "identity", "pendingUser", "pool", "roster", "suggestions", "tasks", "unread", "worktree"].sort(),
     );
+    expect(payload["pendingUser"]).toMatchObject({ count: 1, blocked: ["t-b2"] });
     expect(payload["worktree"]).toEqual({ kind: "not-git" });
     // R2：名单 = 花名册除自己（alice）外的成员；peerName absent = 仅队内可达（本用例无活跃 peer 记录）
     expect(payload["roster"]).toEqual([

@@ -161,6 +161,7 @@ import { inboxFile } from "../core/paths";
 import { logEngineEvent } from "../core/log";
 import { LOCK_WAIT_MS, LockBusyError, pidAlive, readLockHolder, sessionTurnLockName, withFileLock, withRegistryLock, withRegistryThenTeamLocks, withTeamLock } from "../core/lock";
 import { wakeLifecycleFile, wakeLogFile, engineLogFile, wakeDir, wakeFile, logsDir, sessionFile } from "../core/paths";
+import { markHeadlessTurn } from "../core/attention.js";
 import { dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "../core/atomic.js";
 import {
@@ -1763,6 +1764,7 @@ export function includeRulesForScene(reason: string): boolean {
 }
 
 const TRUNCATE_MARKER = "…[truncated]";
+export const HEADLESS_TURN_DISCIPLINE = "本回合是无头回合，不能弹交互卡；需要用户决定或查看时，在回合末尾用一句话写明。";
 
 /**
  * v0.6（C1）：urgent 唤醒横幅（DESIGN-V0.6.md §3.1 读取序 3）——置于正文携带段
@@ -1869,12 +1871,12 @@ export function buildWakePrompt(input: WakePromptInput, maxChars: number = WAKE_
   const leadingBody = summaryFirst ? `${action}\n${body}` : undefined;
 
   // 分隔符开销：parts 以 "\n\n" 连接（v0.9.8 R1：队友行计入分隔符与预算）。
-  const basePartCount = rules === undefined ? 3 : 4;
+  const basePartCount = rules === undefined ? 4 : 5;
   const sepCount = (basePartCount + (rosterLine === undefined ? 0 : 1) - (summaryFirst ? 1 : 0)) * 2;
   const bodyBudget = Math.max(
     0,
     maxChars - receipt.length - identity.length - (rosterLine?.length ?? 0) - (rules?.length ?? 0) - sepCount
-      - (summaryFirst ? 0 : action.length),
+      - HEADLESS_TURN_DISCIPLINE.length - (summaryFirst ? 0 : action.length),
   );
   const parts = summaryFirst
     ? [
@@ -1882,6 +1884,7 @@ export function buildWakePrompt(input: WakePromptInput, maxChars: number = WAKE_
       receipt,
       identity,
       ...(rosterLine !== undefined ? [rosterLine] : []),
+      HEADLESS_TURN_DISCIPLINE,
       ...(rules !== undefined ? [rules] : []),
     ]
     : [
@@ -1891,6 +1894,7 @@ export function buildWakePrompt(input: WakePromptInput, maxChars: number = WAKE_
       action,
       truncateBody(body, bodyBudget),
       ...(rules !== undefined ? [rules] : []),
+      HEADLESS_TURN_DISCIPLINE,
     ];
   let prompt = parts.join("\n\n");
   if (prompt.length > maxChars) {
@@ -6113,6 +6117,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
     });
     }, { waitMs: 2_000 });
     pid = spawned.pid;
+    if (typeof pid === 'number' && Number.isFinite(pid) && pid > 0) {
+      markHeadlessTurn(stateRoot, req.toSessionId, req.reason, toKey);
+    }
   } catch (err) {
     if (err instanceof WakeAttemptInvalidatedError) {
       await releaseAttemptLease(attempt);
@@ -6861,6 +6868,9 @@ export async function attemptWake(req: WakeRequest): Promise<WakeResult> {
       });
       }, { waitMs: 2_000 });
       retryPid = spawned.pid;
+      if (typeof retryPid === 'number' && Number.isFinite(retryPid) && retryPid > 0) {
+        markHeadlessTurn(stateRoot, sid, req.reason, toKey);
+      }
       // v0.9.5（A5/V094-08）：重试轮已接管本批 receiptIds 的投递——原轮监视器此后
       // 只保留 ① exit 尾行；②③④（假成功/consumed 计数/limbo）归重试轮监视器，
       // consumed 因此只记一笔且 nonce 属重试 attempt（修 2/2/1 错账与归属）。

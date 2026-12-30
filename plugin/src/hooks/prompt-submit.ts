@@ -64,6 +64,7 @@ import { isInterruptOrSteer } from '../core/mailbox.js';
 // v0.9.1（G-14）：回合开始强提醒的「已完成未接力」判据（纯函数属主 core/teamstate.ts，M1）
 // 与任务板读取——M4 → M1 纪律不变（不碰 engine/MCP）。
 import { DEFAULT_TEAM_ID } from '../core/types.js';
+import { clearHeadlessTurnMarker, collectPendingUser, renderPendingUserPointer } from '../core/attention.js';
 import { headlessTurnMembers, readTeam, unrelayedCompletedTasks } from '../core/teamstate.js';
 // v0.8.0（A1，DESIGN-V0.8.md §3.5）：检查点提醒（判据/取数/文案属主 core/checkpoint.ts）。
 // v0.9.8（组 O C1）：同族增「上下文体积提醒」三件套（判据四态/取数/文案，
@@ -120,6 +121,7 @@ async function main(): Promise<void> {
   }
 
   const blocks: string[] = [];
+  const hookBudget = peerInjectionBudget(process.env);
   let interruptBanner: string | undefined;
   let peerAck: (() => Promise<void>) | undefined;
   let peerWriteError: ((error: Error) => void) | undefined;
@@ -169,7 +171,7 @@ async function main(): Promise<void> {
       await auditHookFailure(ctx.stateRoot, 'uservoice-write', error);
     }
     await recoverPeerInbox({ stateRoot: ctx.stateRoot, workspace: ctx.workspace, env: process.env }, root, ctx.sessionId);
-    const budget = peerInjectionBudget(process.env);
+    const budget = hookBudget;
     const injected = await preparePeerInjection(root, ctx.sessionId, 20, budget);
     if (injected.items.length > 0) {
       const { items, layout, leftover, pendingFile, msgIds } = injected;
@@ -375,31 +377,50 @@ async function main(): Promise<void> {
   // 只加一句提示：列**其他**成员（本会话自己的后台回合不进列表——钩子就跑在该回合里），
   // 无人有后台回合则零注入（数据即收口条件，同 A3/G-14 口径）。
   // 任何异常只审计不阻断（钩子永不失败会话）。
-  if (names.length > 0) {
-    try {
-      const team = await readTeam(ctx.stateRoot, DEFAULT_TEAM_ID);
-      if (team !== undefined) {
-        const headless = await headlessTurnMembers(ctx.stateRoot, team);
-        const others = [...headless.keys()].filter((key) => key !== names[0]);
-        if (others.length > 0) {
-          blocks.push(
-            `[zcode-crosschat] 后台回合进行中：${others.join('、')}`
-            + '（这些成员正被无头唤醒跑回合——引擎事件判定；给他们派单/发消息前先看 xc_overview 看板，避免双路并发）',
-          );
-          await logHookEvent(ctx.stateRoot, {
-            event: 'hook-prompt-submit-headless-turn',
-            sessionId: ctx.sessionId,
-            name: names[0],
-            headlessMembers: others,
-          });
-        }
+  // The same engine-event判定 drives both the background banner and attention:
+  // a user prompt in a non-headless interval takes ownership back from a stale marker.
+  let selfHeadless = false;
+  try {
+    const team = await readTeam(ctx.stateRoot, DEFAULT_TEAM_ID);
+    if (team !== undefined) {
+      const headless = await headlessTurnMembers(ctx.stateRoot, team);
+      const self = team.members.find((member) => member.sessionId === ctx.sessionId);
+      selfHeadless = self !== undefined && headless.get(self.key)?.sessionId === ctx.sessionId;
+      const others = names.length > 0 ? [...headless.keys()].filter((key) => key !== names[0]) : [];
+      if (others.length > 0) {
+        blocks.push(
+          `[zcode-crosschat] 后台回合进行中：${others.join('、')}`
+          + '（这些成员正被无头唤醒跑回合——引擎事件判定；给他们派单/发消息前先看 xc_overview 看板，避免双路并发）',
+        );
+        await logHookEvent(ctx.stateRoot, {
+          event: 'hook-prompt-submit-headless-turn',
+          sessionId: ctx.sessionId,
+          name: names[0],
+          headlessMembers: others,
+        });
       }
-    } catch (error) {
-      await auditHookFailure(ctx.stateRoot, 'prompt-submit-headless-turn', error);
     }
+  } catch (error) {
+    await auditHookFailure(ctx.stateRoot, 'prompt-submit-headless-turn', error);
   }
 
   if (interruptBanner !== undefined) blocks.unshift(interruptBanner);
+
+  // The attention pointer is advisory: drop it before any established block when
+  // the combined injection would exceed the receiver's declared budget.
+  try {
+    if (!selfHeadless) {
+      clearHeadlessTurnMarker(ctx.stateRoot, ctx.sessionId!);
+      const pendingUser = await collectPendingUser(ctx.stateRoot, Date.now());
+      const pointer = renderPendingUserPointer(pendingUser);
+      const used = blocks.join("\n\n").length;
+      if (pendingUser.count > 0 && used + (used > 0 ? 2 : 0) + pointer.length <= hookBudget.total) {
+        blocks.push(pointer);
+      }
+    }
+  } catch (error) {
+    await auditHookFailure(ctx.stateRoot, 'prompt-submit-attention', error);
+  }
 
   // 一次 emit、一次输出（stdout 严格单键单行，hooks/shared.ts 契约）。
   // v0.8.1（29 红队 C1-B03 修复）：零注入块时也输出一行 JSON（additionalContext=""）

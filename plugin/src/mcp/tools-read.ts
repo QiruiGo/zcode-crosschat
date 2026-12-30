@@ -101,6 +101,7 @@ import { archiveJournalPath, taskJournalPath } from "../core/archive.js";
 import { getPeerServices, peerNameBySessionId } from "./peer-services.js";
 import { assertToolIdWithinLimit, truncateIdEcho } from "./tools-tasks.js";
 import { checkLinkContainment } from "../core/paths.js";
+import { collectPendingUser } from "../core/attention.js";
 import type { ToolDeps } from "./core.js";
 import { runCore } from "./core.js";
 import { readWorktreeFacts, worktreeWorkspace } from "../core/worktree.js";
@@ -1393,6 +1394,7 @@ async function readHandoffScope(deps: ToolDeps, args: ReadArgs, connectionKey: s
       ? { appendices: [...(warnings.length > 0 ? [`Warnings: ${warnings.join("; ")}`] : []), ...(requeueNote !== undefined ? [requeueNote] : [])] }
       : {}),
     worktree,
+    pendingUser: await collectPendingUser(deps.stateRoot, now),
   });
   const text = assembled.text;
   const payload = {
