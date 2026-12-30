@@ -1439,15 +1439,7 @@ export function registerReadTools(
   _core: ToolCore,
   registry: PrimaryRegistry,
 ): void {
-  const description =
-    "Unified paged reader (scopes: inbox/mail/task/peer/peer-msg/journal/handoff). " +
-    "scope=inbox reads and consumes your team mailbox (urgent messages first, budgeted batches, leftover stays unread); a removed member is refused with member_removed; " +
-    "scope=mail pages one mailbox history item; scope=mail with statusOnly:true returns that one message's delivery status and stamps without the body (sender, current lead, or the recipient of their own refused receipt only). " +
-    "scope=task pages one team.json task field (field defaults to result); " +
-    "scope=peer drains cross-session messages (count = what this response actually presents; leftover stays queued and remaining tells you to poll again); scope=peer-msg pages one cross-session item; " +
-    'scope=journal reads a task journal (.crosschat/tasks/<id>/journal.md) or a member handover archive (id="archive:<name>"); ' +
-    "scope=handoff returns the 30-second handoff packet (identity / my tasks / pending pool / unread digest / capacity / latest checkpoint / next-step suggestions, text + JSON, 4000-char budget with per-section truncation disclosure; id narrows the view to one task id or member key, omitted = your own packet). " +
-    "The handoff also shows read-only worktree branch/commit and uncommitted counts/paths; this is display-only, not a clean-or-safe guarantee, and path names come from version-control status without file contents.";
+  const description = "Unified paged reader for inbox/mail/task/peer/peer-msg/journal/handoff. inbox consumes your team mailbox in urgent-first budgeted batches, leaves leftovers unread and refuses a removed member with member_removed. mail pages one history item; scope=mail + statusOnly:true returns that one message's delivery status and stamps without the body, restricted to the sender, current lead or recipient of their own refused receipt. task pages one team task field (default result). peer drains cross-session messages: count = what this response actually presents, leftovers stay queued and remaining tells you to poll again; peer-msg pages one item. journal reads a task journal or id=\"archive:<name>\" handover archive. handoff returns identity, tasks, pending pool, unread digest, capacity, latest checkpoint and next steps as text plus JSON within a 4000-char budget with per-section truncation disclosure; id selects one task/member and omission selects your own packet. Handoff worktree branch/commit and uncommitted counts/paths are read-only display, not a clean-or-safe guarantee, and contain no file contents. Evidence pages can end in half a UTF-16 surrogate; concatenating pages preserves the original.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> =>
     handleRead(deps, args as unknown as ReadArgs, connectionKeyOf(extra));
   server.tool("xc_read", description, ReadShape, handler);

@@ -1247,13 +1247,7 @@ export function registerReviewTools(
   _core: ToolCore,
   registry: PrimaryRegistry,
 ): void {
-  const description =
-    "Review this session's inbound-held messages on both axes (team axis and peer axis in one surface). " +
-    "list (default) shows only the selected axes; omitted ids means all on each selected axis, while ids:[] is a zero-operation, zero-audit no-op. " +
-    'v0.7 approval track (C7): axis:"approval" lists pending tool-transfer requests awaiting authorization; ' +
-    'action:"approve"|"deny" with id:<requestId> writes only the canonical approvals/<requestId>.json (approve: current lead; deny: any current member unless revoking a valid approval, then current lead). ' +
-    "Answered requests cannot be reopened; legacy custom approval paths remain readable but reject tool-track writes. " +
-    "Hold is an optional configuration (XC_INBOUND_MODE / XC_CROSSCHAT_INBOUND) - the default mode is accept, so this surface stays out of the daily path.";
+  const description = "Review this session inbound-held messages on team and peer axes. list (default) selects axes; omitted ids means all on each selected axis, while ids:[] is a zero-operation, zero-audit no-op. axis=\"approval\" lists pending tool-transfer requests awaiting authorization. action=\"approve\"|\"deny\" with id:<requestId> writes only the canonical approvals/<requestId>.json: approve requires current lead; deny allows any current member unless revoking a valid approval, which requires current lead. Answered requests cannot reopen; legacy custom paths remain readable but reject tool-track writes. Approval and request windows, tool binding, strict paths and current ledger facts are revalidated before commit; failures disclose whether a file was written, the ledger committed or notification remains pending. Hold is optional (XC_INBOUND_MODE / XC_CROSSCHAT_INBOUND), defaults to accept, and is not part of the daily path.";
   const handler = async (args: Record<string, unknown>, extra: unknown): Promise<ToolResult> => {
     // 与旧 registerSecurityTools 同口径：handler 边界永不抛出（ToolError/LockBusy
     // 一律映射为 isError 信封——guards.test 的未注册断言依赖此契约）。
